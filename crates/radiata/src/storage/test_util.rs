@@ -4,13 +4,7 @@
 //! contract suite (`contract_suite.rs`) share these constructors; a single
 //! definition prevents them from drifting.
 
-use std::{
-  env, fs, io,
-  path::{Path, PathBuf},
-  process,
-  sync::Arc,
-  time::Duration,
-};
+use std::sync::Arc;
 
 use crate::{QualifiedTag, StoreKey, StoreNamespace, StoreRequirements, StoreValue, TransactionId};
 
@@ -46,6 +40,14 @@ pub(crate) fn crash_requirements() -> StoreRequirements {
       .with_required_durability(crate::DurabilityLevel::ProcessCrashAtomic)
   }
 }
+
+#[cfg(all(test, any(feature = "json", feature = "redb")))]
+use std::{
+  env, fs, io,
+  path::{Path, PathBuf},
+  process,
+  time::Duration,
+};
 
 /// The crash-matrix child wait bound shared by every subprocess lane.
 /// The crash-matrix child timeout; crash-matrix lanes are test-only and
@@ -227,7 +229,6 @@ pub(crate) mod crash_reopen {
   use crate::{
     ErrorKind, StoreRequirements,
     provider::{Storage, StorageFactory},
-    storage::MetadataStore,
   };
 
   /// Opens the store retrying the cross-process lock window: the
@@ -245,7 +246,9 @@ pub(crate) mod crash_reopen {
   #[cfg(all(test, unix))]
   pub(crate) async fn open_store_with_lock_retry(
     factory: &Arc<dyn StorageFactory>,
-  ) -> MetadataStore {
+  ) -> crate::storage::MetadataStore {
+    use crate::storage::MetadataStore;
+
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
       match MetadataStore::open(factory, Duration::from_secs(10)).await {
