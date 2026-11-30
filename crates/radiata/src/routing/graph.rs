@@ -29,11 +29,12 @@
 
 use std::{
   collections::{BTreeMap, BTreeSet},
+  fmt::{self, Debug, Formatter},
   sync::Mutex,
   time::{Duration, SystemTime},
 };
 
-use crate::NodeId;
+use crate::{NodeId, time::now};
 
 /// The maximum number of observed edges the graph retains. A node with a
 /// large membership keeps bounded routing state: the least recently
@@ -118,7 +119,7 @@ impl TopologyGraph {
       // falls back to its unlearned heuristic.
       return;
     };
-    let now = crate::time::now();
+    let now = now();
     let mut previous = origin.clone();
     for hop in path {
       let stats = state
@@ -155,7 +156,7 @@ impl TopologyGraph {
       return None;
     }
     let state = self.state.lock().ok()?;
-    let now = crate::time::now();
+    let now = now();
     // The adjacency of this destination's learned edges, expired
     // observations excluded.
     let mut adjacency: BTreeMap<NodeId, Vec<(NodeId, f64)>> = BTreeMap::new();
@@ -268,8 +269,8 @@ impl TopologyGraph {
   }
 }
 
-impl std::fmt::Debug for TopologyGraph {
-  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for TopologyGraph {
+  fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
     formatter
       .debug_struct("TopologyGraph")
       .field(

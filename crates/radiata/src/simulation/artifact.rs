@@ -2,6 +2,7 @@ use std::{
   fs::{self, File, OpenOptions},
   io::{self, Write},
   path::{Path, PathBuf},
+  process,
   sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -243,10 +244,7 @@ fn create_temp_file(
 ) -> Result<(PathBuf, File), FailureCaptureError> {
   for _ in 0..64 {
     let sequence = NEXT_TEMP_FILE.fetch_add(1, Ordering::Relaxed);
-    let path = directory.join(format!(
-      ".{final_name}.tmp-{}-{sequence}",
-      std::process::id()
-    ));
+    let path = directory.join(format!(".{final_name}.tmp-{}-{sequence}", process::id()));
     match OpenOptions::new().write(true).create_new(true).open(&path) {
       Ok(file) => return Ok((path, file)),
       Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -270,6 +268,7 @@ mod tests {
     fs,
     io::{self, Write},
     path::Path,
+    process,
   };
 
   use radiata_test_support::MAX_ARTIFACT_BYTES;
@@ -347,10 +346,7 @@ mod tests {
   fn simulation_failure_artifact_security_new_directories_are_synced_child_before_parent() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
       .join("target")
-      .join(format!(
-        "radiata-directory-creation-test-{}",
-        std::process::id()
-      ));
+      .join(format!("radiata-directory-creation-test-{}", process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     let barriers = RefCell::new(Vec::new());
@@ -378,10 +374,7 @@ mod tests {
   fn simulation_failure_artifact_security_directory_barrier_failure_prevents_publication() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
       .join("target")
-      .join(format!(
-        "radiata-directory-barrier-test-{}",
-        std::process::id()
-      ));
+      .join(format!("radiata-directory-barrier-test-{}", process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     let artifact = build_matrix_artifact(93, MatrixFailure::Run, &[]).unwrap();
@@ -410,10 +403,7 @@ mod tests {
   fn simulation_failure_artifact_security_existing_directories_need_no_creation_barrier() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
       .join("target")
-      .join(format!(
-        "radiata-existing-directory-test-{}",
-        std::process::id()
-      ));
+      .join(format!("radiata-existing-directory-test-{}", process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(root.join("target/radiata-failures")).unwrap();
 
@@ -432,10 +422,7 @@ mod tests {
   fn simulation_failure_artifact_security_existing_levels_must_be_directories() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
       .join("target")
-      .join(format!(
-        "radiata-nondirectory-level-test-{}",
-        std::process::id()
-      ));
+      .join(format!("radiata-nondirectory-level-test-{}", process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     fs::write(root.join("target"), b"not a directory").unwrap();
@@ -450,10 +437,7 @@ mod tests {
   fn simulation_failure_artifact_security_partial_write_is_not_published() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
       .join("target")
-      .join(format!(
-        "radiata-partial-artifact-test-{}",
-        std::process::id()
-      ));
+      .join(format!("radiata-partial-artifact-test-{}", process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     let final_path = root.join("simulation-network-fault-matrix-run-seed-1.json");
@@ -507,10 +491,7 @@ mod tests {
   fn simulation_failure_artifact_security_second_directory_barrier_failure_is_conservative() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
       .join("target")
-      .join(format!(
-        "radiata-second-barrier-test-{}",
-        std::process::id()
-      ));
+      .join(format!("radiata-second-barrier-test-{}", process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     let final_path = root.join("artifact.json");
@@ -568,10 +549,7 @@ mod tests {
   fn simulation_failure_artifact_security_writer_uses_bounded_closed_path() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
       .join("target")
-      .join(format!(
-        "radiata-failure-artifact-test-{}",
-        std::process::id()
-      ));
+      .join(format!("radiata-failure-artifact-test-{}", process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     let artifact = build_matrix_artifact(91, MatrixFailure::DeterministicReplay, &[]).unwrap();

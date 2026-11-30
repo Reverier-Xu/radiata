@@ -15,6 +15,8 @@
 //! keys prevent reflection, and verification compares HMAC values in
 //! constant time through `Mac::verify_slice`.
 
+use std::fmt;
+
 use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
@@ -69,8 +71,8 @@ impl CredentialSecret {
   }
 }
 
-impl core::fmt::Debug for CredentialSecret {
-  fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Debug for CredentialSecret {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     formatter.write_str("CredentialSecret(..)")
   }
 }
@@ -89,8 +91,8 @@ impl CredentialProof {
   }
 }
 
-impl core::fmt::Debug for CredentialProof {
-  fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Debug for CredentialProof {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     formatter.write_str("CredentialProof(..)")
   }
 }

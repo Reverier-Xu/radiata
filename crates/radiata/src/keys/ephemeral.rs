@@ -13,7 +13,11 @@
 //! `zeroize` feature); no secret clone ever leaves the store, and a
 //! removed or dropped key is zeroized by that drop.
 
-use std::{collections::BTreeMap, fmt, sync::Mutex};
+use std::{
+  collections::BTreeMap,
+  fmt,
+  sync::{Mutex, MutexGuard, PoisonError},
+};
 
 use ed25519_dalek::{Signer as _, SigningKey};
 
@@ -72,11 +76,8 @@ impl EphemeralKeyStore {
       .ok_or_else(|| custody_corrupt(context))
   }
 
-  fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<Vec<u8>, SigningKey>> {
-    self
-      .records
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+  fn lock(&self) -> MutexGuard<'_, BTreeMap<Vec<u8>, SigningKey>> {
+    self.records.lock().unwrap_or_else(PoisonError::into_inner)
   }
 }
 

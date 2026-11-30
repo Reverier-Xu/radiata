@@ -9,16 +9,31 @@
 //! topology converge over the same authenticated sessions the facade
 //! observes.
 
-use std::sync::Arc;
+use std::{
+  fmt::{Debug, Formatter},
+  str,
+  sync::{Arc, Weak},
+  time::Duration,
+};
 
 use minicbor::bytes::ByteVec;
 
 use crate::{
-  Error, IncomingStream, NodeId, ProtocolTag, Result,
+  Endpoint, Error, FeatureTag, IncomingStream, MemberChanged, NodeId, ProtocolTag, Result,
   api::{BoxFuture, Entropy},
+  audit::{leave_announcement_skipped, leave_announcement_started},
   extension_registry::{PacketConsumer, ProtocolDefinition},
-  identity::lifecycle::LocalIdentityContext,
+  identity::{leave::LeaveRecordV1, lifecycle::LocalIdentityContext},
+  membership::{store, tombstone},
+  node::{EventHub, MemberRevisionSignal},
+  protocol::feature::DATA_MESSAGES,
+  routing::RouteTable,
   runtime::RuntimeClient,
+  session::stream::SessionTable,
+  sync_common::{
+    PumpContext, alive_peers, decode_kinded_sync_envelope, drain_body, encode_sync_envelope,
+    send_pumped_payload,
+  },
 };
 
 /// The canonical protocol tag of the membership sync stream.
@@ -40,7 +55,7 @@ pub(crate) const SYNC_PAYLOAD_SCHEMA: &str =
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SyncKind {
   /// An encoded owner-signed leave announcement
-  /// ([`crate::identity::leave::LeaveRecordV1`]).
+  /// ([`LeaveRecordV1`]).
   Leave,
   /// A leave-applied receipt: the applying peer confirms one leave
   /// record persisted. Additive (post-0.1 peers only): peers that never
@@ -73,7 +88,7 @@ impl SyncKind {
 /// leave-applied receipt.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum SyncPayload {
-  /// An encoded [`crate::identity::leave::LeaveRecordV1`].
+  /// An encoded [`LeaveRecordV1`].
   Leave(ByteVec),
   /// The applying peer's receipt for one leave record, addressed to the
   /// leaver. A hint only: never re-forwarded, never stored, and absent
@@ -90,13 +105,13 @@ impl SyncPayload {
         ByteVec::from(node.as_str().as_bytes().to_vec()),
       ),
     };
-    crate::sync_common::encode_sync_envelope(SYNC_PAYLOAD_SCHEMA, Some(kind.code()), payload)
+    encode_sync_envelope(SYNC_PAYLOAD_SCHEMA, Some(kind.code()), payload)
   }
 
   /// Decodes one payload, rejecting unknown schemas and kinds and any
   /// non-canonical encoding (fail closed).
   pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
-    let (kind, payload) = crate::sync_common::decode_kinded_sync_envelope(
+    let (kind, payload) = decode_kinded_sync_envelope(
       bytes,
       SYNC_PAYLOAD_SCHEMA,
       "membership sync payload canonical form",
@@ -108,7 +123,7 @@ impl SyncPayload {
       SyncKind::Leave => Ok(Self::Leave(payload)),
       SyncKind::LeaveApplied => Ok(Self::LeaveApplied {
         node: NodeId::parse(
-          std::str::from_utf8(payload.as_ref())
+          str::from_utf8(payload.as_ref())
             .map_err(|_| Error::invalid_input("membership sync payload kind"))?,
         )?,
       }),
@@ -124,24 +139,23 @@ pub(crate) struct MembershipSyncConsumer {
   // Held weakly so the registry shared with a live node handle never pins
   // the node's metadata store after shutdown; a packet arriving after the
   // runtime dropped is rejected as shutting down.
-  context: std::sync::Weak<LocalIdentityContext>,
+  context: Weak<LocalIdentityContext>,
   entropy: Arc<dyn Entropy>,
-  events: Arc<crate::node::EventHub>,
-  revision: crate::node::MemberRevisionSignal,
+  events: Arc<EventHub>,
+  revision: MemberRevisionSignal,
   leave_applied: LeaveAppliedSignal,
 }
 
-impl std::fmt::Debug for MembershipSyncConsumer {
-  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for MembershipSyncConsumer {
+  fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
     formatter.write_str("MembershipSyncConsumer(..)")
   }
 }
 
 impl MembershipSyncConsumer {
   pub(crate) fn new(
-    context: Arc<LocalIdentityContext>, entropy: Arc<dyn Entropy>,
-    events: Arc<crate::node::EventHub>, revision: crate::node::MemberRevisionSignal,
-    leave_applied: LeaveAppliedSignal,
+    context: Arc<LocalIdentityContext>, entropy: Arc<dyn Entropy>, events: Arc<EventHub>,
+    revision: MemberRevisionSignal, leave_applied: LeaveAppliedSignal,
   ) -> Self {
     Self {
       context: Arc::downgrade(&context),
@@ -158,7 +172,7 @@ impl PacketConsumer for MembershipSyncConsumer {
     Box::pin(async move {
       let source = packet.source().clone();
       let runtime = packet.reply_runtime();
-      let bytes = crate::sync_common::drain_body(packet.body(), "membership sync body").await?;
+      let bytes = drain_body(packet.body(), "membership sync body").await?;
       let payload = SyncPayload::decode(&bytes)?;
       let context = self
         .context
@@ -185,9 +199,9 @@ impl PacketConsumer for MembershipSyncConsumer {
 /// guaranteed the change is durable and query-visible. Shared with the
 /// reconciliation plane so both install paths bump exactly once.
 pub(crate) fn member_changed(
-  events: &Arc<crate::node::EventHub>, revision: &crate::node::MemberRevisionSignal, node: NodeId,
+  events: &Arc<EventHub>, revision: &MemberRevisionSignal, node: NodeId,
 ) {
-  events.emit(crate::MemberChanged::new(node));
+  events.emit(MemberChanged::new(node));
   revision.bump();
 }
 
@@ -224,7 +238,7 @@ impl LeaveAppliedSignal {
 /// The bounded wait for the first leave-record admission acknowledgement:
 /// five seconds, well inside the configured authentication deadline's
 /// order of magnitude.
-const LEAVE_ACK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const LEAVE_ACK_WAIT: Duration = Duration::from_secs(5);
 
 /// The bounded wait for flushing the record bodies after the first
 /// acknowledgement. Deliberately a fresh budget, not the ack wait's
@@ -232,7 +246,7 @@ const LEAVE_ACK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// toward zero, or the record body dies in the outbound queue when the
 /// teardown retires the sessions (at-most-once loss of terminal
 /// evidence).
-const LEAVE_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const LEAVE_FLUSH_WAIT: Duration = Duration::from_secs(5);
 
 /// The leave-plane announcement: injects the
 /// owner-signed leave record into every connected session and waits at
@@ -244,23 +258,22 @@ const LEAVE_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// peers already hold. A timeout degrades to the documented silent
 /// leave, which the cleanup path covers.
 pub(crate) async fn announce_leave(
-  context: &LocalIdentityContext, entropy: &Arc<dyn Entropy>,
-  record: &crate::identity::leave::LeaveRecordV1, sessions: &crate::session::stream::SessionTable,
-  routes: &crate::routing::RouteTable, events: &Arc<crate::node::EventHub>,
+  context: &LocalIdentityContext, entropy: &Arc<dyn Entropy>, record: &LeaveRecordV1,
+  sessions: &SessionTable, routes: &RouteTable, events: &Arc<EventHub>,
   leave_applied: &LeaveAppliedSignal,
 ) -> Result<()> {
-  let peers = crate::sync_common::alive_peers(sessions)?;
+  let peers = alive_peers(sessions)?;
   if peers.is_empty() {
     // The documented silent-leave degradation, made audible: without
     // this line a silent leave is indistinguishable from a lost log
     // line.
-    crate::audit::leave_announcement_skipped();
+    leave_announcement_skipped();
     return Ok(());
   }
-  crate::audit::leave_announcement_started(peers.len());
+  leave_announcement_started(peers.len());
   let protocol = ProtocolTag::parse(MEMBERSHIP_SYNC_PROTOCOL)?;
   let encoded = SyncPayload::Leave(minicbor::bytes::ByteVec::from(record.encode()?)).encode()?;
-  let acked = std::sync::Arc::new(tokio::sync::Notify::new());
+  let acked = Arc::new(tokio::sync::Notify::new());
   // Register the applied-receipt interest before any pump runs: the
   // enable-before-check ordering closes the lost-wakeup window against
   // an apply that completes while the wait is being armed.
@@ -291,8 +304,8 @@ pub(crate) async fn announce_leave(
     let Some(entry) = entry else {
       continue;
     };
-    let (ack, pump) = crate::sync_common::send_pumped_payload(
-      crate::sync_common::PumpContext {
+    let (ack, pump) = send_pumped_payload(
+      PumpContext {
         entry,
         local: &local,
         routes,
@@ -303,7 +316,7 @@ pub(crate) async fn announce_leave(
       &protocol,
       &encoded,
     )?;
-    let acked = std::sync::Arc::clone(&acked);
+    let acked = Arc::clone(&acked);
     tokio::spawn(async move {
       if matches!(ack.await, Ok(Ok(_))) {
         acked.notify_one();
@@ -314,7 +327,7 @@ pub(crate) async fn announce_leave(
   if pumps.is_empty() {
     // Every alive-peer entry died between the table read and the pump
     // setup: the same silent-leave degradation as above.
-    crate::audit::leave_announcement_skipped();
+    leave_announcement_skipped();
     return Ok(());
   }
   let deadline = tokio::time::Instant::now() + LEAVE_ACK_WAIT;
@@ -343,17 +356,16 @@ pub(crate) async fn announce_leave(
 
 #[allow(clippy::too_many_arguments)]
 async fn accept_payload(
-  context: &Arc<LocalIdentityContext>, entropy: Arc<dyn Entropy>,
-  events: &Arc<crate::node::EventHub>, revision: &crate::node::MemberRevisionSignal,
-  leave_applied: &LeaveAppliedSignal, runtime: &RuntimeClient, source: &NodeId,
-  payload: &SyncPayload,
+  context: &Arc<LocalIdentityContext>, entropy: Arc<dyn Entropy>, events: &Arc<EventHub>,
+  revision: &MemberRevisionSignal, leave_applied: &LeaveAppliedSignal, runtime: &RuntimeClient,
+  source: &NodeId, payload: &SyncPayload,
 ) -> Result<()> {
   let store = context.store();
   match payload {
     SyncPayload::Leave(encoded) => {
-      let record = crate::identity::leave::LeaveRecordV1::decode(encoded.as_ref())?;
-      let evidence = crate::membership::tombstone::tombstone_evidence(store).await?;
-      crate::membership::tombstone::apply_leave_record(
+      let record = LeaveRecordV1::decode(encoded.as_ref())?;
+      let evidence = tombstone::tombstone_evidence(store).await?;
+      tombstone::apply_leave_record(
         store,
         &entropy,
         events,
@@ -382,7 +394,7 @@ async fn accept_payload(
 pub(crate) fn sync_protocol_definition() -> Result<ProtocolDefinition> {
   Ok(ProtocolDefinition::new(
     ProtocolTag::parse(MEMBERSHIP_SYNC_PROTOCOL)?,
-    crate::FeatureTag::parse(crate::protocol::feature::DATA_MESSAGES)?,
+    FeatureTag::parse(DATA_MESSAGES)?,
   ))
 }
 
@@ -397,11 +409,11 @@ pub(crate) fn sync_protocol_definition() -> Result<ProtocolDefinition> {
 /// the persistent revision bump, keeping the revision counter's one-to-one
 /// promise.
 pub(crate) async fn ensure_local_descriptor(
-  context: &Arc<LocalIdentityContext>, entropy: &Arc<dyn Entropy>, endpoints: Vec<crate::Endpoint>,
-  events: &Arc<crate::node::EventHub>, revision: &crate::node::MemberRevisionSignal,
+  context: &Arc<LocalIdentityContext>, entropy: &Arc<dyn Entropy>, endpoints: Vec<Endpoint>,
+  events: &Arc<EventHub>, revision: &MemberRevisionSignal,
 ) -> Result<()> {
   let node = context.identity().node().clone();
-  let changed = crate::membership::store::ensure_local_descriptor_ctx(
+  let changed = store::ensure_local_descriptor_ctx(
     context.store(),
     entropy.as_ref(),
     &node,
@@ -431,9 +443,8 @@ pub(crate) async fn ensure_local_descriptor(
 /// commit sequence deterministic for fault-injecting providers — nothing
 /// here runs before membership exists.
 pub(crate) async fn membership_maintenance_tick(
-  context: &Arc<LocalIdentityContext>, entropy: &Arc<dyn Entropy>,
-  local_endpoints: &[crate::Endpoint], events: &Arc<crate::node::EventHub>,
-  revision: &crate::node::MemberRevisionSignal,
+  context: &Arc<LocalIdentityContext>, entropy: &Arc<dyn Entropy>, local_endpoints: &[Endpoint],
+  events: &Arc<EventHub>, revision: &MemberRevisionSignal,
 ) -> Result<()> {
   // Nothing to advertise at startup: the listen effect publishes the
   // local descriptor (with endpoints) when the first listener binds,

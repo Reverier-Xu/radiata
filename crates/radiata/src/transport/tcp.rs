@@ -6,7 +6,10 @@
 //! interaction would stall every burst by the delayed-ACK window), and
 //! the wildcard-bind rule below for named listen endpoints.
 
-use std::fmt;
+use std::{
+  fmt, io,
+  net::{IpAddr, Ipv4Addr, SocketAddr},
+};
 
 use tokio::net::TcpListener;
 
@@ -76,11 +79,8 @@ pub(crate) async fn bind(
   let Some(port) = endpoint.port() else {
     return Err(Error::invalid_input("endpoint"));
   };
-  let tcp = match endpoint
-    .host()
-    .and_then(|host| host.parse::<std::net::IpAddr>().ok())
-  {
-    Some(ip) => TcpListener::bind(std::net::SocketAddr::new(ip, port))
+  let tcp = match endpoint.host().and_then(|host| host.parse::<IpAddr>().ok()) {
+    Some(ip) => TcpListener::bind(SocketAddr::new(ip, port))
       .await
       .map_err(bind_error)?,
     None => match bind_dual_stack(port).await {
@@ -93,7 +93,7 @@ pub(crate) async fn bind(
           error = %error,
           "dual-stack wildcard bind unavailable; falling back to ipv4"
         );
-        TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port))
+        TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))
           .await
           .map_err(bind_error)?
       }
@@ -105,7 +105,7 @@ pub(crate) async fn bind(
   Ok((tcp, Endpoint::from_socket_addr(bound, scheme)))
 }
 
-fn bind_error(_: std::io::Error) -> Error {
+fn bind_error(_: io::Error) -> Error {
   Error::provider(ProviderErrorKind::Io, ProviderErrorContext::TransportBind)
 }
 
@@ -188,7 +188,7 @@ fn low_latency(
 /// so one socket accepts both IPv4-mapped and native IPv6 connections on
 /// every platform. Fails on hosts without IPv6 at all; the caller falls
 /// back to the IPv4 wildcard.
-async fn bind_dual_stack(port: u16) -> std::io::Result<TcpListener> {
+async fn bind_dual_stack(port: u16) -> io::Result<TcpListener> {
   let socket = socket2::Socket::new(
     socket2::Domain::IPV6,
     socket2::Type::STREAM,
@@ -196,7 +196,7 @@ async fn bind_dual_stack(port: u16) -> std::io::Result<TcpListener> {
   )?;
   socket.set_only_v6(false)?;
   socket.set_nonblocking(true)?;
-  let address: std::net::SocketAddr = ([0_u16; 8], port).into();
+  let address: SocketAddr = ([0_u16; 8], port).into();
   socket.bind(&address.into())?;
   socket.listen(128)?;
   TcpListener::from_std(std::net::TcpListener::from(socket))

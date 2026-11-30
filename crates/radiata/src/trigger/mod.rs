@@ -26,8 +26,9 @@
 //! fail-closed, so fire times never depend on the host's timezone.
 
 use std::{
-  collections::BTreeMap,
+  collections::{BTreeMap, BTreeSet},
   sync::{Arc, Mutex},
+  time::Duration,
 };
 
 use minicbor::{Decode, Encode};
@@ -35,12 +36,16 @@ use sched::{Schedule, TaskId, Timestamp};
 use tokio::sync::{Notify, mpsc};
 
 use crate::{
-  Error, ProviderErrorContext, ProviderErrorKind, Result, StoreKey, StoreNamespace, StoreOperation,
-  StoreValue, SubscriptionPredicate,
+  CommitOutcome, Error, ProviderErrorContext, ProviderErrorKind, Result, StoreKey, StoreNamespace,
+  StoreOperation, StoreValue, SubscriptionPredicate, TransactionId, TriggerSourceKind,
   api::Entropy,
   extension_registry::ExtensionRegistry,
-  protocol::{CborLimits, QualifiedTag, decode_canonical_strict, encode_canonical},
-  storage::MetadataStore,
+  protocol::{
+    CborLimits, QualifiedTag, decode_canonical_strict, encode_canonical, tag::BUILTIN_DOMAIN,
+  },
+  provider::snapshot_expectation,
+  storage::{MetadataStore, families},
+  time::now_millis,
 };
 
 /// The node-local trigger family: only this node writes it through the
@@ -90,7 +95,7 @@ pub(crate) enum TriggerSource {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct TriggerFire {
   pub(crate) trigger: String,
-  pub(crate) source: crate::TriggerSourceKind,
+  pub(crate) source: TriggerSourceKind,
   pub(crate) target: QualifiedTag,
 }
 
@@ -361,7 +366,7 @@ impl TriggerRow {
 
 /// The trigger family's provider namespace.
 pub(crate) fn namespace() -> Result<StoreNamespace> {
-  crate::storage::families::namespace(TRIGGER_NAMESPACE)
+  families::namespace(TRIGGER_NAMESPACE)
 }
 
 /// The store key of one trigger row: the name's UTF-8 bytes.
@@ -376,9 +381,7 @@ fn trigger_key(name: &str) -> StoreKey {
 pub(crate) fn validate_trigger_target(
   extensions: &ExtensionRegistry, target: &QualifiedTag,
 ) -> Result<()> {
-  if target.domain() == crate::protocol::tag::BUILTIN_DOMAIN
-    || extensions.task_reconciler(target).is_none()
-  {
+  if target.domain() == BUILTIN_DOMAIN || extensions.task_reconciler(target).is_none() {
     return Err(Error::unsupported(format!("trigger target {target}")));
   }
   Ok(())
@@ -430,17 +433,17 @@ fn validate_time_pattern(pattern: &str) -> Result<()> {
 /// unreachable for a host reading and falls back to the epoch rather
 /// than panicking.
 pub(crate) fn timestamp_now() -> Timestamp {
-  Timestamp::from_millisecond(crate::time::now_millis()).unwrap_or(Timestamp::UNIX_EPOCH)
+  Timestamp::from_millisecond(now_millis()).unwrap_or(Timestamp::UNIX_EPOCH)
 }
 
 /// The wall-clock wait until `at`: zero when the instant is already due
 /// (the caller's `fire_due` skips a stale tick instead of replaying it).
-pub(crate) fn wait_until(now: Timestamp, at: Timestamp) -> std::time::Duration {
+pub(crate) fn wait_until(now: Timestamp, at: Timestamp) -> Duration {
   let nanos = at.as_nanosecond().saturating_sub(now.as_nanosecond());
   if nanos <= 0 {
-    std::time::Duration::ZERO
+    Duration::ZERO
   } else {
-    std::time::Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
+    Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
   }
 }
 
@@ -490,12 +493,11 @@ pub(crate) async fn put_trigger_row_ctx(
       }
     }
     let value = StoreValue::new(Arc::from(row.encode()?));
-    let expected =
-      crate::provider::snapshot_expectation(snapshot.as_ref(), &namespace, &key).await?;
+    let expected = snapshot_expectation(snapshot.as_ref(), &namespace, &key).await?;
     let revision = snapshot.revision().clone();
     drop(snapshot);
     let transaction = store.prepare_core_verb_transaction(
-      crate::TransactionId::generate(entropy)?,
+      TransactionId::generate(entropy)?,
       revision,
       vec![StoreOperation::Put {
         namespace: namespace.clone(),
@@ -510,9 +512,9 @@ pub(crate) async fn put_trigger_row_ctx(
     // itself is fail-closed: a lost race re-drives against the fresh
     // snapshot (the loop's next round), past the budget it errors.
     match store.commit(transaction).await? {
-      crate::CommitOutcome::Committed(_) => return Ok(()),
-      crate::CommitOutcome::Conflict | crate::CommitOutcome::Aborted => continue,
-      crate::CommitOutcome::Unknown { .. } => {
+      CommitOutcome::Committed(_) => return Ok(()),
+      CommitOutcome::Conflict | CommitOutcome::Aborted => continue,
+      CommitOutcome::Unknown { .. } => {
         return Err(Error::provider(
           ProviderErrorKind::CommitUnknown,
           ProviderErrorContext::StorageCommit,
@@ -545,7 +547,7 @@ pub(crate) async fn remove_trigger_ctx(
     let revision = snapshot.revision().clone();
     drop(snapshot);
     let transaction = store.prepare_core_verb_transaction(
-      crate::TransactionId::generate(entropy)?,
+      TransactionId::generate(entropy)?,
       revision,
       vec![StoreOperation::Delete {
         namespace: namespace.clone(),
@@ -554,9 +556,9 @@ pub(crate) async fn remove_trigger_ctx(
       }],
     )?;
     match store.commit(transaction).await? {
-      crate::CommitOutcome::Committed(_) => return Ok(()),
-      crate::CommitOutcome::Conflict | crate::CommitOutcome::Aborted => continue,
-      crate::CommitOutcome::Unknown { .. } => {
+      CommitOutcome::Committed(_) => return Ok(()),
+      CommitOutcome::Conflict | CommitOutcome::Aborted => continue,
+      CommitOutcome::Unknown { .. } => {
         return Err(Error::provider(
           ProviderErrorKind::CommitUnknown,
           ProviderErrorContext::StorageCommit,
@@ -645,8 +647,7 @@ impl TriggerState {
           poisoned.into_inner()
         }
       };
-      let names: std::collections::BTreeSet<String> =
-        rows.iter().map(|row| row.name().to_owned()).collect();
+      let names: BTreeSet<String> = rows.iter().map(|row| row.name().to_owned()).collect();
       let stale: Vec<String> = scheduler
         .registered
         .keys()
@@ -732,7 +733,7 @@ impl TriggerState {
         let callback = move |_scheduled_at: Timestamp| {
           if !state.try_enqueue_fire(TriggerFire {
             trigger: name.clone(),
-            source: crate::TriggerSourceKind::Time,
+            source: TriggerSourceKind::Time,
             target: target.clone(),
           }) {
             tracing::warn!(

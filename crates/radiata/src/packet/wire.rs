@@ -19,7 +19,7 @@ use crate::protocol::CONTROL_CBOR_LIMITS as PACKET_CBOR_LIMITS;
 use crate::{
   Error, ErrorKind, NodeId, ProtocolTag, Result, TraceId,
   protocol::{CborLimits, decode_canonical_strict, encode_canonical},
-  routing::HopState,
+  routing::{HopState, path_duplicate_free},
 };
 
 /// The wire admission outcome of one open frame.
@@ -273,7 +273,7 @@ fn open_from_wire(wire: OpenWire) -> Result<OpenFrame> {
         visited.push(node.parse()?);
       }
       // A duplicate-free chain fails closed at the wire boundary.
-      if !crate::routing::path_duplicate_free(&visited) {
+      if !path_duplicate_free(&visited) {
         return Err(Error::invalid_input("packet route chain"));
       }
       let mut path: Vec<NodeId> = Vec::with_capacity(route.path.len());
@@ -283,7 +283,7 @@ fn open_from_wire(wire: OpenWire) -> Result<OpenFrame> {
       // The path is structurally one route: duplicate-free. It may stop
       // short of the destination — the holder of its last entry plans the
       // remainder — so its end is not pinned here.
-      if !crate::routing::path_duplicate_free(&path) {
+      if !path_duplicate_free(&path) {
         return Err(Error::invalid_input("packet route path"));
       }
       Some(HopState {

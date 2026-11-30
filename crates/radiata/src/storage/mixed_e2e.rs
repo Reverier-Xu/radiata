@@ -8,36 +8,36 @@
 //! and that a killed restart during a cross-family seed reopens to the
 //! complete old or new state atomically on each backend.
 
-use std::sync::Arc;
+use std::{env, path::Path, sync::Arc};
 
 use tempfile::TempDir;
 
 use crate::{
-  LabelKey, LabelSet, LabelValue, NodeId,
+  CommitOutcome, Endpoint, LabelKey, LabelSet, LabelValue, NodeId, PublicKey, ResourceUri,
+  StoreExpectation, StoreKey, StoreOperation, StoreValue,
   api::SystemEntropy,
-  membership::{NodeDescriptorV1, page as member_page, store as descriptor_store},
+  membership::{
+    NODE_DESCRIPTOR_NAMESPACE, NodeDescriptorV1, page as member_page, store as descriptor_store,
+  },
+  paging::PAGE_MAX_ITEMS,
   provider::StorageFactory,
   resource::{ResourceName, ResourceRecordV1, page as resource_page, store as resource_store},
-  storage::{MetadataStore, families::metadata_families},
+  storage::{MetadataStore, families, families::metadata_families, json, redb, test_util},
 };
 
-fn json_factory(directory: &std::path::Path) -> Arc<dyn StorageFactory> {
-  Arc::new(crate::storage::json::JsonStoreFactory::new(
-    directory.to_path_buf(),
-  ))
+fn json_factory(directory: &Path) -> Arc<dyn StorageFactory> {
+  Arc::new(json::JsonStoreFactory::new(directory.to_path_buf()))
 }
 
 #[cfg(feature = "redb")]
-fn redb_factory(path: &std::path::Path) -> Arc<dyn StorageFactory> {
-  Arc::new(crate::storage::redb::RedbStoreFactory::new(
-    path.to_path_buf(),
-  ))
+fn redb_factory(path: &Path) -> Arc<dyn StorageFactory> {
+  Arc::new(redb::RedbStoreFactory::new(path.to_path_buf()))
 }
 
 async fn open_metadata(factory: &Arc<dyn StorageFactory>) -> MetadataStore {
   // Crash-matrix children and parents both arrive here right after a
   // process released the store: retry the cross-process release window.
-  crate::storage::test_util::crash_reopen::open_store_with_lock_retry(factory).await
+  test_util::crash_reopen::open_store_with_lock_retry(factory).await
 }
 
 /// The logical families: every domain except the storage-internal receipt
@@ -45,10 +45,10 @@ async fn open_metadata(factory: &Arc<dyn StorageFactory>) -> MetadataStore {
 /// the node-local families, whose content follows each store's own commit
 /// order (two stores that converge through different orders legitimately
 /// hold different rows).
-fn logical_families() -> Vec<crate::storage::families::MetadataFamily> {
+fn logical_families() -> Vec<families::MetadataFamily> {
   metadata_families()
     .into_iter()
-    .filter(|family| family.domain() != crate::storage::families::MetadataDomain::Receipt)
+    .filter(|family| family.domain() != families::MetadataDomain::Receipt)
     .filter(|family| family.replicated())
     .collect()
 }
@@ -58,7 +58,7 @@ fn writer(seed: u8) -> NodeId {
 }
 
 fn descriptor(node: &NodeId, revision: u64, seed: [u8; 32]) -> NodeDescriptorV1 {
-  let key = crate::PublicKey::from_bytes(
+  let key = PublicKey::from_bytes(
     ed25519_dalek::SigningKey::from_bytes(&seed)
       .verifying_key()
       .to_bytes(),
@@ -66,7 +66,7 @@ fn descriptor(node: &NodeId, revision: u64, seed: [u8; 32]) -> NodeDescriptorV1 
   NodeDescriptorV1::new(
     node.clone(),
     key,
-    vec![crate::Endpoint::parse("wss://127.0.0.1:64000").unwrap()],
+    vec![Endpoint::parse("wss://127.0.0.1:64000").unwrap()],
     revision,
     1,
   )
@@ -78,7 +78,7 @@ fn resource_record(
   ResourceRecordV1::new(
     ResourceName::parse(&format!("radiata.woooo.tech/resources/mixed-{seed_index}")).unwrap(),
     LabelValue::parse("document").unwrap(),
-    crate::ResourceUri::parse(uri).unwrap(),
+    ResourceUri::parse(uri).unwrap(),
     LabelSet::new()
       .insert(
         LabelKey::parse("example.org/labels/lane").unwrap(),
@@ -104,15 +104,15 @@ fn seedable_family_tags() -> Vec<&'static str> {
   metadata_families()
     .iter()
     .filter(|family| family.replicated())
-    .map(crate::storage::families::MetadataFamily::namespace_tag)
-    .filter(|tag| *tag != crate::storage::families::INTERNAL_NAMESPACE)
-    .filter(|tag| *tag != crate::storage::families::PENDING_NAMESPACE)
-    .filter(|tag| *tag != crate::storage::families::RESOURCE_RECORD_NAMESPACE)
-    .filter(|tag| *tag != crate::storage::families::NODE_DESCRIPTOR_NAMESPACE)
+    .map(families::MetadataFamily::namespace_tag)
+    .filter(|tag| *tag != families::INTERNAL_NAMESPACE)
+    .filter(|tag| *tag != families::PENDING_NAMESPACE)
+    .filter(|tag| *tag != families::RESOURCE_RECORD_NAMESPACE)
+    .filter(|tag| *tag != families::NODE_DESCRIPTOR_NAMESPACE)
     .collect()
 }
 
-fn seedable_families() -> Vec<crate::storage::families::MetadataFamily> {
+fn seedable_families() -> Vec<families::MetadataFamily> {
   metadata_families()
     .into_iter()
     .filter(|family| seedable_family_tags().contains(&family.namespace_tag()))
@@ -121,24 +121,24 @@ fn seedable_families() -> Vec<crate::storage::families::MetadataFamily> {
 
 async fn seed_local_families(store: &MetadataStore, marker: &[u8]) {
   let snapshot = store.snapshot().await.unwrap();
-  let operations: Vec<crate::StoreOperation> = seedable_families()
+  let operations: Vec<StoreOperation> = seedable_families()
     .into_iter()
-    .map(|family| crate::StoreOperation::Put {
+    .map(|family| StoreOperation::Put {
       namespace: family.namespace().unwrap(),
-      key: crate::StoreKey::new(Arc::from(b"mixed".as_slice())),
-      expected: crate::StoreExpectation::Absent,
-      value: crate::StoreValue::new(Arc::from(marker)),
+      key: StoreKey::new(Arc::from(b"mixed".as_slice())),
+      expected: StoreExpectation::Absent,
+      value: StoreValue::new(Arc::from(marker)),
     })
     .collect();
   let prepared = store
     .prepare_core_verb_transaction(
-      crate::storage::test_util::transaction_id(877),
+      test_util::transaction_id(877),
       snapshot.revision().clone(),
       operations,
     )
     .unwrap();
   match store.commit(prepared).await.unwrap() {
-    crate::CommitOutcome::Committed(_) => {}
+    CommitOutcome::Committed(_) => {}
     outcome => panic!("cross-family seed must commit, got {outcome:?}"),
   }
 }
@@ -153,7 +153,7 @@ async fn logical_view(store: &MetadataStore) -> Vec<(String, Vec<u8>, Vec<u8>)> 
 /// backend-neutral content only when the transaction sequences are
 /// identical, so cross-backend comparisons use the logical families.
 async fn logical_view_over(
-  store: &MetadataStore, families: &[crate::storage::families::MetadataFamily],
+  store: &MetadataStore, families: &[families::MetadataFamily],
 ) -> Vec<(String, Vec<u8>, Vec<u8>)> {
   let snapshot = store.snapshot().await.unwrap();
   let mut view = Vec::new();
@@ -197,13 +197,9 @@ async fn converge(sides: [&MetadataStore; 2]) {
       let receiver = sides[1 - index];
       let mut cursor: Option<Vec<u8>> = None;
       loop {
-        let page = resource_page::sync::emit_test_page(
-          emitter,
-          cursor.as_deref(),
-          crate::paging::PAGE_MAX_ITEMS,
-        )
-        .await
-        .unwrap();
+        let page = resource_page::sync::emit_test_page(emitter, cursor.as_deref(), PAGE_MAX_ITEMS)
+          .await
+          .unwrap();
         let done = page.cursor().is_none();
         cursor = page.cursor().map(|value| value.to_vec());
         applied += resource_page::sync::apply_page_ctx(receiver, &SystemEntropy, &page)
@@ -218,12 +214,10 @@ async fn converge(sides: [&MetadataStore; 2]) {
       // gone), applied through the same batched commit.
       let mut descriptors = Vec::new();
       let snapshot = emitter.snapshot().await.unwrap();
-      let namespace =
-        crate::storage::families::namespace(crate::membership::NODE_DESCRIPTOR_NAMESPACE).unwrap();
+      let namespace = families::namespace(NODE_DESCRIPTOR_NAMESPACE).unwrap();
       let mut scan = snapshot.scan_from(&namespace, &[], None).await.unwrap();
       while let Some(entry) = scan.next().await.unwrap() {
-        if let Ok(descriptor) = crate::membership::page::decode_stored_row(entry.value().as_bytes())
-        {
+        if let Ok(descriptor) = member_page::decode_stored_row(entry.value().as_bytes()) {
           descriptors.push(descriptor);
         }
       }
@@ -351,12 +345,12 @@ mod killed_restart_json {
   #[ignore = "mixed-storage crash-matrix child process entry point"]
   #[tokio::test]
   async fn mixed_storage_json_crash_child_entry() {
-    let directory = std::env::var_os(CRASH_DIR_ENV).expect("crash directory");
-    let point: u8 = std::env::var(CRASH_POINT_ENV)
+    let directory = env::var_os(CRASH_DIR_ENV).expect("crash directory");
+    let point: u8 = env::var(CRASH_POINT_ENV)
       .expect("crash point")
       .parse()
       .expect("numeric crash point");
-    crate::storage::json::select_crash_point(point);
+    json::select_crash_point(point);
     let factory = json_factory(directory.as_ref());
     let store = open_metadata(&factory).await;
     seed_local_families(&store, b"killed-marker").await;
@@ -376,7 +370,7 @@ mod killed_restart_json {
 
     for point in 1..=LAST_POINT {
       let dir = TempDir::new().unwrap();
-      crate::storage::test_util::run_crash_child(
+      test_util::run_crash_child(
         "storage::mixed_e2e::killed_restart_json::mixed_storage_json_crash_child_entry",
         CRASH_DIR_ENV,
         CRASH_POINT_ENV,
@@ -409,8 +403,8 @@ mod killed_restart_redb {
   #[ignore = "mixed-storage crash-matrix child process entry point"]
   #[test]
   fn mixed_storage_redb_crash_child_entry() {
-    let directory = std::env::var_os(CRASH_DIR_ENV).expect("crash directory");
-    let point: u8 = std::env::var(CRASH_POINT_ENV)
+    let directory = env::var_os(CRASH_DIR_ENV).expect("crash directory");
+    let point: u8 = env::var(CRASH_POINT_ENV)
       .expect("crash point")
       .parse()
       .expect("numeric crash point");
@@ -441,7 +435,7 @@ mod killed_restart_redb {
     for point in 1..=LAST_POINT {
       let dir = TempDir::new().unwrap();
       let path = dir.path().join("store.redb");
-      crate::storage::test_util::run_crash_child(
+      test_util::run_crash_child(
         "storage::mixed_e2e::killed_restart_redb::mixed_storage_redb_crash_child_entry",
         CRASH_DIR_ENV,
         CRASH_POINT_ENV,

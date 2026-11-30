@@ -28,8 +28,9 @@ use tokio::{sync::mpsc, task::JoinSet};
 
 use super::task_effects::OperationDeps;
 use crate::{
-  LabelSet, TaskId,
+  CustomTaskSpec, LabelSet, NodeHandle, ResourceChanged, TaskId, TriggerFired, TriggerSourceKind,
   node::{EventOptions, EventReceive},
+  trigger::{self, TriggerFire},
 };
 
 /// The engine's overlap bookkeeping: one live target run per trigger.
@@ -42,18 +43,15 @@ type InFlight = BTreeMap<String, TaskId>;
 /// drains); a startup failure is a warn — the next controller pass
 /// refreshes both halves anyway.
 pub(super) async fn run_trigger_engine(
-  deps: Arc<OperationDeps>, tasks: super::task_manager::TaskClient, handle: crate::NodeHandle,
-  mut fires: mpsc::Receiver<crate::trigger::TriggerFire>,
-  mut shutdown: tokio::sync::watch::Receiver<()>,
+  deps: Arc<OperationDeps>, tasks: super::task_manager::TaskClient, handle: NodeHandle,
+  mut fires: mpsc::Receiver<TriggerFire>, mut shutdown: tokio::sync::watch::Receiver<()>,
 ) {
-  if let Err(error) =
-    crate::trigger::evaluate_pass(deps.planes().context.store(), deps.triggers()).await
-  {
+  if let Err(error) = trigger::evaluate_pass(deps.planes().context.store(), deps.triggers()).await {
     tracing::warn!(kind = ?error.kind(), "the trigger engine's startup pass failed");
   }
   let mut events = deps
     .events()
-    .subscribe::<crate::ResourceChanged>(EventOptions::new());
+    .subscribe::<ResourceChanged>(EventOptions::new());
   let mut in_flight = InFlight::new();
   let mut runs = JoinSet::new();
   loop {
@@ -64,9 +62,9 @@ pub(super) async fn run_trigger_engine(
         tracing::warn!(%error, "a scheduled trigger run failed");
       }
     }
-    let now = crate::trigger::timestamp_now();
+    let now = trigger::timestamp_now();
     let next = deps.triggers().next_fire(now);
-    let wait = next.map(|at| crate::trigger::wait_until(now, at));
+    let wait = next.map(|at| trigger::wait_until(now, at));
     tokio::select! {
       _ = shutdown.changed() => break,
       // The evaluation pass changed the table: recompute the next
@@ -76,7 +74,7 @@ pub(super) async fn run_trigger_engine(
         let Some(scheduled_at) = next else {
           continue;
         };
-        let started_at = crate::trigger::timestamp_now();
+        let started_at = trigger::timestamp_now();
         for run in deps.triggers().fire_due(scheduled_at, started_at) {
           runs.spawn(run);
         }
@@ -120,8 +118,8 @@ pub(super) async fn run_trigger_engine(
 /// the emit-side evaluation (`SubscriptionPredicate::admits_resource`),
 /// the same conjunction the hub applies to watch subscribers.
 async fn dispatch_event(
-  deps: &Arc<OperationDeps>, tasks: &super::task_manager::TaskClient, handle: &crate::NodeHandle,
-  in_flight: &mut InFlight, event: &crate::ResourceChanged,
+  deps: &Arc<OperationDeps>, tasks: &super::task_manager::TaskClient, handle: &NodeHandle,
+  in_flight: &mut InFlight, event: &ResourceChanged,
 ) {
   for (name, trigger) in deps.triggers().event_rows() {
     if trigger
@@ -133,9 +131,9 @@ async fn dispatch_event(
         tasks,
         handle,
         in_flight,
-        crate::trigger::TriggerFire {
+        TriggerFire {
           trigger: name,
-          source: crate::TriggerSourceKind::Event,
+          source: TriggerSourceKind::Event,
           target: trigger.target,
         },
       )
@@ -149,8 +147,8 @@ async fn dispatch_event(
 /// ordinary public task surface. `TriggerFired` is emitted once per
 /// admitted run — a skipped or refused fire emits nothing.
 async fn dispatch_fire(
-  deps: &Arc<OperationDeps>, tasks: &super::task_manager::TaskClient, handle: &crate::NodeHandle,
-  in_flight: &mut InFlight, fire: crate::trigger::TriggerFire,
+  deps: &Arc<OperationDeps>, tasks: &super::task_manager::TaskClient, handle: &NodeHandle,
+  in_flight: &mut InFlight, fire: TriggerFire,
 ) {
   if let Some(id) = in_flight.get(&fire.trigger) {
     match tasks.observer.table.status(id) {
@@ -168,17 +166,14 @@ async fn dispatch_fire(
   }
   match handle
     .tasks()
-    .submit(crate::CustomTaskSpec::new(
-      fire.target.clone(),
-      LabelSet::new(),
-    ))
+    .submit(CustomTaskSpec::new(fire.target.clone(), LabelSet::new()))
     .await
   {
     Ok(task) => {
       in_flight.insert(fire.trigger.clone(), task.id().clone());
       deps
         .events()
-        .emit(crate::TriggerFired::new(fire.trigger, fire.source));
+        .emit(TriggerFired::new(fire.trigger, fire.source));
     }
     Err(error) => {
       tracing::warn!(

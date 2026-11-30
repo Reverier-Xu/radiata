@@ -4,21 +4,26 @@
 //! lives in [`super::task_effects`] (`reconcile_listen`); both mutate the
 //! one shared listener registry.
 
+use std::{
+  sync::{Arc, Mutex},
+  time::Duration,
+};
+
 use super::supervisor::ListenerRegistry;
-use crate::{Endpoint, Error, Result};
+use crate::{Endpoint, Error, ListenerId, Result};
 
 /// The accept-loop backoff: every consecutive failed upgrade delays the
 /// next accept by one step, capped at `ACCEPT_BACKOFF_MAX_STEPS` steps,
 /// so a persistently broken accept cannot spin hot; one success clears
 /// the backoff. A single failed upgrade still costs nothing (the delay
 /// applies only from the second consecutive failure on).
-pub(super) const ACCEPT_BACKOFF_STEP: std::time::Duration = std::time::Duration::from_millis(100);
+pub(super) const ACCEPT_BACKOFF_STEP: Duration = Duration::from_millis(100);
 pub(super) const ACCEPT_BACKOFF_MAX_STEPS: u32 = 5;
 
 /// The delay after the `failures`-th consecutive failed accept: the
 /// first failure does not sleep (a single bad upgrade must not delay the
 /// next accept), and every further failure adds one step up to the cap.
-pub(super) fn accept_backoff(failures: u32) -> std::time::Duration {
+pub(super) fn accept_backoff(failures: u32) -> Duration {
   let steps = failures.saturating_sub(1).min(ACCEPT_BACKOFF_MAX_STEPS);
   ACCEPT_BACKOFF_STEP.saturating_mul(steps)
 }
@@ -28,9 +33,8 @@ pub(super) fn accept_backoff(failures: u32) -> std::time::Duration {
 /// Shared by the stop-listener effect and the leave effect's network
 /// teardown, so both mutate the one registry.
 pub(super) async fn stop_listener(
-  listeners: &ListenerRegistry,
-  published_endpoints: &std::sync::Arc<std::sync::Mutex<Vec<Endpoint>>>,
-  listener: &crate::identity::ListenerId,
+  listeners: &ListenerRegistry, published_endpoints: &Arc<Mutex<Vec<Endpoint>>>,
+  listener: &ListenerId,
 ) -> Result<()> {
   let removed = listeners
     .lock()

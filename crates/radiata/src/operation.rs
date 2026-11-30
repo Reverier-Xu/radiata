@@ -4,7 +4,10 @@ pub(crate) mod private {
 
 use std::sync::Arc;
 
-use crate::{NodeId, packet::RouteHandle, protocol::EventTag};
+use crate::{
+  NodeId, RecoveryView, ResourceLabels, ResourceName, TaskId, TaskKind, TaskPhase,
+  packet::RouteHandle, protocol::EventTag,
+};
 
 #[allow(private_bounds)]
 pub trait Event: private::Sealed + Clone + Send + Sync + 'static {}
@@ -14,24 +17,24 @@ pub trait Event: private::Sealed + Clone + Send + Sync + 'static {}
 /// and signs the candidate record when the write executes; the caller
 /// never supplies a timestamp, writer, or signature.
 pub struct ResourceWrite {
-  name: crate::ResourceName,
-  labels: crate::ResourceLabels,
+  name: ResourceName,
+  labels: ResourceLabels,
 }
 
 impl ResourceWrite {
-  pub fn new(name: crate::ResourceName, labels: crate::ResourceLabels) -> Self {
+  pub fn new(name: ResourceName, labels: ResourceLabels) -> Self {
     Self { name, labels }
   }
 
   /// The write's stable resource name. Public so admission-time hooks
   /// can inspect the intent before any IO runs.
-  pub const fn name(&self) -> &crate::ResourceName {
+  pub const fn name(&self) -> &ResourceName {
     &self.name
   }
 
   /// The write's reserved and custom labels. Public so admission-time
   /// hooks can inspect the intent before any IO runs.
-  pub const fn labels(&self) -> &crate::ResourceLabels {
+  pub const fn labels(&self) -> &ResourceLabels {
     &self.labels
   }
 }
@@ -136,15 +139,15 @@ impl Event for RouteChanged {}
 /// Transient: subscribers re-read the recovery view.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecoveryChanged {
-  recovery: crate::RecoveryView,
+  recovery: RecoveryView,
 }
 
 impl RecoveryChanged {
-  pub fn recovery(&self) -> &crate::RecoveryView {
+  pub fn recovery(&self) -> &RecoveryView {
     &self.recovery
   }
 
-  pub(crate) const fn new(recovery: crate::RecoveryView) -> Self {
+  pub(crate) const fn new(recovery: RecoveryView) -> Self {
     Self { recovery }
   }
 }
@@ -186,20 +189,20 @@ impl Event for NodeRevoked {}
 /// reacts on labels with no register re-read.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResourceChanged {
-  resource: crate::ResourceName,
-  labels: crate::ResourceLabels,
+  resource: ResourceName,
+  labels: ResourceLabels,
   origin: ResourceOrigin,
   removal: bool,
 }
 
 impl ResourceChanged {
-  pub fn resource(&self) -> &crate::ResourceName {
+  pub fn resource(&self) -> &ResourceName {
     &self.resource
   }
 
   /// The committed record's full label space: the reserved type and URI
   /// labels plus the custom labels.
-  pub const fn labels(&self) -> &crate::ResourceLabels {
+  pub const fn labels(&self) -> &ResourceLabels {
     &self.labels
   }
 
@@ -214,8 +217,7 @@ impl ResourceChanged {
   }
 
   pub(crate) const fn new(
-    resource: crate::ResourceName, labels: crate::ResourceLabels, origin: ResourceOrigin,
-    removal: bool,
+    resource: ResourceName, labels: ResourceLabels, origin: ResourceOrigin, removal: bool,
   ) -> Self {
     Self {
       resource,
@@ -251,30 +253,28 @@ impl Event for ResourceChanged {}
 /// [`NodeHandle::tasks`](crate::NodeHandle::tasks) instead of polling.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TaskChanged {
-  task: crate::TaskId,
-  kind: crate::TaskKind,
-  phase: crate::TaskPhase,
+  task: TaskId,
+  kind: TaskKind,
+  phase: TaskPhase,
 }
 
 impl TaskChanged {
   /// The task that changed.
-  pub const fn task(&self) -> &crate::TaskId {
+  pub const fn task(&self) -> &TaskId {
     &self.task
   }
 
   /// The changed task's kind (immutable for the task's lifetime).
-  pub const fn kind(&self) -> &crate::TaskKind {
+  pub const fn kind(&self) -> &TaskKind {
     &self.kind
   }
 
   /// The phase the task now holds.
-  pub const fn phase(&self) -> crate::TaskPhase {
+  pub const fn phase(&self) -> TaskPhase {
     self.phase
   }
 
-  pub(crate) const fn new(
-    task: crate::TaskId, kind: crate::TaskKind, phase: crate::TaskPhase,
-  ) -> Self {
+  pub(crate) const fn new(task: TaskId, kind: TaskKind, phase: TaskPhase) -> Self {
     Self { task, kind, phase }
   }
 }

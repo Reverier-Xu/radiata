@@ -8,9 +8,12 @@
 //! reserved categories stay closed, and the resource type and URI labels
 //! live in the reserved `resources` category.
 
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{collections::BTreeMap, fmt, str::FromStr, sync::Arc};
 
-use crate::{Error, QualifiedTag, Result};
+use crate::{
+  Error, QualifiedTag, Result,
+  protocol::tag::{CATEGORY_LABELS, fold_tag_domain},
+};
 
 /// The maximum byte length of one label value. The bound keeps one
 /// descriptor record (and therefore every anti-entropy page) finite and
@@ -51,8 +54,8 @@ impl LabelKey {
   /// validates the folded text and rejects every non-canonical spelling
   /// it does not normalize.
   pub fn parse(value: &str) -> Result<Self> {
-    let tag = QualifiedTag::parse(&crate::protocol::tag::fold_tag_domain(value))?;
-    if tag.category() != crate::protocol::tag::CATEGORY_LABELS {
+    let tag = QualifiedTag::parse(&fold_tag_domain(value))?;
+    if tag.category() != CATEGORY_LABELS {
       return Err(Error::invalid_input("label key"));
     }
     Ok(Self(tag))
@@ -66,11 +69,11 @@ impl LabelKey {
   /// evaluation re-checks the category, so reserved keys can never enter
   /// the custom label namespace this way).
   pub(crate) fn from_label_tag(tag: &QualifiedTag) -> Option<Self> {
-    (tag.category() == crate::protocol::tag::CATEGORY_LABELS).then(|| Self(tag.clone()))
+    (tag.category() == CATEGORY_LABELS).then(|| Self(tag.clone()))
   }
 }
 
-impl std::str::FromStr for LabelKey {
+impl FromStr for LabelKey {
   type Err = Error;
 
   fn from_str(value: &str) -> Result<Self> {
@@ -98,7 +101,7 @@ impl LabelValue {
   /// Validates and stores one label value: non-empty, at most
   /// `LABEL_VALUE_MAX_BYTES` UTF-8 bytes.
   pub fn parse(value: &str) -> Result<Self> {
-    crate::label::validate_bounded_value(value, "label value")?;
+    validate_bounded_value(value, "label value")?;
     Ok(Self(Arc::from(value)))
   }
 

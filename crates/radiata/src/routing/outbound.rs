@@ -29,23 +29,26 @@
 //! plane; the consumer-facing interruption is the typed end reason), so
 //! finishing the tail into a route already known dead is accepted here.
 
-use std::sync::Arc;
+use std::{future, sync::Arc};
 
 use minicbor::bytes::ByteVec;
 use tokio::sync::oneshot;
 use tracing::{debug, instrument, trace};
 
 use super::{
+  PlannedRoute, RouteContext, RouteOutcome,
   forward::PendingAck,
   table::{RouteTable, update_route},
 };
 use crate::{
-  ErrorKind, NodeId, Result, TraceId,
+  ErrorKind, NodeId, Result, RouteChanged, RouteHandle, TraceId,
+  node::EventHub,
   packet::{
-    AckOutcome, MAX_CHUNK_BYTES, OutboundRequest, RouteState, StreamTarget,
+    AckOutcome, BodyStream, MAX_CHUNK_BYTES, OutboundRequest, RouteState, RoutedAck,
+    RoutedAckOutcome, StreamTarget,
     wire::{ChunkFrame, EndReason, OpenFrame},
   },
-  routing::trace::TraceSink,
+  routing::trace::{TraceRecord, TraceSink},
   session::{DeliveryLeg, stream::clock_seconds},
 };
 
@@ -75,11 +78,11 @@ fn register_admission(
 /// already admitted. Returns the wire failure if the leg's queue dies
 /// mid-stream.
 async fn pump_chunks(
-  leg: &DeliveryLeg, routes: &RouteTable, trace_id: &TraceId, mut body: crate::packet::BodyStream,
+  leg: &DeliveryLeg, routes: &RouteTable, trace_id: &TraceId, mut body: BodyStream,
 ) -> Result<(), ErrorKind> {
   let mut sequence = 0_u64;
   loop {
-    match std::future::poll_fn(|cx| body.as_mut().poll_next(cx)).await {
+    match future::poll_fn(|cx| body.as_mut().poll_next(cx)).await {
       Some(Ok(bytes)) => {
         for slice in bytes.chunks(MAX_CHUNK_BYTES) {
           let chunk = ChunkFrame {
@@ -126,8 +129,7 @@ async fn pump_chunks(
 ))]
 pub(crate) async fn run_outbound(
   mut leg: DeliveryLeg, local: NodeId, request: OutboundRequest, routes: RouteTable,
-  route: Option<crate::routing::PlannedRoute>, trace: Option<crate::routing::trace::TraceSink>,
-  events: Arc<crate::node::EventHub>,
+  route: Option<PlannedRoute>, trace: Option<TraceSink>, events: Arc<EventHub>,
 ) {
   // The supervisor resolves selector targets before spawning the pump; a
   // matching-node request that reaches this point is an internal error.
@@ -173,12 +175,7 @@ pub(crate) async fn run_outbound(
   macro_rules! terminal_routed {
     ($kind:expr) => {{
       terminal!($kind);
-      record_route_outcome(
-        &route,
-        &destination,
-        &source,
-        crate::routing::RouteOutcome::Failed,
-      );
+      record_route_outcome(&route, &destination, &source, RouteOutcome::Failed);
     }};
   }
   trace!(routed = route.is_some(), "pumping outbound packet");
@@ -207,7 +204,7 @@ pub(crate) async fn run_outbound(
   // path, which every hop follows. A direct delivery carries no envelope.
   let route_state = match route.as_ref() {
     Some(planned) => {
-      let envelope = crate::routing::RouteContext::new(
+      let envelope = RouteContext::new(
         trace_id.clone(),
         local.clone(),
         destination.clone(),
@@ -246,11 +243,10 @@ pub(crate) async fn run_outbound(
   // body chunks; a dead session resolves the wait with StreamInterrupted.
   let outcome: AckOutcome = ack_rx.await.unwrap_or(Err(ErrorKind::StreamInterrupted));
   let failure = outcome.as_ref().err().copied();
-  let routed_ack: crate::packet::RoutedAckOutcome =
-    outcome.map(|admitted_at| crate::packet::RoutedAck {
-      by: destination.clone(),
-      admitted_at,
-    });
+  let routed_ack: RoutedAckOutcome = outcome.map(|admitted_at| RoutedAck {
+    by: destination.clone(),
+    admitted_at,
+  });
   let _ = request.ack_notify.send(routed_ack);
   debug!(
     admitted = failure.is_none(),
@@ -263,7 +259,7 @@ pub(crate) async fn run_outbound(
   update_route(&routes, &trace_id, |record| {
     record.update(RouteState::Streaming);
   });
-  events.emit(crate::RouteChanged::new(crate::RouteHandle::from_trace_id(
+  events.emit(RouteChanged::new(RouteHandle::from_trace_id(
     trace_id.clone(),
   )));
 
@@ -321,12 +317,7 @@ pub(crate) async fn run_outbound(
     &destination,
     RouteState::Delivered,
   );
-  record_route_outcome(
-    &route,
-    &destination,
-    &source,
-    crate::routing::RouteOutcome::Delivered,
-  );
+  record_route_outcome(&route, &destination, &source, RouteOutcome::Delivered);
   debug!(trace_id = %trace_id, "packet stream finished");
 }
 
@@ -336,8 +327,7 @@ pub(crate) async fn run_outbound(
 /// teaches nothing, and the caller records nothing for a failure that
 /// never reached the path (see the `terminal!` macro).
 fn record_route_outcome(
-  route: &Option<crate::routing::PlannedRoute>, destination: &NodeId, origin: &NodeId,
-  outcome: crate::routing::RouteOutcome,
+  route: &Option<PlannedRoute>, destination: &NodeId, origin: &NodeId, outcome: RouteOutcome,
 ) {
   if let Some(planned) = route {
     planned
@@ -353,8 +343,8 @@ fn record_route_outcome(
 /// the failure's answer. Every origin-side delivery leg shares this body,
 /// so their terminal paths cannot drift.
 pub(crate) fn record_route_terminal(
-  routes: &RouteTable, events: &crate::node::EventHub, trace: &Option<TraceSink>,
-  trace_id: &TraceId, source: &NodeId, destination: &NodeId, state: RouteState,
+  routes: &RouteTable, events: &EventHub, trace: &Option<TraceSink>, trace_id: &TraceId,
+  source: &NodeId, destination: &NodeId, state: RouteState,
 ) {
   update_route(routes, trace_id, |record| {
     record.update(state.clone());
@@ -372,7 +362,7 @@ pub(crate) fn record_route_terminal(
       return;
     }
   }
-  events.emit(crate::RouteChanged::new(crate::RouteHandle::from_trace_id(
+  events.emit(RouteChanged::new(RouteHandle::from_trace_id(
     trace_id.clone(),
   )));
   record_terminal_trace(trace, trace_id, source, destination, state);
@@ -384,11 +374,11 @@ pub(crate) fn record_route_terminal(
 /// persistence task only while its queue bound has room; a full queue
 /// drops the record and counts the drop.
 fn record_terminal_trace(
-  trace: &Option<crate::routing::trace::TraceSink>, trace_id: &TraceId, source: &NodeId,
-  destination: &NodeId, state: RouteState,
+  trace: &Option<TraceSink>, trace_id: &TraceId, source: &NodeId, destination: &NodeId,
+  state: RouteState,
 ) {
   if let Some(trace) = trace {
-    let updated = crate::routing::trace::TraceRecord::new(
+    let updated = TraceRecord::new(
       trace_id.clone(),
       source.clone(),
       destination.clone(),

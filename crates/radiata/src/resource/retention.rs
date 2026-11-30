@@ -11,9 +11,19 @@
 //! follows it, and never touches anything outside the single core record
 //! key, so upper-layer objects and caller data are untouched.
 
-use std::time::{Duration, SystemTime};
+use std::{
+  cmp::Ordering,
+  collections::BinaryHeap,
+  sync::Arc,
+  time::{Duration, SystemTime},
+};
 
-use crate::{Result, StoreKey, StoreOperation, storage::MetadataStore, time::WallClock};
+use crate::{
+  CommitOutcome, Digest, Result, StoreKey, StoreOperation, TransactionId,
+  identity::id as identity_id,
+  storage::{MetadataStore, deterministic_transaction_value, receipt::RETENTION_SWEEP_BOUND},
+  time::WallClock,
+};
 
 /// The shipped default removal-evidence retention window: a removal
 /// record survives this long after its own timestamp before the
@@ -82,9 +92,9 @@ pub(crate) fn reclaimed(
 /// heap bounded by the cap can track the oldest candidates without
 /// materializing the removal population.
 struct RemovalCandidate {
-  stamped: std::time::SystemTime,
+  stamped: SystemTime,
   key: StoreKey,
-  digest: crate::Digest,
+  digest: Digest,
 }
 
 impl PartialEq for RemovalCandidate {
@@ -94,14 +104,14 @@ impl PartialEq for RemovalCandidate {
 }
 impl Eq for RemovalCandidate {}
 impl PartialOrd for RemovalCandidate {
-  fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
     Some(self.cmp(other))
   }
 }
 impl Ord for RemovalCandidate {
   // Max-heap by timestamp: popping evicts the *newest* candidate, so a
   // heap bounded at `cap` always retains the `cap` oldest fresh removals.
-  fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+  fn cmp(&self, other: &Self) -> Ordering {
     self.stamped.cmp(&other.stamped)
   }
 }
@@ -139,8 +149,7 @@ pub(crate) async fn sweep_removed_ctx(
   // no longer scan, so the passes make progress).
   let mut due: Vec<StoreOperation> = Vec::new();
   let mut fresh_total = 0_usize;
-  let mut oldest: std::collections::BinaryHeap<RemovalCandidate> =
-    std::collections::BinaryHeap::new();
+  let mut oldest: BinaryHeap<RemovalCandidate> = BinaryHeap::new();
   while let Some(entry) = scan.next().await? {
     let record = match super::store::decode_stored_row(entry.value().as_bytes()) {
       Ok(record) => record,
@@ -162,13 +171,13 @@ pub(crate) async fn sweep_removed_ctx(
       // Live metadata is never evicted by retention.
       continue;
     }
-    let key = StoreKey::new(std::sync::Arc::from(entry.key().as_bytes().to_vec()));
+    let key = StoreKey::new(Arc::from(entry.key().as_bytes().to_vec()));
     let digest = entry.value().digest().clone();
     let expired = removal_retention_elapsed(&record, now, retention);
     if expired {
       // The per-pass delete batch is bounded (the receipt sweep's twin
       // bound); the overflow stays due for the next pass.
-      if due.len() < crate::storage::receipt::RETENTION_SWEEP_BOUND {
+      if due.len() < RETENTION_SWEEP_BOUND {
         due.push(StoreOperation::Delete {
           namespace: namespace.clone(),
           key,
@@ -195,7 +204,7 @@ pub(crate) async fn sweep_removed_ctx(
   let overflow = fresh_total
     .saturating_sub(cap)
     .min(oldest.len())
-    .min(crate::storage::receipt::RETENTION_SWEEP_BOUND.saturating_sub(due.len()));
+    .min(RETENTION_SWEEP_BOUND.saturating_sub(due.len()));
   if overflow > 0 {
     let mut candidates = oldest.into_vec();
     candidates.sort_by_key(|candidate| candidate.stamped);
@@ -223,17 +232,14 @@ pub(crate) async fn sweep_removed_ctx(
   // receipt sweep's derivation contract): a retried pass on the same
   // revision replays the same id as an idempotent no-op, and no other
   // transaction can collide with it.
-  let transaction = crate::TransactionId::parse(&crate::identity::id::prefixed_id(
+  let transaction = TransactionId::parse(&identity_id::prefixed_id(
     "txn",
-    crate::storage::deterministic_transaction_value(
-      REMOVAL_SWEEP_DOMAIN,
-      &[snapshot.revision().as_bytes()],
-    )?,
+    deterministic_transaction_value(REMOVAL_SWEEP_DOMAIN, &[snapshot.revision().as_bytes()])?,
   )?)?;
   let removed = due.len();
   let transaction = store.prepare_transaction(transaction, snapshot.revision().clone(), due)?;
   match store.commit(transaction).await? {
-    crate::CommitOutcome::Committed(_) => {
+    CommitOutcome::Committed(_) => {
       // The sweep's deletions are resources-lane writes the plane must
       // observe: without the note the engines keep holding the swept
       // removal rows, and the derived-view repair re-applies them —
@@ -245,8 +251,8 @@ pub(crate) async fn sweep_removed_ctx(
     // A conflict or abort mutates nothing: the newer winner (or the
     // moved base revision) stays untouched, and the next bounded pass
     // retries the whole batch.
-    crate::CommitOutcome::Conflict | crate::CommitOutcome::Aborted => Ok(0),
-    crate::CommitOutcome::Unknown { .. } => {
+    CommitOutcome::Conflict | CommitOutcome::Aborted => Ok(0),
+    CommitOutcome::Unknown { .. } => {
       // The pending identity is discoverable through the store's
       // recovery surface; leave the records in place rather than
       // guessing, and let the next pass finish the job.

@@ -592,7 +592,7 @@ impl Engine {
   /// The held rows for the recorded eager digests, when the drive may
   /// piggyback them; always clears the candidate set.
   fn take_eager_rows(&mut self, eager: bool) -> Vec<Row> {
-    let digests = std::mem::take(&mut self.eager);
+    let digests = mem::take(&mut self.eager);
     if !eager {
       return Vec::new();
     }
@@ -701,7 +701,7 @@ impl Engine {
     if self.pending_hints.is_empty() {
       return;
     }
-    let pending = std::mem::take(&mut self.pending_hints);
+    let pending = mem::take(&mut self.pending_hints);
     for ranges in &pending {
       // The replay's own divergence work rides the backlog; a fault
       // here is the same fault the fresh path would raise, and the

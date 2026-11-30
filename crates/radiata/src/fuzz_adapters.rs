@@ -9,17 +9,21 @@
 //! decoders the production paths use and maps every outcome to a value.
 
 use crate::{
-  FeatureTag,
-  identity::records::{
-    CredentialUseV1, IdentityBindingV1, KeyCreationIntentV1, KeyDeletedV1, KeyDeletionIntentV1,
-    LocalIdentityV1, MergeGrantV1,
+  Digest, Error, FeatureTag, Result, Selector, StoreValue,
+  identity::{
+    lifecycle::ensure_self_binding,
+    records::{
+      CredentialUseV1, IdentityBindingV1, KeyCreationIntentV1, KeyDeletedV1, KeyDeletionIntentV1,
+      LocalIdentityV1, MergeGrantV1,
+    },
   },
   membership::page::decode_descriptor,
   packet::wire,
-  protocol::{CONTROL_CBOR_LIMITS, wire as protocol_wire},
+  protocol::{CONTROL_CBOR_LIMITS, envelope, wire as protocol_wire},
+  reconcile::wire as reconcile_wire,
   resource::ResourceRecordV1,
-  routing::trace::decode_trace_record,
-  storage::{migration::decode_schema_record, pending::PendingTransactionV1},
+  routing::{SELECTOR_INPUT_MAX_BYTES, trace::decode_trace_record},
+  storage::{RowEnvelope, migration::decode_schema_record, pending::PendingTransactionV1},
 };
 
 /// One packet frame decoded by the wire target.
@@ -40,8 +44,7 @@ pub fn wire_decode(input: &[u8]) -> Vec<WireFrame> {
   // Prelude lane: any input carrying a valid 16-byte prelude with a
   // declared kind and a bounded body must split cleanly.
   let limit = u32::try_from(CONTROL_CBOR_LIMITS.max_body_len()).unwrap_or(u32::MAX);
-  let _ =
-    crate::protocol::envelope::split_message(input, 0, limit, limit, protocol_wire::is_declared);
+  let _ = envelope::split_message(input, 0, limit, limit, protocol_wire::is_declared);
   // Closed-registry lane: schema/kind bytes never resolve outside the
   // frozen registries.
   if input.len() >= 4 {
@@ -86,10 +89,10 @@ pub fn persisted_decode(input: &[u8]) {
   let _ = PendingTransactionV1::decode(input);
   // The row envelope wraps every migrated metadata family's persisted
   // row; its decoder is on the same frozen fail-closed contract.
-  let _ = crate::storage::RowEnvelope::decode(input);
+  let _ = RowEnvelope::decode(input);
   // The migration schema-record grammar is byte-framed: kind byte, tag
   // length, tag text; every other shape fails closed.
-  let _ = decode_schema_record(&crate::StoreValue::new(std::sync::Arc::from(input)));
+  let _ = decode_schema_record(&StoreValue::new(std::sync::Arc::from(input)));
 }
 
 /// The reconcile-wire target (`reconcile_decode`): the six reconcile v1
@@ -102,12 +105,12 @@ pub fn persisted_decode(input: &[u8]) {
 /// ranges, non-canonical integers, padding, truncation) stays a typed
 /// rejection.
 pub fn reconcile_decode(input: &[u8]) -> Option<u8> {
-  let Ok(message) = crate::reconcile::wire::decode(input) else {
+  let Ok(message) = reconcile_wire::decode(input) else {
     return None;
   };
-  let encoded = crate::reconcile::wire::encode(&message)
+  let encoded = reconcile_wire::encode(&message)
     .unwrap_or_else(|error| panic!("a decoded message must re-encode: {error:?}"));
-  let round_tripped = crate::reconcile::wire::decode(&encoded)
+  let round_tripped = reconcile_wire::decode(&encoded)
     .unwrap_or_else(|error| panic!("the re-encoded body must re-decode: {error:?}"));
   assert_eq!(
     round_tripped, message,
@@ -120,10 +123,10 @@ pub fn reconcile_decode(input: &[u8]) -> Option<u8> {
 /// canonical round-trip invariant. Two parses of one input converge, the
 /// canonical text reparses to itself, and every outcome is a value.
 pub fn selector_parse(input: &[u8]) -> Option<String> {
-  let text = std::str::from_utf8(input).ok()?;
-  let selector = crate::Selector::parse(text).ok()?;
+  let text = str::from_utf8(input).ok()?;
+  let selector = Selector::parse(text).ok()?;
   let canonical = selector.as_str().to_owned();
-  let reparsed = crate::Selector::parse(&canonical)
+  let reparsed = Selector::parse(&canonical)
     .unwrap_or_else(|_| panic!("selector canonical text must reparse: {canonical}"));
   assert_eq!(
     reparsed.as_str(),
@@ -133,7 +136,7 @@ pub fn selector_parse(input: &[u8]) -> Option<String> {
   // The canonical form is bounded by the same parser limits, so it can
   // never grow without bound across round trips.
   assert!(
-    canonical.len() <= crate::routing::SELECTOR_INPUT_MAX_BYTES,
+    canonical.len() <= SELECTOR_INPUT_MAX_BYTES,
     "selector canonical form exceeded the frozen limit"
   );
   Some(canonical)
@@ -176,7 +179,7 @@ const STATE_FEATURES: [&str; 5] = [
 /// Derives one offer's supported and required sets from two bitmask bytes.
 fn derive_offer(
   registry: &FeatureRegistry, support_bits: u8, required_bits: u8,
-) -> crate::Result<FeatureOffer> {
+) -> Result<FeatureOffer> {
   let mut supported = Vec::new();
   let mut required = Vec::new();
   for (index, name) in STATE_FEATURES.iter().enumerate() {
@@ -213,7 +216,7 @@ pub fn feature_selection(input: &[u8]) -> Option<()> {
       if let Some((_, digest)) = supported.first_mut() {
         let mut flipped = *digest.as_bytes();
         flipped[0] ^= 0xFF;
-        *digest = crate::Digest::from_bytes(flipped);
+        *digest = Digest::from_bytes(flipped);
       }
       FeatureOffer::new(supported, local.required().to_vec()).ok()?
     }
@@ -309,9 +312,9 @@ pub fn admission(input: &[u8]) {
         Ok(context) => context,
         // A fixture failure is an environment error, not an input
         // finding: skip the run.
-        Err(_) => return Ok::<(), crate::Error>(()),
+        Err(_) => return Ok::<(), Error>(()),
       });
-      if crate::identity::lifecycle::ensure_self_binding(&context, entropy.as_ref())
+      if ensure_self_binding(&context, entropy.as_ref())
         .await
         .is_err()
       {
@@ -433,7 +436,7 @@ pub fn admission(input: &[u8]) {
           }
         }
       }
-      Ok::<(), crate::Error>(())
+      Ok::<(), Error>(())
     })
     .ok();
 }
@@ -446,7 +449,7 @@ pub fn admission(input: &[u8]) {
 pub fn routing(input: &[u8]) -> Option<()> {
   let pool: Vec<NodeId> = (1_u8..=8)
     .map(|index| NodeId::parse(&format!("node-{index:021}")))
-    .collect::<crate::Result<Vec<_>>>()
+    .collect::<Result<Vec<_>>>()
     .ok()?;
   let node = |byte: u8| pool[usize::from(byte) % pool.len()].clone();
   let trace = TraceId::parse("trace-000000000000000000001").ok()?;
@@ -477,9 +480,9 @@ pub fn routing(input: &[u8]) -> Option<()> {
     let peer = node(bytes_at(input, step + 1));
     let next_byte = bytes_at(input, step + 2);
     let planned = destination.clone();
-    let plan = |_: &RouteContext| -> crate::Result<Vec<NodeId>> {
+    let plan = |_: &RouteContext| -> Result<Vec<NodeId>> {
       if next_byte == 0xFF {
-        return Err(crate::Error::invalid_input("no next hop"));
+        return Err(Error::invalid_input("no next hop"));
       }
       Ok(vec![planned.clone()])
     };

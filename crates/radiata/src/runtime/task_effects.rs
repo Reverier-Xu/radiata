@@ -15,7 +15,13 @@
 //! exclusive lock alive past node shutdown.
 
 use std::{
-  sync::{Arc, Mutex},
+  collections::BTreeSet,
+  future::Future,
+  pin::Pin,
+  sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+  },
   time::Duration,
 };
 
@@ -28,23 +34,52 @@ use super::{
   task_manager::{EffectOutcome, TaskClient, TaskEffect, TaskPayload, TaskSpec},
 };
 use crate::{
-  Endpoint, Error, MergeView, NodeConfig, NodeId, PublicKey, Result, RevokeOutcome, Task, TaskKind,
+  ConnectivityStatus, DeclareInterruptedTransactionUncommitted, Endpoint, EndpointSelector, Error,
+  ErrorKind, IdentityReplaced, IssuedMergeCredential, LeaveOutcome, ListenerId, ListenerView,
+  MemberChanged, MemberStatus, MemberView, MergeView, NodeConfig, NodeId, NodeMetadataPatch,
+  NodeRevoked, PublicKey, ReceiptRetentionReport, RecoveryChanged, RecoveryView,
+  ReplaceIdentityAndDeleteOldCoreMetadata, ResourceMutationView, ResourceName, ResourceOrigin,
+  ResourceVersion, ResourceWrite, Result, RevokeOutcome, SessionChanged, Task, TaskKind,
+  TransactionId,
   api::Entropy,
+  audit::{DialInitiator, dial_settled, dial_started},
   extension_registry::ExtensionRegistry,
-  identity::{credential::MergeCredential, lifecycle::LocalIdentityContext},
+  identity::{
+    cleanup::{issue_checkpoint_ctx, persist_cleanup_record_ctx, sign_cleanup_record},
+    credential::MergeCredential,
+    leave::{journal_leave, run_leave},
+    lifecycle::LocalIdentityContext,
+    records::TerminalInstall,
+    revocation::{purge_revocation_ctx, revoke_binding_ctx, sign_revocation_record},
+  },
+  membership::{
+    apply_metadata_patch, descriptor_namespace, member_view,
+    page::decode_stored_row,
+    recovery::{RecoveryController, RecoveryPolicy},
+    store as membership_store,
+    sync::{LeaveAppliedSignal, announce_leave, ensure_local_descriptor},
+  },
   node::{EventHub, MemberRevisionSignal},
+  protocol::credential::CredentialSecret,
+  resource::{self, ResourceRecordV1, store as resource_store},
+  routing::RouteTable,
   session::{
     SessionDriver,
-    stream::{SessionPacketContext, SessionTable, retire_session},
+    stream::{
+      DialClass, DialDirection, SessionPacketContext, SessionTable, retire_session, run_session,
+    },
   },
   task::{
-    CoreTaskKind,
+    CoreTaskKind, ObservationScheduler, apply_resource_hooks, notify_resource_observers,
     output::{
       encode_checkpoint, encode_connect, encode_join, encode_leave, encode_listen, encode_member,
       encode_receipt_retention, encode_recovery, encode_resource_mutation, encode_revoke,
       encode_unit,
     },
   },
+  time::{now, now_seconds},
+  transport::registry::{Transport, TransportListener},
+  trigger::{TriggerRow, TriggerState, evaluate_pass, put_trigger_row_ctx, remove_trigger_ctx},
 };
 
 /// The node's tracked connection tasks: the kept session tasks of the
@@ -72,7 +107,7 @@ pub(crate) struct EffectPlanes {
   /// The live authenticated sessions.
   pub(crate) sessions: SessionTable,
   /// The in-memory route records the leave announcement dispatches over.
-  pub(crate) routes: crate::routing::RouteTable,
+  pub(crate) routes: RouteTable,
   /// The graceful-shutdown signal every kept session observes.
   pub(crate) shutdown: watch::Sender<()>,
   /// The tracked connection tasks: kept session pumps, in-flight dials,
@@ -85,7 +120,7 @@ pub(crate) struct EffectPlanes {
   /// events the identity effects emit.
   pub(crate) member_revision: MemberRevisionSignal,
   /// The leave-plane applied-receipt signal the announcement parks on.
-  pub(crate) leave_applied: crate::membership::sync::LeaveAppliedSignal,
+  pub(crate) leave_applied: LeaveAppliedSignal,
   /// The node's bound listeners: the listen/stop effects mutate the same
   /// registry the supervisor's pages read.
   pub(crate) listeners: ListenerRegistry,
@@ -104,7 +139,7 @@ pub(crate) struct EffectPlanes {
   /// The node's endpoint selector: the registration-channel-resolved
   /// policy wrapped with the per-member rotation serials every dial
   /// plane shares (see `crate::endpoint_selection`).
-  pub(crate) endpoint_selector: Arc<crate::EndpointSelector>,
+  pub(crate) endpoint_selector: Arc<EndpointSelector>,
   /// The writer's monotonic resource-write stamp clock, shared by the
   /// put and removal effects (see
   /// [`super::resources::issue_write_stamp`]).
@@ -113,7 +148,7 @@ pub(crate) struct EffectPlanes {
   /// tick: the start-recovery effect forces the immediate cycle on the
   /// one controller instance the tick observes (one truth per
   /// incarnation).
-  pub(crate) recovery: Arc<Mutex<crate::membership::recovery::RecoveryController>>,
+  pub(crate) recovery: Arc<Mutex<RecoveryController>>,
   /// Requests for one immediate anti-entropy round, forwarded to the
   /// sync driver (the cursor owner) by the sync-round effect.
   pub(crate) sync_round_requests: tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<()>>,
@@ -143,11 +178,11 @@ pub(crate) struct OperationDeps {
   /// observations onto the same lanes the manager owns and aborts at
   /// drain. The manager keeps the runner handles, so this half never
   /// pins the lanes' lifetime.
-  observation_lanes: std::sync::OnceLock<crate::task::ObservationScheduler>,
+  observation_lanes: OnceLock<ObservationScheduler>,
   /// The trigger engine's shared state (see [`Self::triggers`]). The
   /// default state has a closed fire queue — a fixture-built dependency
   /// set without the runtime's engine drops enqueued fires with a warn.
-  triggers: crate::trigger::TriggerState,
+  triggers: TriggerState,
 }
 
 impl OperationDeps {
@@ -162,7 +197,7 @@ impl OperationDeps {
     Ok(Self {
       events: Arc::clone(&dependencies.events),
       extensions: Arc::clone(&dependencies.extensions),
-      observation_lanes: std::sync::OnceLock::new(),
+      observation_lanes: OnceLock::new(),
       triggers: dependencies.triggers.clone().unwrap_or_default(),
       planes: EffectPlanes {
         context: dependencies
@@ -183,19 +218,15 @@ impl OperationDeps {
         published_endpoints: Arc::default(),
         descriptor_publication: DescriptorPublication::default(),
         exclusion_cache: Arc::new(Mutex::new(None)),
-        endpoint_selector: Arc::new(crate::EndpointSelector::new(Arc::clone(
+        endpoint_selector: Arc::new(EndpointSelector::new(Arc::clone(
           &dependencies.endpoint_policy,
         ))),
         resource_write_clock: Arc::default(),
-        recovery: Arc::new(Mutex::new(
-          crate::membership::recovery::RecoveryController::new(
-            crate::membership::recovery::RecoveryPolicy::new(
-              dependencies.config.recovery().fan_out(),
-              dependencies.config.recovery().initial_backoff_seconds(),
-              dependencies.config.recovery().maximum_backoff_seconds(),
-            ),
-          ),
-        )),
+        recovery: Arc::new(Mutex::new(RecoveryController::new(RecoveryPolicy::new(
+          dependencies.config.recovery().fan_out(),
+          dependencies.config.recovery().initial_backoff_seconds(),
+          dependencies.config.recovery().maximum_backoff_seconds(),
+        )))),
         sync_round_requests: dependencies.sync_round_requests.clone(),
         leave_signal,
       },
@@ -221,8 +252,8 @@ impl OperationDeps {
 
   /// The trigger engine's shared state: the event-trigger cache the
   /// evaluation pass refreshes and the bounded fire queue the dispatch
-  /// engine drains (see `crate::trigger::TriggerState`).
-  pub(super) fn triggers(&self) -> &crate::trigger::TriggerState {
+  /// engine drains (see `TriggerState`).
+  pub(super) fn triggers(&self) -> &TriggerState {
     &self.triggers
   }
 
@@ -230,7 +261,7 @@ impl OperationDeps {
   /// once per incarnation by the task manager spawn, before any effect
   /// can run; a second install keeps the first and warns — the lanes
   /// belong to the incarnation that first installed them.
-  pub(super) fn install_observation_lanes(&self, lanes: crate::task::ObservationScheduler) {
+  pub(super) fn install_observation_lanes(&self, lanes: ObservationScheduler) {
     if self.observation_lanes.set(lanes).is_err() {
       tracing::warn!("the observation lanes were installed twice; keeping the installed ones");
     }
@@ -239,7 +270,7 @@ impl OperationDeps {
   /// The bounded observation lanes' scheduling half. Installed before
   /// the manager's first effect on every production incarnation, so
   /// the typed internal error is unreachable there.
-  pub(super) fn observation_lanes(&self) -> Result<&crate::task::ObservationScheduler> {
+  pub(super) fn observation_lanes(&self) -> Result<&ObservationScheduler> {
     self
       .observation_lanes
       .get()
@@ -337,8 +368,8 @@ pub(crate) async fn disconnect(tasks: &TaskClient, peer: NodeId) -> Result<Task<
 /// The join effect: dial under the configured deadline, merge with the
 /// presented credential, and keep the session open.
 async fn reconcile_join(
-  deps: Arc<OperationDeps>, transport: Arc<dyn crate::transport::registry::Transport>,
-  receiver: Endpoint, credential: Arc<MergeCredential>,
+  deps: Arc<OperationDeps>, transport: Arc<dyn Transport>, receiver: Endpoint,
+  credential: Arc<MergeCredential>,
 ) -> Result<EffectOutcome> {
   let planes = deps.planes();
   planes.context.require_unblocked()?;
@@ -346,7 +377,7 @@ async fn reconcile_join(
   // id is only learned after the merge, so both audit lines carry the
   // endpoint to name one identity from start to settle.
   let peer = receiver.to_string();
-  crate::audit::dial_started(&peer, crate::audit::DialInitiator::Caller);
+  dial_started(&peer, DialInitiator::Caller);
   let result = async {
     let mut connection =
       connect_with_deadline(&transport, receiver.clone(), planes.config.dial_deadline()).await?;
@@ -354,7 +385,7 @@ async fn reconcile_join(
       .merge_hint()
       .cloned()
       .ok_or_else(|| Error::authentication_failed("join hint"))?;
-    let secret = crate::protocol::credential::CredentialSecret::from_credential(&credential);
+    let secret = CredentialSecret::from_credential(&credential);
     let (session, view) = planes.driver.merge(&mut connection, &hint, secret).await?;
     // Keep the merge session open so both sides can stream packets over it.
     // The view returns only after the session table registers the entry, so
@@ -367,22 +398,21 @@ async fn reconcile_join(
       planes.sessions.clone(),
       planes.shutdown.subscribe(),
       receiver,
-      crate::session::stream::DialClass::Caller,
+      DialClass::Caller,
       |session_task| track_connection_task(&connection_tasks, session_task),
     )
     .await?;
     Ok(EffectOutcome::new(encode_join(&view)?))
   }
   .await;
-  crate::audit::dial_settled(&peer, crate::audit::DialInitiator::Caller, result.is_ok());
+  dial_settled(&peer, DialInitiator::Caller, result.is_ok());
   result
 }
 
 /// The member reconnect effect: one key-trust dial that keeps the session
 /// open.
 async fn reconcile_connect(
-  deps: Arc<OperationDeps>, transport: Arc<dyn crate::transport::registry::Transport>,
-  receiver: Endpoint, peer: NodeId,
+  deps: Arc<OperationDeps>, transport: Arc<dyn Transport>, receiver: Endpoint, peer: NodeId,
 ) -> Result<EffectOutcome> {
   let planes = deps.planes();
   planes.context.require_unblocked()?;
@@ -395,7 +425,7 @@ async fn reconcile_connect(
     Arc::clone(&planes.connection_tasks),
     receiver,
     &peer,
-    crate::session::stream::DialClass::Caller,
+    DialClass::Caller,
     planes.config.dial_deadline(),
   )
   .await?;
@@ -407,7 +437,7 @@ async fn reconcile_connect(
 async fn reconcile_disconnect(deps: Arc<OperationDeps>, peer: NodeId) -> Result<EffectOutcome> {
   let planes = deps.planes();
   retire_session(&planes.sessions, &peer)?;
-  deps.events().emit(crate::SessionChanged::new(peer));
+  deps.events().emit(SessionChanged::new(peer));
   Ok(EffectOutcome::new(encode_unit()?))
 }
 
@@ -418,7 +448,7 @@ async fn reconcile_disconnect(deps: Arc<OperationDeps>, peer: NodeId) -> Result<
 /// every kept outbound session pump — join, member connect, recovery,
 /// and maintenance dial alike — has the one ownership path.
 pub(super) fn track_connection_task(
-  tasks: &ConnectionTasks, task: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+  tasks: &ConnectionTasks, task: Pin<Box<dyn Future<Output = ()> + Send>>,
 ) {
   let handle = tokio::spawn(task);
   if let Ok(mut tasks) = tasks.lock() {
@@ -540,7 +570,7 @@ pub(crate) async fn issue_cleanup_checkpoint(tasks: &TaskClient) -> Result<Task<
 /// missing acknowledgement marker); the store's evidence verdict on the
 /// declaration is effect-time and surfaces on the task's [`Task::wait`].
 pub(crate) async fn resolve_frozen_journal(
-  tasks: &TaskClient, acknowledgement: crate::DeclareInterruptedTransactionUncommitted,
+  tasks: &TaskClient, acknowledgement: DeclareInterruptedTransactionUncommitted,
 ) -> Result<Task<()>> {
   // The acknowledgement is a proof-of-construction marker: only the
   // deliberate constructor produces it.
@@ -580,13 +610,7 @@ async fn reconcile_revoke(
   // The tombstone is issuer-signed and converges through the sync plane:
   // any member may expel a compromised binding cluster-wide, and the
   // record is permanent until an explicit local purge.
-  let record = crate::identity::revocation::sign_revocation_record(
-    context,
-    context.keys(),
-    &subject,
-    &expected_key,
-  )
-  .await?;
+  let record = sign_revocation_record(context, context.keys(), &subject, &expected_key).await?;
   // The shared authorization boundary: the
   // durable commit, the ledger record, and the session retirement run as
   // ONE exclusive section against session publication. A handshake whose
@@ -596,12 +620,7 @@ async fn reconcile_revoke(
   // survives as a fresh session either way. The section is short and
   // touches no network negotiation.
   let mut revoked = planes.packet.authorization_boundary().section().await;
-  let outcome = crate::identity::revocation::revoke_binding_ctx(
-    context.store(),
-    planes.entropy.as_ref(),
-    &record,
-  )
-  .await?;
+  let outcome = revoke_binding_ctx(context.store(), planes.entropy.as_ref(), &record).await?;
   revoked.record(&subject);
   let transition = outcome.transition();
   // The execution plane is independent of the evidence verdict: a revoked
@@ -614,10 +633,8 @@ async fn reconcile_revoke(
   retire_session(&planes.sessions, &subject)?;
   drop(revoked);
   if transition.changed_authorization() {
-    deps
-      .events()
-      .emit(crate::SessionChanged::new(subject.clone()));
-    deps.events().emit(crate::NodeRevoked::new(subject.clone()));
+    deps.events().emit(SessionChanged::new(subject.clone()));
+    deps.events().emit(NodeRevoked::new(subject.clone()));
   }
   Ok(EffectOutcome::new(encode_revoke(&RevokeOutcome::new(
     subject,
@@ -635,18 +652,13 @@ async fn reconcile_cleanup(deps: Arc<OperationDeps>, subject: NodeId) -> Result<
     // Self-removal is the explicit leave path, never a self-cleanup.
     return Err(Error::invalid_input("cleanup subject"));
   }
-  let record =
-    crate::identity::cleanup::sign_cleanup_record(context, context.keys(), &subject).await?;
-  let install = crate::identity::cleanup::persist_cleanup_record_ctx(
-    context.store(),
-    planes.entropy.as_ref(),
-    &record,
-  )
-  .await?;
+  let record = sign_cleanup_record(context, context.keys(), &subject).await?;
+  let install =
+    persist_cleanup_record_ctx(context.store(), planes.entropy.as_ref(), &record).await?;
   // An exact replay or a legitimate losing record changed nothing: the
   // member set may be notified only for a real install.
-  if install == crate::identity::records::TerminalInstall::Installed {
-    deps.events().emit(crate::MemberChanged::new(subject));
+  if install == TerminalInstall::Installed {
+    deps.events().emit(MemberChanged::new(subject));
     planes.member_revision.bump();
   }
   Ok(EffectOutcome::new(encode_unit()?))
@@ -664,12 +676,7 @@ async fn reconcile_purge_revocation(
   // so a post-purge reconnection in this incarnation is never refused by
   // a stale ledger entry.
   let mut revoked = planes.packet.authorization_boundary().section().await;
-  crate::identity::revocation::purge_revocation_ctx(
-    planes.context.store(),
-    planes.entropy.as_ref(),
-    &subject,
-  )
-  .await?;
+  purge_revocation_ctx(planes.context.store(), planes.entropy.as_ref(), &subject).await?;
   revoked.forget(&subject);
   drop(revoked);
   Ok(EffectOutcome::new(encode_unit()?))
@@ -681,9 +688,7 @@ async fn reconcile_issue_cleanup_checkpoint(deps: Arc<OperationDeps>) -> Result<
   let planes = deps.planes();
   planes.context.require_unblocked()?;
   require_members_connected(planes).await?;
-  let watermark =
-    crate::identity::cleanup::issue_checkpoint_ctx(&planes.context, planes.entropy.as_ref())
-      .await?;
+  let watermark = issue_checkpoint_ctx(&planes.context, planes.entropy.as_ref()).await?;
   Ok(EffectOutcome::new(encode_checkpoint(watermark)?))
 }
 
@@ -697,7 +702,7 @@ async fn reconcile_issue_cleanup_checkpoint(deps: Arc<OperationDeps>) -> Result<
 /// commit-slot refusal and would starve the operator resolution forever.
 async fn reconcile_resolve_frozen_journal(deps: Arc<OperationDeps>) -> Result<EffectOutcome> {
   let planes = deps.planes();
-  let operation = crate::TransactionId::generate(planes.entropy.as_ref())?;
+  let operation = TransactionId::generate(planes.entropy.as_ref())?;
   planes
     .context
     .store()
@@ -717,7 +722,7 @@ async fn reconcile_resolve_frozen_journal(deps: Arc<OperationDeps>) -> Result<Ef
 async fn require_members_connected(planes: &EffectPlanes) -> Result<()> {
   // Snapshot the live-session peers under the lock, then release it
   // before any await so the effect future stays `Send`.
-  let live: std::collections::BTreeSet<NodeId> = planes
+  let live: BTreeSet<NodeId> = planes
     .sessions
     .lock()
     .map_err(|_| Error::poisoned("session table"))?
@@ -728,11 +733,11 @@ async fn require_members_connected(planes: &EffectPlanes) -> Result<()> {
   let store = planes.context.store();
   let departed = departed_exclusions(&planes.exclusion_cache, store).await?;
   let snapshot = store.snapshot().await?;
-  let namespace = crate::membership::descriptor_namespace()?;
+  let namespace = descriptor_namespace()?;
   let mut scan = snapshot.scan_from(&namespace, &[], None).await?;
   let mut unreachable = 0_usize;
   while let Some(entry) = scan.next().await? {
-    let descriptor = match crate::membership::page::decode_stored_row(entry.value().as_bytes()) {
+    let descriptor = match decode_stored_row(entry.value().as_bytes()) {
       Ok(descriptor) => descriptor,
       // The scan is best-effort over durable evidence, matching the
       // recovery tick's enumeration; an undecodable entry stays visible
@@ -743,9 +748,7 @@ async fn require_members_connected(planes: &EffectPlanes) -> Result<()> {
       }
     };
     let node = descriptor.node();
-    if node == planes.context.identity().node()
-      || departed.status(node) != crate::MemberStatus::Active
-    {
+    if node == planes.context.identity().node() || departed.status(node) != MemberStatus::Active {
       continue;
     }
     if !live.contains(node) {
@@ -773,13 +776,13 @@ async fn require_members_connected(planes: &EffectPlanes) -> Result<()> {
 /// malformed write, a resource hook's rejection) plus the hook-composed
 /// write; the frozen-store refusal, the CAS loss, and every commit
 /// failure are effect-time and surface on the task's [`Task::wait`] (a
-/// lost CAS as [`crate::ErrorKind::Conflict`]).
+/// lost CAS as [`ErrorKind::Conflict`]).
 pub(crate) async fn put_resource(
-  extensions: &ExtensionRegistry, tasks: &TaskClient, write: crate::ResourceWrite,
-  expected: Option<crate::ResourceVersion>,
-) -> Result<Task<crate::ResourceMutationView>> {
-  crate::resource::check_write_shape(write.name(), write.labels())?;
-  let write = crate::task::apply_resource_hooks(&extensions.resource_hooks(), write)?;
+  extensions: &ExtensionRegistry, tasks: &TaskClient, write: ResourceWrite,
+  expected: Option<ResourceVersion>,
+) -> Result<Task<ResourceMutationView>> {
+  resource::check_write_shape(write.name(), write.labels())?;
+  let write = apply_resource_hooks(&extensions.resource_hooks(), write)?;
   // The write intent is a single-use value (no `Clone`), so the effect
   // owns it through an `Arc` every retry attempt reborrows.
   let write = Arc::new(write);
@@ -808,8 +811,8 @@ pub(crate) async fn put_resource(
 /// every commit failure are effect-time and surface on the task's
 /// [`Task::wait`].
 pub(crate) async fn delete_resource(
-  tasks: &TaskClient, name: crate::ResourceName, expected: crate::ResourceVersion,
-) -> Result<Task<crate::ResourceMutationView>> {
+  tasks: &TaskClient, name: ResourceName, expected: ResourceVersion,
+) -> Result<Task<ResourceMutationView>> {
   let effect: TaskEffect = Arc::new(move |deps, _attempt| {
     let name = name.clone();
     let expected = expected.clone();
@@ -833,10 +836,10 @@ pub(crate) async fn delete_resource(
 /// Admission-time failures are the pure shape checks only (a stopped
 /// node); the revision compare-and-swap and the frozen-store refusal are
 /// effect-time and surface on the task's [`Task::wait`] (a stale or
-/// same-revision expectation as [`crate::ErrorKind::Conflict`]).
+/// same-revision expectation as [`ErrorKind::Conflict`]).
 pub(crate) async fn patch_metadata(
-  tasks: &TaskClient, expected_revision: u64, patch: crate::NodeMetadataPatch,
-) -> Result<Task<crate::MemberView>> {
+  tasks: &TaskClient, expected_revision: u64, patch: NodeMetadataPatch,
+) -> Result<Task<MemberView>> {
   let effect: TaskEffect = Arc::new(move |deps, _attempt| {
     let patch = patch.clone();
     Box::pin(async move { reconcile_patch_metadata(deps, expected_revision, patch).await })
@@ -864,7 +867,7 @@ pub(crate) async fn patch_metadata(
 #[derive(Default)]
 struct DescriptorPublication {
   /// Whether a scheduled publication task is currently in flight.
-  in_flight: std::sync::atomic::AtomicBool,
+  in_flight: AtomicBool,
   /// The published endpoints the descriptor was last ensured against;
   /// `None` until the first successful ensure. Invalidated only by a
   /// listener transition (the sole writers of `published_endpoints`).
@@ -885,16 +888,12 @@ impl DescriptorPublication {
   /// is already in flight (it re-reads the fresher published set, so
   /// the losing read needs no second task).
   fn begin(&self) -> bool {
-    !self
-      .in_flight
-      .swap(true, std::sync::atomic::Ordering::AcqRel)
+    !self.in_flight.swap(true, Ordering::AcqRel)
   }
 
   /// Releases the publication slot.
   fn end(&self) {
-    self
-      .in_flight
-      .store(false, std::sync::atomic::Ordering::Release);
+    self.in_flight.store(false, Ordering::Release);
   }
 
   /// Records a successful ensure against this published endpoint set.
@@ -921,7 +920,7 @@ pub(super) async fn ensure_self_descriptor(deps: &OperationDeps) -> Result<()> {
     .lock()
     .map(|endpoints| endpoints.clone())
     .unwrap_or_default();
-  crate::membership::sync::ensure_local_descriptor(
+  ensure_local_descriptor(
     &planes.context,
     &planes.entropy,
     endpoints.clone(),
@@ -1058,8 +1057,7 @@ impl Drop for PublicationSlot {
 /// `observed` fires on the accepted record after this node's own commit
 /// lands, before the task terminalizes.
 async fn reconcile_put_resource(
-  deps: Arc<OperationDeps>, write: Arc<crate::ResourceWrite>,
-  expected: Option<crate::ResourceVersion>,
+  deps: Arc<OperationDeps>, write: Arc<ResourceWrite>, expected: Option<ResourceVersion>,
 ) -> Result<EffectOutcome> {
   let planes = deps.planes();
   planes.context.require_unblocked()?;
@@ -1087,7 +1085,7 @@ async fn reconcile_put_resource(
       // retried; the CAS race guard below covers only the
       // snapshot-commit window and re-runs this check per attempt.
       if let Some(expected) = expected {
-        let stored = crate::resource::store::read_record_ctx(context.store(), write.name())
+        let stored = resource_store::read_record_ctx(context.store(), write.name())
           .await?
           .ok_or_else(|| Error::not_found("resource"))?;
         if !expected.matches_record(&stored) {
@@ -1097,7 +1095,7 @@ async fn reconcile_put_resource(
         }
       }
       let timestamp_millis = super::resources::issue_write_stamp(&planes.resource_write_clock);
-      let record = crate::resource::ResourceRecordV1::new(
+      let record = ResourceRecordV1::new(
         write.name().clone(),
         labels.resource_type().clone(),
         labels.uri().clone(),
@@ -1107,8 +1105,8 @@ async fn reconcile_put_resource(
         0,
         false,
       )?;
-      let accepted = crate::resource::select::resource_view(&record);
-      match crate::resource::store::commit_expected_record_ctx(
+      let accepted = resource::select::resource_view(&record);
+      match resource_store::commit_expected_record_ctx(
         context.store(),
         planes.entropy.as_ref(),
         &record,
@@ -1118,7 +1116,7 @@ async fn reconcile_put_resource(
       {
         // A lost register race is the only retryable outcome; every
         // other error inside the attempt is final.
-        Err(error) if error.kind() == crate::ErrorKind::Conflict => {
+        Err(error) if error.kind() == ErrorKind::Conflict => {
           Ok(super::resources::CommitRace::Raced(error))
         }
         Err(error) => Err(error),
@@ -1140,18 +1138,18 @@ async fn reconcile_put_resource(
   let superseded = if expected.is_some() {
     None
   } else {
-    Some(crate::ResourceMutationView::new(accepted.clone(), false))
+    Some(ResourceMutationView::new(accepted.clone(), false))
   };
   let view = super::resources::resource_mutation_outcome(
     events,
     &name,
-    crate::ResourceOrigin::Local,
+    ResourceOrigin::Local,
     removal,
     outcome,
-    crate::ResourceMutationView::new(accepted.clone(), true),
+    ResourceMutationView::new(accepted.clone(), true),
     superseded,
   )?;
-  crate::task::notify_resource_observers(
+  notify_resource_observers(
     deps.observation_lanes()?,
     &deps.extensions().resource_hooks(),
     view.accepted(),
@@ -1168,7 +1166,7 @@ async fn reconcile_put_resource(
 /// no caller object is deleted. The resource hooks' `observed` fires on
 /// the removal record after this node's own commit lands.
 async fn reconcile_delete_resource(
-  deps: Arc<OperationDeps>, name: crate::ResourceName, expected: crate::ResourceVersion,
+  deps: Arc<OperationDeps>, name: ResourceName, expected: ResourceVersion,
 ) -> Result<EffectOutcome> {
   let planes = deps.planes();
   planes.context.require_unblocked()?;
@@ -1190,7 +1188,7 @@ async fn reconcile_delete_resource(
   let view = super::resources::with_commit_race_retry("resource removal", || {
     Box::pin(async move {
       let store = context.store();
-      let stored = crate::resource::store::read_record_ctx(store, name)
+      let stored = resource_store::read_record_ctx(store, name)
         .await?
         .ok_or_else(|| Error::not_found("resource"))?;
       if !expected.matches_record(&stored) {
@@ -1204,7 +1202,7 @@ async fn reconcile_delete_resource(
         // The exact removal already won: idempotent, no new transition
         // (and no event — only a fresh install emits).
         return Ok(super::resources::CommitRace::Final(Ok(
-          crate::ResourceMutationView::new(crate::resource::select::resource_view(&stored), true),
+          ResourceMutationView::new(resource::select::resource_view(&stored), true),
         )));
       }
       // The removal rides the same monotonic issue clock as a put, so a
@@ -1220,7 +1218,7 @@ async fn reconcile_delete_resource(
         .ok_or_else(|| Error::conflict("resource removal rank"))?;
       // The removal record is built exactly like a put's (`removed =
       // true`): one canonical encode, one digest.
-      let removal = crate::resource::ResourceRecordV1::new(
+      let removal = ResourceRecordV1::new(
         name.clone(),
         stored.resource_type().clone(),
         stored.resource_uri().clone(),
@@ -1237,16 +1235,11 @@ async fn reconcile_delete_resource(
           "resource removal clock",
         ))));
       }
-      match crate::resource::store::commit_removal_ctx(
-        store,
-        planes.entropy.as_ref(),
-        &removal,
-        &stored,
-      )
-      .await
+      match resource_store::commit_removal_ctx(store, planes.entropy.as_ref(), &removal, &stored)
+        .await
       {
         // A lost register race is the only retryable outcome.
-        Err(error) if error.kind() == crate::ErrorKind::Conflict => {
+        Err(error) if error.kind() == ErrorKind::Conflict => {
           Ok(super::resources::CommitRace::Raced(error))
         }
         Err(error) => Err(error),
@@ -1259,13 +1252,10 @@ async fn reconcile_delete_resource(
             super::resources::resource_mutation_outcome(
               events,
               name,
-              crate::ResourceOrigin::Local,
+              ResourceOrigin::Local,
               removal.removed(),
               outcome,
-              crate::ResourceMutationView::new(
-                crate::resource::select::resource_view(&removal),
-                true,
-              ),
+              ResourceMutationView::new(resource::select::resource_view(&removal), true),
               None,
             ),
           ))
@@ -1274,7 +1264,7 @@ async fn reconcile_delete_resource(
     })
   })
   .await?;
-  crate::task::notify_resource_observers(
+  notify_resource_observers(
     deps.observation_lanes()?,
     &deps.extensions().resource_hooks(),
     view.accepted(),
@@ -1288,24 +1278,24 @@ async fn reconcile_delete_resource(
 /// a strictly higher revision than `expected_revision`, commit it, and
 /// emit the paired member change and revision bump.
 async fn reconcile_patch_metadata(
-  deps: Arc<OperationDeps>, expected_revision: u64, patch: crate::NodeMetadataPatch,
+  deps: Arc<OperationDeps>, expected_revision: u64, patch: NodeMetadataPatch,
 ) -> Result<EffectOutcome> {
   let planes = deps.planes();
   planes.context.require_unblocked()?;
   let context = Arc::clone(&planes.context);
   let local = context.identity().node().clone();
   let store = context.store();
-  let current = crate::membership::store::read_descriptor_ctx(store, &local)
+  let current = membership_store::read_descriptor_ctx(store, &local)
     .await?
     .ok_or_else(|| Error::not_ready("local descriptor"))?;
   if current.revision() != expected_revision {
     return Err(Error::conflict("node metadata revision"));
   }
-  let updated = crate::membership::apply_metadata_patch(&current, patch)?;
-  crate::membership::store::store_descriptor_ctx(store, planes.entropy.as_ref(), &updated).await?;
-  deps.events().emit(crate::MemberChanged::new(local.clone()));
+  let updated = apply_metadata_patch(&current, patch)?;
+  membership_store::store_descriptor_ctx(store, planes.entropy.as_ref(), &updated).await?;
+  deps.events().emit(MemberChanged::new(local.clone()));
   planes.member_revision.bump();
-  let view = crate::membership::member_view(&updated, crate::ConnectivityStatus::Connected)?;
+  let view = member_view(&updated, ConnectivityStatus::Connected)?;
   Ok(EffectOutcome::new(encode_member(&view)?))
 }
 
@@ -1320,7 +1310,7 @@ async fn reconcile_patch_metadata(
 /// effect-time and surface on the task's [`Task::wait`].
 pub(crate) async fn listen(
   extensions: &ExtensionRegistry, tasks: &TaskClient, endpoint: Endpoint,
-) -> Result<Task<crate::ListenerView>> {
+) -> Result<Task<ListenerView>> {
   let transport = extensions.resolve_transport(&endpoint.selector())?;
   let effect: TaskEffect = Arc::new(move |deps, _attempt| {
     let transport = Arc::clone(&transport);
@@ -1343,9 +1333,7 @@ pub(crate) async fn listen(
 /// Admission-time failures are the pure shape checks only (a stopped
 /// node); an unknown listener id is effect-time and surfaces on the
 /// task's [`Task::wait`] as [`crate::ErrorKind::NotFound`].
-pub(crate) async fn stop_listener(
-  tasks: &TaskClient, listener: crate::identity::ListenerId,
-) -> Result<Task<()>> {
+pub(crate) async fn stop_listener(tasks: &TaskClient, listener: ListenerId) -> Result<Task<()>> {
   let effect: TaskEffect = Arc::new(move |deps, _attempt| {
     let listener = listener.clone();
     Box::pin(async move { reconcile_stop_listener(deps, listener).await })
@@ -1374,7 +1362,7 @@ pub(crate) async fn stop_listener(
 /// generation's expiry alone.
 pub(crate) async fn issue_merge_credential(
   tasks: &TaskClient,
-) -> Result<Task<crate::IssuedMergeCredential>> {
+) -> Result<Task<IssuedMergeCredential>> {
   let effect: TaskEffect =
     Arc::new(|deps, _attempt| Box::pin(async move { reconcile_credential(deps, false).await }));
   let id = tasks
@@ -1401,7 +1389,7 @@ pub(crate) async fn issue_merge_credential(
 /// the generation's expiry alone.
 pub(crate) async fn rotate_merge_credential(
   tasks: &TaskClient,
-) -> Result<Task<crate::IssuedMergeCredential>> {
+) -> Result<Task<IssuedMergeCredential>> {
   let effect: TaskEffect =
     Arc::new(|deps, _attempt| Box::pin(async move { reconcile_credential(deps, true).await }));
   let id = tasks
@@ -1424,7 +1412,7 @@ pub(crate) async fn rotate_merge_credential(
 ///
 /// Admission-time failures are the pure shape checks only (a stopped
 /// node); the cycle itself never fails the task.
-pub(crate) async fn start_recovery(tasks: &TaskClient) -> Result<Task<crate::RecoveryView>> {
+pub(crate) async fn start_recovery(tasks: &TaskClient) -> Result<Task<RecoveryView>> {
   let effect: TaskEffect =
     Arc::new(|deps, _attempt| Box::pin(async move { reconcile_start_recovery(deps).await }));
   let id = tasks
@@ -1448,7 +1436,7 @@ pub(crate) async fn start_recovery(tasks: &TaskClient) -> Result<Task<crate::Rec
 /// task's `wait`.
 pub(crate) async fn apply_receipt_retention(
   tasks: &TaskClient,
-) -> Result<Task<crate::ReceiptRetentionReport>> {
+) -> Result<Task<ReceiptRetentionReport>> {
   let effect: TaskEffect = Arc::new(|deps, _attempt| {
     Box::pin(async move { reconcile_apply_receipt_retention(deps).await })
   });
@@ -1547,7 +1535,7 @@ async fn reconcile_core_controller(
       .await
     }
     Some(CoreTaskKind::TriggerEvaluation) => {
-      crate::trigger::evaluate_pass(deps.planes().context.store(), deps.triggers()).await
+      evaluate_pass(deps.planes().context.store(), deps.triggers()).await
     }
     _ => return Err(Error::internal("controller kind")),
   };
@@ -1563,7 +1551,7 @@ async fn reconcile_core_controller(
 /// The trace sink's live-record counter: the one the retention sweep
 /// decrements (the same counter the observability view reads). The sink
 /// is born with the packet context on every production incarnation.
-fn trace_live_records(deps: &OperationDeps) -> Result<&std::sync::atomic::AtomicUsize> {
+fn trace_live_records(deps: &OperationDeps) -> Result<&AtomicUsize> {
   deps
     .planes()
     .packet
@@ -1579,13 +1567,11 @@ fn trace_live_records(deps: &OperationDeps) -> Result<&std::sync::atomic::Atomic
 /// fail-closed (see `crate::trigger::put_trigger_row_ctx`). One
 /// attempt, no coalescing, cancellable — the caller re-drives a typed
 /// failure.
-pub(crate) async fn register_trigger(
-  tasks: &TaskClient, row: crate::trigger::TriggerRow,
-) -> Result<Task<()>> {
+pub(crate) async fn register_trigger(tasks: &TaskClient, row: TriggerRow) -> Result<Task<()>> {
   let effect: TaskEffect = Arc::new(move |deps, _attempt| {
     let row = row.clone();
     Box::pin(async move {
-      crate::trigger::put_trigger_row_ctx(
+      put_trigger_row_ctx(
         deps.planes().context.store(),
         deps.planes().entropy.as_ref(),
         &row,
@@ -1617,7 +1603,7 @@ pub(crate) async fn remove_trigger(tasks: &TaskClient, name: String) -> Result<T
   let effect: TaskEffect = Arc::new(move |deps, _attempt| {
     let name = name.clone();
     Box::pin(async move {
-      crate::trigger::remove_trigger_ctx(
+      remove_trigger_ctx(
         deps.planes().context.store(),
         deps.planes().entropy.as_ref(),
         &name,
@@ -1646,21 +1632,19 @@ pub(crate) async fn remove_trigger(tasks: &TaskClient, name: String) -> Result<T
 /// wildcard socket); custom transports publish the endpoint their
 /// listener reports.
 async fn reconcile_listen(
-  deps: Arc<OperationDeps>, transport: Arc<dyn crate::transport::registry::Transport>,
-  endpoint: Endpoint,
+  deps: Arc<OperationDeps>, transport: Arc<dyn Transport>, endpoint: Endpoint,
 ) -> Result<EffectOutcome> {
   let planes = deps.planes();
   planes.context.require_unblocked()?;
-  let listener: std::sync::Arc<dyn crate::transport::registry::TransportListener> =
-    std::sync::Arc::from(transport.bind(endpoint.clone()).await?);
+  let listener: Arc<dyn TransportListener> = Arc::from(transport.bind(endpoint.clone()).await?);
   let bound = listener.local_endpoint();
   let driver = planes.driver.clone();
   let sessions = planes.sessions.clone();
   let packet = Arc::clone(&planes.packet);
   let shutdown = planes.shutdown.subscribe();
   let connection_tasks = Arc::clone(&planes.connection_tasks);
-  let accept_listener = std::sync::Arc::clone(&listener);
-  let insert_listener = std::sync::Arc::clone(&listener);
+  let accept_listener = Arc::clone(&listener);
+  let insert_listener = Arc::clone(&listener);
   let attachment = bound.clone();
   // The accept loop is a tracked connection task: shutdown aborts it
   // through the registry's abort handle (it parks on `accept()` and
@@ -1710,18 +1694,18 @@ async fn reconcile_listen(
           Ok(session) => {
             // Keep the authenticated session open: it serves packet
             // streams until the connection closes.
-            crate::session::stream::run_session(
+            run_session(
               connection,
               session,
               packet,
               sessions,
               shutdown,
-              crate::session::stream::DialDirection::Incoming,
+              DialDirection::Incoming,
               attachment.clone(),
               None,
               // An accepted inbound session is the peer's caller dial: the
               // node's own topology, never reclaimed by pruning.
-              crate::session::stream::DialClass::Caller,
+              DialClass::Caller,
             )
             .await;
           }
@@ -1743,7 +1727,7 @@ async fn reconcile_listen(
   if let Ok(mut tasks) = planes.connection_tasks.lock() {
     tasks.push(accept);
   }
-  let id = crate::identity::ListenerId::generate(planes.entropy.as_ref())?;
+  let id = ListenerId::generate(planes.entropy.as_ref())?;
   // Publish the caller's advertised endpoint, not the bound socket
   // address: peers dial the advertised name, which re-resolves across
   // network moves. A named endpoint binds the wildcard socket (see
@@ -1798,16 +1782,16 @@ async fn reconcile_listen(
       "eager descriptor publication at listen deferred to the lazy paths"
     );
   }
-  Ok(EffectOutcome::new(encode_listen(
-    &crate::ListenerView::new(id, published),
-  )?))
+  Ok(EffectOutcome::new(encode_listen(&ListenerView::new(
+    id, published,
+  ))?))
 }
 
 /// The stop-listener effect: the shared teardown — remove the registry
 /// entry, wake and abort the accept loop, unpublish the advertised
 /// endpoint.
 async fn reconcile_stop_listener(
-  deps: Arc<OperationDeps>, listener: crate::identity::ListenerId,
+  deps: Arc<OperationDeps>, listener: ListenerId,
 ) -> Result<EffectOutcome> {
   let planes = deps.planes();
   super::listeners::stop_listener(&planes.listeners, &planes.published_endpoints, &listener)
@@ -1828,9 +1812,9 @@ async fn reconcile_credential(deps: Arc<OperationDeps>, rotate: bool) -> Result<
     .lock()
     .map_err(|_| Error::poisoned("join credential issuer"))?;
   let issued = if rotate {
-    issuer.rotate(planes.entropy.as_ref(), crate::time::now())?
+    issuer.rotate(planes.entropy.as_ref(), now())?
   } else {
-    issuer.issue(planes.entropy.as_ref(), crate::time::now())?
+    issuer.issue(planes.entropy.as_ref(), now())?
   };
   EffectOutcome::credential(issued)
 }
@@ -1845,13 +1829,11 @@ async fn reconcile_start_recovery(deps: Arc<OperationDeps>) -> Result<EffectOutc
     .lock()
     .map_err(|_| Error::poisoned("recovery controller"))?;
   let before = super::recovery::recovery_view(&controller);
-  controller.immediate(crate::time::now_seconds());
+  controller.immediate(now_seconds());
   let after = super::recovery::recovery_view(&controller);
   drop(controller);
   if after != before {
-    deps
-      .events()
-      .emit(crate::RecoveryChanged::new(after.clone()));
+    deps.events().emit(RecoveryChanged::new(after.clone()));
   }
   Ok(EffectOutcome::new(encode_recovery(&after)?))
 }
@@ -1892,14 +1874,14 @@ async fn reconcile_sync_round(deps: Arc<OperationDeps>) -> Result<EffectOutcome>
 /// Admission-time failures are the pure shape checks (a stopped node, a
 /// missing acknowledgement marker, a second leave while one is admitted —
 /// the first leave holds its exclusivity slot until its terminal report —
-/// [`crate::ErrorKind::Conflict`]); the frozen-store refusal and every
+/// [`ErrorKind::Conflict`]); the frozen-store refusal and every
 /// journal/teardown failure are effect-time and surface on the task's
 /// [`Task::wait`]. A failure after the network teardown began also shuts
 /// the node down with [`crate::ShutdownReason::Fatal`]: it has no
 /// listeners and no sessions left to serve with.
 pub(crate) async fn leave(
-  tasks: &TaskClient, acknowledgement: crate::ReplaceIdentityAndDeleteOldCoreMetadata,
-) -> Result<Task<crate::LeaveOutcome>> {
+  tasks: &TaskClient, acknowledgement: ReplaceIdentityAndDeleteOldCoreMetadata,
+) -> Result<Task<LeaveOutcome>> {
   // The acknowledgement is a proof-of-construction marker: only the
   // deliberate constructor produces it.
   if !acknowledgement.is_acknowledged() {
@@ -1935,9 +1917,8 @@ async fn reconcile_leave(deps: Arc<OperationDeps>) -> Result<EffectOutcome> {
   let planes = deps.planes();
   planes.context.require_unblocked()?;
   let context = &planes.context;
-  let journaled =
-    crate::identity::leave::journal_leave(context, context.keys(), planes.entropy.as_ref()).await?;
-  crate::membership::sync::announce_leave(
+  let journaled = journal_leave(context, context.keys(), planes.entropy.as_ref()).await?;
+  announce_leave(
     context,
     &planes.entropy,
     &journaled.record,
@@ -1955,7 +1936,7 @@ async fn reconcile_leave(deps: Arc<OperationDeps>) -> Result<EffectOutcome> {
   // network is down, so a failure must drive the fatal shutdown instead
   // of leaving the node silently `Running`.
   let teardown = async {
-    let listener_ids: Vec<crate::identity::ListenerId> = planes
+    let listener_ids: Vec<ListenerId> = planes
       .listeners
       .lock()
       .map_err(|_| Error::poisoned("listener registry"))?
@@ -1978,7 +1959,7 @@ async fn reconcile_leave(deps: Arc<OperationDeps>) -> Result<EffectOutcome> {
       retire_session(&planes.sessions, &peer)?;
     }
 
-    crate::identity::leave::run_leave(
+    run_leave(
       context.store(),
       context.keys(),
       planes.entropy.as_ref(),
@@ -2002,13 +1983,13 @@ async fn reconcile_leave(deps: Arc<OperationDeps>) -> Result<EffectOutcome> {
     journaled.intent.former_node().clone(),
     journaled.intent.replacement_node().clone(),
   );
-  deps.events().emit(crate::IdentityReplaced::new(
-    former.clone(),
-    replacement.clone(),
-  ));
-  Ok(EffectOutcome::new(encode_leave(
-    &crate::LeaveOutcome::new(former, replacement),
-  )?))
+  deps
+    .events()
+    .emit(IdentityReplaced::new(former.clone(), replacement.clone()));
+  Ok(EffectOutcome::new(encode_leave(&LeaveOutcome::new(
+    former,
+    replacement,
+  ))?))
 }
 
 /// Stops one listener for the leave teardown. The stop-listener effect
@@ -2018,11 +1999,11 @@ async fn reconcile_leave(deps: Arc<OperationDeps>) -> Result<EffectOutcome> {
 /// of the network down.
 async fn stop_listener_for_leave(
   listeners: &ListenerRegistry, published_endpoints: &Arc<Mutex<Vec<Endpoint>>>,
-  listener: &crate::identity::ListenerId,
+  listener: &ListenerId,
 ) -> Result<()> {
   match super::listeners::stop_listener(listeners, published_endpoints, listener).await {
     Ok(()) => Ok(()),
-    Err(error) if error.kind() == crate::ErrorKind::NotFound => Ok(()),
+    Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
     Err(error) => Err(error),
   }
 }

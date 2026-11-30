@@ -15,13 +15,26 @@
 //! predecessor. A fixture-built supervisor without a manager runs the
 //! same bodies inline.
 
-use std::sync::{
-  Arc,
-  atomic::{AtomicUsize, Ordering},
+use std::{
+  sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+  },
+  time::Duration,
 };
 
 use super::supervisor::TickState;
-use crate::{Error, Result, TaskKind, api::Entropy, storage::MetadataStore, task::TaskPhase};
+use crate::{
+  Error, ErrorKind, Result, TaskKind,
+  api::Entropy,
+  identity::{cleanup, sweep},
+  resource::retention as resource_retention,
+  routing::trace,
+  storage::MetadataStore,
+  task::TaskPhase,
+  time::HostWallClock,
+  trigger::evaluate_pass,
+};
 
 /// The trigger evaluation worker's sched cadence: every second. The pass
 /// is cheap (one bounded row scan plus the event-cache refresh), and the
@@ -76,7 +89,7 @@ async fn run_controller_task(tasks: &super::task_manager::TaskClient, kind: Task
 }
 
 fn log_controller_error(kind: &TaskKind, message: &'static str, error: &Error) {
-  if error.kind() == crate::ErrorKind::ShuttingDown {
+  if error.kind() == ErrorKind::ShuttingDown {
     tracing::debug!(task = %kind, kind = ?error.kind(), message);
   } else {
     tracing::warn!(task = %kind, kind = ?error.kind(), message);
@@ -178,9 +191,7 @@ impl TickState {
       run_controller_task(tasks, TaskKind::TRIGGER_EVALUATION).await;
       return;
     }
-    if let Err(error) =
-      crate::trigger::evaluate_pass(self.context().store(), self.operations.triggers()).await
-    {
+    if let Err(error) = evaluate_pass(self.context().store(), self.operations.triggers()).await {
       tracing::warn!(kind = ?error.kind(), "trigger evaluation pass failed");
     }
   }
@@ -192,20 +203,12 @@ impl TickState {
 /// population. Skipped while no durable record exists.
 pub(super) async fn sweep_trace_records(
   store: &MetadataStore, entropy: &dyn Entropy, live: &AtomicUsize, terminal: usize,
-  retention: std::time::Duration,
+  retention: Duration,
 ) -> Result<()> {
   if live.load(Ordering::Relaxed) == 0 {
     return Ok(());
   }
-  match crate::routing::trace::sweep(
-    store,
-    entropy,
-    &crate::time::HostWallClock,
-    terminal,
-    retention,
-  )
-  .await
-  {
+  match trace::sweep(store, entropy, &HostWallClock, terminal, retention).await {
     Ok(removed) => {
       let _ = live.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
         Some(count.saturating_sub(removed))
@@ -219,9 +222,9 @@ pub(super) async fn sweep_trace_records(
 /// The resource-removal-retention engine, shared by the controller effect
 /// and the inline fixture path.
 pub(super) async fn sweep_resource_removals(
-  store: &MetadataStore, retention: std::time::Duration, cap: usize,
+  store: &MetadataStore, retention: Duration, cap: usize,
 ) -> Result<()> {
-  crate::resource::retention::sweep_removed_ctx(store, &crate::time::HostWallClock, retention, cap)
+  resource_retention::sweep_removed_ctx(store, &HostWallClock, retention, cap)
     .await
     .map(|_| ())
 }
@@ -239,12 +242,10 @@ pub(super) async fn sweep_receipts(store: &MetadataStore) -> Result<()> {
 pub(super) async fn sweep_collected_tombstones(
   store: &MetadataStore, entropy: &dyn Entropy,
 ) -> Result<()> {
-  match crate::identity::cleanup::latest_checkpoint_millis_ctx(store).await {
-    Ok(Some(watermark)) => {
-      crate::identity::sweep::collect_checkpoint_watermark_ctx(store, entropy, watermark)
-        .await
-        .map(|_| ())
-    }
+  match cleanup::latest_checkpoint_millis_ctx(store).await {
+    Ok(Some(watermark)) => sweep::collect_checkpoint_watermark_ctx(store, entropy, watermark)
+      .await
+      .map(|_| ()),
     Ok(None) => Ok(()),
     Err(error) => Err(error),
   }

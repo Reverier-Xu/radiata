@@ -15,10 +15,11 @@
 use std::{
   borrow::Cow,
   collections::{BTreeMap, hash_map::DefaultHasher},
+  fmt::{self, Debug, Display, Formatter},
   hash::{Hash, Hasher},
   marker::PhantomData,
   panic::AssertUnwindSafe,
-  sync::{Arc, Mutex},
+  sync::{Arc, Mutex, MutexGuard},
   time::SystemTime,
 };
 
@@ -26,10 +27,12 @@ use futures_util::FutureExt;
 use tokio::sync::{mpsc, watch};
 
 use crate::{
-  BoxFuture, Error, ErrorKind, IssuedMergeCredential, NodeId, QualifiedTag, Result, TaskId,
+  BoxFuture, Error, ErrorKind, IssuedMergeCredential, LabelSet, NodeHandle, NodeId, QualifiedTag,
+  ResourceView, ResourceWrite, Result, TaskId,
+  paging::{MAX_VIEW_PAGE_ITEMS, finish_page, page_keys},
   view::{
     LeaveOutcome, ListenerView, MemberView, MergeView, ReceiptRetentionReport, RecoveryView,
-    ResourceMutationView, RevokeOutcome,
+    ResourceMutationView, RevokeOutcome, TaskPage, TaskView,
   },
 };
 
@@ -145,14 +148,14 @@ impl From<QualifiedTag> for TaskKind {
   }
 }
 
-impl std::fmt::Display for TaskKind {
-  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for TaskKind {
+  fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
     formatter.write_str(self.as_str())
   }
 }
 
-impl std::fmt::Debug for TaskKind {
-  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for TaskKind {
+  fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
     formatter
       .debug_tuple("TaskKind")
       .field(&self.as_str())
@@ -732,8 +735,8 @@ pub(crate) struct TaskEntry {
   pub(crate) secret: Option<IssuedMergeCredential>,
 }
 
-impl std::fmt::Debug for TaskEntry {
-  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for TaskEntry {
+  fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
     // No payload or credential material: the record alone.
     formatter
       .debug_struct("TaskEntry")
@@ -756,9 +759,7 @@ impl TaskTable {
     Self::default()
   }
 
-  fn lock(
-    &self,
-  ) -> std::result::Result<std::sync::MutexGuard<'_, BTreeMap<TaskId, TaskEntry>>, Error> {
+  fn lock(&self) -> Result<MutexGuard<'_, BTreeMap<TaskId, TaskEntry>>, Error> {
     self
       .entries
       .lock()
@@ -825,10 +826,10 @@ impl TaskTable {
   /// One task's full observation view (the never-secret surface: the
   /// consumed-once credential slot is deliberately unread here), when
   /// the id is live or inside the bounded terminal history.
-  pub(crate) fn view(&self, id: &TaskId) -> Option<crate::view::TaskView> {
+  pub(crate) fn view(&self, id: &TaskId) -> Option<TaskView> {
     self.lock().ok().and_then(|entries| {
       entries.get(id).map(|entry| {
-        crate::view::TaskView::from_record(
+        TaskView::from_record(
           id.clone(),
           entry.kind.clone(),
           &entry.status.borrow(),
@@ -840,10 +841,8 @@ impl TaskTable {
 
   /// Pages the task views in canonical id order (= admission order,
   /// newest last), keyset-paginated on the id like every other view.
-  pub(crate) fn page_views(
-    &self, cursor: Option<&[u8]>, limit: usize,
-  ) -> Result<crate::view::TaskPage> {
-    let limit = limit.clamp(1, crate::paging::MAX_VIEW_PAGE_ITEMS);
+  pub(crate) fn page_views(&self, cursor: Option<&[u8]>, limit: usize) -> Result<TaskPage> {
+    let limit = limit.clamp(1, MAX_VIEW_PAGE_ITEMS);
     // Collect the (id bytes, view) pairs under the lock, then page them
     // through the shared in-memory keyset loop; the guard drops before
     // the page is assembled.
@@ -853,7 +852,7 @@ impl TaskTable {
       .map(|(id, entry)| {
         (
           id.as_str().as_bytes().to_vec(),
-          crate::view::TaskView::from_record(
+          TaskView::from_record(
             id.clone(),
             entry.kind.clone(),
             &entry.status.borrow(),
@@ -862,10 +861,7 @@ impl TaskTable {
         )
       })
       .collect::<Vec<_>>();
-    crate::paging::finish_page(
-      crate::paging::page_keys(entries, cursor, limit),
-      crate::view::TaskPage::new,
-    )
+    finish_page(page_keys(entries, cursor, limit), TaskPage::new)
   }
 
   /// Runs one mutation over the entry: the single lock discipline for
@@ -1241,17 +1237,17 @@ fn resolve_terminal<T: TaskResult>(
 /// a slow or waiting hook stalls the caller's `put().await`. `observed`
 /// runs on the node's bounded observation lanes after this node's own
 /// commit lands, off the write task's execution slot.
-pub trait ResourceHook: std::fmt::Debug + Send + Sync + 'static {
+pub trait ResourceHook: Debug + Send + Sync + 'static {
   /// Rejects a write at admission, before any IO runs. The first
   /// rejection in tag order wins and the verb fails typed with it.
-  fn validate(&self, _write: &crate::ResourceWrite) -> Result<()> {
+  fn validate(&self, _write: &ResourceWrite) -> Result<()> {
     Ok(())
   }
 
   /// Defaults or normalizes the write at admission; the hooks compose
   /// left to right in canonical tag order, and the composed result is
   /// the intent the effect signs.
-  fn mutate(&self, write: crate::ResourceWrite) -> Result<crate::ResourceWrite> {
+  fn mutate(&self, write: ResourceWrite) -> Result<ResourceWrite> {
     Ok(write)
   }
 
@@ -1267,7 +1263,7 @@ pub trait ResourceHook: std::fmt::Debug + Send + Sync + 'static {
   /// scheduling does not await the observer, so an error or a panic is
   /// a diagnostic and never fails, delays, or blocks the task or its
   /// shutdown.
-  fn observed<'a>(&'a self, _view: &'a crate::ResourceView) -> BoxFuture<'a, Result<()>> {
+  fn observed<'a>(&'a self, _view: &'a ResourceView) -> BoxFuture<'a, Result<()>> {
     Box::pin(async { Ok(()) })
   }
 }
@@ -1283,7 +1279,7 @@ pub trait ResourceHook: std::fmt::Debug + Send + Sync + 'static {
 /// different tasks never observe through each other. They observe only:
 /// an error or a panic is a `tracing` diagnostic, so no hook can fail,
 /// wedge, or delay a task, its slot, or its shutdown drain.
-pub trait ActionHook: std::fmt::Debug + Send + Sync + 'static {
+pub trait ActionHook: Debug + Send + Sync + 'static {
   fn on_transition<'a>(&'a self, _transition: &'a TaskTransition) -> BoxFuture<'a, Result<()>> {
     Box::pin(async { Ok(()) })
   }
@@ -1323,8 +1319,8 @@ impl TaskTransition {
   }
 }
 
-impl std::fmt::Debug for TaskTransition {
-  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for TaskTransition {
+  fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
     formatter
       .debug_struct("TaskTransition")
       .field("id", &self.id)
@@ -1522,8 +1518,8 @@ fn lane_of(pin: &str) -> usize {
 /// A panic in a hook aborts the caller's future only — the node is
 /// unaffected (the same isolation class as any panicking caller code).
 pub(crate) fn apply_resource_hooks(
-  hooks: &[Arc<dyn ResourceHook>], mut write: crate::ResourceWrite,
-) -> Result<crate::ResourceWrite> {
+  hooks: &[Arc<dyn ResourceHook>], mut write: ResourceWrite,
+) -> Result<ResourceWrite> {
   for hook in hooks {
     hook.validate(&write)?;
   }
@@ -1545,7 +1541,7 @@ pub(crate) fn apply_resource_hooks(
 /// inbox fills, and the runners are aborted at shutdown with the
 /// lanes' owner.
 pub(crate) async fn notify_resource_observers(
-  lanes: &ObservationScheduler, hooks: &[Arc<dyn ResourceHook>], view: &crate::ResourceView,
+  lanes: &ObservationScheduler, hooks: &[Arc<dyn ResourceHook>], view: &ResourceView,
 ) {
   if hooks.is_empty() {
     return;
@@ -1598,7 +1594,7 @@ pub(crate) struct TaskReconcilerRegistration {
   pub(crate) policy: TaskReconcilePolicy,
 }
 
-pub trait TaskReconciler: std::fmt::Debug + Send + Sync + 'static {
+pub trait TaskReconciler: Debug + Send + Sync + 'static {
   /// Produces the effect for one attempt. `Ok(Succeeded)` completes the
   /// task with an empty output payload, `Ok(SucceededWithOutput)`
   /// completes it with the caller's opaque bytes, `Ok(Retry)` re-arms
@@ -1638,7 +1634,7 @@ pub enum ReconcileDecision {
 /// sessions, no supervisor internals).
 #[derive(Clone)]
 pub struct ReconcileContext {
-  handle: crate::NodeHandle,
+  handle: NodeHandle,
   spec: CustomTaskSpec,
   attempt: u32,
   last_error: Option<TaskError>,
@@ -1646,7 +1642,7 @@ pub struct ReconcileContext {
 
 impl ReconcileContext {
   /// The ordinary public node surface this attempt reconciles through.
-  pub const fn handle(&self) -> &crate::NodeHandle {
+  pub const fn handle(&self) -> &NodeHandle {
     &self.handle
   }
 
@@ -1666,7 +1662,7 @@ impl ReconcileContext {
   }
 
   pub(crate) const fn new(
-    handle: crate::NodeHandle, spec: CustomTaskSpec, attempt: u32, last_error: Option<TaskError>,
+    handle: NodeHandle, spec: CustomTaskSpec, attempt: u32, last_error: Option<TaskError>,
   ) -> Self {
     Self {
       handle,
@@ -1677,8 +1673,8 @@ impl ReconcileContext {
   }
 }
 
-impl std::fmt::Debug for ReconcileContext {
-  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for ReconcileContext {
+  fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
     formatter
       .debug_struct("ReconcileContext")
       .field("spec", &self.spec)
@@ -1695,11 +1691,11 @@ impl std::fmt::Debug for ReconcileContext {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CustomTaskSpec {
   kind: QualifiedTag,
-  labels: crate::LabelSet,
+  labels: LabelSet,
 }
 
 impl CustomTaskSpec {
-  pub fn new(kind: QualifiedTag, labels: crate::LabelSet) -> Self {
+  pub fn new(kind: QualifiedTag, labels: LabelSet) -> Self {
     Self { kind, labels }
   }
 
@@ -1707,7 +1703,7 @@ impl CustomTaskSpec {
     &self.kind
   }
 
-  pub const fn labels(&self) -> &crate::LabelSet {
+  pub const fn labels(&self) -> &LabelSet {
     &self.labels
   }
 }

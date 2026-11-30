@@ -3,18 +3,19 @@
 //! detached dial tasks: one deadline-bounded transport connect, one
 //! member-mode handshake, and one keep-open session pump.
 
-use std::sync::Arc;
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use tokio::sync::watch;
 
 use super::task_effects::{ConnectionTasks, track_connection_task};
 use crate::{
-  Endpoint, Error, NodeId, Result,
+  Endpoint, Error, NodeId, ProviderErrorContext, ProviderErrorKind, Result,
+  audit::{DialInitiator, dial_settled, dial_started},
   session::{
-    SessionDriver,
-    stream::{SessionPacketContext, SessionTable, run_session},
+    EstablishedSession, SessionDriver,
+    stream::{DialClass, DialDirection, SessionPacketContext, SessionTable, run_session},
   },
-  transport::registry::Transport,
+  transport::{connection::Connection, registry::Transport},
 };
 
 /// Dials one transport connection under the configured dial deadline: the
@@ -26,8 +27,8 @@ use crate::{
 /// future is cancelled, so the deadline and endpoint are the only real
 /// cause a diagnostic can carry.
 pub(super) async fn connect_with_deadline(
-  transport: &Arc<dyn Transport>, receiver: Endpoint, deadline: std::time::Duration,
-) -> Result<crate::transport::connection::Connection> {
+  transport: &Arc<dyn Transport>, receiver: Endpoint, deadline: Duration,
+) -> Result<Connection> {
   match tokio::time::timeout(deadline, transport.connect(receiver.clone())).await {
     Ok(result) => result,
     Err(_) => {
@@ -37,8 +38,8 @@ pub(super) async fn connect_with_deadline(
         "transport dial deadline elapsed"
       );
       Err(Error::provider(
-        crate::ProviderErrorKind::Io,
-        crate::ProviderErrorContext::TransportConnect,
+        ProviderErrorKind::Io,
+        ProviderErrorContext::TransportConnect,
       ))
     }
   }
@@ -55,17 +56,17 @@ pub(super) async fn connect_with_deadline(
 /// it and the shutdown path owns it.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn dial_member(
-  transport: Arc<dyn Transport>, driver: SessionDriver,
-  sessions: crate::session::stream::SessionTable, packet: Arc<SessionPacketContext>,
-  shutdown: watch::Receiver<()>, connection_tasks: ConnectionTasks, receiver: Endpoint,
-  peer: &NodeId, class: crate::session::stream::DialClass, dial_deadline: std::time::Duration,
+  transport: Arc<dyn Transport>, driver: SessionDriver, sessions: SessionTable,
+  packet: Arc<SessionPacketContext>, shutdown: watch::Receiver<()>,
+  connection_tasks: ConnectionTasks, receiver: Endpoint, peer: &NodeId, class: DialClass,
+  dial_deadline: Duration,
 ) -> Result<NodeId> {
   let initiator = match class {
-    crate::session::stream::DialClass::Caller => crate::audit::DialInitiator::Caller,
-    crate::session::stream::DialClass::Recovery => crate::audit::DialInitiator::Recovery,
-    crate::session::stream::DialClass::Probe => crate::audit::DialInitiator::Probe,
+    DialClass::Caller => DialInitiator::Caller,
+    DialClass::Recovery => DialInitiator::Recovery,
+    DialClass::Probe => DialInitiator::Probe,
   };
-  crate::audit::dial_started(peer.as_str(), initiator);
+  dial_started(peer.as_str(), initiator);
   let result = async {
     // The member dial dials the endpoint's transport directly: the
     // member handshake's identity proof authenticates the peer over the
@@ -91,7 +92,7 @@ pub(super) async fn dial_member(
     Ok(authenticated)
   }
   .await;
-  crate::audit::dial_settled(peer.as_str(), initiator, result.is_ok());
+  dial_settled(peer.as_str(), initiator, result.is_ok());
   result
 }
 
@@ -101,11 +102,9 @@ pub(super) async fn dial_member(
 /// packet cannot race registration.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn keep_outbound_session(
-  connection: crate::transport::connection::Connection,
-  session: crate::session::EstablishedSession, packet: Arc<SessionPacketContext>,
-  sessions: SessionTable, shutdown: watch::Receiver<()>, attachment: Endpoint,
-  class: crate::session::stream::DialClass,
-  spawn: impl FnOnce(std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>),
+  connection: Connection, session: EstablishedSession, packet: Arc<SessionPacketContext>,
+  sessions: SessionTable, shutdown: watch::Receiver<()>, attachment: Endpoint, class: DialClass,
+  spawn: impl FnOnce(Pin<Box<dyn Future<Output = ()> + Send>>),
 ) -> Result<()> {
   let (registered_tx, registered_rx) = tokio::sync::oneshot::channel();
   spawn(Box::pin(run_session(
@@ -114,7 +113,7 @@ pub(super) async fn keep_outbound_session(
     packet,
     sessions,
     shutdown,
-    crate::session::stream::DialDirection::Outgoing,
+    DialDirection::Outgoing,
     attachment,
     Some(registered_tx),
     class,

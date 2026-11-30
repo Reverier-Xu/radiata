@@ -14,6 +14,7 @@
 //! derives its namespaces from the same list.
 
 use std::{
+  fmt::Debug,
   sync::Arc,
   time::{Duration, SystemTime},
 };
@@ -22,11 +23,14 @@ use super::wire::LaneId;
 use crate::{
   NodeId, Result,
   api::{BoxFuture, Entropy},
-  identity::lifecycle::LocalIdentityContext,
+  identity::{lane::TrustLane, lifecycle::LocalIdentityContext},
+  membership::{lane::DescriptorsLane, tombstone::TombstonesLane},
   node::{EventHub, MemberRevisionSignal},
   provider::StoreSnapshot,
+  resource::lane::ResourcesLane,
   runtime::RuntimeClient,
   session::stream::{AuthorizationBoundary, SessionTable},
+  storage::families,
 };
 
 /// One lane's canonical rows: `(key, content)` pairs in scan order.
@@ -70,7 +74,7 @@ pub(crate) struct LaneContext<'a> {
 /// One reconciliation lane's policy, implemented next to the module that
 /// owns its rows. The plane calls exactly these hooks; no lane is
 /// special-cased there.
-pub(crate) trait Lane: std::fmt::Debug + Send + Sync + 'static {
+pub(crate) trait Lane: Debug + Send + Sync + 'static {
   /// The lane this policy reconciles.
   fn id(&self) -> LaneId;
 
@@ -155,24 +159,24 @@ pub(crate) struct LaneEntry {
 /// them through it, and the registry-alignment test pins the alignment.
 pub(crate) const LANES: [LaneEntry; 4] = [
   LaneEntry {
-    policy: &crate::membership::lane::DescriptorsLane,
-    code: crate::membership::lane::DescriptorsLane::CODE,
-    namespaces: &crate::membership::lane::DescriptorsLane::NAMESPACES,
+    policy: &DescriptorsLane,
+    code: DescriptorsLane::CODE,
+    namespaces: &DescriptorsLane::NAMESPACES,
   },
   LaneEntry {
-    policy: &crate::identity::lane::TrustLane,
-    code: crate::identity::lane::TrustLane::CODE,
-    namespaces: &crate::identity::lane::TrustLane::NAMESPACES,
+    policy: &TrustLane,
+    code: TrustLane::CODE,
+    namespaces: &TrustLane::NAMESPACES,
   },
   LaneEntry {
-    policy: &crate::resource::lane::ResourcesLane,
-    code: crate::resource::lane::ResourcesLane::CODE,
-    namespaces: &crate::resource::lane::ResourcesLane::NAMESPACES,
+    policy: &ResourcesLane,
+    code: ResourcesLane::CODE,
+    namespaces: &ResourcesLane::NAMESPACES,
   },
   LaneEntry {
-    policy: &crate::membership::tombstone::TombstonesLane,
-    code: crate::membership::tombstone::TombstonesLane::CODE,
-    namespaces: &crate::membership::tombstone::TombstonesLane::NAMESPACES,
+    policy: &TombstonesLane,
+    code: TombstonesLane::CODE,
+    namespaces: &TombstonesLane::NAMESPACES,
   },
 ];
 
@@ -232,7 +236,7 @@ pub(crate) async fn scan_namespaces(
 ) -> Result<LaneRows> {
   let mut rows = LaneRows::new();
   for tag in namespaces {
-    let namespace = crate::storage::families::namespace(tag)?;
+    let namespace = families::namespace(tag)?;
     let mut scan = snapshot.scan(&namespace, &[]).await?;
     while let Some(entry) = scan.next().await? {
       let key = entry.key().as_bytes().to_vec();

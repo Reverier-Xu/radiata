@@ -1,6 +1,6 @@
 use std::{
   collections::BTreeSet,
-  sync::Arc,
+  sync::{Arc, Mutex},
   time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -85,13 +85,13 @@ struct RetentionCandidate {
 /// drives.
 #[derive(Debug, Default)]
 pub(crate) struct RetentionScanCursor {
-  anchors: std::sync::Mutex<Option<Vec<u8>>>,
-  candidates: std::sync::Mutex<Option<Vec<u8>>>,
+  anchors: Mutex<Option<Vec<u8>>>,
+  candidates: Mutex<Option<Vec<u8>>>,
 }
 
 impl RetentionScanCursor {
   /// The position slot of one scan family.
-  fn slot(&self, scan: EligibilityScan) -> &std::sync::Mutex<Option<Vec<u8>>> {
+  fn slot(&self, scan: EligibilityScan) -> &Mutex<Option<Vec<u8>>> {
     match scan {
       EligibilityScan::Anchors => &self.anchors,
       EligibilityScan::Candidates => &self.candidates,

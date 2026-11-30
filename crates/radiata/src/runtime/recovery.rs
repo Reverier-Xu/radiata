@@ -3,7 +3,14 @@
 //! drives the bounded recovery tick and the retention sweeps off the
 //! supervisor's select loop.
 
-use std::sync::Arc;
+use std::{
+  collections::{BTreeMap, BTreeSet},
+  sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+  },
+  time::Instant,
+};
 
 use tracing::debug;
 
@@ -11,7 +18,19 @@ use super::{
   dial::dial_member,
   supervisor::{Supervisor, TickState},
 };
-use crate::{Endpoint, Error, NodeId, Result};
+use crate::{
+  DialObservation, Endpoint, Error, MemberStatus, NodeId, RecoveryChanged, RecoveryView, Result,
+  SessionChanged, StoreRevision,
+  identity::{cleanup::cleaned_nodes_ctx, leave::left_nodes_ctx, trust::store::trusted_bindings},
+  membership::{
+    descriptor_namespace, member_status,
+    page::decode_stored_row,
+    recovery::{RecoveryController, RecoveryState},
+  },
+  session::stream::{DialClass, SessionEntry, retire},
+  storage::MetadataStore,
+  time::{from_seconds, now_seconds},
+};
 
 /// Runs the recovery-observation worker: one long-lived task that owns
 /// the recovery cadence and, per tick, runs the recovery tick followed
@@ -57,23 +76,23 @@ async fn recovery_pass(state: &TickState) {
 
 /// The cleaned and left node sets behind the recovery exclusions and the
 /// member status annotations, kept distinct so a cleaned member still
-/// annotates as [`crate::MemberStatus::Cleaned`] rather than left.
+/// annotates as [`MemberStatus::Cleaned`] rather than left.
 #[derive(Clone, Default)]
 pub(super) struct Departed {
-  cleaned: std::collections::BTreeSet<NodeId>,
-  left: std::collections::BTreeSet<NodeId>,
+  cleaned: BTreeSet<NodeId>,
+  left: BTreeSet<NodeId>,
 }
 
 impl Departed {
-  async fn compute(store: &crate::storage::MetadataStore) -> Result<Self> {
+  async fn compute(store: &MetadataStore) -> Result<Self> {
     Ok(Self {
-      cleaned: crate::identity::cleanup::cleaned_nodes_ctx(store).await?,
-      left: crate::identity::leave::left_nodes_ctx(store).await?,
+      cleaned: cleaned_nodes_ctx(store).await?,
+      left: left_nodes_ctx(store).await?,
     })
   }
 
   /// The union exclusion set for the recovery plane.
-  pub(super) fn union(&self) -> std::collections::BTreeSet<NodeId> {
+  pub(super) fn union(&self) -> BTreeSet<NodeId> {
     self
       .cleaned
       .iter()
@@ -83,8 +102,8 @@ impl Departed {
   }
 
   /// The member status annotation for one node.
-  pub(super) fn status(&self, node: &NodeId) -> crate::MemberStatus {
-    crate::membership::member_status(self.cleaned.contains(node), self.left.contains(node))
+  pub(super) fn status(&self, node: &NodeId) -> MemberStatus {
+    member_status(self.cleaned.contains(node), self.left.contains(node))
   }
 }
 
@@ -98,7 +117,7 @@ impl Supervisor {
   /// The public recovery observation: whether every known online member
   /// has an authenticated path, how many members remain unreachable, and
   /// the next scheduled attempt.
-  pub(super) fn recovery_view(&self) -> crate::RecoveryView {
+  pub(super) fn recovery_view(&self) -> RecoveryView {
     controller_view(&self.recovery)
   }
   /// The departed-members exclusion state (cleaned + left), memoized per
@@ -106,9 +125,7 @@ impl Supervisor {
   /// on every two-second tick (and every member page) is unbounded work
   /// for an answer that only changes when a tombstone commit moves the
   /// revision. A poisoned cache only costs a recompute.
-  pub(super) async fn departed_exclusions(
-    &self, store: &crate::storage::MetadataStore,
-  ) -> Result<Departed> {
+  pub(super) async fn departed_exclusions(&self, store: &MetadataStore) -> Result<Departed> {
     departed_exclusions(&self.exclusion_cache, store).await
   }
 }
@@ -118,12 +135,10 @@ impl Supervisor {
 /// recovery worker's before/after emission check: a poisoned lock only
 /// costs the observation — the view reports the recovering fallback
 /// instead of failing the read.
-fn controller_view(
-  recovery: &std::sync::Arc<std::sync::Mutex<crate::membership::recovery::RecoveryController>>,
-) -> crate::RecoveryView {
+fn controller_view(recovery: &Arc<Mutex<RecoveryController>>) -> RecoveryView {
   match recovery.lock() {
     Ok(controller) => recovery_view(&controller),
-    Err(_) => crate::RecoveryView::new(false, 0, None),
+    Err(_) => RecoveryView::new(false, 0, None),
   }
 }
 
@@ -137,8 +152,8 @@ fn controller_view(
 /// rotation (see `runtime/degree.rs`), so no plane carries a
 /// first-endpoint-only projection.
 pub(super) async fn known_online_member_endpoints(
-  cache: &ExclusionCache, store: &crate::storage::MetadataStore, local: &NodeId,
-) -> Result<std::collections::BTreeMap<NodeId, Vec<Endpoint>>> {
+  cache: &ExclusionCache, store: &MetadataStore, local: &NodeId,
+) -> Result<BTreeMap<NodeId, Vec<Endpoint>>> {
   // Departed identities (left or cleaned) are no longer cluster
   // members: they never enter the member table, so the recovery plane
   // cannot count one as pending — that would keep the controller
@@ -151,14 +166,13 @@ pub(super) async fn known_online_member_endpoints(
   // (not once at startup) is what lets a first-join leaf — whose
   // descriptor table filled only after its first recovery tick —
   // still dial a different member after its bootstrap dies.
-  let bindings = crate::identity::trust::store::trusted_bindings(store).await?;
+  let bindings = trusted_bindings(store).await?;
   let snapshot = store.snapshot().await?;
-  let namespace = crate::membership::descriptor_namespace()?;
+  let namespace = descriptor_namespace()?;
   let mut scan = snapshot.scan_from(&namespace, &[], None).await?;
-  let mut known_members: std::collections::BTreeMap<NodeId, Vec<Endpoint>> =
-    std::collections::BTreeMap::new();
+  let mut known_members: BTreeMap<NodeId, Vec<Endpoint>> = BTreeMap::new();
   while let Some(entry) = scan.next().await? {
-    let decoded = crate::membership::page::decode_stored_row(entry.value().as_bytes());
+    let decoded = decode_stored_row(entry.value().as_bytes());
     let descriptor = match decoded {
       Ok(descriptor) => descriptor,
       // The table scan is best-effort over durable evidence; a corrupt
@@ -199,7 +213,7 @@ impl TickState {
     let result = self.recovery_tick_inner().await;
     let after = controller_view(self.recovery());
     if after != before {
-      self.events.emit(crate::RecoveryChanged::new(after));
+      self.events.emit(RecoveryChanged::new(after));
     }
     result
   }
@@ -213,7 +227,7 @@ impl TickState {
     if let Ok(mut handles) = self.connection_tasks().lock() {
       handles.retain(|handle| !handle.is_finished());
     }
-    let direct: std::collections::BTreeSet<NodeId> = self
+    let direct: BTreeSet<NodeId> = self
       .sessions()
       .lock()
       .map_err(|_| Error::poisoned("session table"))?
@@ -225,7 +239,7 @@ impl TickState {
     let local = self.context().identity().node().clone();
     let known_members =
       known_online_member_endpoints(self.exclusion_cache(), store, &local).await?;
-    let known: std::collections::BTreeSet<NodeId> = known_members.keys().cloned().collect();
+    let known: BTreeSet<NodeId> = known_members.keys().cloned().collect();
     // Bounded endpoint-rotation state: a serial for a member that left
     // the member table is dead rotation phase. Drop such entries each
     // tick so the selector's per-member serial map tracks the live
@@ -234,15 +248,14 @@ impl TickState {
     self
       .endpoint_selector()
       .retain_members(|member| known_members.contains_key(member));
-    let now = crate::time::now_seconds();
+    let now = now_seconds();
     let dial_due = {
       let mut controller = self
         .recovery()
         .lock()
         .map_err(|_| Error::poisoned("recovery controller"))?;
       controller.observe(&known, &direct);
-      controller.state() == crate::membership::recovery::RecoveryState::Recovering
-        && controller.due(now)
+      controller.state() == RecoveryState::Recovering && controller.due(now)
     };
     self.maybe_prune_recovery_edges(&direct)?;
     // The documented in-flight bound (the counter bounds in-flight
@@ -252,20 +265,14 @@ impl TickState {
     // pre-batch check alone would admit up to `2*fan_out - 1`
     // concurrent dials.
     let fan_out = self.config().recovery().fan_out().max(1);
-    if !dial_due
-      || self
-        .recovery_pending
-        .load(std::sync::atomic::Ordering::Relaxed)
-        >= fan_out
-    {
+    if !dial_due || self.recovery_pending.load(Ordering::Relaxed) >= fan_out {
       return Ok(());
     }
     // The node is fully isolated: retry every table member it is not
     // directly connected to, one bounded fan-out step at a time, until
     // any one connects (the "any one route" deployment contract). The
     // candidate set carries every published endpoint per member.
-    let mut candidates: std::collections::BTreeMap<NodeId, Vec<Endpoint>> =
-      std::collections::BTreeMap::new();
+    let mut candidates: BTreeMap<NodeId, Vec<Endpoint>> = BTreeMap::new();
     for member in known.difference(&direct) {
       if let Some(endpoints) = known_members.get(member) {
         candidates.insert(member.clone(), endpoints.clone());
@@ -288,11 +295,7 @@ impl TickState {
       // before the spawn below (which acquires the slot) holds the
       // in-flight count at the bound; the truncated targets stay
       // candidates for the controller's rotating cursor on a later step.
-      if self
-        .recovery_pending
-        .load(std::sync::atomic::Ordering::Relaxed)
-        >= fan_out
-      {
+      if self.recovery_pending.load(Ordering::Relaxed) >= fan_out {
         debug!("recovery step truncated at the in-flight fan-out bound");
         break;
       }
@@ -321,7 +324,7 @@ impl TickState {
         Arc::clone(&self.recovery_pending),
         member.clone(),
         endpoint.clone(),
-        crate::session::stream::DialClass::Recovery,
+        DialClass::Recovery,
         report_recovery_dial_failure,
       );
     }
@@ -352,11 +355,9 @@ impl TickState {
   /// The cooldown is an atomic because the tick state is Arc-shared
   /// between the two workers; only the recovery worker mutates it, so a
   /// racing read at worst shifts one cut by one tick.
-  pub(super) fn maybe_prune_recovery_edges(
-    &self, direct: &std::collections::BTreeSet<NodeId>,
-  ) -> Result<()> {
+  pub(super) fn maybe_prune_recovery_edges(&self, direct: &BTreeSet<NodeId>) -> Result<()> {
     let connected = match self.recovery().lock() {
-      Ok(controller) => controller.state() == crate::membership::recovery::RecoveryState::Connected,
+      Ok(controller) => controller.state() == RecoveryState::Connected,
       // A poisoned lock only costs this tick's prune: the edge set
       // stays as it is.
       Err(_) => false,
@@ -364,13 +365,10 @@ impl TickState {
     if !connected {
       return Ok(());
     }
-    let cooldown = self
+    let cooldown = self.prune_cooldown.load(Ordering::Relaxed);
+    self
       .prune_cooldown
-      .load(std::sync::atomic::Ordering::Relaxed);
-    self.prune_cooldown.store(
-      cooldown.saturating_sub(1),
-      std::sync::atomic::Ordering::Relaxed,
-    );
+      .store(cooldown.saturating_sub(1), Ordering::Relaxed);
     if cooldown > 1 {
       return Ok(());
     }
@@ -380,7 +378,7 @@ impl TickState {
     // reconnect that replaces the map entry in any window can never be
     // retired as the old redundant edge (the dial class belongs to the
     // entry, not the key).
-    let victim: Option<(NodeId, crate::session::stream::SessionEntry)> = {
+    let victim: Option<(NodeId, SessionEntry)> = {
       let mut sessions = self
         .sessions()
         .lock()
@@ -418,12 +416,11 @@ impl TickState {
     let Some((victim, entry)) = victim else {
       return Ok(());
     };
-    crate::session::stream::retire(&entry);
-    self.events.emit(crate::SessionChanged::new(victim.clone()));
-    self.prune_cooldown.store(
-      RECOVERY_PRUNE_COOLDOWN_TICKS,
-      std::sync::atomic::Ordering::Relaxed,
-    );
+    retire(&entry);
+    self.events.emit(SessionChanged::new(victim.clone()));
+    self
+      .prune_cooldown
+      .store(RECOVERY_PRUNE_COOLDOWN_TICKS, Ordering::Relaxed);
     tracing::debug!(
       peer = %victim.as_str(),
       class = ?entry.dial_class(),
@@ -439,8 +436,8 @@ impl TickState {
 /// route across the partition it healed — cutting it would re-split what
 /// the probe just joined (the degree plane's one-live-probe-edge cap
 /// keeps probe edges from accumulating instead).
-fn reclaimable(entry: &crate::session::stream::SessionEntry) -> bool {
-  entry.dial_class() == crate::session::stream::DialClass::Recovery
+fn reclaimable(entry: &SessionEntry) -> bool {
+  entry.dial_class() == DialClass::Recovery
 }
 
 /// One scoped in-flight dial slot: [`DialPermit::acquire`] increments
@@ -454,13 +451,13 @@ fn reclaimable(entry: &crate::session::stream::SessionEntry) -> bool {
 /// stranded slot would suppress later maintenance/probe ticks or consume a
 /// recovery fan-out budget for the incarnation's remainder.
 pub(super) struct DialPermit {
-  pending: Arc<std::sync::atomic::AtomicUsize>,
+  pending: Arc<AtomicUsize>,
 }
 
 impl DialPermit {
   /// Acquires one slot against the plane's pending counter.
-  pub(super) fn acquire(pending: Arc<std::sync::atomic::AtomicUsize>) -> Self {
-    pending.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+  pub(super) fn acquire(pending: Arc<AtomicUsize>) -> Self {
+    pending.fetch_add(1, Ordering::Relaxed);
     Self { pending }
   }
 }
@@ -468,9 +465,7 @@ impl DialPermit {
 impl Drop for DialPermit {
   fn drop(&mut self) {
     // Exactly one decrement per `acquire`, so the pair cannot underflow.
-    self
-      .pending
-      .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    self.pending.fetch_sub(1, Ordering::Relaxed);
   }
 }
 
@@ -499,8 +494,8 @@ pub(super) type DialFailureReport = fn(&NodeId, &Error);
 /// outcome-weighted policy (the per-member serial still advances, so
 /// rotation moves on regardless).
 pub(super) fn spawn_member_dial(
-  state: &TickState, pending: Arc<std::sync::atomic::AtomicUsize>, peer: NodeId,
-  receiver: Endpoint, class: crate::session::stream::DialClass, report: DialFailureReport,
+  state: &TickState, pending: Arc<AtomicUsize>, peer: NodeId, receiver: Endpoint, class: DialClass,
+  report: DialFailureReport,
 ) {
   let transport = match state.extensions.resolve_transport(&receiver.selector()) {
     Ok(transport) => transport,
@@ -532,7 +527,7 @@ pub(super) fn spawn_member_dial(
   let selector = state.endpoint_selector().clone();
   let dial = tokio::spawn(async move {
     let _slot = permit;
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let result = dial_member(
       transport,
       driver,
@@ -549,8 +544,8 @@ pub(super) fn spawn_member_dial(
     selector.observe_outcome(
       &receiver,
       match &result {
-        Ok(_) => crate::DialObservation::Delivered(started.elapsed()),
-        Err(_) => crate::DialObservation::Failed,
+        Ok(_) => DialObservation::Delivered(started.elapsed()),
+        Err(_) => DialObservation::Failed,
       },
     );
     if let Err(error) = result {
@@ -583,24 +578,19 @@ fn report_recovery_dial_failure(peer: &NodeId, error: &Error) {
 /// revision it was computed at. Shared between the supervisor's own
 /// pages/ticks and the identity effects (the checkpoint guard), so the
 /// memo serves one truth per incarnation.
-pub(super) type ExclusionCache =
-  std::sync::Arc<std::sync::Mutex<Option<(crate::StoreRevision, Departed)>>>;
+pub(super) type ExclusionCache = Arc<Mutex<Option<(StoreRevision, Departed)>>>;
 
 /// The public recovery observation over one controller snapshot:
 /// whether every known online member has an authenticated path, how
 /// many members remain unreachable, and the next scheduled attempt.
 /// Shared by the supervisor's read and the start-recovery effect, so
 /// both report the one controller truth.
-pub(super) fn recovery_view(
-  controller: &crate::membership::recovery::RecoveryController,
-) -> crate::RecoveryView {
-  let now = crate::time::now_seconds();
-  crate::RecoveryView::new(
-    controller.state() == crate::membership::recovery::RecoveryState::Connected,
+pub(super) fn recovery_view(controller: &RecoveryController) -> RecoveryView {
+  let now = now_seconds();
+  RecoveryView::new(
+    controller.state() == RecoveryState::Connected,
     controller.pending_count(),
-    controller
-      .next_attempt_seconds(now)
-      .map(crate::time::from_seconds),
+    controller.next_attempt_seconds(now).map(from_seconds),
   )
 }
 
@@ -611,7 +601,7 @@ pub(super) fn recovery_view(
 /// tombstone commit moves the revision. A poisoned cache only costs a
 /// recompute.
 pub(super) async fn departed_exclusions(
-  cache: &ExclusionCache, store: &crate::storage::MetadataStore,
+  cache: &ExclusionCache, store: &MetadataStore,
 ) -> Result<Departed> {
   let revision = store.snapshot().await?.revision().clone();
   if let Ok(guard) = cache.lock()

@@ -12,12 +12,21 @@
 //! consumers register at runtime through `register_core_protocol` once the
 //! runtime context exists.
 
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{
+  collections::BTreeMap,
+  fmt,
+  sync::{Arc, Mutex, RwLock},
+};
 
 use crate::{
-  Error, FeatureTag, IncomingStream, ProtocolTag, Result,
+  ActionHook, Digest, EndpointSelectionPolicy, Error, FeatureDefinition, FeatureTag,
+  IncomingStream, LoadBalancingPolicy, ProtocolTag, QualifiedTag, ResourceHook, Result,
+  RouteNextHop, TaskKind, TaskReconciler,
   api::{BoxFuture, insert_once},
-  routing::RoutingRegistry,
+  endpoint_selection::{OutcomeWeightedPolicy, PreferenceOrderPolicy, PublishedOrderPolicy},
+  protocol::{feature::builtin_definitions, tag::require_caller_domain},
+  routing::{DefaultLoadBalancer, DefaultNextHop, RoutingRegistry},
+  task::{TaskReconcilerRegistration, core_task_policies},
   transport::{
     TransportName, TransportProvider,
     registry::{Transport, TransportRegistry},
@@ -66,22 +75,19 @@ pub(crate) struct ProtocolRegistration {
 /// the runtime at startup through
 /// `ExtensionRegistry::register_core_protocol`.
 pub struct ExtensionRegistry {
-  features: std::sync::Mutex<BTreeMap<crate::FeatureTag, crate::FeatureDefinition>>,
-  protocols: std::sync::RwLock<BTreeMap<ProtocolTag, Arc<ProtocolRegistration>>>,
+  features: Mutex<BTreeMap<FeatureTag, FeatureDefinition>>,
+  protocols: RwLock<BTreeMap<ProtocolTag, Arc<ProtocolRegistration>>>,
   /// The transport map: its own registry owns selector resolution,
   /// official defaults, and caller registrations.
   transports: TransportRegistry,
   /// The routing map: its own registry owns the next-hop and stream
   /// routing policies, including the core defaults.
   routing: RoutingRegistry,
-  load_balancers:
-    std::sync::RwLock<BTreeMap<crate::QualifiedTag, Arc<dyn crate::LoadBalancingPolicy>>>,
-  endpoint_policies:
-    std::sync::RwLock<BTreeMap<crate::QualifiedTag, Arc<dyn crate::EndpointSelectionPolicy>>>,
-  resource_hooks: std::sync::Mutex<BTreeMap<crate::QualifiedTag, Arc<dyn crate::ResourceHook>>>,
-  action_hooks: std::sync::Mutex<BTreeMap<crate::QualifiedTag, Arc<dyn crate::ActionHook>>>,
-  task_reconcilers:
-    std::sync::Mutex<BTreeMap<crate::QualifiedTag, super::task::TaskReconcilerRegistration>>,
+  load_balancers: RwLock<BTreeMap<QualifiedTag, Arc<dyn LoadBalancingPolicy>>>,
+  endpoint_policies: RwLock<BTreeMap<QualifiedTag, Arc<dyn EndpointSelectionPolicy>>>,
+  resource_hooks: Mutex<BTreeMap<QualifiedTag, Arc<dyn ResourceHook>>>,
+  action_hooks: Mutex<BTreeMap<QualifiedTag, Arc<dyn ActionHook>>>,
+  task_reconcilers: Mutex<BTreeMap<QualifiedTag, TaskReconcilerRegistration>>,
 }
 
 impl Default for ExtensionRegistry {
@@ -92,15 +98,15 @@ impl Default for ExtensionRegistry {
   /// it by default.
   fn default() -> Self {
     Self {
-      features: std::sync::Mutex::new(BTreeMap::new()),
-      protocols: std::sync::RwLock::new(BTreeMap::new()),
+      features: Mutex::new(BTreeMap::new()),
+      protocols: RwLock::new(BTreeMap::new()),
       transports: TransportRegistry::new(),
       routing: RoutingRegistry::new(),
-      load_balancers: std::sync::RwLock::new(BTreeMap::new()),
-      endpoint_policies: std::sync::RwLock::new(BTreeMap::new()),
-      resource_hooks: std::sync::Mutex::new(BTreeMap::new()),
-      action_hooks: std::sync::Mutex::new(BTreeMap::new()),
-      task_reconcilers: std::sync::Mutex::new(BTreeMap::new()),
+      load_balancers: RwLock::new(BTreeMap::new()),
+      endpoint_policies: RwLock::new(BTreeMap::new()),
+      resource_hooks: Mutex::new(BTreeMap::new()),
+      action_hooks: Mutex::new(BTreeMap::new()),
+      task_reconcilers: Mutex::new(BTreeMap::new()),
     }
   }
 }
@@ -128,14 +134,14 @@ impl ExtensionRegistry {
         .load_balancers
         .write()
         .map_err(|_| Error::poisoned("extension registry"))?;
-      crate::api::insert_once(
+      insert_once(
         &mut balancers,
-        crate::routing::DefaultLoadBalancer::tag()?,
-        Arc::new(crate::routing::DefaultLoadBalancer),
+        DefaultLoadBalancer::tag()?,
+        Arc::new(DefaultLoadBalancer),
         "load balancer registration",
       )?;
     }
-    for definition in crate::protocol::feature::builtin_definitions()? {
+    for definition in builtin_definitions()? {
       self.register_core_feature(definition)?;
     }
     self.register_core_task_policies()?;
@@ -144,22 +150,22 @@ impl ExtensionRegistry {
         .endpoint_policies
         .write()
         .map_err(|_| Error::poisoned("extension registry"))?;
-      crate::api::insert_once(
+      insert_once(
         &mut policies,
-        crate::endpoint_selection::PublishedOrderPolicy::tag()?,
-        Arc::new(crate::endpoint_selection::PublishedOrderPolicy),
+        PublishedOrderPolicy::tag()?,
+        Arc::new(PublishedOrderPolicy),
         "endpoint policy registration",
       )?;
-      crate::api::insert_once(
+      insert_once(
         &mut policies,
-        crate::endpoint_selection::PreferenceOrderPolicy::tag()?,
-        Arc::new(crate::endpoint_selection::PreferenceOrderPolicy::default()),
+        PreferenceOrderPolicy::tag()?,
+        Arc::new(PreferenceOrderPolicy::default()),
         "endpoint policy registration",
       )?;
-      crate::api::insert_once(
+      insert_once(
         &mut policies,
-        crate::endpoint_selection::OutcomeWeightedPolicy::tag()?,
-        Arc::new(crate::endpoint_selection::OutcomeWeightedPolicy::default()),
+        OutcomeWeightedPolicy::tag()?,
+        Arc::new(OutcomeWeightedPolicy::default()),
         "endpoint policy registration",
       )?;
     }
@@ -169,7 +175,7 @@ impl ExtensionRegistry {
   /// Registers one core (runtime-owned) feature definition. Crate-private:
   /// the default path owns the official definitions, and a caller
   /// registration under the built-in domain stays refused.
-  pub(crate) fn register_core_feature(&mut self, value: crate::FeatureDefinition) -> Result<()> {
+  pub(crate) fn register_core_feature(&mut self, value: FeatureDefinition) -> Result<()> {
     let mut features = self
       .features
       .lock()
@@ -183,8 +189,8 @@ impl ExtensionRegistry {
   /// exact digest is offered and intersected at handshake time. A
   /// duplicate tag is a conflict; the built-in domain stays reserved for
   /// the official definitions the default path installs.
-  pub fn register_feature(&mut self, value: crate::FeatureDefinition) -> Result<&mut Self> {
-    crate::protocol::tag::require_caller_domain(
+  pub fn register_feature(&mut self, value: FeatureDefinition) -> Result<&mut Self> {
+    require_caller_domain(
       value.tag().domain(),
       "feature definition reserved namespace",
     )?;
@@ -206,7 +212,7 @@ impl ExtensionRegistry {
   /// The registered feature definitions in canonical tag order: the
   /// official definitions installed by [`ExtensionRegistry::register_default`]
   /// and every caller registration.
-  pub(crate) fn feature_definitions(&self) -> Vec<crate::FeatureDefinition> {
+  pub(crate) fn feature_definitions(&self) -> Vec<FeatureDefinition> {
     self
       .features
       .lock()
@@ -217,7 +223,7 @@ impl ExtensionRegistry {
   /// The exact negotiation digest of one feature tag (the digest offered
   /// and intersected at handshake time): the registered definition, with
   /// no hidden official fallback.
-  pub(crate) fn feature_digest(&self, tag: &crate::FeatureTag) -> Option<crate::Digest> {
+  pub(crate) fn feature_digest(&self, tag: &FeatureTag) -> Option<Digest> {
     self
       .features
       .lock()
@@ -295,9 +301,9 @@ impl ExtensionRegistry {
   /// replaces an existing entry. Matching-node stream targets resolve
   /// their `StreamPolicy` load-balancer tag here at send time.
   pub fn register_load_balancer(
-    &mut self, tag: crate::QualifiedTag, value: Arc<dyn crate::LoadBalancingPolicy>,
+    &mut self, tag: QualifiedTag, value: Arc<dyn LoadBalancingPolicy>,
   ) -> Result<&mut Self> {
-    crate::protocol::tag::require_caller_domain(tag.domain(), "load balancer tag")?;
+    require_caller_domain(tag.domain(), "load balancer tag")?;
     {
       let mut balancers = self
         .load_balancers
@@ -312,8 +318,8 @@ impl ExtensionRegistry {
   /// poisoned registry lock surfaces as the typed registry error instead
   /// of degrading to "no policy".
   pub(crate) fn load_balancer(
-    &self, tag: &crate::QualifiedTag,
-  ) -> Result<Option<Arc<dyn crate::LoadBalancingPolicy>>> {
+    &self, tag: &QualifiedTag,
+  ) -> Result<Option<Arc<dyn LoadBalancingPolicy>>> {
     Ok(
       self
         .load_balancers
@@ -327,7 +333,7 @@ impl ExtensionRegistry {
   /// Whether the load-balancer tag is registered locally. A poisoned
   /// registry lock surfaces as the typed registry error instead of
   /// reading as an unregistered tag.
-  pub(crate) fn has_load_balancer(&self, tag: &crate::QualifiedTag) -> Result<bool> {
+  pub(crate) fn has_load_balancer(&self, tag: &QualifiedTag) -> Result<bool> {
     Ok(
       self
         .load_balancers
@@ -345,9 +351,9 @@ impl ExtensionRegistry {
   /// replaces an existing entry. A node's configured route-policy tag
   /// resolves here when a routed packet must hop through this node.
   pub fn register_next_hop(
-    &mut self, tag: crate::QualifiedTag, value: Arc<dyn crate::RouteNextHop>,
+    &mut self, tag: QualifiedTag, value: Arc<dyn RouteNextHop>,
   ) -> Result<&mut Self> {
-    crate::protocol::tag::require_caller_domain(tag.domain(), "next-hop tag")?;
+    require_caller_domain(tag.domain(), "next-hop tag")?;
     self.routing.register_next_hop(tag, value)?;
     Ok(self)
   }
@@ -358,8 +364,8 @@ impl ExtensionRegistry {
   /// through [`Self::routing`].
   #[cfg(test)]
   pub(crate) fn next_hop_policy(
-    &self, tag: &crate::QualifiedTag,
-  ) -> Result<Option<Arc<dyn crate::RouteNextHop>>> {
+    &self, tag: &QualifiedTag,
+  ) -> Result<Option<Arc<dyn RouteNextHop>>> {
     self.routing.next_hop_policy(tag)
   }
 
@@ -372,7 +378,7 @@ impl ExtensionRegistry {
   /// path and cannot be shadowed — so a caller policy registers under a
   /// caller-owned domain.
   pub fn register_routing_policy(
-    &mut self, tag: crate::QualifiedTag, value: Arc<dyn crate::RouteNextHop>,
+    &mut self, tag: QualifiedTag, value: Arc<dyn RouteNextHop>,
   ) -> Result<&mut Self> {
     self.routing.register_routing_policy(tag, value)?;
     Ok(self)
@@ -383,9 +389,7 @@ impl ExtensionRegistry {
   /// before the node-level route policy plans the route. A poisoned
   /// registry lock surfaces as the typed registry error instead of
   /// degrading to "no policy".
-  pub(crate) fn routing_policy(
-    &self, tag: &crate::QualifiedTag,
-  ) -> Result<Option<Arc<dyn crate::RouteNextHop>>> {
+  pub(crate) fn routing_policy(&self, tag: &QualifiedTag) -> Result<Option<Arc<dyn RouteNextHop>>> {
     self.routing.routing_policy(tag)
   }
 
@@ -397,16 +401,16 @@ impl ExtensionRegistry {
   /// without the built-in default fails typed here instead of handing
   /// the runtime a tag nothing resolves.
   pub(crate) fn effective_route_policy(
-    &self, configured: Option<&crate::QualifiedTag>,
-  ) -> Result<crate::QualifiedTag> {
+    &self, configured: Option<&QualifiedTag>,
+  ) -> Result<QualifiedTag> {
     match configured {
       Some(tag) => Ok(tag.clone()),
       None => {
-        let tag = crate::routing::DefaultNextHop::tag()?;
+        let tag = DefaultNextHop::tag()?;
         if self.routing().next_hop_policy(&tag)?.is_none() {
           return Err(Error::internal(format!(
             "default next-hop policy {} missing from the registry",
-            crate::routing::DefaultNextHop::TAG
+            DefaultNextHop::TAG
           )));
         }
         Ok(tag)
@@ -423,9 +427,9 @@ impl ExtensionRegistry {
   /// [`crate::NodeConfig::with_endpoint_policy`]) resolves here when the
   /// registration channel resolves the effective policy.
   pub fn register_endpoint_policy(
-    &mut self, tag: crate::QualifiedTag, value: Arc<dyn crate::EndpointSelectionPolicy>,
+    &mut self, tag: QualifiedTag, value: Arc<dyn EndpointSelectionPolicy>,
   ) -> Result<&mut Self> {
-    crate::protocol::tag::require_caller_domain(tag.domain(), "endpoint policy tag")?;
+    require_caller_domain(tag.domain(), "endpoint policy tag")?;
     {
       let mut policies = self
         .endpoint_policies
@@ -440,8 +444,8 @@ impl ExtensionRegistry {
   /// A poisoned registry lock surfaces as the typed registry error
   /// instead of degrading to "no policy".
   pub(crate) fn endpoint_policy(
-    &self, tag: &crate::QualifiedTag,
-  ) -> Result<Option<Arc<dyn crate::EndpointSelectionPolicy>>> {
+    &self, tag: &QualifiedTag,
+  ) -> Result<Option<Arc<dyn EndpointSelectionPolicy>>> {
     Ok(
       self
         .endpoint_policies
@@ -464,20 +468,18 @@ impl ExtensionRegistry {
   /// preference list paired with an explicit non-preference tag is
   /// rejected: the list would silently do nothing under another policy.
   pub(crate) fn effective_endpoint_policy(
-    &self, configured: Option<&crate::QualifiedTag>, preference: Option<&[crate::TransportName]>,
-  ) -> Result<Arc<dyn crate::EndpointSelectionPolicy>> {
-    let preference_tag = crate::endpoint_selection::PreferenceOrderPolicy::tag()?;
+    &self, configured: Option<&QualifiedTag>, preference: Option<&[TransportName]>,
+  ) -> Result<Arc<dyn EndpointSelectionPolicy>> {
+    let preference_tag = PreferenceOrderPolicy::tag()?;
     match configured {
       Some(tag) => {
         if preference.is_some() && *tag != preference_tag {
           return Err(Error::invalid_input("endpoint preference list"));
         }
         if *tag == preference_tag {
-          return Ok(Arc::new(
-            crate::endpoint_selection::PreferenceOrderPolicy::new(
-              preference.unwrap_or(&[]).to_vec(),
-            ),
-          ));
+          return Ok(Arc::new(PreferenceOrderPolicy::new(
+            preference.unwrap_or(&[]).to_vec(),
+          )));
         }
         self.endpoint_policy(tag)?.ok_or_else(|| {
           Error::internal(format!(
@@ -486,15 +488,13 @@ impl ExtensionRegistry {
         })
       }
       None => match preference {
-        Some(list) => Ok(Arc::new(
-          crate::endpoint_selection::PreferenceOrderPolicy::new(list.to_vec()),
-        )),
+        Some(list) => Ok(Arc::new(PreferenceOrderPolicy::new(list.to_vec()))),
         None => {
-          let tag = crate::endpoint_selection::PublishedOrderPolicy::tag()?;
+          let tag = PublishedOrderPolicy::tag()?;
           self.endpoint_policy(&tag)?.ok_or_else(|| {
             Error::internal(format!(
               "default endpoint selection policy {} missing from the registry",
-              crate::endpoint_selection::PublishedOrderPolicy::TAG
+              PublishedOrderPolicy::TAG
             ))
           })
         }
@@ -509,9 +509,9 @@ impl ExtensionRegistry {
   /// registered here run in canonical tag order; a duplicate tag is a
   /// conflict and registration never replaces an existing entry.
   pub fn register_resource_hook(
-    &mut self, tag: crate::QualifiedTag, hook: Arc<dyn crate::ResourceHook>,
+    &mut self, tag: QualifiedTag, hook: Arc<dyn ResourceHook>,
   ) -> Result<&mut Self> {
-    crate::protocol::tag::require_caller_domain(tag.domain(), "resource hook tag")?;
+    require_caller_domain(tag.domain(), "resource hook tag")?;
     {
       let mut hooks = self
         .resource_hooks
@@ -529,9 +529,9 @@ impl ExtensionRegistry {
   /// All hooks registered here run in canonical tag order; a duplicate
   /// tag is a conflict and registration never replaces an existing entry.
   pub fn register_action_hook(
-    &mut self, tag: crate::QualifiedTag, hook: Arc<dyn crate::ActionHook>,
+    &mut self, tag: QualifiedTag, hook: Arc<dyn ActionHook>,
   ) -> Result<&mut Self> {
-    crate::protocol::tag::require_caller_domain(tag.domain(), "action hook tag")?;
+    require_caller_domain(tag.domain(), "action hook tag")?;
     {
       let mut hooks = self
         .action_hooks
@@ -556,9 +556,9 @@ impl ExtensionRegistry {
   /// own policies through the same channel in
   /// [`ExtensionRegistry::register_default`](Self::register_default).
   pub fn register_task_reconciler(
-    &mut self, kind: crate::QualifiedTag, reconciler: Arc<dyn crate::TaskReconciler>,
+    &mut self, kind: QualifiedTag, reconciler: Arc<dyn TaskReconciler>,
   ) -> Result<&mut Self> {
-    crate::protocol::tag::require_caller_domain(kind.domain(), "task reconciler kind")?;
+    require_caller_domain(kind.domain(), "task reconciler kind")?;
     {
       let mut reconcilers = self
         .task_reconcilers
@@ -588,7 +588,7 @@ impl ExtensionRegistry {
       .task_reconcilers
       .lock()
       .map_err(|_| Error::poisoned("extension registry"))?;
-    for (kind, policy) in crate::task::core_task_policies() {
+    for (kind, policy) in core_task_policies() {
       reconcilers
         .entry(kind.tag().clone())
         .or_insert(super::task::TaskReconcilerRegistration {
@@ -602,7 +602,7 @@ impl ExtensionRegistry {
   /// The registered action hooks in canonical tag order (the order they
   /// observe a transition in). Cloned per transition: the hook map is a
   /// `std` mutex and must not be held across the hooks' awaits.
-  pub(crate) fn action_hooks(&self) -> Vec<Arc<dyn crate::ActionHook>> {
+  pub(crate) fn action_hooks(&self) -> Vec<Arc<dyn ActionHook>> {
     self
       .action_hooks
       .lock()
@@ -614,7 +614,7 @@ impl ExtensionRegistry {
   /// they validate, mutate, and observe one write in). Cloned per use:
   /// the hook map is a `std` mutex and must not be held across the
   /// hooks' awaits.
-  pub(crate) fn resource_hooks(&self) -> Vec<Arc<dyn crate::ResourceHook>> {
+  pub(crate) fn resource_hooks(&self) -> Vec<Arc<dyn ResourceHook>> {
     self
       .resource_hooks
       .lock()
@@ -626,9 +626,7 @@ impl ExtensionRegistry {
   /// present (the `tasks().submit` admission resolves the kind's
   /// effect through this lookup). Core verbs have policy-only records
   /// and never carry one.
-  pub(crate) fn task_reconciler(
-    &self, kind: &crate::QualifiedTag,
-  ) -> Option<Arc<dyn crate::TaskReconciler>> {
+  pub(crate) fn task_reconciler(&self, kind: &QualifiedTag) -> Option<Arc<dyn TaskReconciler>> {
     self
       .task_reconcilers
       .lock()
@@ -641,7 +639,7 @@ impl ExtensionRegistry {
   /// drain awaits it. The task manager's admission resolves it once and
   /// stores it on the admitted entry.
   pub(crate) fn task_reconciler_policy(
-    &self, kind: &crate::TaskKind,
+    &self, kind: &TaskKind,
   ) -> Option<super::task::TaskReconcilePolicy> {
     self
       .task_reconcilers
@@ -658,7 +656,7 @@ impl ExtensionRegistry {
   pub fn register_protocol(
     &mut self, value: ProtocolDefinition, consumer: Arc<dyn PacketConsumer>,
   ) -> Result<&mut Self> {
-    crate::protocol::tag::require_caller_domain(value.tag.domain(), "protocol registration")?;
+    require_caller_domain(value.tag.domain(), "protocol registration")?;
     self.register_protocol_inner(value, consumer)?;
     Ok(self)
   }

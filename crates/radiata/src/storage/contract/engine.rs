@@ -8,8 +8,8 @@ use std::{
 
 use super::{helpers::*, reference::*};
 use crate::{
-  CommitOutcome, Digest, ReconcileOutcome, StoreExpectation, StoreOperation, StoreRequirements,
-  StoreValue,
+  CommitOutcome, Digest, ErrorKind, ReconcileOutcome, StoreExpectation, StoreOperation,
+  StoreRequirements, StoreValue,
   provider::StorageFactory,
   storage::{
     MetadataStore,
@@ -510,7 +510,7 @@ async fn storage_contract_reserved_injection_duplicates_corruption_and_overflow_
       )
       .unwrap_err()
       .kind(),
-    crate::ErrorKind::InvalidInput
+    ErrorKind::InvalidInput
   );
   assert_eq!(
     store
@@ -524,7 +524,7 @@ async fn storage_contract_reserved_injection_duplicates_corruption_and_overflow_
       )
       .unwrap_err()
       .kind(),
-    crate::ErrorKind::InvalidInput
+    ErrorKind::InvalidInput
   );
   drop(snapshot);
   assert!(matches!(
@@ -572,7 +572,7 @@ async fn storage_contract_reserved_injection_duplicates_corruption_and_overflow_
       .await
       .unwrap_err()
       .kind(),
-    crate::ErrorKind::StorageCorrupt
+    ErrorKind::StorageCorrupt
   );
   assert_eq!(
     factory.commit_calls.load(Ordering::SeqCst),
@@ -591,7 +591,7 @@ async fn storage_contract_reserved_injection_duplicates_corruption_and_overflow_
       .await
       .unwrap_err()
       .kind(),
-    crate::ErrorKind::StorageCorrupt
+    ErrorKind::StorageCorrupt
   );
   {
     let mut state = factory.state.lock().unwrap();
@@ -607,7 +607,7 @@ async fn storage_contract_reserved_injection_duplicates_corruption_and_overflow_
       .await
       .unwrap_err()
       .kind(),
-    crate::ErrorKind::StorageCorrupt
+    ErrorKind::StorageCorrupt
   );
   assert_eq!(
     factory.commit_calls.load(Ordering::SeqCst),
@@ -619,7 +619,7 @@ async fn storage_contract_reserved_injection_duplicates_corruption_and_overflow_
 fn storage_contract_reference_count_overflow_is_resource_exhaustion() {
   assert_eq!(
     increment_reference_count(u64::MAX).unwrap_err().kind(),
-    crate::ErrorKind::ResourceExhausted,
+    ErrorKind::ResourceExhausted,
   );
   assert_eq!(increment_reference_count(u64::MAX - 1).unwrap(), u64::MAX);
 }
@@ -648,7 +648,7 @@ async fn storage_contract_streamed_edge_audit_rejects_orphans_and_count_mismatch
       .await
       .unwrap_err()
       .kind(),
-    crate::ErrorKind::StorageCorrupt,
+    ErrorKind::StorageCorrupt,
   );
   assert_eq!(
     factory.commit_calls.load(Ordering::SeqCst),
@@ -699,7 +699,7 @@ async fn storage_contract_streamed_edge_audit_rejects_orphans_and_count_mismatch
       .await
       .unwrap_err()
       .kind(),
-    crate::ErrorKind::StorageCorrupt,
+    ErrorKind::StorageCorrupt,
   );
   assert_eq!(
     store
@@ -707,7 +707,7 @@ async fn storage_contract_streamed_edge_audit_rejects_orphans_and_count_mismatch
       .await
       .unwrap_err()
       .kind(),
-    crate::ErrorKind::StorageCorrupt,
+    ErrorKind::StorageCorrupt,
   );
   assert_eq!(
     factory.commit_calls.load(Ordering::SeqCst),
@@ -745,7 +745,7 @@ async fn storage_contract_streamed_edge_audit_rejects_orphans_and_count_mismatch
       .await
       .unwrap_err()
       .kind(),
-    crate::ErrorKind::StorageCorrupt,
+    ErrorKind::StorageCorrupt,
   );
   assert_eq!(
     factory.commit_calls.load(Ordering::SeqCst),
@@ -770,7 +770,7 @@ async fn storage_contract_streamed_edge_audit_rejects_orphans_and_count_mismatch
       .await
       .unwrap_err()
       .kind(),
-    crate::ErrorKind::StorageCorrupt,
+    ErrorKind::StorageCorrupt,
   );
   assert_eq!(
     factory.commit_calls.load(Ordering::SeqCst),
@@ -818,7 +818,7 @@ async fn storage_contract_reference_provider_revision_exhaustion_is_atomic() {
   };
   assert_eq!(
     storage.commit(exhausted).await.unwrap_err().kind(),
-    crate::ErrorKind::ResourceExhausted,
+    ErrorKind::ResourceExhausted,
   );
   let state = factory.state.lock().unwrap();
   assert_eq!(state.generation, u64::MAX);
@@ -854,7 +854,7 @@ async fn storage_contract_malformed_reference_count_and_anchor_fail_without_muta
       .await
       .unwrap_err()
       .kind(),
-    crate::ErrorKind::StorageCorrupt
+    ErrorKind::StorageCorrupt
   );
   assert_eq!(
     store
@@ -862,7 +862,7 @@ async fn storage_contract_malformed_reference_count_and_anchor_fail_without_muta
       .await
       .unwrap_err()
       .kind(),
-    crate::ErrorKind::StorageCorrupt
+    ErrorKind::StorageCorrupt
   );
   assert_eq!(factory.commit_calls.load(Ordering::SeqCst), before);
   assert!(
@@ -890,7 +890,7 @@ async fn storage_contract_malformed_reference_count_and_anchor_fail_without_muta
       .await
       .unwrap_err()
       .kind(),
-    crate::ErrorKind::StorageCorrupt
+    ErrorKind::StorageCorrupt
   );
   assert_eq!(factory.commit_calls.load(Ordering::SeqCst), before);
   assert!(
@@ -918,17 +918,17 @@ fn storage_contract_wall_time_encoding_is_canonical_pre_epoch_and_rejects_malfor
   invalid_nanos[9..13].copy_from_slice(&1_000_000_000_u32.to_be_bytes());
   assert_eq!(
     decode_wall_time(&invalid_nanos).unwrap_err().kind(),
-    crate::ErrorKind::StorageCorrupt
+    ErrorKind::StorageCorrupt
   );
   let mut invalid_sign = encoded;
   invalid_sign[0] = 2;
   assert_eq!(
     decode_wall_time(&invalid_sign).unwrap_err().kind(),
-    crate::ErrorKind::StorageCorrupt
+    ErrorKind::StorageCorrupt
   );
   assert_eq!(
     decode_wall_time(&encoded[..12]).unwrap_err().kind(),
-    crate::ErrorKind::StorageCorrupt
+    ErrorKind::StorageCorrupt
   );
 }
 
@@ -1081,7 +1081,7 @@ async fn exercise_unknown_receipt_operation(
       .await
       .unwrap_err()
       .kind(),
-    crate::ErrorKind::NotReady
+    ErrorKind::NotReady
   );
   assert_eq!(fault_calls.load(Ordering::SeqCst), 1);
   let reconciled = store.reconcile().await.unwrap();
@@ -1149,7 +1149,7 @@ async fn storage_contract_recovered_open_resolves_applied_and_not_applied_unknow
     let unrelated = prepare_contract_put(&store, 111, 1).await;
     assert_eq!(
       store.commit(unrelated.clone()).await.unwrap_err().kind(),
-      crate::ErrorKind::NotReady
+      ErrorKind::NotReady
     );
     assert_eq!(fault_calls.load(Ordering::SeqCst), 1);
 
@@ -1210,7 +1210,7 @@ async fn storage_contract_recovered_open_keeps_wrong_digest_frozen() {
   ));
   assert_eq!(
     store.commit(unrelated).await.unwrap_err().kind(),
-    crate::ErrorKind::NotReady
+    ErrorKind::NotReady
   );
   assert_eq!(fault_calls.load(Ordering::SeqCst), 1);
 }
@@ -1269,7 +1269,7 @@ async fn storage_contract_recovered_open_reconciles_cancelled_provider_submissio
     let unrelated = prepare_contract_put(&store, 115, 1).await;
     assert_eq!(
       store.commit(unrelated.clone()).await.unwrap_err().kind(),
-      crate::ErrorKind::NotReady
+      ErrorKind::NotReady
     );
     assert_eq!(fault_calls.load(Ordering::SeqCst), 1);
     let reconciled = store.reconcile().await.unwrap();
@@ -1371,7 +1371,7 @@ async fn exercise_cancelled_receipt_operation(phase: FaultedReceiptOperation) {
       .await
       .unwrap_err()
       .kind(),
-    crate::ErrorKind::NotReady
+    ErrorKind::NotReady
   );
   assert!(matches!(
     store.reconcile().await.unwrap(),
@@ -1401,7 +1401,7 @@ async fn storage_contract_reference_provider_holds_exclusive_lock_for_storage_li
     .open(StoreRequirements::metadata())
     .await
     .unwrap_err();
-  assert_eq!(locked.kind(), crate::ErrorKind::StorageLocked);
+  assert_eq!(locked.kind(), ErrorKind::StorageLocked);
 
   drop(storage);
   assert!(factory.open(StoreRequirements::metadata()).await.is_ok());

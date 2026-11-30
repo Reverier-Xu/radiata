@@ -12,10 +12,11 @@ use crate::{
   StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreRevision, StoreValue,
   TransactionId,
   api::Entropy,
+  hex,
   protocol::CborLimits,
   provider::KeyProvider,
   storage::{
-    MetadataStore, RowEnvelope,
+    MetadataStore, RowEnvelope, families,
     receipt::{ReceiptIdentity, ReceiptReferenceToken, recover_self_referenced_transaction},
   },
 };
@@ -46,15 +47,15 @@ impl JournalPurpose {
   pub(crate) fn text(&self) -> String {
     match self {
       Self::Merge(generation) => {
-        format!("merge-{}", crate::hex::encode(generation.as_bytes()))
+        format!("merge-{}", hex::encode(generation.as_bytes()))
       }
       Self::MergeAdoption(merge) => {
-        format!("merge-adoption-{}", crate::hex::encode(merge.as_bytes()))
+        format!("merge-adoption-{}", hex::encode(merge.as_bytes()))
       }
       Self::KeyDeletion(handle) => {
         format!(
           "key-delete-{}",
-          crate::hex::encode(handle.expose_provider_handle())
+          hex::encode(handle.expose_provider_handle())
         )
       }
     }
@@ -88,7 +89,7 @@ const RECORD_LIMITS: CborLimits = CborLimits::new(1, 16, 1_024);
 pub(crate) const FLAT_RECORD_LIMITS: CborLimits = CborLimits::new(1, 8, 1_024);
 
 pub(crate) fn metadata_namespace(tag: &str) -> Result<StoreNamespace> {
-  crate::storage::families::namespace(tag)
+  families::namespace(tag)
 }
 
 fn store_key(bytes: &[u8]) -> StoreKey {

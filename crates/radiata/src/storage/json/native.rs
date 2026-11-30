@@ -7,8 +7,9 @@
 //! macOS, and Windows CI through the normal test jobs.
 
 use std::{
-  fs,
+  env, fs, io,
   io::{BufRead, BufReader, Read},
+  process,
   process::{Command, Stdio},
   sync::Arc,
   time::Duration,
@@ -25,13 +26,14 @@ use crate::DurabilityLevel;
 use crate::{
   CommitOutcome, ErrorKind, StoreRequirements,
   provider::{Storage, StorageFactory},
+  storage::test_util,
 };
 
 const NATIVE_DIR_ENV: &str = "RADIATA_JSON_NATIVE_DIR";
 const CHILD_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn requirements() -> StoreRequirements {
-  crate::storage::test_util::crash_requirements()
+  test_util::crash_requirements()
 }
 
 async fn open(factory: &Arc<dyn StorageFactory>) -> Box<dyn Storage> {
@@ -42,14 +44,14 @@ async fn open(factory: &Arc<dyn StorageFactory>) -> Box<dyn Storage> {
 #[ignore = "native lock-holding child process entry point"]
 #[tokio::test]
 async fn json_native_child_hold_lock() {
-  let directory = std::env::var_os(NATIVE_DIR_ENV).expect("native directory");
+  let directory = env::var_os(NATIVE_DIR_ENV).expect("native directory");
   let factory: Arc<dyn StorageFactory> = Arc::new(JsonStoreFactory::new(directory.into()));
   let _storage = factory.open(requirements()).await.unwrap();
   use std::io::Write as _;
 
   println!("ready");
-  let _ = std::io::stdout().flush();
-  let mut stdin = std::io::stdin();
+  let _ = io::stdout().flush();
+  let mut stdin = io::stdin();
   let mut buffer = [0_u8; 1];
   while matches!(stdin.read(&mut buffer), Ok(1)) {}
 }
@@ -57,11 +59,11 @@ async fn json_native_child_hold_lock() {
 fn spawn_lock_child(
   dir: &TempDir,
 ) -> (
-  std::process::Child,
-  std::process::ChildStdin,
-  BufReader<std::process::ChildStdout>,
+  process::Child,
+  process::ChildStdin,
+  BufReader<process::ChildStdout>,
 ) {
-  let executable = std::env::current_exe().unwrap();
+  let executable = env::current_exe().unwrap();
   let mut child = Command::new(executable)
     .args([
       "--exact",
@@ -92,7 +94,7 @@ fn spawn_lock_child(
   (child, stdin, stdout)
 }
 
-fn drain_stdout(mut stdout: BufReader<std::process::ChildStdout>) {
+fn drain_stdout(mut stdout: BufReader<process::ChildStdout>) {
   let mut line = String::new();
   for _ in 0..64 {
     line.clear();
@@ -103,7 +105,7 @@ fn drain_stdout(mut stdout: BufReader<std::process::ChildStdout>) {
   }
 }
 
-fn wait_child(child: &mut std::process::Child, context: &str) -> std::process::ExitStatus {
+fn wait_child(child: &mut process::Child, context: &str) -> process::ExitStatus {
   match child.wait_timeout(CHILD_TIMEOUT).unwrap() {
     Some(status) => status,
     None => {

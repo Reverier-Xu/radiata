@@ -2,6 +2,8 @@
 //! path (explicit, fatal, and active-leave) runs after the supervisor's
 //! control loop stops serving arms.
 
+use std::time::Duration;
+
 use tokio::{
   sync::{mpsc, oneshot},
   task::JoinSet,
@@ -22,8 +24,7 @@ use crate::{
 /// already aborted upstream (the anti-entropy driver, the tick
 /// workers, the accept loops) resolve immediately, so a quiet node's
 /// shutdown stays as prompt as before.
-pub(super) const CONNECTION_TASK_SHUTDOWN_GRACE: std::time::Duration =
-  std::time::Duration::from_secs(3);
+pub(super) const CONNECTION_TASK_SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
 /// The shutdown sequence shared by the explicit, fatal, and active-leave
 /// exits: the control channel closes, the task manager drains (the

@@ -45,8 +45,10 @@ use super::{
   revocation::revocation_key,
 };
 use crate::{
-  LabelKey, NodeId, PublicKey, Result, StoreKey, StoreOperation,
+  CommitOutcome, LabelKey, NodeId, PublicKey, Result, StoreKey, StoreNamespace, StoreOperation,
+  TransactionId,
   api::Entropy,
+  provider::StoreSnapshot,
   storage::{
     MetadataStore, RowEnvelope,
     families::{self, FamilyCleanup},
@@ -91,7 +93,7 @@ struct Adapter {
 /// One family in the checkpoint-watermark pass: the declared family's
 /// namespace plus its adapter.
 struct WatermarkFamily {
-  namespace: crate::StoreNamespace,
+  namespace: StoreNamespace,
   adapter: Adapter,
 }
 
@@ -101,7 +103,7 @@ struct WatermarkFamily {
 /// engine then treats every subject as pinned (fail-safe: bindings are
 /// retained, never wrongly retired).
 struct PinProbe {
-  namespace: crate::StoreNamespace,
+  namespace: StoreNamespace,
   subject_key: Option<fn(&NodeId) -> StoreKey>,
 }
 
@@ -341,12 +343,9 @@ async fn collect_row(
   }
   let revision = snapshot.revision().clone();
   drop(snapshot);
-  let transaction = store.prepare_core_verb_transaction(
-    crate::TransactionId::generate(entropy)?,
-    revision,
-    operations,
-  )?;
-  if let crate::CommitOutcome::Committed(_) = store.commit(transaction).await? {
+  let transaction =
+    store.prepare_core_verb_transaction(TransactionId::generate(entropy)?, revision, operations)?;
+  if let CommitOutcome::Committed(_) = store.commit(transaction).await? {
     if retired_binding {
       store.note_local_write_tag(families::IDENTITY_BINDING_NAMESPACE);
     }
@@ -365,8 +364,8 @@ async fn collect_row(
 /// [`FamilyRetirement::KeepPinnedBinding`](families::FamilyRetirement)
 /// never retires through this pass at all.
 async fn pinned_binding_retirement(
-  retirement: families::FamilyRetirement, store: &MetadataStore,
-  snapshot: &dyn crate::provider::StoreSnapshot, row: &CollectibleRow, probes: &[PinProbe],
+  retirement: families::FamilyRetirement, store: &MetadataStore, snapshot: &dyn StoreSnapshot,
+  row: &CollectibleRow, probes: &[PinProbe],
 ) -> Result<Option<StoreOperation>> {
   if retirement == families::FamilyRetirement::KeepPinnedBinding {
     return Ok(None);

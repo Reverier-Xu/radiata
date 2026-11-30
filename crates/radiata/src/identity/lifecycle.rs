@@ -36,14 +36,15 @@ use super::{
   },
 };
 use crate::{
-  CommitOutcome, CreatedKey, Error, KeyCreateState, KeyOperationId, NodeId, ProviderErrorContext,
-  ProviderErrorKind, ReconcileOutcome, Result, StoreExpectation, StoreOperation, StoreValue,
-  TransactionId,
+  CommitOutcome, CreatedKey, Error, KeyCreateState, KeyHandle, KeyOperationId, LabelSet, NodeId,
+  ProviderErrorContext, ProviderErrorKind, PublicKey, ReconcileOutcome, Result, StoreExpectation,
+  StoreOperation, StoreValue, TransactionId,
   api::Entropy,
   identity::records::LOCAL_IDENTITY_PURPOSE_TEXT as LOCAL_IDENTITY_PURPOSE,
+  keys,
   provider::{KeyProvider, StorageFactory, StoreSnapshot},
   storage::{
-    MetadataStore, RowEnvelope, WriterPermit,
+    self, MetadataStore, RowEnvelope, WriterPermit,
     pending::PendingCleanupOutcome,
     receipt::{PreparedTransaction, ReceiptReferenceChange, ReceiptReferenceToken},
   },
@@ -137,7 +138,7 @@ pub(crate) async fn ensure_self_binding(
         &namespace,
         &key,
         snapshot.revision(),
-        &crate::LabelSet::new(),
+        &LabelSet::new(),
         Arc::from(expected.encode()?),
       )?,
     }],
@@ -203,9 +204,7 @@ pub(crate) async fn open_local_identity(
   }
   let keys: Arc<dyn KeyProvider> = match keys {
     Some(keys) => keys.clone(),
-    None => Arc::new(crate::keys::metadata::MetadataKeyStore::new(
-      store.provider(),
-    )),
+    None => Arc::new(keys::metadata::MetadataKeyStore::new(store.provider())),
   };
   require_key_capabilities(&keys)?;
 
@@ -401,7 +400,7 @@ async fn create_identity(
     &namespace,
     &key,
     snapshot.revision(),
-    &crate::LabelSet::new(),
+    &LabelSet::new(),
     Arc::from(intent.encode()?),
   )?;
   let token = ReceiptReferenceToken::for_record(&namespace, &key);
@@ -474,7 +473,7 @@ async fn create_key_exact(
 /// resume (both reconciliation arms must catch a provider that hands
 /// back a different key for the same handle).
 pub(crate) async fn verify_provider_key(
-  keys: &Arc<dyn KeyProvider>, handle: &crate::KeyHandle, expected: &crate::PublicKey,
+  keys: &Arc<dyn KeyProvider>, handle: &KeyHandle, expected: &PublicKey,
 ) -> Result<()> {
   let provided = keys.public_key(handle).await?;
   if &provided != expected {
@@ -525,7 +524,7 @@ async fn finalize_identity(
     &local_namespace,
     &local_key,
     snapshot.revision(),
-    &crate::LabelSet::new(),
+    &LabelSet::new(),
     Arc::from(identity.encode()?),
   )?;
   let prepared = store
@@ -592,7 +591,7 @@ async fn accept_exact_final_state(store: &MetadataStore, expected: &LocalIdentit
 }
 
 pub(crate) fn discovery_corrupt() -> Error {
-  crate::storage::storage_corrupt(ProviderErrorContext::StorageSnapshot)
+  storage::storage_corrupt(ProviderErrorContext::StorageSnapshot)
 }
 
 /// The reconciled outcome of one prepared commit.
@@ -625,7 +624,7 @@ pub(crate) async fn commit_with_reconcile(
 }
 
 pub(crate) fn reconcile_corrupt() -> Error {
-  crate::storage::storage_corrupt(ProviderErrorContext::StorageReconcile)
+  storage::storage_corrupt(ProviderErrorContext::StorageReconcile)
 }
 
 pub(crate) fn reconcile_unknown() -> Error {

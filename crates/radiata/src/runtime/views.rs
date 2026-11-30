@@ -14,19 +14,35 @@
 //! after a bound listener still observes the local node
 //! deterministically.
 
+use std::{collections::BTreeSet, sync::atomic::Ordering};
+
 use tokio::task::JoinSet;
 
 use super::supervisor::Supervisor;
-use crate::{Error, LocalNodeView, NodeId, Result};
+use crate::{
+  Error, ListenerPage, ListenerView, LocalNodeView, MemberPage, MemberView, NodeId,
+  ObservabilitySnapshot, PageCursor, ResourceName, ResourcePage, ResourceView, ResourceWatch,
+  ResourceWatchOptions, Result, Selector, SessionFeatureView, SessionPage, SessionView,
+  TopologyEdgeView, TopologyPage, TrustPage, TrustStatus, TrustedIdentityView,
+  identity::{revocation::revoked_key_ctx, trust::store::paged_trust_ctx},
+  membership::{
+    descriptor_namespace, member_connectivity, member_view, page::decode_stored_row,
+    store as membership_store,
+  },
+  paging::{MAX_VIEW_PAGE_ITEMS, Paged, finish_page, page_keys, scan_paged},
+  resource::{RESERVED_TYPE_LABEL_KEY, select as resource_select, store as resource_store},
+  session::stream::SessionTable,
+  storage::pending::pending_transaction_count,
+  time::now,
+  view::ObservabilityCounts,
+};
 
 /// The connected-peer set of one view read: a session whose reader loop
 /// ended (`alive == false`, entry not yet removed) is not a connected
 /// peer. The exact member lookup, the member page, and the session page
 /// all read connectivity through this one filter so they cannot
 /// disagree about the same session table.
-fn connected_peers(
-  sessions: &crate::session::stream::SessionTable,
-) -> Result<std::collections::BTreeSet<NodeId>> {
+fn connected_peers(sessions: &SessionTable) -> Result<BTreeSet<NodeId>> {
   Ok(
     sessions
       .lock()
@@ -58,11 +74,11 @@ impl Supervisor {
   /// the session table. The removal status comes from the same memoized
   /// departed set the member page annotates with, so the exact lookup and
   /// the page agree.
-  pub(super) async fn member(&mut self, node: NodeId) -> Result<Option<crate::MemberView>> {
+  pub(super) async fn member(&mut self, node: NodeId) -> Result<Option<MemberView>> {
     self.kick_self_descriptor();
     let connected = connected_peers(&self.dependencies.sessions)?.contains(&node);
     let Some(descriptor) =
-      crate::membership::store::read_descriptor_ctx(self.context()?.store(), &node).await?
+      membership_store::read_descriptor_ctx(self.context()?.store(), &node).await?
     else {
       return Ok(None);
     };
@@ -71,22 +87,22 @@ impl Supervisor {
       .departed_exclusions(context.store())
       .await?
       .status(&node);
-    let connectivity = crate::membership::member_connectivity(connected);
+    let connectivity = member_connectivity(connected);
     Ok(Some(
-      crate::membership::member_view(&descriptor, connectivity)?.with_status(status),
+      member_view(&descriptor, connectivity)?.with_status(status),
     ))
   }
   /// Pages the signed descriptors, annotating connectivity from the
   /// session table.
   pub(super) async fn page_members(
-    &mut self, cursor: Option<crate::PageCursor>, limit: usize,
-  ) -> Result<crate::MemberPage> {
+    &mut self, cursor: Option<PageCursor>, limit: usize,
+  ) -> Result<MemberPage> {
     self.kick_self_descriptor();
-    let limit = limit.clamp(1, crate::paging::MAX_VIEW_PAGE_ITEMS);
+    let limit = limit.clamp(1, MAX_VIEW_PAGE_ITEMS);
     // Snapshot the connected set under the lock, then release it before
     // any await so the supervisor future stays `Send`.
     let connected = connected_peers(&self.dependencies.sessions)?;
-    let namespace = crate::membership::descriptor_namespace()?;
+    let namespace = descriptor_namespace()?;
     // The removal state comes from the terminal-record stores, collected
     // once per page: the descriptor store deliberately retains left and
     // cleaned members as verification evidence, so the page annotates
@@ -95,59 +111,50 @@ impl Supervisor {
     let store = context.store();
     let departed = self.departed_exclusions(store).await?;
     let snapshot = store.snapshot().await?;
-    let paged = crate::paging::scan_paged(
+    let paged = scan_paged(
       snapshot.as_ref(),
       &namespace,
       &[],
       cursor.as_ref().map(|cursor| cursor.as_bytes()),
       limit,
       |_key, bytes| {
-        let descriptor = crate::membership::page::decode_stored_row(bytes)?;
+        let descriptor = decode_stored_row(bytes)?;
         let status = departed.status(descriptor.node());
-        let connectivity =
-          crate::membership::member_connectivity(connected.contains(descriptor.node()));
-        crate::membership::member_view(&descriptor, connectivity)
-          .map(|view| Some(view.with_status(status)))
+        let connectivity = member_connectivity(connected.contains(descriptor.node()));
+        member_view(&descriptor, connectivity).map(|view| Some(view.with_status(status)))
       },
     )
     .await?;
-    crate::paging::finish_page(paged, crate::MemberPage::new)
+    finish_page(paged, MemberPage::new)
   }
   /// Pages the live resource winners matching one selector.
   pub(super) async fn select_resources(
-    &mut self, selector: &crate::Selector, cursor: Option<crate::PageCursor>, limit: usize,
-  ) -> Result<crate::ResourcePage> {
+    &mut self, selector: &Selector, cursor: Option<PageCursor>, limit: usize,
+  ) -> Result<ResourcePage> {
     // The public read seam consults the family's declared visibility
     // before reading (fail-closed; see `resource::store::require_public_read`).
-    crate::resource::store::require_public_read()?;
-    crate::resource::select::select_page_ctx(
-      self.context()?.store(),
-      selector,
-      cursor.as_ref(),
-      limit,
-    )
-    .await
+    resource_store::require_public_read()?;
+    resource_select::select_page_ctx(self.context()?.store(), selector, cursor.as_ref(), limit)
+      .await
   }
   /// Pages every live resource winner in canonical name order:
   /// the reserved type label is always present, so its existence selector
   /// is exactly the unfiltered catalog.
   pub(super) async fn page_resources(
-    &mut self, cursor: Option<crate::PageCursor>, limit: usize,
-  ) -> Result<crate::ResourcePage> {
-    let all = crate::Selector::parse(crate::resource::RESERVED_TYPE_LABEL_KEY)?;
+    &mut self, cursor: Option<PageCursor>, limit: usize,
+  ) -> Result<ResourcePage> {
+    let all = Selector::parse(RESERVED_TYPE_LABEL_KEY)?;
     self.select_resources(&all, cursor, limit).await
   }
   /// Reads the live winner of one named resource; a removed or
   /// unknown name reads as absent.
-  pub(super) async fn get_resource(
-    &mut self, name: &crate::ResourceName,
-  ) -> Result<Option<crate::ResourceView>> {
+  pub(super) async fn get_resource(&mut self, name: &ResourceName) -> Result<Option<ResourceView>> {
     // The public read seam consults the family's declared visibility
     // before reading (fail-closed; see `resource::store::require_public_read`).
-    crate::resource::store::require_public_read()?;
-    let record = crate::resource::store::read_record_ctx(self.context()?.store(), name).await?;
+    resource_store::require_public_read()?;
+    let record = resource_store::read_record_ctx(self.context()?.store(), name).await?;
     Ok(match record {
-      Some(record) if !record.removed() => Some(crate::resource::select::resource_view(&record)),
+      Some(record) if !record.removed() => Some(resource_select::resource_view(&record)),
       _ => None,
     })
   }
@@ -157,15 +164,15 @@ impl Supervisor {
   /// store, so it reads the persisted feed rather than a process-local
   /// buffer and survives a restart.
   pub(super) async fn watch_resources(
-    &mut self, options: crate::ResourceWatchOptions,
-  ) -> Result<crate::ResourceWatch> {
-    crate::ResourceWatch::subscribe(self.context()?.store_handle(), options).await
+    &mut self, options: ResourceWatchOptions,
+  ) -> Result<ResourceWatch> {
+    ResourceWatch::subscribe(self.context()?.store_handle(), options).await
   }
   /// Pages the node's bound listeners in canonical id order.
   pub(super) async fn page_listeners(
-    &mut self, cursor: Option<crate::PageCursor>, limit: usize,
-  ) -> Result<crate::ListenerPage> {
-    let limit = limit.clamp(1, crate::paging::MAX_VIEW_PAGE_ITEMS);
+    &mut self, cursor: Option<PageCursor>, limit: usize,
+  ) -> Result<ListenerPage> {
+    let limit = limit.clamp(1, MAX_VIEW_PAGE_ITEMS);
     let entries = self
       .dependencies
       .listeners
@@ -175,26 +182,26 @@ impl Supervisor {
       .map(|(id, (endpoint, ..))| {
         (
           id.as_str().as_bytes().to_vec(),
-          crate::ListenerView::new(id.clone(), endpoint.clone()),
+          ListenerView::new(id.clone(), endpoint.clone()),
         )
       })
       .collect::<Vec<_>>();
-    let paged = crate::paging::page_keys(
+    let paged = page_keys(
       entries,
       cursor.as_ref().map(|cursor| cursor.as_bytes()),
       limit,
     );
-    crate::paging::finish_page(paged, crate::ListenerPage::new)
+    finish_page(paged, ListenerPage::new)
   }
   /// Pages the live authenticated sessions in canonical peer order;
   /// selected features resolve their exact definition digests at query
   /// time.
   pub(super) async fn page_sessions(
-    &mut self, cursor: Option<crate::PageCursor>, limit: usize,
-  ) -> Result<crate::SessionPage> {
-    let limit = limit.clamp(1, crate::paging::MAX_VIEW_PAGE_ITEMS);
+    &mut self, cursor: Option<PageCursor>, limit: usize,
+  ) -> Result<SessionPage> {
+    let limit = limit.clamp(1, MAX_VIEW_PAGE_ITEMS);
     let connected = connected_peers(&self.dependencies.sessions)?;
-    let entries: Vec<(Vec<u8>, crate::SessionView)> = {
+    let entries: Vec<(Vec<u8>, SessionView)> = {
       let sessions = self
         .dependencies
         .sessions
@@ -213,12 +220,12 @@ impl Supervisor {
                 .dependencies
                 .extensions
                 .feature_digest(tag)
-                .map(|digest| crate::SessionFeatureView::new(tag.clone(), digest))
+                .map(|digest| SessionFeatureView::new(tag.clone(), digest))
             })
             .collect();
           (
             peer.as_str().as_bytes().to_vec(),
-            crate::SessionView::new(
+            SessionView::new(
               entry.meta.id.clone(),
               entry.meta.generation,
               peer.clone(),
@@ -229,12 +236,12 @@ impl Supervisor {
         })
         .collect()
     };
-    let paged = crate::paging::page_keys(
+    let paged = page_keys(
       entries,
       cursor.as_ref().map(|cursor| cursor.as_bytes()),
       limit,
     );
-    crate::paging::finish_page(paged, crate::SessionPage::new)
+    finish_page(paged, SessionPage::new)
   }
   /// The bounded observability snapshot:
   /// session/listener/task counters, queue totals, route and trace
@@ -245,7 +252,7 @@ impl Supervisor {
   /// material.
   pub(super) async fn observability_snapshot(
     &mut self, tasks: &JoinSet<()>,
-  ) -> Result<crate::ObservabilitySnapshot> {
+  ) -> Result<ObservabilitySnapshot> {
     let Some(context) = self.dependencies.context.clone() else {
       return Err(Error::not_ready("observability snapshot"));
     };
@@ -275,12 +282,9 @@ impl Supervisor {
       .map_err(|_| Error::poisoned("connection tasks"))?
       .len();
     let background_tasks = tasks.len() + connection_tasks + usize::from(self.sync_driver.is_some());
-    let trace_records = self
-      .trace_records
-      .load(std::sync::atomic::Ordering::Relaxed);
+    let trace_records = self.trace_records.load(Ordering::Relaxed);
     let trace_records_dropped = self.trace_sink.dropped();
-    let pending_transactions =
-      crate::storage::pending::pending_transaction_count(context.store()).await?;
+    let pending_transactions = pending_transaction_count(context.store()).await?;
     let storage_available = !context.store().is_blocked()?;
     if queued_messages > 0 || audit_delta != queued_messages {
       tracing::warn!(
@@ -290,9 +294,9 @@ impl Supervisor {
         "runtime status: queued session frames"
       );
     }
-    crate::ObservabilitySnapshot::new(
-      crate::time::now(),
-      crate::view::ObservabilityCounts {
+    ObservabilitySnapshot::new(
+      now(),
+      ObservabilityCounts {
         sessions,
         listeners: self
           .dependencies
@@ -313,13 +317,13 @@ impl Supervisor {
   }
   /// Pages the authenticated sessions as directed topology edges.
   pub(super) async fn page_topology(
-    &mut self, cursor: Option<crate::PageCursor>, limit: usize,
-  ) -> Result<crate::TopologyPage> {
-    let limit = limit.clamp(1, crate::paging::MAX_VIEW_PAGE_ITEMS);
+    &mut self, cursor: Option<PageCursor>, limit: usize,
+  ) -> Result<TopologyPage> {
+    let limit = limit.clamp(1, MAX_VIEW_PAGE_ITEMS);
     // Build the edge list entirely under the lock (no await inside), so the
     // guard drops before the future completes.
     let context_node = self.context()?.identity().node().clone();
-    let paged = crate::paging::page_keys(
+    let paged = page_keys(
       self
         .dependencies
         .sessions
@@ -329,29 +333,24 @@ impl Supervisor {
         .map(|(peer, entry)| {
           (
             peer.as_str().as_bytes().to_vec(),
-            crate::TopologyEdgeView::new(
-              context_node.clone(),
-              peer.clone(),
-              entry.alive(),
-              crate::time::now(),
-            ),
+            TopologyEdgeView::new(context_node.clone(), peer.clone(), entry.alive(), now()),
           )
         })
         .collect::<Vec<_>>(),
       cursor.as_ref().map(|cursor| cursor.as_bytes()),
       limit,
     );
-    crate::paging::finish_page(paged, crate::TopologyPage::new)
+    finish_page(paged, TopologyPage::new)
   }
   /// Pages the public trust observations: the exact
   /// NodeId-to-key bindings verified locally, deterministically ordered
   /// and bounded (keyset-paginated like every other view).
   pub(super) async fn page_trust(
-    &mut self, cursor: Option<crate::PageCursor>, limit: usize,
-  ) -> Result<crate::TrustPage> {
-    let limit = limit.clamp(1, crate::paging::MAX_VIEW_PAGE_ITEMS);
+    &mut self, cursor: Option<PageCursor>, limit: usize,
+  ) -> Result<TrustPage> {
+    let limit = limit.clamp(1, MAX_VIEW_PAGE_ITEMS);
     let context = self.context()?;
-    let paged = crate::identity::trust::store::paged_trust_ctx(
+    let paged = paged_trust_ctx(
       context.store(),
       cursor.as_ref().map(|cursor| cursor.as_bytes()),
       limit,
@@ -362,27 +361,22 @@ impl Supervisor {
       // A locally revoked binding reports its exact status; the binding
       // itself is never erased (revoke is an authorization boundary, not
       // content erasure).
-      let status = match crate::identity::revocation::revoked_key_ctx(
-        context.store(),
-        binding.node(),
-      )
-      .await?
-      {
-        Some(revoked) if &revoked == binding.key() => crate::TrustStatus::Revoked,
-        _ => crate::TrustStatus::Trusted,
+      let status = match revoked_key_ctx(context.store(), binding.node()).await? {
+        Some(revoked) if &revoked == binding.key() => TrustStatus::Revoked,
+        _ => TrustStatus::Trusted,
       };
-      items.push(crate::TrustedIdentityView::new(
+      items.push(TrustedIdentityView::new(
         binding.node().clone(),
         binding.key().clone(),
         status,
       ));
     }
-    crate::paging::finish_page(
-      crate::paging::Paged {
+    finish_page(
+      Paged {
         items,
         next: paged.next,
       },
-      crate::TrustPage::new,
+      TrustPage::new,
     )
   }
   pub(super) async fn local_node(&mut self) -> Result<LocalNodeView> {

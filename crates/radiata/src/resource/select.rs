@@ -10,7 +10,10 @@
 
 use super::{RESERVED_TYPE_LABEL_KEY, RESERVED_URI_LABEL_KEY, ResourceRecordV1};
 use crate::{
-  QualifiedTag, ResourceLabels, ResourceVersion, Result, Selector, storage::MetadataStore,
+  LabelKey, PageCursor, QualifiedTag, ResourceLabels, ResourcePage, ResourceVersion, ResourceView,
+  Result, Selector,
+  paging::{MAX_VIEW_PAGE_ITEMS, finish_page, scan_paged},
+  storage::MetadataStore,
 };
 
 /// The accessor resolving one reserved label to its record field.
@@ -42,7 +45,7 @@ pub(crate) fn record_matches(record: &ResourceRecordV1, selector: &Selector) -> 
         .find(|(key, _)| *key == tag.as_str())
         .map(|(_, accessor)| accessor(record))
         .or_else(|| {
-          crate::LabelKey::from_label_tag(tag)
+          LabelKey::from_label_tag(tag)
             .and_then(|key| record.labels().get(&key))
             .map(|value| value.as_str())
         })
@@ -64,7 +67,7 @@ pub(crate) fn labels_match(labels: &ResourceLabels, selector: &Selector) -> bool
       } else if tag.as_str() == RESERVED_URI_LABEL_KEY {
         Some(labels.uri().as_str())
       } else {
-        crate::LabelKey::from_label_tag(tag)
+        LabelKey::from_label_tag(tag)
           .and_then(|key| labels.custom_labels().get(&key))
           .map(|value| value.as_str())
       }
@@ -74,8 +77,8 @@ pub(crate) fn labels_match(labels: &ResourceLabels, selector: &Selector) -> bool
 }
 
 /// The public view of one live winner record.
-pub(crate) fn resource_view(record: &ResourceRecordV1) -> crate::ResourceView {
-  crate::ResourceView::new(
+pub(crate) fn resource_view(record: &ResourceRecordV1) -> ResourceView {
+  ResourceView::new(
     record.name().clone(),
     ResourceLabels::from_record(record),
     ResourceVersion::from_record(record),
@@ -86,12 +89,12 @@ pub(crate) fn resource_view(record: &ResourceRecordV1) -> crate::ResourceView {
 /// order: deterministic unsigned-byte key order, bounded
 /// pages, cursor continuation, and no whole-population output.
 pub(crate) async fn select_page_ctx(
-  store: &MetadataStore, selector: &Selector, cursor: Option<&crate::PageCursor>, limit: usize,
-) -> Result<crate::ResourcePage> {
-  let limit = limit.clamp(1, crate::paging::MAX_VIEW_PAGE_ITEMS);
+  store: &MetadataStore, selector: &Selector, cursor: Option<&PageCursor>, limit: usize,
+) -> Result<ResourcePage> {
+  let limit = limit.clamp(1, MAX_VIEW_PAGE_ITEMS);
   let namespace = super::store::namespace()?;
   let snapshot = store.snapshot().await?;
-  let paged = crate::paging::scan_paged(
+  let paged = scan_paged(
     snapshot.as_ref(),
     &namespace,
     &[],
@@ -108,7 +111,7 @@ pub(crate) async fn select_page_ctx(
     },
   )
   .await?;
-  crate::paging::finish_page(paged, crate::ResourcePage::new)
+  finish_page(paged, ResourcePage::new)
 }
 
 #[cfg(test)]

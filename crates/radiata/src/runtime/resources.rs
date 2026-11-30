@@ -4,7 +4,20 @@
 //! live in [`super::task_effects`] (`reconcile_put_resource`,
 //! `reconcile_delete_resource`) and compose these helpers.
 
-use crate::{Error, Result, node::EventHub};
+use std::{
+  future::Future,
+  sync::{
+    Arc,
+    atomic::{AtomicI64, Ordering},
+  },
+  time::Duration,
+};
+
+use crate::{
+  Error, ProviderErrorContext, ProviderErrorKind, ResourceChanged, ResourceMutationView,
+  ResourceName, ResourceOrigin, Result, node::EventHub, resource::store::ResourceCommitOutcome,
+  time::now_millis,
+};
 
 /// The commit-race retry budget for the resource write paths.
 const RESOURCE_COMMIT_RACE_ATTEMPTS: u32 = 3;
@@ -15,7 +28,7 @@ const RESOURCE_COMMIT_RACE_ATTEMPTS: u32 = 3;
 /// success, the register rejecting the candidate, or any other error —
 /// is final.
 pub(super) enum CommitRace<T> {
-  Raced(crate::Error),
+  Raced(Error),
   Final(Result<T>),
 }
 
@@ -31,7 +44,7 @@ pub(super) async fn with_commit_race_retry<T, Fut>(
   context: &'static str, mut attempt: impl FnMut() -> Fut,
 ) -> Result<T>
 where
-  Fut: std::future::Future<Output = std::result::Result<CommitRace<T>, crate::Error>> + Send, {
+  Fut: Future<Output = Result<CommitRace<T>, Error>> + Send, {
   let mut attempts = 0_u32;
   loop {
     attempts += 1;
@@ -46,7 +59,7 @@ where
           context,
           "lost the resource commit race; retrying"
         );
-        tokio::time::sleep(std::time::Duration::from_millis(10 * u64::from(attempts))).await;
+        tokio::time::sleep(Duration::from_millis(10 * u64::from(attempts))).await;
       }
       Ok(CommitRace::Raced(error)) => return Err(error),
       Ok(CommitRace::Final(result)) => return result,
@@ -61,16 +74,16 @@ where
 /// conflicts (a preconditioned write or a removal whose register
 /// moved); an indeterminate commit is never guessed into an outcome.
 pub(super) fn resource_mutation_outcome(
-  events: &EventHub, name: &crate::ResourceName, origin: crate::ResourceOrigin, removal: bool,
-  outcome: crate::resource::store::ResourceCommitOutcome, winner: crate::ResourceMutationView,
-  superseded: Option<crate::ResourceMutationView>,
-) -> Result<crate::ResourceMutationView> {
+  events: &EventHub, name: &ResourceName, origin: ResourceOrigin, removal: bool,
+  outcome: ResourceCommitOutcome, winner: ResourceMutationView,
+  superseded: Option<ResourceMutationView>,
+) -> Result<ResourceMutationView> {
   match outcome {
-    crate::resource::store::ResourceCommitOutcome::Installed(_) => {
+    ResourceCommitOutcome::Installed(_) => {
       // The emitted event carries the committed record's labels: they are
       // already in hand on the winner view, so emit-side predicate
       // evaluation needs no register re-read.
-      events.emit(crate::ResourceChanged::new(
+      events.emit(ResourceChanged::new(
         name.clone(),
         winner.accepted().labels().clone(),
         origin,
@@ -78,12 +91,12 @@ pub(super) fn resource_mutation_outcome(
       ));
       Ok(winner)
     }
-    crate::resource::store::ResourceCommitOutcome::Superseded(_) => superseded
+    ResourceCommitOutcome::Superseded(_) => superseded
       .map(Ok)
       .unwrap_or_else(|| Err(Error::conflict("resource version"))),
-    crate::resource::store::ResourceCommitOutcome::Indeterminate { .. } => Err(Error::provider(
-      crate::ProviderErrorKind::CommitUnknown,
-      crate::ProviderErrorContext::StorageCommit,
+    ResourceCommitOutcome::Indeterminate { .. } => Err(Error::provider(
+      ProviderErrorKind::CommitUnknown,
+      ProviderErrorContext::StorageCommit,
     )),
   }
 }
@@ -95,7 +108,7 @@ pub(super) fn resource_mutation_outcome(
 /// to the digest tie-break, and the writer's own second write could
 /// lose to its first). Both the put and the removal paths issue through
 /// this clock.
-pub(crate) type ResourceWriteClock = std::sync::Arc<std::sync::atomic::AtomicI64>;
+pub(crate) type ResourceWriteClock = Arc<AtomicI64>;
 
 /// Issues the next resource-write stamp from the writer's issue clock:
 /// strictly greater than every stamp previously issued through this
@@ -104,7 +117,7 @@ pub(crate) type ResourceWriteClock = std::sync::Arc<std::sync::atomic::AtomicI64
 /// millisecond keep advancing by one instead of colliding on
 /// `previous + 1` and falling to the register's digest tie-break.
 pub(super) fn issue_write_stamp(clock: &ResourceWriteClock) -> i64 {
-  issue_write_stamp_since(clock, crate::time::now_millis())
+  issue_write_stamp_since(clock, now_millis())
 }
 
 /// [`issue_write_stamp`] against an injected observation, so the
@@ -118,15 +131,10 @@ pub(super) fn issue_write_stamp(clock: &ResourceWriteClock) -> i64 {
 /// at `i64::MAX` cannot advance, so every issue saturates at
 /// `i64::MAX`.
 fn issue_write_stamp_since(clock: &ResourceWriteClock, observed: i64) -> i64 {
-  let mut previous = clock.load(std::sync::atomic::Ordering::Relaxed);
+  let mut previous = clock.load(Ordering::Relaxed);
   loop {
     let stamp = previous.saturating_add(1).max(observed);
-    match clock.compare_exchange_weak(
-      previous,
-      stamp,
-      std::sync::atomic::Ordering::Relaxed,
-      std::sync::atomic::Ordering::Relaxed,
-    ) {
+    match clock.compare_exchange_weak(previous, stamp, Ordering::Relaxed, Ordering::Relaxed) {
       // The one atomic step committed: no other issuer can observe or
       // reissue this stamp.
       Ok(_) => return stamp,

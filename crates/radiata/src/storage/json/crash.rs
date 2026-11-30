@@ -8,7 +8,7 @@
 //! timing assumptions are used: the child always reaches its abort point
 //! deterministically, and the parent only bounds the wait.
 
-use std::sync::Arc;
+use std::{env, sync::Arc};
 
 use tempfile::TempDir;
 
@@ -17,17 +17,18 @@ use super::{
   store::{FIRST_COMMITTED_POINT, LAST_POINT},
 };
 use crate::{
-  CommitOutcome, ReconcileOutcome, StoreRequirements, StoreRevision, provider::StorageFactory,
+  CommitOutcome, ReconcileOutcome, StoreRequirements, StoreRevision, StoreTransaction,
+  provider::StorageFactory, storage::test_util,
 };
 
 const CRASH_DIR_ENV: &str = "RADIATA_JSON_CRASH_DIR";
 const CRASH_POINT_ENV: &str = "RADIATA_JSON_CRASH_POINT";
 
 fn requirements() -> StoreRequirements {
-  crate::storage::test_util::crash_requirements()
+  test_util::crash_requirements()
 }
 
-fn seed_transaction() -> crate::StoreTransaction {
+fn seed_transaction() -> StoreTransaction {
   helpers::put_transaction(
     1,
     StoreRevision::new(Arc::from(0_u64.to_be_bytes())).unwrap(),
@@ -35,15 +36,15 @@ fn seed_transaction() -> crate::StoreTransaction {
   )
 }
 
-fn child_transaction(base: StoreRevision) -> crate::StoreTransaction {
+fn child_transaction(base: StoreRevision) -> StoreTransaction {
   helpers::put_transaction(2, base, &[("child", b"child-value")])
 }
 
 #[ignore = "crash-matrix child process entry point"]
 #[tokio::test]
 async fn json_crash_child_entry() {
-  let directory = std::env::var_os(CRASH_DIR_ENV).expect("crash directory");
-  let point: u8 = std::env::var(CRASH_POINT_ENV)
+  let directory = env::var_os(CRASH_DIR_ENV).expect("crash directory");
+  let point: u8 = env::var(CRASH_POINT_ENV)
     .expect("crash point")
     .parse()
     .expect("numeric crash point");
@@ -52,11 +53,8 @@ async fn json_crash_child_entry() {
   // The parent released the store before spawning this process: retry
   // the cross-process release window instead of panicking before the
   // scripted crash point.
-  let storage = crate::storage::test_util::crash_reopen::open_provider_with_lock_retry(
-    &factory,
-    requirements(),
-  )
-  .await;
+  let storage =
+    test_util::crash_reopen::open_provider_with_lock_retry(&factory, requirements()).await;
   let base = storage.snapshot().await.unwrap().revision().clone();
   let outcome = storage.commit(child_transaction(base)).await.unwrap();
   match outcome {
@@ -67,7 +65,7 @@ async fn json_crash_child_entry() {
 
 /// Spawns the child at one crash point and returns once it died.
 fn run_child(dir: &TempDir, point: u8) {
-  crate::storage::test_util::run_crash_child(
+  test_util::run_crash_child(
     "storage::json::crash::json_crash_child_entry",
     CRASH_DIR_ENV,
     CRASH_POINT_ENV,
@@ -93,11 +91,8 @@ async fn json_crash_boundaries_recover_exact_old_or_new_state() {
 
     run_child(&dir, point);
 
-    let reopened = crate::storage::test_util::crash_reopen::open_provider_with_lock_retry(
-      &factory,
-      requirements(),
-    )
-    .await;
+    let reopened =
+      test_util::crash_reopen::open_provider_with_lock_retry(&factory, requirements()).await;
     let snapshot = reopened.snapshot().await.unwrap();
     let namespace = helpers::namespace("one");
     let seed_value = snapshot

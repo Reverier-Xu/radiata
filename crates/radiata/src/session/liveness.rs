@@ -3,13 +3,18 @@
 //! holding the session open up to their own deadline.
 
 use std::{
-  sync::{Arc, atomic::Ordering},
+  future,
+  sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+  },
   time::Duration,
 };
 
 use tokio::sync::watch;
 
 use super::{pending::PendingAdmissions, stream::clock_seconds};
+use crate::time::WallClock;
 
 /// Enforces the session liveness policy on host wall time:
 /// a session with no authenticated traffic or owned in-flight work for the
@@ -19,14 +24,13 @@ use super::{pending::PendingAdmissions, stream::clock_seconds};
 /// scheduled wall-clock instant. Wall-clock rollback or freeze delays
 /// both deadlines and a forward jump makes them immediately due.
 pub(super) async fn liveness_observer(
-  last_activity: &Arc<std::sync::atomic::AtomicU64>, pending_acks: &PendingAdmissions,
-  clock: Arc<dyn crate::time::WallClock>, idle_timeout: Duration,
-  keepalive_schedule: Option<Arc<sched::BoundSchedule>>, keepalive_timeout: Duration,
-  ping_tx: &watch::Sender<()>,
+  last_activity: &Arc<AtomicU64>, pending_acks: &PendingAdmissions, clock: Arc<dyn WallClock>,
+  idle_timeout: Duration, keepalive_schedule: Option<Arc<sched::BoundSchedule>>,
+  keepalive_timeout: Duration, ping_tx: &watch::Sender<()>,
 ) {
   if idle_timeout.is_zero() && keepalive_schedule.is_none() {
     // No liveness policy configured; never resolves.
-    std::future::pending::<()>().await;
+    future::pending::<()>().await;
     return;
   }
   let tick = if idle_timeout.is_zero() {

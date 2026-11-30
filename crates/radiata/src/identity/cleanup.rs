@@ -29,7 +29,7 @@
 //! cleanup tombstones treated as already collected; that is the documented
 //! cost of the watermark contract, not a recoverable state.
 
-use std::sync::Arc;
+use std::{cmp::Ordering, collections::BTreeSet, sync::Arc};
 
 use minicbor::{Decode, Encode, bytes::ByteVec};
 
@@ -43,11 +43,16 @@ use super::{
 /// The durable namespace of cleanup tombstone records.
 pub(crate) use crate::storage::families::CLEANUP_NAMESPACE;
 use crate::{
-  Error, NodeId, PublicKey, Result, Signature, StoreKey, StoreNamespace, StoreOperation,
-  TransactionId,
+  CommitOutcome, Error, LabelSet, NodeId, ProviderErrorContext, ProviderErrorKind, PublicKey,
+  Result, Signature, StoreKey, StoreNamespace, StoreOperation, TransactionId,
   api::Entropy,
-  provider::KeyProvider,
+  identity::{
+    records::{scan_decoded_records, skip_none},
+    trust::store::trusted_bindings,
+  },
+  provider::{KeyProvider, StoreSnapshot, commit_verdict, snapshot_expectation},
   storage::{MetadataStore, RowEnvelope},
+  time::now_millis,
 };
 
 /// The durable schema of the issuer-signed cleanup tombstone.
@@ -181,10 +186,10 @@ fn cleanup_merge(stored: &[u8], fresh: &[u8]) -> Result<records::TerminalWinner>
       .timestamp_millis()
       .cmp(&stored_record.timestamp_millis())
     {
-      std::cmp::Ordering::Less => records::TerminalWinner::Fresh,
-      std::cmp::Ordering::Greater => records::TerminalWinner::Stored,
-      std::cmp::Ordering::Equal if fresh < stored => records::TerminalWinner::Fresh,
-      std::cmp::Ordering::Equal => records::TerminalWinner::Stored,
+      Ordering::Less => records::TerminalWinner::Fresh,
+      Ordering::Greater => records::TerminalWinner::Stored,
+      Ordering::Equal if fresh < stored => records::TerminalWinner::Fresh,
+      Ordering::Equal => records::TerminalWinner::Stored,
     },
   )
 }
@@ -195,13 +200,13 @@ fn cleanup_merge(stored: &[u8], fresh: &[u8]) -> Result<records::TerminalWinner>
 pub(crate) async fn sign_cleanup_record(
   context: &LocalIdentityContext, keys: &Arc<dyn KeyProvider>, subject: &NodeId,
 ) -> Result<CleanupRecordV1> {
-  let bindings = crate::identity::trust::store::trusted_bindings(context.store()).await?;
+  let bindings = trusted_bindings(context.store()).await?;
   let subject_key = bindings
     .get(subject)
     .cloned()
     .ok_or_else(|| Error::not_found("cleanup subject"))?;
   let identity = context.identity();
-  let timestamp_millis = crate::time::now_millis();
+  let timestamp_millis = now_millis();
   let signature = records::sign_tombstone(
     context,
     keys,
@@ -260,20 +265,18 @@ pub(crate) async fn is_cleaned_ctx(store: &MetadataStore, node: &NodeId) -> Resu
 pub(crate) async fn known_cleanup_records_ctx(
   store: &MetadataStore, cap: usize,
 ) -> Result<Vec<CleanupRecordV1>> {
-  crate::identity::records::scan_decoded_records(
+  scan_decoded_records(
     store,
     metadata_namespace(CLEANUP_NAMESPACE)?,
     cap,
-    crate::identity::records::skip_none,
+    skip_none,
     CleanupRecordV1::decode,
   )
   .await
 }
 
 /// Every cleaned node, for exclusion sweeps.
-pub(crate) async fn cleaned_nodes_ctx(
-  store: &MetadataStore,
-) -> Result<std::collections::BTreeSet<NodeId>> {
+pub(crate) async fn cleaned_nodes_ctx(store: &MetadataStore) -> Result<BTreeSet<NodeId>> {
   Ok(records::collect_subjects(
     &known_cleanup_records_ctx(store, usize::MAX).await?,
     CleanupRecordV1::subject,
@@ -356,7 +359,7 @@ pub(crate) async fn issue_checkpoint_ctx(
   // the snapshot read, the max-wins decision, and the conditional put
   // are one linear section: no retry is needed.
   let identity = context.identity();
-  let requested = crate::time::now_millis();
+  let requested = now_millis();
   let checkpoint = CleanupCheckpointV1::new(requested, identity.node().clone());
   let namespace = checkpoint_namespace()?;
   let key = checkpoint_key();
@@ -367,7 +370,7 @@ pub(crate) async fn issue_checkpoint_ctx(
       return Ok(stored.watermark_millis);
     }
   }
-  let expected = crate::provider::snapshot_expectation(snapshot.as_ref(), &namespace, &key).await?;
+  let expected = snapshot_expectation(snapshot.as_ref(), &namespace, &key).await?;
   let transaction = context.store().prepare_core_verb_transaction(
     TransactionId::generate(entropy)?,
     snapshot.revision().clone(),
@@ -379,14 +382,14 @@ pub(crate) async fn issue_checkpoint_ctx(
         &namespace,
         &key,
         snapshot.revision(),
-        &crate::LabelSet::new(),
+        &LabelSet::new(),
         Arc::from(checkpoint.encode()?),
       )?,
     }],
   )?;
   drop(snapshot);
   match context.store().commit(transaction).await? {
-    crate::CommitOutcome::Committed(_) => {
+    CommitOutcome::Committed(_) => {
       // The persisted record is new tombstone evidence: the write epoch
       // arms the tombstone cadence for a next-tick push.
       context.store().note_local_write();
@@ -395,15 +398,15 @@ pub(crate) async fn issue_checkpoint_ctx(
     // The only semantic failure left: an equal-or-higher checkpoint
     // landed between the read and the commit through a path that did not
     // hold the permit (impossible in-process; defensive).
-    crate::CommitOutcome::Conflict | crate::CommitOutcome::Aborted => {
+    CommitOutcome::Conflict | CommitOutcome::Aborted => {
       match latest_checkpoint_millis_ctx(context.store()).await? {
         Some(stored) if stored >= requested => Ok(stored),
         _ => Err(Error::conflict("cleanup checkpoint")),
       }
     }
-    crate::CommitOutcome::Unknown { .. } => Err(Error::provider(
-      crate::ProviderErrorKind::CommitUnknown,
-      crate::ProviderErrorContext::StorageCommit,
+    CommitOutcome::Unknown { .. } => Err(Error::provider(
+      ProviderErrorKind::CommitUnknown,
+      ProviderErrorContext::StorageCommit,
     )),
   }
 }
@@ -413,7 +416,7 @@ pub(crate) async fn issue_checkpoint_ctx(
 /// collected rows against the same store instant its snapshot lists),
 /// while the store handle wrapper below opens that snapshot.
 pub(crate) async fn latest_checkpoint_millis(
-  snapshot: &(dyn crate::provider::StoreSnapshot + '_),
+  snapshot: &(dyn StoreSnapshot + '_),
 ) -> Result<Option<i64>> {
   let Some(value) = snapshot
     .get(&checkpoint_namespace()?, &checkpoint_key())
@@ -446,12 +449,12 @@ pub(crate) async fn persist_checkpoint_ctx(
       return Ok(());
     }
   }
-  let expected = crate::provider::snapshot_expectation(snapshot.as_ref(), &namespace, &key).await?;
+  let expected = snapshot_expectation(snapshot.as_ref(), &namespace, &key).await?;
   let value = RowEnvelope::seal(
     &namespace,
     &key,
     snapshot.revision(),
-    &crate::LabelSet::new(),
+    &LabelSet::new(),
     Arc::from(checkpoint.encode()?),
   )?;
   let transaction = store.prepare_core_verb_transaction(
@@ -468,10 +471,10 @@ pub(crate) async fn persist_checkpoint_ctx(
   // A discarded commit outcome would advance the reported watermark
   // without a committed record behind it: Conflict/Aborted definitively
   // did not land, and Unknown leaves durability indeterminate.
-  crate::provider::commit_verdict(store.commit(transaction).await?, "cleanup checkpoint")?;
+  commit_verdict(store.commit(transaction).await?, "cleanup checkpoint")?;
   // The checkpoint record rides the tombstone plane: the write epoch
   // arms it for a next-tick push.
-  store.note_local_write_tag(crate::storage::families::CHECKPOINT_NAMESPACE);
+  store.note_local_write_tag(CHECKPOINT_NAMESPACE);
   Ok(())
 }
 

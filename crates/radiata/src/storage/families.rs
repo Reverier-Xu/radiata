@@ -7,6 +7,8 @@
 //! transaction, reconcile, and capability contract as soon as its
 //! namespace appears here.
 
+use crate::{Error, QualifiedTag, Result, StoreNamespace, protocol::tag::CATEGORY_METADATA};
+
 /// Local identity singleton record.
 pub(crate) const LOCAL_IDENTITY_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/local-identity";
 /// One immutable node-to-key identity binding per node.
@@ -63,12 +65,12 @@ pub(crate) const SCHEMA_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/store-
 /// validates the text and the metadata-category check keeps foreign
 /// namespaces out of the store, so every family resolves through this one
 /// place and domain-local helpers only delegate here.
-pub(crate) fn namespace(tag: &str) -> crate::Result<crate::StoreNamespace> {
-  let tag = crate::QualifiedTag::parse(tag)?;
-  if tag.category() != crate::protocol::tag::CATEGORY_METADATA {
-    return Err(crate::Error::invalid_input("metadata family namespace"));
+pub(crate) fn namespace(tag: &str) -> Result<StoreNamespace> {
+  let tag = QualifiedTag::parse(tag)?;
+  if tag.category() != CATEGORY_METADATA {
+    return Err(Error::invalid_input("metadata family namespace"));
   }
-  Ok(crate::StoreNamespace::new(tag))
+  Ok(StoreNamespace::new(tag))
 }
 
 /// The reserved row label key carrying one row's cleanup policy. The
@@ -86,10 +88,10 @@ pub(crate) const CLEANUP_POLICY_LABEL_KEY: &str = "radiata.woooo.tech/labels/cle
 /// Validates one caller-supplied cleanup-policy label value against the
 /// typed vocabulary: seal fails closed on an unknown value, so a policy
 /// spelling this binary does not know can never persist through it.
-pub(crate) fn validate_cleanup_policy_label(value: &str) -> crate::Result<()> {
+pub(crate) fn validate_cleanup_policy_label(value: &str) -> Result<()> {
   catalog::FamilyCleanup::from_label_value(value)
     .map(|_| ())
-    .ok_or_else(|| crate::Error::invalid_input("cleanup policy label"))
+    .ok_or_else(|| Error::invalid_input("cleanup policy label"))
 }
 
 /// The owning domain of every catalog family; consumers classify families
@@ -103,12 +105,12 @@ pub(crate) use catalog::{
 /// The declared policy of one catalog family, resolved by namespace: the
 /// single policy lookup for the catalog. An unknown namespace fails closed
 /// — only catalog families carry rows.
-pub(crate) fn family_policy(namespace: &crate::StoreNamespace) -> crate::Result<FamilyPolicy> {
+pub(crate) fn family_policy(namespace: &StoreNamespace) -> Result<FamilyPolicy> {
   metadata_families()
     .iter()
     .find(|family| family.namespace_tag() == namespace.as_str())
     .map(MetadataFamily::policy)
-    .ok_or_else(|| crate::Error::invalid_input("metadata family policy"))
+    .ok_or_else(|| Error::invalid_input("metadata family policy"))
 }
 
 /// Whether one namespace admits a write that does not originate from a
@@ -116,7 +118,7 @@ pub(crate) fn family_policy(namespace: &crate::StoreNamespace) -> crate::Result<
 /// A core-verb-gated family refuses such writes (the store's plain
 /// prepare entry maps this to the typed denial), and an unknown
 /// namespace refuses with it — only catalog families carry rows.
-pub(crate) fn external_write_admitted(namespace: &crate::StoreNamespace) -> crate::Result<bool> {
+pub(crate) fn external_write_admitted(namespace: &StoreNamespace) -> Result<bool> {
   Ok(!matches!(
     family_policy(namespace)?.admission(),
     FamilyAdmission::CoreVerbGated
@@ -599,7 +601,10 @@ mod catalog {
   #[cfg(test)]
   mod tests {
     use super::*;
-    use crate::{protocol::tag::CATEGORY_METADATA, storage::families::family_policy};
+    use crate::{
+      ErrorKind, QualifiedTag, StoreNamespace, protocol::tag::CATEGORY_METADATA,
+      storage::families::family_policy,
+    };
 
     #[test]
     fn storage_contract_family_catalog_covers_every_domain_with_distinct_namespaces() {
@@ -617,7 +622,7 @@ mod catalog {
           family.namespace_tag(),
           "family namespace roundtrip failed"
         );
-        let tag = crate::QualifiedTag::parse(family.namespace_tag()).unwrap();
+        let tag = QualifiedTag::parse(family.namespace_tag()).unwrap();
         assert_eq!(tag.category(), CATEGORY_METADATA);
       }
 
@@ -783,7 +788,7 @@ mod catalog {
         INTERNAL_NAMESPACE,
         SCHEMA_NAMESPACE,
       ] {
-        let namespace = crate::StoreNamespace::new(crate::QualifiedTag::parse(tag).unwrap());
+        let namespace = StoreNamespace::new(QualifiedTag::parse(tag).unwrap());
         let policy = family_policy(&namespace).unwrap();
         assert_eq!(policy, family_policy(&namespace).unwrap(), "{tag}");
         // The canonical-winner contest is exactly the convergent
@@ -810,11 +815,10 @@ mod catalog {
         }
       }
       let absent = format!("{}-not-a-family", LOCAL_IDENTITY_NAMESPACE);
-      let absent_namespace =
-        crate::StoreNamespace::new(crate::QualifiedTag::parse(&absent).unwrap());
+      let absent_namespace = StoreNamespace::new(QualifiedTag::parse(&absent).unwrap());
       assert_eq!(
         family_policy(&absent_namespace).unwrap_err().kind(),
-        crate::ErrorKind::InvalidInput
+        ErrorKind::InvalidInput
       );
     }
   }

@@ -14,6 +14,8 @@
 //! [`Entropy`]; rcgen's own randomness is only used internally for ECDSA
 //! key import, which Ed25519 never touches.
 
+use std::fmt;
+
 use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ED25519};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use zeroize::Zeroizing;
@@ -83,8 +85,8 @@ impl EphemeralCertificate {
   }
 }
 
-impl core::fmt::Debug for EphemeralCertificate {
-  fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Debug for EphemeralCertificate {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     formatter.write_str("EphemeralCertificate(..)")
   }
 }

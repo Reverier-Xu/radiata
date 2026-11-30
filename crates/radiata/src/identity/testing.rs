@@ -7,7 +7,7 @@
 
 use std::{
   collections::{BTreeMap, VecDeque},
-  fmt, future,
+  fmt, future, mem,
   sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -20,12 +20,16 @@ use ed25519_dalek::{Signer, SigningKey};
 use super::lifecycle::{LocalIdentityContext, open_local_identity};
 use crate::{
   BoxFuture, CommitOutcome, CreatedKey, Digest, Error, KeyCapabilities, KeyCreateState,
-  KeyDeleteState, KeyHandle, KeyOperationId, NodeId, ProviderErrorContext, ProviderErrorKind,
-  PublicKey, QualifiedTag, ReconcileOutcome, Result, Signature, StoreCapabilities, StoreKey,
-  StoreNamespace, StoreOperation, StoreRequirements, StoreTransaction, StoreValue, TransactionId,
+  KeyDeleteState, KeyHandle, KeyOperationId, LabelSet, NodeId, ProviderErrorContext,
+  ProviderErrorKind, PublicKey, QualifiedTag, ReconcileOutcome, Result, Signature,
+  StoreCapabilities, StoreKey, StoreNamespace, StoreOperation, StoreRequirements, StoreRevision,
+  StoreTransaction, StoreValue, TransactionId,
   api::Entropy,
-  provider::{KeyProvider, Storage, StorageFactory},
-  storage::contract::{ReferenceFactory, required_capabilities},
+  provider::{KeyProvider, Storage, StorageFactory, StoreSnapshot},
+  storage::{
+    RowEnvelope,
+    contract::{ReferenceFactory, required_capabilities},
+  },
 };
 
 pub(crate) const RETENTION: Duration = Duration::from_secs(3_600);
@@ -187,7 +191,7 @@ impl ScriptedKeys {
 
   #[allow(dead_code)]
   pub(crate) fn take_calls(&self) -> Vec<KeyCall> {
-    std::mem::take(&mut *self.inner.calls.lock().unwrap())
+    mem::take(&mut *self.inner.calls.lock().unwrap())
   }
 
   pub(crate) fn all_calls(&self) -> Vec<KeyCall> {
@@ -565,7 +569,7 @@ impl Storage for FaultingStorage {
     self.reference.capabilities()
   }
 
-  fn snapshot<'a>(&'a self) -> BoxFuture<'a, Result<Box<dyn crate::provider::StoreSnapshot>>> {
+  fn snapshot<'a>(&'a self) -> BoxFuture<'a, Result<Box<dyn StoreSnapshot>>> {
     self.reference.snapshot()
   }
 
@@ -709,11 +713,11 @@ pub(crate) fn inject_entry(
 pub(crate) fn inject_enveloped_entry(
   reference: &Arc<ReferenceFactory>, namespace: &StoreNamespace, key: &StoreKey, payload: Vec<u8>,
 ) {
-  let value = crate::storage::RowEnvelope::seal(
+  let value = RowEnvelope::seal(
     namespace,
     key,
-    &crate::StoreRevision::new(Arc::from(&b"test-revision"[..])).unwrap(),
-    &crate::LabelSet::new(),
+    &StoreRevision::new(Arc::from(&b"test-revision"[..])).unwrap(),
+    &LabelSet::new(),
     Arc::from(payload),
   )
   .unwrap();

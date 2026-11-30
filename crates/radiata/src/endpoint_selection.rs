@@ -35,7 +35,12 @@
 //! Under the default [`PublishedOrderPolicy`] the ordering is the identity
 //! over the published list.
 
-use std::{fmt, sync::Arc};
+use std::{
+  collections::BTreeMap,
+  fmt,
+  sync::{Arc, Mutex, OnceLock},
+  time::Duration,
+};
 
 use crate::{Endpoint, Error, NodeId, QualifiedTag, Result, TransportName};
 
@@ -47,7 +52,7 @@ use crate::{Endpoint, Error, NodeId, QualifiedTag, Result, TransportName};
 #[derive(Clone, Copy, Debug)]
 pub enum DialObservation {
   /// The dial completed and the session was established.
-  Delivered(std::time::Duration),
+  Delivered(Duration),
   /// The dial failed before an authenticated session existed.
   Failed,
 }
@@ -84,7 +89,7 @@ pub trait EndpointSelectionPolicy: fmt::Debug + Send + Sync + 'static {
 /// internal error instead of a panic (the same shape as the routing
 /// registry's built-in tags).
 fn builtin_tag(
-  slot: &'static std::sync::OnceLock<std::result::Result<QualifiedTag, ()>>, literal: &'static str,
+  slot: &'static OnceLock<std::result::Result<QualifiedTag, ()>>, literal: &'static str,
 ) -> Result<QualifiedTag> {
   slot
     .get_or_init(|| QualifiedTag::parse(literal).map_err(|_| ()))
@@ -109,8 +114,7 @@ impl PublishedOrderPolicy {
 
   /// The built-in policy's canonical tag, parsed once.
   pub fn tag() -> Result<QualifiedTag> {
-    static TAG: std::sync::OnceLock<std::result::Result<QualifiedTag, ()>> =
-      std::sync::OnceLock::new();
+    static TAG: OnceLock<std::result::Result<QualifiedTag, ()>> = OnceLock::new();
     builtin_tag(&TAG, Self::TAG)
   }
 }
@@ -147,8 +151,7 @@ impl PreferenceOrderPolicy {
 
   /// The built-in policy's canonical tag, parsed once.
   pub fn tag() -> Result<QualifiedTag> {
-    static TAG: std::sync::OnceLock<std::result::Result<QualifiedTag, ()>> =
-      std::sync::OnceLock::new();
+    static TAG: OnceLock<std::result::Result<QualifiedTag, ()>> = OnceLock::new();
     builtin_tag(&TAG, Self::TAG)
   }
 
@@ -222,7 +225,7 @@ struct SchemeOutcome {
 /// heuristic never blocks a dial).
 #[derive(Debug, Default)]
 pub struct OutcomeWeightedPolicy {
-  outcomes: std::sync::Mutex<std::collections::BTreeMap<TransportName, SchemeOutcome>>,
+  outcomes: Mutex<BTreeMap<TransportName, SchemeOutcome>>,
 }
 
 impl OutcomeWeightedPolicy {
@@ -233,8 +236,7 @@ impl OutcomeWeightedPolicy {
 
   /// The built-in policy's canonical tag, parsed once.
   pub fn tag() -> Result<QualifiedTag> {
-    static TAG: std::sync::OnceLock<std::result::Result<QualifiedTag, ()>> =
-      std::sync::OnceLock::new();
+    static TAG: OnceLock<std::result::Result<QualifiedTag, ()>> = OnceLock::new();
     builtin_tag(&TAG, Self::TAG)
   }
 
@@ -305,7 +307,7 @@ impl EndpointSelectionPolicy for OutcomeWeightedPolicy {
 /// candidates.
 pub struct EndpointSelector {
   policy: Arc<dyn EndpointSelectionPolicy>,
-  serials: std::sync::Mutex<std::collections::BTreeMap<NodeId, u64>>,
+  serials: Mutex<BTreeMap<NodeId, u64>>,
 }
 
 impl fmt::Debug for EndpointSelector {
@@ -322,7 +324,7 @@ impl EndpointSelector {
   pub fn new(policy: Arc<dyn EndpointSelectionPolicy>) -> Self {
     Self {
       policy,
-      serials: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+      serials: Mutex::new(BTreeMap::new()),
     }
   }
 

@@ -39,11 +39,15 @@
 //! The type is re-exported at the crate root and exposes `parse`,
 //! `as_str`, `selector`, and the canonical value traits.
 
-use std::{fmt, str::FromStr};
+use std::{
+  fmt,
+  net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+  str::FromStr,
+};
 
 use rustls::pki_types::ServerName;
 
-use crate::{Error, Result};
+use crate::{Error, Result, protocol::tag::valid_dns_hostname};
 
 const MAX_HOST_LEN: usize = 253;
 
@@ -397,10 +401,10 @@ impl Endpoint {
   /// IPv6, explicit port). Used after binding a wildcard/port-zero
   /// listener, where the caller only learns the real address from the
   /// OS.
-  pub(crate) fn from_socket_addr(address: std::net::SocketAddr, scheme: TransportScheme) -> Self {
+  pub(crate) fn from_socket_addr(address: SocketAddr, scheme: TransportScheme) -> Self {
     let (host, bracketed) = match address.ip() {
-      std::net::IpAddr::V4(ip) => (ip.to_string(), false),
-      std::net::IpAddr::V6(ip) => (ip.to_string(), true),
+      IpAddr::V4(ip) => (ip.to_string(), false),
+      IpAddr::V6(ip) => (ip.to_string(), true),
     };
     let canonical = if bracketed {
       format!("{}[{host}]:{}", scheme.canonical(), address.port())
@@ -519,25 +523,19 @@ fn validate_host(host: &str) -> Result<()> {
   {
     // All-digit dot form must be a canonical IPv4 literal; the standard
     // parser rejects leading zeros, out-of-range octets, and wrong arity.
-    return host
-      .parse::<std::net::Ipv4Addr>()
-      .map(|_| ())
-      .map_err(|_| error());
+    return host.parse::<Ipv4Addr>().map(|_| ()).map_err(|_| error());
   }
   if host.contains(':') {
     // Bracketed IPv6 literal: split_authority already required brackets and
     // at least two colons; the standard parser rejects non-canonical forms
     // such as "1:2:3" that a bare hex check would accept.
-    return host
-      .parse::<std::net::Ipv6Addr>()
-      .map(|_| ())
-      .map_err(|_| error());
+    return host.parse::<Ipv6Addr>().map(|_| ()).map_err(|_| error());
   }
   validate_dns_hostname(host)
 }
 
 fn validate_dns_hostname(host: &str) -> Result<()> {
-  if crate::protocol::tag::valid_dns_hostname(host) {
+  if valid_dns_hostname(host) {
     Ok(())
   } else {
     Err(Error::invalid_input("endpoint"))

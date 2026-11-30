@@ -100,6 +100,8 @@ const _: () = {
   );
 };
 
+use crate::{Error, Result, protocol::CONTROL_CBOR_LIMITS};
+
 /// The local policy applied to every sent and received wire message.
 /// Protocol owns the type: transports and sessions both consume wire
 /// policy from the protocol domain, never from each other.
@@ -120,9 +122,9 @@ pub(crate) struct FrameRules {
 /// no flags, bounded by the control decode limits. The scope is the
 /// connection, not the handshake phase alone: the same rules gate the
 /// pre-authentication exchange and the post-authentication packet kinds.
-pub(crate) fn connection_frame_rules() -> crate::Result<FrameRules> {
-  let limit = u32::try_from(crate::protocol::CONTROL_CBOR_LIMITS.max_body_len())
-    .map_err(|_| crate::Error::invalid_input("handshake frame limit"))?;
+pub(crate) fn connection_frame_rules() -> Result<FrameRules> {
+  let limit = u32::try_from(CONTROL_CBOR_LIMITS.max_body_len())
+    .map_err(|_| Error::invalid_input("handshake frame limit"))?;
   Ok(FrameRules {
     allowed_flags: 0,
     message_limit: limit,

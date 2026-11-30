@@ -10,9 +10,13 @@
 //! no longer holds is reclaimed knowledge, while a fresh deletion stays
 //! legitimate evidence on a node that never held the resource.
 
+use std::sync::Arc;
+
 use crate::{
-  NodeId, Result,
+  NodeId, ResourceChanged, ResourceLabels, ResourceOrigin, Result, StoreKey,
   api::BoxFuture,
+  audit::resource_pass_settled,
+  paging::PAGE_MAX_ITEMS,
   provider::StoreSnapshot,
   reconcile::{
     lane::{
@@ -20,8 +24,10 @@ use crate::{
     },
     wire::LaneId,
   },
+  resource::{ResourceRecordV1, page, retention::reclaimed, store},
   runtime::RuntimeClient,
   session::stream::{AuthorizationBoundary, SessionTable},
+  storage::{RowEnvelope, families::RESOURCE_RECORD_NAMESPACE},
 };
 
 /// The resource-metadata lane.
@@ -31,7 +37,7 @@ pub(crate) struct ResourcesLane;
 impl ResourcesLane {
   /// The lane's store namespaces: the lane↔namespace map (the lane
   /// registry projects it).
-  pub(crate) const NAMESPACES: [&str; 1] = [crate::storage::families::RESOURCE_RECORD_NAMESPACE];
+  pub(crate) const NAMESPACES: [&str; 1] = [RESOURCE_RECORD_NAMESPACE];
 
   /// The lane's immutable wire code: the frozen reconcile-wire v1 contract
   /// the registry's wire projections read.
@@ -48,9 +54,9 @@ impl Lane for ResourcesLane {
       scan_namespaces(snapshot, &Self::NAMESPACES, |_key, value| {
         // The resource register stores the row envelope; the lane carries
         // the envelope's payload element, the canonical record bytes.
-        crate::storage::RowEnvelope::open(value)
+        RowEnvelope::open(value)
           .ok()
-          .filter(|payload| crate::resource::ResourceRecordV1::decode(payload).is_ok())
+          .filter(|payload| ResourceRecordV1::decode(payload).is_ok())
       })
       .await
     })
@@ -60,7 +66,7 @@ impl Lane for ResourcesLane {
     &self, key_present: bool, _key: &[u8], content: &[u8], basis: &SweptBasis,
     _checkpoint: Option<i64>,
   ) -> bool {
-    crate::resource::retention::reclaimed(
+    reclaimed(
       key_present,
       content,
       basis.swept_at,
@@ -87,18 +93,15 @@ impl Lane for ResourcesLane {
       // late live value, while the local sweep reclaims the record at its
       // own deadline.
       let store = ctx.context.store();
-      let namespace = crate::resource::store::namespace()?;
+      let namespace = store::namespace()?;
       let snapshot = store.snapshot().await?;
       let mut retained = LaneRows::with_capacity(rows.len());
       for (key, content) in rows.drain(..) {
         let key_present = snapshot
-          .get(
-            &namespace,
-            &crate::StoreKey::new(std::sync::Arc::from(key.clone())),
-          )
+          .get(&namespace, &StoreKey::new(Arc::from(key.clone())))
           .await?
           .is_some();
-        if !crate::resource::retention::reclaimed(
+        if !reclaimed(
           key_present,
           &content,
           basis.swept_at,
@@ -122,19 +125,15 @@ impl Lane for ResourcesLane {
       // The same row-level policy as the descriptors lane: a corrupt or
       // misattributed record row skips, and the page apply's store
       // faults propagate.
-      let (decoded, refused) = decode_identified(
-        rows,
-        "resource",
-        crate::resource::ResourceRecordV1::decode,
-        |record| record.name().as_str().as_bytes(),
-      );
-      let staged: Vec<crate::resource::ResourceRecordV1> =
-        decoded.into_iter().map(|(_, record)| record).collect();
-      for chunk in staged.chunks(crate::paging::PAGE_MAX_ITEMS) {
-        let page = crate::resource::page::ResourcePage::new(chunk.to_vec(), None)?;
+      let (decoded, refused) =
+        decode_identified(rows, "resource", ResourceRecordV1::decode, |record| {
+          record.name().as_str().as_bytes()
+        });
+      let staged: Vec<ResourceRecordV1> = decoded.into_iter().map(|(_, record)| record).collect();
+      for chunk in staged.chunks(PAGE_MAX_ITEMS) {
+        let page = page::ResourcePage::new(chunk.to_vec(), None)?;
         let outcome =
-          crate::resource::page::sync::apply_page_reported_ctx(store, ctx.entropy.as_ref(), &page)
-            .await?;
+          page::sync::apply_page_reported_ctx(store, ctx.entropy.as_ref(), &page).await?;
         tracing::debug!(
           applied = outcome.installed.len(),
           "reconcile resource rows applied"
@@ -144,10 +143,10 @@ impl Lane for ResourcesLane {
         // `Remote` so a hook can tell the two apart. The removal flag
         // follows the winning record.
         for record in &outcome.installed {
-          ctx.events.emit(crate::ResourceChanged::new(
+          ctx.events.emit(ResourceChanged::new(
             record.name().clone(),
-            crate::ResourceLabels::from_record(record),
-            crate::ResourceOrigin::Remote,
+            ResourceLabels::from_record(record),
+            ResourceOrigin::Remote,
             record.removed(),
           ));
         }
@@ -161,6 +160,6 @@ impl Lane for ResourcesLane {
     // asserts its presence as the resource plane's settled-pass proof. It
     // fires only on observed agreement, so the event means a settled
     // whole lane, never a bare dispatch.
-    crate::audit::resource_pass_settled(peer.as_str(), false);
+    resource_pass_settled(peer.as_str(), false);
   }
 }

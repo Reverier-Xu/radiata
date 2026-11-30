@@ -22,17 +22,24 @@
 //! infrastructure — bounded frame senders and the session table — but
 //! forwarding-domain concepts are never defined in the session module.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+  collections::HashMap,
+  mem,
+  sync::{Arc, Mutex, MutexGuard},
+  time::Duration,
+};
 
 use tokio::sync::oneshot;
 use tracing::{debug, trace, warn};
 
 use super::{
+  RouteContext, RouteProgress, RoutingRegistry, resolve_plan,
   table::{RouteTable, update_route},
   trace::TraceSink,
+  validate_planned_path,
 };
 use crate::{
-  ErrorKind, NodeId, Result, SessionId, TraceId,
+  Error, ErrorKind, NodeId, QualifiedTag, Result, RouteChanged, RouteHandle, SessionId, TraceId,
   node::EventHub,
   packet::{
     AckOutcome, RouteState,
@@ -43,6 +50,8 @@ use crate::{
     pending::PendingAdmissions,
     stream::{BoundedSender, SessionFrame, SessionTable},
   },
+  sync_common::alive_peers,
+  time::from_millis,
 };
 
 /// One pending outbound admission on a session: a synchronous waiter at
@@ -73,7 +82,7 @@ pub(crate) enum PendingAck {
 #[derive(Clone)]
 pub(crate) struct RetryState {
   pub(crate) open: OpenFrame,
-  pub(crate) context: crate::routing::RouteContext,
+  pub(crate) context: RouteContext,
   pub(crate) candidates: Vec<NodeId>,
   pub(crate) downstream_acks: PendingAdmissions,
 }
@@ -121,7 +130,7 @@ impl HopPhase {
   /// hop never re-searches, and a hop already re-dispatching is
   /// mid-search.
   fn take_retry(&mut self) -> Option<Box<RetryState>> {
-    match std::mem::replace(self, HopPhase::Redispatching) {
+    match mem::replace(self, HopPhase::Redispatching) {
       HopPhase::Discovering(retry) => Some(retry),
       other => {
         *self = other;
@@ -180,13 +189,13 @@ pub(crate) struct ForwardingHop {
 }
 
 /// The node-local table of in-flight forwarded routes.
-pub(crate) type ForwardingTable = Arc<std::sync::Mutex<HashMap<TraceId, ForwardingHop>>>;
+pub(crate) type ForwardingTable = Arc<Mutex<HashMap<TraceId, ForwardingHop>>>;
 
 pub(crate) fn new_table() -> ForwardingTable {
-  Arc::new(std::sync::Mutex::new(HashMap::new()))
+  Arc::new(Mutex::new(HashMap::new()))
 }
 
-fn locked(table: &ForwardingTable) -> std::sync::MutexGuard<'_, HashMap<TraceId, ForwardingHop>> {
+fn locked(table: &ForwardingTable) -> MutexGuard<'_, HashMap<TraceId, ForwardingHop>> {
   table
     .lock()
     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -209,10 +218,10 @@ pub(crate) fn contains(table: &ForwardingTable, trace_id: &TraceId) -> bool {
 pub(crate) async fn open(
   local: &NodeId, peer: &NodeId, source: &SessionIdentity, open: OpenFrame,
   upstream: &BoundedSender, sessions: &SessionTable, forwarding: &ForwardingTable,
-  registry: &crate::routing::RoutingRegistry, route_policy: &crate::QualifiedTag,
-  forwarding_capacity: usize, relay_hop_deadline: Duration,
+  registry: &RoutingRegistry, route_policy: &QualifiedTag, forwarding_capacity: usize,
+  relay_hop_deadline: Duration,
 ) -> bool {
-  let envelope = crate::routing::RouteContext::from_frame(
+  let envelope = RouteContext::from_frame(
     open.trace_id.clone(),
     open.source.clone(),
     open.destination.clone(),
@@ -221,7 +230,7 @@ pub(crate) async fn open(
   // A poisoned table lock yields an empty set: `open` reports boolean
   // handling and surfaces the empty set as a typed route rejection
   // downstream instead of propagating an error.
-  let peers = crate::sync_common::alive_peers(sessions).unwrap_or_default();
+  let peers = alive_peers(sessions).unwrap_or_default();
   // The branch candidates of this hop: the alive peers minus the visited
   // chain, the source, and the current holder. They are the fallback
   // plan's eligible first hops and the alternative branches of a failed
@@ -254,9 +263,9 @@ pub(crate) async fn open(
   };
   match envelope.receive(local, peer, |_| match planned.take() {
     Some(result) => result,
-    None => Err(crate::Error::route_unavailable("route policy")),
+    None => Err(Error::route_unavailable("route policy")),
   }) {
-    Ok(crate::routing::RouteProgress::Continue { context, next_hop }) => {
+    Ok(RouteProgress::Continue { context, next_hop }) => {
       if locked(forwarding).len() >= forwarding_capacity {
         // The caller-selected bound on in-flight forwarded routes is a
         // load condition, not a protocol violation: fail closed with the
@@ -405,9 +414,9 @@ pub(crate) async fn close_for_session(table: &ForwardingTable, upstream: &Sessio
 /// collaborators; no subset forms a meaningful grouping.
 #[allow(clippy::too_many_arguments)]
 async fn relay_open(
-  context: &crate::routing::RouteContext, next_hop: &NodeId, source: &SessionIdentity,
-  open: &OpenFrame, upstream: &BoundedSender, sessions: &SessionTable,
-  forwarding: &ForwardingTable, candidates: &[NodeId], relay_hop_deadline: Duration,
+  context: &RouteContext, next_hop: &NodeId, source: &SessionIdentity, open: &OpenFrame,
+  upstream: &BoundedSender, sessions: &SessionTable, forwarding: &ForwardingTable,
+  candidates: &[NodeId], relay_hop_deadline: Duration,
 ) {
   let downstream = match sessions.lock() {
     Ok(guard) => guard
@@ -726,8 +735,8 @@ pub(crate) async fn on_downstream_failure(
 /// one trace-keyed relay hop while nothing has been learned). The plan is
 /// validated at this boundary before it is carried.
 async fn plan_path(
-  registry: &crate::routing::RoutingRegistry, route_policy: &crate::QualifiedTag, trace: &TraceId,
-  destination: &NodeId, local: &NodeId, peers: &[NodeId], remaining_hops: u32,
+  registry: &RoutingRegistry, route_policy: &QualifiedTag, trace: &TraceId, destination: &NodeId,
+  local: &NodeId, peers: &[NodeId], remaining_hops: u32,
 ) -> Result<Vec<NodeId>> {
   if peers.contains(destination) {
     return Ok(vec![destination.clone()]);
@@ -735,7 +744,7 @@ async fn plan_path(
   // A tag naming no registered policy fails closed: with the default
   // registration this only happens for a caller tag that was never
   // registered on this node.
-  let path = crate::routing::resolve_plan(
+  let path = resolve_plan(
     registry,
     route_policy,
     trace,
@@ -745,12 +754,12 @@ async fn plan_path(
     remaining_hops,
   )
   .await?
-  .ok_or_else(|| crate::Error::route_unavailable("route policy"))?;
-  crate::routing::validate_planned_path(&path, remaining_hops)?;
+  .ok_or_else(|| Error::route_unavailable("route policy"))?;
+  validate_planned_path(&path, remaining_hops)?;
   if !path.first().is_some_and(|first| peers.contains(first)) {
     // A plan that leaves along a node without a live session cannot carry
     // the frame; policies returning such paths fail closed here.
-    return Err(crate::Error::route_unavailable("route hop"));
+    return Err(Error::route_unavailable("route hop"));
   }
   Ok(path)
 }
@@ -947,7 +956,7 @@ fn flip_terminal_route(context: &SessionAckContext<'_>, ack: &AckFrame) {
   if let Some((destination, internal)) = prior {
     context
       .events
-      .emit(crate::RouteChanged::new(crate::RouteHandle::from_trace_id(
+      .emit(RouteChanged::new(RouteHandle::from_trace_id(
         ack.trace_id.clone(),
       )));
     if let (Some(trace), Some(destination)) = (context.trace, destination.filter(|_| !internal)) {
@@ -976,7 +985,7 @@ fn resolve_ack(ack: &AckFrame, acks: &PendingAdmissions) -> bool {
       // The single AckStatus→kind mapping lives on the wire type; `Admitted`
       // carries the admission time and every rejection its typed kind.
       let outcome = match ack.status.to_kind() {
-        None => Ok(crate::time::from_millis(ack.admitted_at_millis)),
+        None => Ok(from_millis(ack.admitted_at_millis)),
         Some(kind) => Err(kind),
       };
       trace!(trace_id = %ack.trace_id, ?ack.status, "admission ack resolved");
@@ -1012,10 +1021,10 @@ fn snapshot(table: &ForwardingTable, trace_id: &TraceId) -> Option<ForwardingHop
 
 pub(crate) fn register(
   table: &ForwardingTable, trace_id: TraceId, hop: ForwardingHop,
-) -> Result<(), crate::Error> {
+) -> Result<(), Error> {
   let mut guard = locked(table);
   if guard.contains_key(&trace_id) {
-    return Err(crate::Error::conflict("forwarded route"));
+    return Err(Error::conflict("forwarded route"));
   }
   guard.insert(trace_id, hop);
   Ok(())

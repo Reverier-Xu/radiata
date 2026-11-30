@@ -29,7 +29,8 @@
 
 use std::{
   collections::BTreeMap,
-  sync::{Arc, Mutex},
+  fmt,
+  sync::{Arc, Mutex, PoisonError},
 };
 
 use ed25519_dalek::{Signer as _, SigningKey};
@@ -40,11 +41,11 @@ use super::{
 };
 use crate::{
   BoxFuture, Error, KeyCapabilities, KeyCreateState, KeyDeleteState, KeyHandle, KeyOperationId,
-  ProviderErrorContext, PublicKey, Result, Signature, StoreExpectation, StoreKey, StoreOperation,
-  StoreTransaction, StoreValue,
+  ProviderErrorContext, PublicKey, Result, Signature, StoreExpectation, StoreKey, StoreNamespace,
+  StoreOperation, StoreTransaction, StoreValue, TransactionId,
   api::SystemEntropy,
   provider::{CommitOutcome, KeyProvider, ReconcileOutcome, Storage},
-  storage::families,
+  storage::{self, families},
 };
 
 /// The bounded retry budget per create or delete against unrelated store
@@ -76,7 +77,7 @@ impl MetadataKeyStore {
   /// family, parsed through the catalog's single conversion point. The tag is
   /// a compile-time constant; a parse failure is a programming error that
   /// fails closed as a typed provider error instead of a panic.
-  fn namespace() -> Result<crate::StoreNamespace> {
+  fn namespace() -> Result<StoreNamespace> {
     families::namespace(families::KEY_SEED_NAMESPACE)
   }
 
@@ -125,7 +126,7 @@ impl MetadataKeyStore {
     if let Some(signing) = self
       .loaded
       .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .unwrap_or_else(PoisonError::into_inner)
       .get(handle.expose_provider_handle())
     {
       return Ok(signing.clone());
@@ -137,7 +138,7 @@ impl MetadataKeyStore {
     self
       .loaded
       .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .unwrap_or_else(PoisonError::into_inner)
       .insert(handle.expose_provider_handle().to_vec(), shared);
     Ok(signing)
   }
@@ -148,7 +149,7 @@ impl MetadataKeyStore {
     self
       .loaded
       .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .unwrap_or_else(PoisonError::into_inner)
       .remove(handle.expose_provider_handle());
   }
 
@@ -169,7 +170,7 @@ impl MetadataKeyStore {
           ReconcileOutcome::Committed(receipt) => Ok(CommitOutcome::Committed(receipt)),
           ReconcileOutcome::Aborted => Ok(CommitOutcome::Aborted),
           ReconcileOutcome::DigestConflict | ReconcileOutcome::Unknown => Err(
-            crate::storage::storage_corrupt(ProviderErrorContext::StorageReconcile),
+            storage::storage_corrupt(ProviderErrorContext::StorageReconcile),
           ),
         }
       }
@@ -196,7 +197,7 @@ impl MetadataKeyStore {
     let signing = SigningKey::from_bytes(&secret);
     let created = created_key(handle, &signing);
     let transaction = StoreTransaction::new(
-      crate::TransactionId::generate(&SystemEntropy)?,
+      TransactionId::generate(&SystemEntropy)?,
       snapshot.revision().clone(),
       vec![StoreOperation::Put {
         namespace,
@@ -212,7 +213,7 @@ impl MetadataKeyStore {
         self
           .loaded
           .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner)
+          .unwrap_or_else(PoisonError::into_inner)
           .insert(handle.expose_provider_handle().to_vec(), signing);
         Ok(Some(KeyCreateState::Present(created)))
       }
@@ -226,8 +227,8 @@ impl MetadataKeyStore {
   }
 }
 
-impl std::fmt::Debug for MetadataKeyStore {
-  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for MetadataKeyStore {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     formatter
       .debug_struct("MetadataKeyStore")
       .finish_non_exhaustive()
@@ -314,7 +315,7 @@ impl KeyProvider for MetadataKeyStore {
         let base_revision = snapshot.revision().clone();
         drop(snapshot);
         let transaction = StoreTransaction::new(
-          crate::TransactionId::generate(&SystemEntropy)?,
+          TransactionId::generate(&SystemEntropy)?,
           base_revision,
           vec![StoreOperation::Delete {
             namespace,

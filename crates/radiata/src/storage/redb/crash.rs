@@ -7,7 +7,7 @@
 //! or new state: entries, revision, and receipt always agree, so no partial
 //! cross-family transaction is ever exposed.
 
-use std::sync::Arc;
+use std::{env, sync::Arc};
 
 use tempfile::TempDir;
 
@@ -16,8 +16,9 @@ use super::{
   store::{FIRST_COMMITTED_POINT, LAST_POINT},
 };
 use crate::{
-  CommitOutcome, ReconcileOutcome, StoreExpectation, StoreKey, StoreNamespace, StoreOperation,
-  StoreRequirements, StoreRevision, StoreTransaction, StoreValue, provider::StorageFactory,
+  CommitOutcome, QualifiedTag, ReconcileOutcome, StoreExpectation, StoreKey, StoreNamespace,
+  StoreOperation, StoreRequirements, StoreRevision, StoreTransaction, StoreValue,
+  provider::StorageFactory, storage::test_util,
 };
 
 const CRASH_DIR_ENV: &str = "RADIATA_REDB_CRASH_DIR";
@@ -28,12 +29,12 @@ fn requirements() -> StoreRequirements {
 }
 
 fn namespace() -> StoreNamespace {
-  StoreNamespace::new(crate::QualifiedTag::parse("radiata.woooo.tech/crash/redb-v1").unwrap())
+  StoreNamespace::new(QualifiedTag::parse("radiata.woooo.tech/crash/redb-v1").unwrap())
 }
 
 fn put_transaction(index: u64, base: StoreRevision, name: &[u8], value: &[u8]) -> StoreTransaction {
   StoreTransaction::new(
-    crate::storage::test_util::transaction_id(index),
+    test_util::transaction_id(index),
     base,
     vec![StoreOperation::Put {
       namespace: namespace(),
@@ -48,8 +49,8 @@ fn put_transaction(index: u64, base: StoreRevision, name: &[u8], value: &[u8]) -
 #[ignore = "crash-matrix child process entry point"]
 #[tokio::test]
 async fn redb_crash_child_entry() {
-  let directory = std::env::var_os(CRASH_DIR_ENV).expect("crash directory");
-  let point: u8 = std::env::var(CRASH_POINT_ENV)
+  let directory = env::var_os(CRASH_DIR_ENV).expect("crash directory");
+  let point: u8 = env::var(CRASH_POINT_ENV)
     .expect("crash point")
     .parse()
     .expect("numeric crash point");
@@ -58,11 +59,8 @@ async fn redb_crash_child_entry() {
   // The parent released the store before spawning this process: retry
   // the cross-process release window instead of panicking before the
   // scripted crash point.
-  let storage = crate::storage::test_util::crash_reopen::open_provider_with_lock_retry(
-    &factory,
-    requirements(),
-  )
-  .await;
+  let storage =
+    test_util::crash_reopen::open_provider_with_lock_retry(&factory, requirements()).await;
   let base = storage.snapshot().await.unwrap().revision().clone();
   let transaction = put_transaction(2, base, b"key-child", b"child-value");
   let outcome = storage.commit(transaction).await.unwrap();
@@ -73,7 +71,7 @@ async fn redb_crash_child_entry() {
 }
 
 fn run_child(dir: &TempDir, point: u8) {
-  crate::storage::test_util::run_crash_child(
+  test_util::run_crash_child(
     "storage::redb::crash::redb_crash_child_entry",
     CRASH_DIR_ENV,
     CRASH_POINT_ENV,
@@ -107,11 +105,8 @@ async fn redb_crash_boundaries_recover_exact_old_or_new_state() {
 
     run_child(&dir, point);
 
-    let reopened = crate::storage::test_util::crash_reopen::open_provider_with_lock_retry(
-      &factory,
-      requirements(),
-    )
-    .await;
+    let reopened =
+      test_util::crash_reopen::open_provider_with_lock_retry(&factory, requirements()).await;
     let snapshot = reopened.snapshot().await.unwrap();
     let namespace = namespace();
     let seed_value = snapshot

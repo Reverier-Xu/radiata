@@ -3,7 +3,10 @@ use std::{fmt, str::FromStr, sync::Arc};
 use sha2::{Digest as ShaDigest, Sha256};
 
 use crate::{
-  BoxFuture, Digest, Error, PublicKey, QualifiedTag, Result, Signature, TransactionId,
+  BoxFuture, Digest, Error, ProviderErrorContext, ProviderErrorKind, PublicKey, QualifiedTag,
+  Result, Signature, TransactionId,
+  api::Entropy,
+  identity as identity_mod,
   identity::{id::canonical_id, validate_id},
 };
 
@@ -53,8 +56,8 @@ impl KeyCapabilities {
 canonical_id!(KeyOperationId, "keyop", "key operation id");
 
 impl KeyOperationId {
-  pub(crate) fn generate(entropy: &dyn crate::api::Entropy) -> Result<Self> {
-    let value = crate::identity::id::random_prefixed_id("keyop", entropy)?;
+  pub(crate) fn generate(entropy: &dyn Entropy) -> Result<Self> {
+    let value = identity_mod::id::random_prefixed_id("keyop", entropy)?;
     Ok(Self(value))
   }
 }
@@ -627,13 +630,13 @@ pub enum CommitOutcome {
 /// already-revoked checks) keep their own match arms.
 pub(crate) fn commit_verdict(
   outcome: CommitOutcome, conflict: &'static str,
-) -> crate::Result<CommitReceipt> {
+) -> Result<CommitReceipt> {
   match outcome {
     CommitOutcome::Committed(receipt) => Ok(receipt),
     CommitOutcome::Conflict | CommitOutcome::Aborted => Err(Error::conflict(conflict)),
     CommitOutcome::Unknown { .. } => Err(Error::provider(
-      crate::ProviderErrorKind::CommitUnknown,
-      crate::ProviderErrorContext::StorageCommit,
+      ProviderErrorKind::CommitUnknown,
+      ProviderErrorContext::StorageCommit,
     )),
   }
 }

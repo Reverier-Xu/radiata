@@ -17,10 +17,10 @@
 //! requires no privilege: watching is a read-side surface and the
 //! selector grammar already admits those keys.
 
-use std::collections::BTreeSet;
+use std::{any::Any, collections::BTreeSet};
 
 use crate::{
-  Error, Event, Result, Selector,
+  Error, Event, ResourceChanged, Result, Selector,
   protocol::tag::{fold_tag_domain, valid_dns_hostname},
   resource::{ResourceLabels, ResourceName, ResourceRecordV1, select},
 };
@@ -126,7 +126,7 @@ impl SubscriptionPredicate {
   /// attached to a `ResourceChanged` subscription, so this arm is the
   /// fail-open backstop, never the enforced behavior).
   pub(crate) fn admits_event<E: Event>(&self, event: &E) -> bool {
-    match (event as &dyn std::any::Any).downcast_ref::<crate::ResourceChanged>() {
+    match (event as &dyn Any).downcast_ref::<ResourceChanged>() {
       Some(change) => self.admits_resource(change.resource(), change.labels()),
       None => true,
     }

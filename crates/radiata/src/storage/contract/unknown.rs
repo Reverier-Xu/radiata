@@ -5,8 +5,8 @@ use std::sync::{
 
 use super::{helpers::*, reference::*};
 use crate::{
-  CommitOutcome, CommitReceipt, Digest, DurabilityLevel, ReconcileOutcome, StoreCapabilities,
-  StoreExpectation, StoreOperation, StoreRequirements, provider::StorageFactory,
+  CommitOutcome, CommitReceipt, Digest, DurabilityLevel, ErrorKind, ReconcileOutcome,
+  StoreCapabilities, StoreExpectation, StoreOperation, StoreRequirements, provider::StorageFactory,
 };
 #[tokio::test]
 async fn storage_contract_unknown_fault_adapter_proves_exact_raw_reconciliation() {
@@ -94,7 +94,7 @@ fn storage_contract_capability_refusal_checks_each_phase_a_requirement() {
     let error = runtime
       .block_on(factory.open(StoreRequirements::metadata()))
       .unwrap_err();
-    assert_eq!(error.kind(), crate::ErrorKind::UnsupportedCapability);
+    assert_eq!(error.kind(), ErrorKind::UnsupportedCapability);
   }
   assert!(
     runtime

@@ -30,8 +30,9 @@ use super::{
 };
 pub(crate) use crate::storage::families::PENDING_NAMESPACE;
 use crate::{
-  CommitOutcome, CommitReceipt, Digest, Error, QualifiedTag, Result, StoreExpectation, StoreKey,
-  StoreNamespace, StoreOperation, StoreRevision, StoreValue, TransactionId,
+  CommitOutcome, CommitReceipt, Digest, Error, ProviderErrorContext, QualifiedTag, Result,
+  StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreRevision, StoreValue,
+  TransactionId,
   hex::fixed_bytes,
   protocol::{CborLimits, decode_canonical_strict, encode_canonical},
   provider::{StorageFactory, StoreSnapshot},
@@ -86,7 +87,7 @@ enum PlannedOperationWire {
 impl<C> Encode<C> for PlannedOperationWire {
   fn encode<W: Write>(
     &self, encoder: &mut Encoder<W>, context: &mut C,
-  ) -> std::result::Result<(), encode::Error<W::Error>> {
+  ) -> Result<(), encode::Error<W::Error>> {
     match self {
       Self::Check {
         namespace,
@@ -134,9 +135,7 @@ impl<C> Encode<C> for PlannedOperationWire {
 }
 
 impl<'bytes, C> Decode<'bytes, C> for PlannedOperationWire {
-  fn decode(
-    decoder: &mut Decoder<'bytes>, context: &mut C,
-  ) -> std::result::Result<Self, decode::Error> {
+  fn decode(decoder: &mut Decoder<'bytes>, context: &mut C) -> Result<Self, decode::Error> {
     let length = decoder
       .array()?
       .ok_or_else(|| decode::Error::message("planned operation length"))?;
@@ -176,7 +175,7 @@ enum ExpectationWire {
 impl<C> Encode<C> for ExpectationWire {
   fn encode<W: Write>(
     &self, encoder: &mut Encoder<W>, _context: &mut C,
-  ) -> std::result::Result<(), encode::Error<W::Error>> {
+  ) -> Result<(), encode::Error<W::Error>> {
     match self {
       Self::Absent => {
         encoder.array(1)?.u64(0)?;
@@ -190,9 +189,7 @@ impl<C> Encode<C> for ExpectationWire {
 }
 
 impl<'bytes, C> Decode<'bytes, C> for ExpectationWire {
-  fn decode(
-    decoder: &mut Decoder<'bytes>, _context: &mut C,
-  ) -> std::result::Result<Self, decode::Error> {
+  fn decode(decoder: &mut Decoder<'bytes>, _context: &mut C) -> Result<Self, decode::Error> {
     let length = decoder
       .array()?
       .ok_or_else(|| decode::Error::message("expectation length"))?;
@@ -447,7 +444,7 @@ impl PendingTransactionV1 {
       self.base_revision.clone(),
       operations,
     )
-    .map_err(|_| super::storage_corrupt(crate::ProviderErrorContext::StorageSnapshot))?;
+    .map_err(|_| super::storage_corrupt(ProviderErrorContext::StorageSnapshot))?;
     Ok(ReceiptIdentity::from_parts(
       prepared.id().clone(),
       prepared.operation_digest().clone(),
@@ -695,16 +692,16 @@ pub(crate) async fn discover_frozen_journal_purpose(
   while let Some(entry) = scan.next().await? {
     if entry.namespace() != &namespace {
       return Err(super::storage_corrupt(
-        crate::ProviderErrorContext::StorageSnapshot,
+        ProviderErrorContext::StorageSnapshot,
       ));
     }
     let record = PendingTransactionV1::decode(entry.value().as_bytes())
-      .map_err(|_| super::storage_corrupt(crate::ProviderErrorContext::StorageSnapshot))?;
+      .map_err(|_| super::storage_corrupt(ProviderErrorContext::StorageSnapshot))?;
     let identity = record.recover_identity(entry.value())?;
     if identity.transaction() == transaction && identity.operation_digest() == digest {
       if found.is_some() {
         return Err(super::storage_corrupt(
-          crate::ProviderErrorContext::StorageSnapshot,
+          ProviderErrorContext::StorageSnapshot,
         ));
       }
       found = Some(record.purpose);
@@ -728,19 +725,19 @@ pub(crate) async fn discover_pending(
   while let Some(entry) = scan.next().await? {
     if entry.namespace() != &namespace || entry.key().as_bytes() != key.as_bytes() {
       return Err(super::storage_corrupt(
-        crate::ProviderErrorContext::StorageSnapshot,
+        ProviderErrorContext::StorageSnapshot,
       ));
     }
     if found.is_some() {
       return Err(super::storage_corrupt(
-        crate::ProviderErrorContext::StorageSnapshot,
+        ProviderErrorContext::StorageSnapshot,
       ));
     }
     let record = PendingTransactionV1::decode(entry.value().as_bytes())
-      .map_err(|_| super::storage_corrupt(crate::ProviderErrorContext::StorageSnapshot))?;
+      .map_err(|_| super::storage_corrupt(ProviderErrorContext::StorageSnapshot))?;
     if record.purpose != purpose {
       return Err(super::storage_corrupt(
-        crate::ProviderErrorContext::StorageSnapshot,
+        ProviderErrorContext::StorageSnapshot,
       ));
     }
     found = Some((entry.value().clone(), record));
@@ -809,9 +806,7 @@ pub(super) fn pending_namespace() -> Result<StoreNamespace> {
 /// Counts pending journal records for the bounded runtime status view.
 /// The journal is bounded by construction (one record per in-flight
 /// transaction); the count never exposes record contents.
-pub(crate) async fn pending_transaction_count(
-  store: &crate::storage::MetadataStore,
-) -> Result<usize> {
+pub(crate) async fn pending_transaction_count(store: &MetadataStore) -> Result<usize> {
   let snapshot = store.snapshot().await?;
   let namespace = pending_namespace()?;
   let mut scan = snapshot.scan(&namespace, &[]).await?;
@@ -819,7 +814,7 @@ pub(crate) async fn pending_transaction_count(
   while let Some(entry) = scan.next().await? {
     if entry.namespace() != &namespace {
       return Err(super::storage_corrupt(
-        crate::ProviderErrorContext::StorageSnapshot,
+        ProviderErrorContext::StorageSnapshot,
       ));
     }
     count += 1;

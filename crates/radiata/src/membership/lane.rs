@@ -10,6 +10,9 @@
 use crate::{
   NodeId, Result,
   api::BoxFuture,
+  audit::{descriptor_installed, membership_page_emitted},
+  membership::{NODE_DESCRIPTOR_NAMESPACE, NodeDescriptorV1, page, store, sync},
+  paging::PAGE_MAX_ITEMS,
   provider::StoreSnapshot,
   reconcile::{
     lane::{Lane, LaneContext, LaneOutcome, LaneRows, decode_identified, scan_namespaces},
@@ -17,6 +20,7 @@ use crate::{
   },
   runtime::RuntimeClient,
   session::stream::{AuthorizationBoundary, SessionTable},
+  storage::RowEnvelope,
 };
 
 /// The member-descriptor lane.
@@ -26,7 +30,7 @@ pub(crate) struct DescriptorsLane;
 impl DescriptorsLane {
   /// The lane's store namespaces: the lane↔namespace map (the lane
   /// registry projects it).
-  pub(crate) const NAMESPACES: [&str; 1] = [crate::membership::NODE_DESCRIPTOR_NAMESPACE];
+  pub(crate) const NAMESPACES: [&str; 1] = [NODE_DESCRIPTOR_NAMESPACE];
 
   /// The lane's immutable wire code: the frozen reconcile-wire v1 contract
   /// the registry's wire projections read.
@@ -44,9 +48,9 @@ impl Lane for DescriptorsLane {
         // The descriptor family stores the row envelope; the lane carries
         // the envelope's payload element, the canonical descriptor record
         // bytes.
-        crate::storage::RowEnvelope::open(value)
+        RowEnvelope::open(value)
           .ok()
-          .filter(|payload| crate::membership::page::decode_descriptor(payload).is_ok())
+          .filter(|payload| page::decode_descriptor(payload).is_ok())
       })
       .await
     })
@@ -69,26 +73,24 @@ impl Lane for DescriptorsLane {
       // input. The refused list carries the rows in their original
       // wire shape, so the receive boundary can keep them out of the
       // engines.
-      let (decoded, mut refused) = decode_identified(
-        rows,
-        "descriptor",
-        crate::membership::page::decode_descriptor,
-        |descriptor| descriptor.node().as_str().as_bytes(),
-      );
+      let (decoded, mut refused) =
+        decode_identified(rows, "descriptor", page::decode_descriptor, |descriptor| {
+          descriptor.node().as_str().as_bytes()
+        });
       // The same-key page-order contest, single-sourced with the
       // register's page batch (`contest_descriptors`): the decided
       // contest losers — stale-or-equal by construction, the same
       // refusal the store would make — join the refused list in their
       // original wire shape, and the winners apply in first-seen order.
-      let records: Vec<&crate::membership::NodeDescriptorV1> =
+      let records: Vec<&NodeDescriptorV1> =
         decoded.iter().map(|(_, descriptor)| descriptor).collect();
-      let (winner_rows, loser_rows) = crate::membership::store::contest_descriptors(&records);
+      let (winner_rows, loser_rows) = store::contest_descriptors(&records);
       for index in loser_rows {
         refused.push(rows[decoded[index].0].clone());
       }
       let mut skipped_ids = Vec::new();
-      for chunk in winner_rows.chunks(crate::paging::PAGE_MAX_ITEMS) {
-        let page = crate::membership::page::MembershipPage::new(
+      for chunk in winner_rows.chunks(PAGE_MAX_ITEMS) {
+        let page = page::MembershipPage::new(
           chunk
             .iter()
             .map(|index| decoded[*index].1.clone())
@@ -96,8 +98,7 @@ impl Lane for DescriptorsLane {
           None,
         )?;
         let (installed, skipped) =
-          crate::membership::store::apply_descriptor_batch_ctx(store, ctx.entropy.as_ref(), &page)
-            .await?;
+          store::apply_descriptor_batch_ctx(store, ctx.entropy.as_ref(), &page).await?;
         skipped_ids.extend(skipped);
         for index in chunk {
           let descriptor = &decoded[*index].1;
@@ -105,12 +106,8 @@ impl Lane for DescriptorsLane {
             // The audit event is the propagation path proof: a
             // descriptor exists on this peer only because these rows
             // carried it.
-            crate::audit::descriptor_installed(descriptor.node().as_str(), descriptor.revision());
-            crate::membership::sync::member_changed(
-              ctx.events,
-              ctx.revision,
-              descriptor.node().clone(),
-            );
+            descriptor_installed(descriptor.node().as_str(), descriptor.revision());
+            sync::member_changed(ctx.events, ctx.revision, descriptor.node().clone());
           }
         }
       }
@@ -134,6 +131,6 @@ impl Lane for DescriptorsLane {
     // rows-to-installed ratio is the reconcile plane's equivalent of the
     // page counter it replaces. The eager-delta piggyback is payload
     // crossing a session, so it counts exactly like a ROWS message.
-    crate::audit::membership_page_emitted(rows);
+    membership_page_emitted(rows);
   }
 }

@@ -1,6 +1,11 @@
+use std::{collections::BTreeMap, time::SystemTime};
+
 use crate::{
-  Endpoint, Error, ErrorKind, NodeId, PublicKey, QualifiedTag, Result,
+  Digest, Endpoint, Error, ErrorKind, FeatureTag, LabelKey, LabelSet, LabelValue, NodeId,
+  PageCursor, PublicKey, QualifiedTag, ResourceLabels, ResourceName, ResourceVersion, Result,
+  TaskError, TaskId, TaskKind, TaskOutput, TaskPhase,
   identity::{ListenerId, SessionId},
+  task::TaskStatusRecord,
 };
 
 /// The outcome of one receipt-retention pass: how many anchored receipts
@@ -105,7 +110,7 @@ macro_rules! page_view {
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub struct $name {
       items: Vec<$item>,
-      next: Option<crate::PageCursor>,
+      next: Option<PageCursor>,
     }
 
     impl $name {
@@ -113,11 +118,11 @@ macro_rules! page_view {
         &self.items
       }
 
-      pub fn next(&self) -> Option<&crate::PageCursor> {
+      pub fn next(&self) -> Option<&PageCursor> {
         self.next.as_ref()
       }
 
-      pub(crate) fn new(items: Vec<$item>, next: Option<crate::PageCursor>) -> Self {
+      pub(crate) fn new(items: Vec<$item>, next: Option<PageCursor>) -> Self {
         Self { items, next }
       }
     }
@@ -136,20 +141,20 @@ page_view!(
 /// becomes a node-wide authorization claim.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionFeatureView {
-  feature: crate::FeatureTag,
-  definition_digest: crate::Digest,
+  feature: FeatureTag,
+  definition_digest: Digest,
 }
 
 impl SessionFeatureView {
-  pub fn feature(&self) -> &crate::FeatureTag {
+  pub fn feature(&self) -> &FeatureTag {
     &self.feature
   }
 
-  pub fn definition_digest(&self) -> &crate::Digest {
+  pub fn definition_digest(&self) -> &Digest {
     &self.definition_digest
   }
 
-  pub(crate) const fn new(feature: crate::FeatureTag, definition_digest: crate::Digest) -> Self {
+  pub(crate) const fn new(feature: FeatureTag, definition_digest: Digest) -> Self {
     Self {
       feature,
       definition_digest,
@@ -239,8 +244,8 @@ pub(crate) struct ObservabilityCounts {
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct ObservabilitySnapshot {
-  captured_at: std::time::SystemTime,
-  counters: std::collections::BTreeMap<QualifiedTag, u64>,
+  captured_at: SystemTime,
+  counters: BTreeMap<QualifiedTag, u64>,
 }
 
 impl ObservabilitySnapshot {
@@ -273,15 +278,13 @@ impl ObservabilitySnapshot {
   }
 
   /// The local host wall-clock instant of the capture.
-  pub fn captured_at(&self) -> std::time::SystemTime {
+  pub fn captured_at(&self) -> SystemTime {
     self.captured_at
   }
 
   /// Builds the snapshot from the runtime collectors; every well-known
   /// tag is present exactly once, in canonical order.
-  pub(crate) fn new(
-    captured_at: std::time::SystemTime, counts: ObservabilityCounts,
-  ) -> Result<Self> {
+  pub(crate) fn new(captured_at: SystemTime, counts: ObservabilityCounts) -> Result<Self> {
     let counters: [(&str, u64); 10] = [
       (Self::SESSIONS, count(counts.sessions)?),
       (Self::LISTENERS, count(counts.listeners)?),
@@ -306,7 +309,7 @@ impl ObservabilitySnapshot {
         u64::from(counts.storage_available),
       ),
     ];
-    let mut map = std::collections::BTreeMap::new();
+    let mut map = BTreeMap::new();
     for (tag, value) in counters {
       let parsed = QualifiedTag::parse(tag)?;
       if map.insert(parsed, value).is_some() {
@@ -385,11 +388,11 @@ pub struct MemberView {
   node_id: NodeId,
   public_key: PublicKey,
   owner_revision: u64,
-  digest: crate::Digest,
+  digest: Digest,
   connectivity: ConnectivityStatus,
   status: MemberStatus,
   endpoints: Vec<Endpoint>,
-  labels: crate::LabelSet,
+  labels: LabelSet,
 }
 
 /// The node's membership-removal state as observed from the local
@@ -421,7 +424,7 @@ impl MemberView {
     self.owner_revision
   }
 
-  pub fn digest(&self) -> &crate::Digest {
+  pub fn digest(&self) -> &Digest {
     &self.digest
   }
 
@@ -434,7 +437,7 @@ impl MemberView {
   }
 
   /// The member's node-owned capability labels.
-  pub fn labels(&self) -> &crate::LabelSet {
+  pub fn labels(&self) -> &LabelSet {
     &self.labels
   }
 
@@ -447,8 +450,8 @@ impl MemberView {
   }
 
   pub(crate) fn new(
-    node_id: NodeId, public_key: PublicKey, owner_revision: u64, digest: crate::Digest,
-    connectivity: ConnectivityStatus, endpoints: Vec<Endpoint>, labels: crate::LabelSet,
+    node_id: NodeId, public_key: PublicKey, owner_revision: u64, digest: Digest,
+    connectivity: ConnectivityStatus, endpoints: Vec<Endpoint>, labels: LabelSet,
   ) -> Self {
     Self {
       node_id,
@@ -477,16 +480,16 @@ impl MemberView {
 pub struct NodeMetadataPatch {
   add_endpoints: Vec<Endpoint>,
   remove_endpoints: Vec<Endpoint>,
-  set_labels: Vec<(crate::LabelKey, crate::LabelValue)>,
-  remove_labels: Vec<crate::LabelKey>,
+  set_labels: Vec<(LabelKey, LabelValue)>,
+  remove_labels: Vec<LabelKey>,
 }
 
 /// The validated edits carried by one [`NodeMetadataPatch`].
 pub(crate) struct PatchParts {
   pub(crate) add_endpoints: Vec<Endpoint>,
   pub(crate) remove_endpoints: Vec<Endpoint>,
-  pub(crate) set_labels: Vec<(crate::LabelKey, crate::LabelValue)>,
-  pub(crate) remove_labels: Vec<crate::LabelKey>,
+  pub(crate) set_labels: Vec<(LabelKey, LabelValue)>,
+  pub(crate) remove_labels: Vec<LabelKey>,
 }
 
 impl NodeMetadataPatch {
@@ -496,7 +499,7 @@ impl NodeMetadataPatch {
 
   /// Adds one endpoint candidate. Duplicates within one patch are
   /// rejected.
-  pub fn add_endpoint(mut self, endpoint: Endpoint) -> crate::Result<Self> {
+  pub fn add_endpoint(mut self, endpoint: Endpoint) -> Result<Self> {
     if self.add_endpoints.contains(&endpoint) {
       return Err(Error::conflict("node metadata endpoint"));
     }
@@ -506,16 +509,14 @@ impl NodeMetadataPatch {
 
   /// Removes one endpoint candidate; removing an unknown endpoint fails.
   /// Removals apply to the record as it exists after the additions.
-  pub fn remove_endpoint(mut self, endpoint: Endpoint) -> crate::Result<Self> {
+  pub fn remove_endpoint(mut self, endpoint: Endpoint) -> Result<Self> {
     self.remove_endpoints.push(endpoint);
     Ok(self)
   }
 
   /// Sets one capability label. Setting the same key twice in one patch
   /// is rejected.
-  pub fn set_capability(
-    mut self, key: crate::LabelKey, value: crate::LabelValue,
-  ) -> crate::Result<Self> {
+  pub fn set_capability(mut self, key: LabelKey, value: LabelValue) -> Result<Self> {
     if self.set_labels.iter().any(|(existing, _)| existing == &key) {
       return Err(Error::conflict("node metadata label"));
     }
@@ -525,7 +526,7 @@ impl NodeMetadataPatch {
 
   /// Removes one capability label; removing an unknown key fails at
   /// apply time against the current record.
-  pub fn remove_capability(mut self, key: crate::LabelKey) -> crate::Result<Self> {
+  pub fn remove_capability(mut self, key: LabelKey) -> Result<Self> {
     self.remove_labels.push(key);
     Ok(self)
   }
@@ -553,27 +554,25 @@ page_view!(
 /// removal evidence stays internal, and a removed name reads as absent.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResourceView {
-  name: crate::ResourceName,
-  labels: crate::ResourceLabels,
-  version: crate::ResourceVersion,
+  name: ResourceName,
+  labels: ResourceLabels,
+  version: ResourceVersion,
 }
 
 impl ResourceView {
-  pub fn name(&self) -> &crate::ResourceName {
+  pub fn name(&self) -> &ResourceName {
     &self.name
   }
 
-  pub fn labels(&self) -> &crate::ResourceLabels {
+  pub fn labels(&self) -> &ResourceLabels {
     &self.labels
   }
 
-  pub fn version(&self) -> &crate::ResourceVersion {
+  pub fn version(&self) -> &ResourceVersion {
     &self.version
   }
 
-  pub(crate) fn new(
-    name: crate::ResourceName, labels: crate::ResourceLabels, version: crate::ResourceVersion,
-  ) -> Self {
+  pub(crate) fn new(name: ResourceName, labels: ResourceLabels, version: ResourceVersion) -> Self {
     Self {
       name,
       labels,
@@ -722,7 +721,7 @@ pub struct TopologyEdgeView {
   source: NodeId,
   destination: NodeId,
   connected: bool,
-  observed_at: std::time::SystemTime,
+  observed_at: SystemTime,
 }
 
 impl TopologyEdgeView {
@@ -738,12 +737,12 @@ impl TopologyEdgeView {
     self.connected
   }
 
-  pub fn observed_at(&self) -> std::time::SystemTime {
+  pub fn observed_at(&self) -> SystemTime {
     self.observed_at
   }
 
   pub(crate) fn new(
-    source: NodeId, destination: NodeId, connected: bool, observed_at: std::time::SystemTime,
+    source: NodeId, destination: NodeId, connected: bool, observed_at: SystemTime,
   ) -> Self {
     Self {
       source,
@@ -764,29 +763,29 @@ page_view!(
 /// cursor.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PageSpec {
-  cursor: Option<crate::PageCursor>,
+  cursor: Option<PageCursor>,
   limit: usize,
 }
 
 impl PageSpec {
-  pub fn first(limit: usize) -> crate::Result<Self> {
+  pub fn first(limit: usize) -> Result<Self> {
     Self::build(None, limit)
   }
 
-  pub fn after(cursor: crate::PageCursor, limit: usize) -> crate::Result<Self> {
+  pub fn after(cursor: PageCursor, limit: usize) -> Result<Self> {
     Self::build(Some(cursor), limit)
   }
 
   /// The single limit check behind both constructors: a first page and a
   /// continuation differ only in their cursor.
-  fn build(cursor: Option<crate::PageCursor>, limit: usize) -> crate::Result<Self> {
+  fn build(cursor: Option<PageCursor>, limit: usize) -> Result<Self> {
     if limit == 0 {
-      return Err(crate::Error::invalid_input("page limit"));
+      return Err(Error::invalid_input("page limit"));
     }
     Ok(Self { cursor, limit })
   }
 
-  pub(crate) const fn cursor(&self) -> Option<&crate::PageCursor> {
+  pub(crate) const fn cursor(&self) -> Option<&PageCursor> {
     self.cursor.as_ref()
   }
 
@@ -860,31 +859,31 @@ page_view!(
 /// repeatedly readable surface.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TaskView {
-  id: crate::TaskId,
-  kind: crate::TaskKind,
-  phase: crate::TaskPhase,
+  id: TaskId,
+  kind: TaskKind,
+  phase: TaskPhase,
   attempts: u32,
-  created: std::time::SystemTime,
-  started: Option<std::time::SystemTime>,
-  finished: Option<std::time::SystemTime>,
-  error: Option<crate::TaskError>,
-  output: Option<crate::TaskOutput>,
+  created: SystemTime,
+  started: Option<SystemTime>,
+  finished: Option<SystemTime>,
+  error: Option<TaskError>,
+  output: Option<TaskOutput>,
 }
 
 impl TaskView {
   /// The task's admission-ordered id.
-  pub const fn id(&self) -> &crate::TaskId {
+  pub const fn id(&self) -> &TaskId {
     &self.id
   }
 
-  /// The admitted kind: a core verb's [`TaskKind`](crate::TaskKind)
+  /// The admitted kind: a core verb's [`TaskKind`](TaskKind)
   /// constant, or a caller-registered tag.
-  pub const fn kind(&self) -> &crate::TaskKind {
+  pub const fn kind(&self) -> &TaskKind {
     &self.kind
   }
 
   /// The current phase. `Succeeded` and `Failed` are terminal.
-  pub const fn phase(&self) -> crate::TaskPhase {
+  pub const fn phase(&self) -> TaskPhase {
     self.phase
   }
 
@@ -894,31 +893,31 @@ impl TaskView {
   }
 
   /// The host wall clock at admission (observability only).
-  pub const fn created(&self) -> std::time::SystemTime {
+  pub const fn created(&self) -> SystemTime {
     self.created
   }
 
   /// The host wall clock at the first reconcile spawn, once one ran
   /// (observability only).
-  pub const fn started(&self) -> Option<std::time::SystemTime> {
+  pub const fn started(&self) -> Option<SystemTime> {
     self.started
   }
 
   /// The host wall clock at the terminal transition, once one happened
   /// (observability only).
-  pub const fn finished(&self) -> Option<std::time::SystemTime> {
+  pub const fn finished(&self) -> Option<SystemTime> {
     self.finished
   }
 
   /// The typed terminal failure, when the task failed.
-  pub fn error(&self) -> Option<crate::TaskError> {
+  pub fn error(&self) -> Option<TaskError> {
     self.error.clone()
   }
 
   /// The succeeded task's output: the payload bytes. For the credential
   /// kinds the payload is the issued generation's expiry observation
   /// only — see [`TaskView`].
-  pub const fn output(&self) -> Option<&crate::TaskOutput> {
+  pub const fn output(&self) -> Option<&TaskOutput> {
     self.output.as_ref()
   }
 
@@ -926,8 +925,7 @@ impl TaskView {
   /// credential slot is deliberately not part of the input: no view can
   /// carry the secret.
   pub(crate) fn from_record(
-    id: crate::TaskId, kind: crate::TaskKind, record: &crate::task::TaskStatusRecord,
-    output: Option<crate::TaskOutput>,
+    id: TaskId, kind: TaskKind, record: &TaskStatusRecord, output: Option<TaskOutput>,
   ) -> Self {
     Self {
       id,
@@ -1016,7 +1014,7 @@ impl ConnectionDegreeView {
 pub struct RecoveryView {
   is_connected: bool,
   unreachable_members: usize,
-  next_attempt_at: Option<std::time::SystemTime>,
+  next_attempt_at: Option<SystemTime>,
 }
 
 impl RecoveryView {
@@ -1041,12 +1039,12 @@ impl RecoveryView {
   /// controller is recovering (isolated). `None` when connected or idle.
   /// Expected convergence after an isolation event is bounded by the
   /// sync tick cadence plus the current backoff step.
-  pub const fn next_attempt_at(&self) -> Option<std::time::SystemTime> {
+  pub const fn next_attempt_at(&self) -> Option<SystemTime> {
     self.next_attempt_at
   }
 
   pub(crate) const fn new(
-    is_connected: bool, unreachable_members: usize, next_attempt_at: Option<std::time::SystemTime>,
+    is_connected: bool, unreachable_members: usize, next_attempt_at: Option<SystemTime>,
   ) -> Self {
     Self {
       is_connected,

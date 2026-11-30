@@ -18,9 +18,12 @@ pub(crate) mod wire;
 
 use std::{
   collections::BTreeMap,
-  fmt,
+  fmt, future,
   pin::Pin,
-  sync::Arc,
+  sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+  },
   task::{Context, Poll},
   time::SystemTime,
 };
@@ -31,8 +34,12 @@ use tokio::sync::oneshot;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::{
-  Error, ErrorKind, NodeId, ProtocolTag, QualifiedTag, Result, TraceId, api::BoxFuture,
-  extension_registry::ExtensionRegistry, runtime::RuntimeClient,
+  Error, ErrorKind, NodeId, ProtocolTag, QualifiedTag, Result, Selector, TraceId,
+  api::BoxFuture,
+  extension_registry::ExtensionRegistry,
+  routing::{path_entry_bound, validate_path_shape},
+  runtime::RuntimeClient,
+  time::now,
 };
 
 /// The caller-selected routing policy for one stream: the canonical tag
@@ -126,7 +133,7 @@ pub enum StreamTarget {
   Exact(NodeId),
   /// Delivers to the single node a registered load-balancing policy
   /// selects among the label-matching members.
-  MatchingNodes(crate::Selector),
+  MatchingNodes(Selector),
   /// Delivers along the caller's ordered path: `path` lists the nodes the
   /// stream is forwarded through, excluding this node and ending at
   /// `destination`. Admission validates the path and then every hop
@@ -150,9 +157,9 @@ pub enum StreamTarget {
 pub(crate) fn validate_caller_path(
   destination: &NodeId, path: &[NodeId], max_hops: u32,
 ) -> Result<()> {
-  crate::routing::validate_path_shape(
+  validate_path_shape(
     path,
-    STREAM_PATH_MAX_HOPS.min(crate::routing::path_entry_bound(max_hops)),
+    STREAM_PATH_MAX_HOPS.min(path_entry_bound(max_hops)),
     "stream path",
   )?;
   if path.last() != Some(destination) {
@@ -760,26 +767,25 @@ pub(crate) enum StreamItem {
 /// an [`StreamItem::Interrupted`] terminal ends the prefix the same way
 /// while the channel itself stays open for the reader's teardown.
 pub(crate) fn channel_body(receiver: tokio::sync::mpsc::Receiver<StreamItem>) -> BodyStream {
-  let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let ended = Arc::new(AtomicBool::new(false));
   let observed = Arc::clone(&ended);
   let body = ReceiverStream::new(receiver)
     .map(move |item| match item {
       StreamItem::Chunk(bytes) => Some(Ok(bytes)),
       StreamItem::End => {
-        observed.store(true, std::sync::atomic::Ordering::SeqCst);
+        observed.store(true, Ordering::SeqCst);
         None
       }
       // A truncated terminal ends the prefix without the completed
       // flag: the tail below turns that into exactly one typed error.
       StreamItem::Interrupted => None,
     })
-    .take_while(|item| std::future::ready(item.is_some()))
-    .filter_map(std::future::ready);
+    .take_while(|item| future::ready(item.is_some()))
+    .filter_map(future::ready);
   let tail = futures_util::stream::once(async move {
-    (!ended.load(std::sync::atomic::Ordering::SeqCst))
-      .then(|| Err(Error::stream_interrupted("packet stream")))
+    (!ended.load(Ordering::SeqCst)).then(|| Err(Error::stream_interrupted("packet stream")))
   })
-  .filter_map(std::future::ready);
+  .filter_map(future::ready);
   Box::pin(body.chain(tail))
 }
 
@@ -805,7 +811,7 @@ impl RouteRecord {
       selected_node: Some(selected_node),
       state: RouteState::Routing,
       bytes_forwarded: 0,
-      updated_at: crate::time::now(),
+      updated_at: now(),
       internal: false,
     }
   }
@@ -824,19 +830,19 @@ impl RouteRecord {
       selected_node: None,
       state: RouteState::Routing,
       bytes_forwarded: 0,
-      updated_at: crate::time::now(),
+      updated_at: now(),
       internal: false,
     }
   }
 
   pub(crate) fn update(&mut self, state: RouteState) {
     self.state = state;
-    self.updated_at = crate::time::now();
+    self.updated_at = now();
   }
 
   pub(crate) fn forward(&mut self, bytes: u64) {
     self.bytes_forwarded = self.bytes_forwarded.saturating_add(bytes);
-    self.updated_at = crate::time::now();
+    self.updated_at = now();
   }
 
   pub(crate) fn view(&self) -> RouteStatusView {

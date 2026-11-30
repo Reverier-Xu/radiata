@@ -1,21 +1,23 @@
 use std::{
   collections::VecDeque,
-  future,
+  future, io, pin,
   sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
   },
+  time::Duration,
 };
 
 use crate::{
   BoxFuture, CommitOutcome, CommitReceipt, Digest, Error, ErrorKind, ProviderErrorContext,
-  ProviderErrorKind, QualifiedTag, ReconcileOutcome, Result, StoreCapabilities, StoreExpectation,
-  StoreKey, StoreNamespace, StoreOperation, StoreRequirements, StoreRevision, StoreTransaction,
-  StoreValue, TransactionId,
+  ProviderErrorKind, QualifiedTag, ReconcileOutcome, Result, StoreCapabilities, StoreEntry,
+  StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreRequirements, StoreRevision,
+  StoreTransaction, StoreValue, TransactionId,
   provider::{Storage, StorageFactory, StoreScan, StoreSnapshot},
   storage::{
     CommitState, MetadataStore, PendingCommit,
-    contract::helpers,
+    contract::{ReferenceFactory, helpers},
+    families, migration,
     receipt::{PreparedTransaction, prepare_internal_transaction},
     test_util::transaction_id,
   },
@@ -64,7 +66,7 @@ struct EmptySnapshot {
 struct EmptyScan;
 
 impl StoreScan for EmptyScan {
-  fn next<'a>(&'a mut self) -> BoxFuture<'a, Result<Option<crate::StoreEntry>>> {
+  fn next<'a>(&'a mut self) -> BoxFuture<'a, Result<Option<StoreEntry>>> {
     Box::pin(async { Ok(None) })
   }
 }
@@ -81,11 +83,11 @@ impl StoreSnapshot for EmptySnapshot {
       // The scripted store presents the production schema baseline, so
       // the open-time schema gate accepts it without writing, and the
       // scripted commits stay reserved for the test's own transactions.
-      let schema = crate::storage::migration::schema_namespace()?;
-      if namespace == &schema && key == &crate::storage::migration::schema_key() {
-        return Ok(Some(crate::storage::migration::encode_schema_record(
-          crate::storage::migration::BASE_RECORD_KIND,
-          crate::storage::migration::METADATA_SCHEMA_V1,
+      let schema = migration::schema_namespace()?;
+      if namespace == &schema && key == &migration::schema_key() {
+        return Ok(Some(migration::encode_schema_record(
+          migration::BASE_RECORD_KIND,
+          migration::METADATA_SCHEMA_V1,
         )));
       }
       Ok(None)
@@ -564,17 +566,17 @@ struct LogCapture {
   buffer: Arc<Mutex<Vec<u8>>>,
 }
 
-impl std::io::Write for LogCapture {
-  fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+impl io::Write for LogCapture {
+  fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
     self
       .buffer
       .lock()
-      .map_err(|_| std::io::Error::other("log capture"))?
+      .map_err(|_| io::Error::other("log capture"))?
       .extend_from_slice(bytes);
     Ok(bytes.len())
   }
 
-  fn flush(&mut self) -> std::io::Result<()> {
+  fn flush(&mut self) -> io::Result<()> {
     Ok(())
   }
 }
@@ -658,7 +660,7 @@ async fn scripted(
     state: Arc::clone(&state),
   });
   (
-    MetadataStore::open(&factory, std::time::Duration::from_secs(30))
+    MetadataStore::open(&factory, Duration::from_secs(30))
       .await
       .unwrap(),
     state,
@@ -698,12 +700,8 @@ fn revision(index: u8) -> StoreRevision {
 #[tokio::test]
 async fn namespace_write_epochs_drive_the_incremental_scan() {
   let (store, _state) = scripted(vec![], vec![]).await;
-  let descriptors =
-    crate::storage::families::namespace(crate::storage::families::NODE_DESCRIPTOR_NAMESPACE)
-      .unwrap();
-  let bindings =
-    crate::storage::families::namespace(crate::storage::families::IDENTITY_BINDING_NAMESPACE)
-      .unwrap();
+  let descriptors = families::namespace(families::NODE_DESCRIPTOR_NAMESPACE).unwrap();
+  let bindings = families::namespace(families::IDENTITY_BINDING_NAMESPACE).unwrap();
   store.note_local_write_in(&descriptors);
   store.note_local_write_in(&bindings);
   let epoch = store.register_epoch();
@@ -739,7 +737,7 @@ async fn namespace_write_epochs_drive_the_incremental_scan() {
 async fn writer_permit_queues_sibling_futures_in_the_same_task() {
   let (store, _state) = scripted(vec![], vec![]).await;
   let held = store.write_permit().await;
-  let mut sibling = std::pin::pin!(store.write_permit());
+  let mut sibling = pin::pin!(store.write_permit());
   assert!(
     futures_util::poll!(sibling.as_mut()).is_pending(),
     "a sibling future in the same task must wait for the section, not share it"
@@ -769,7 +767,7 @@ async fn writer_permit_transfers_into_an_inner_section_without_reacquiring() {
   )
   .await;
   let permit = store.write_permit().await;
-  let mut sibling = std::pin::pin!(store.write_permit());
+  let mut sibling = pin::pin!(store.write_permit());
   assert!(futures_util::poll!(sibling.as_mut()).is_pending());
   assert!(matches!(
     commit_inside_section(&permit, &store, submitted)
@@ -803,10 +801,8 @@ async fn commit_inside_section(
 /// every catalog family.
 #[tokio::test]
 async fn the_plain_write_entry_refuses_core_verb_gated_families() {
-  let factory: Arc<dyn StorageFactory> = Arc::new(crate::storage::contract::ReferenceFactory::new(
-    complete_capabilities(),
-  ));
-  let store = MetadataStore::open(&factory, std::time::Duration::from_secs(30))
+  let factory: Arc<dyn StorageFactory> = Arc::new(ReferenceFactory::new(complete_capabilities()));
+  let store = MetadataStore::open(&factory, Duration::from_secs(30))
     .await
     .unwrap();
   let put = |namespace: StoreNamespace| StoreOperation::Put {
@@ -815,15 +811,9 @@ async fn the_plain_write_entry_refuses_core_verb_gated_families() {
     expected: StoreExpectation::Absent,
     value: StoreValue::new(Arc::from(b"probe".to_vec())),
   };
-  let descriptor_namespace =
-    crate::storage::families::namespace(crate::storage::families::NODE_DESCRIPTOR_NAMESPACE)
-      .unwrap();
-  let register_namespace =
-    crate::storage::families::namespace(crate::storage::families::RESOURCE_RECORD_NAMESPACE)
-      .unwrap();
-  let feed_namespace =
-    crate::storage::families::namespace(crate::storage::families::RESOURCE_CHANGE_FEED_NAMESPACE)
-      .unwrap();
+  let descriptor_namespace = families::namespace(families::NODE_DESCRIPTOR_NAMESPACE).unwrap();
+  let register_namespace = families::namespace(families::RESOURCE_RECORD_NAMESPACE).unwrap();
+  let feed_namespace = families::namespace(families::RESOURCE_CHANGE_FEED_NAMESPACE).unwrap();
   let foreign_namespace =
     StoreNamespace::new(QualifiedTag::parse("radiata.woooo.tech/metadata/not-a-family").unwrap());
 
@@ -884,8 +874,7 @@ async fn the_plain_write_entry_refuses_core_verb_gated_families() {
     .await
     .unwrap()
     .get(
-      &crate::storage::families::namespace(crate::storage::families::NODE_DESCRIPTOR_NAMESPACE)
-        .unwrap(),
+      &families::namespace(families::NODE_DESCRIPTOR_NAMESPACE).unwrap(),
       &StoreKey::new(Arc::from(b"admission-probe".as_slice())),
     )
     .await
@@ -913,15 +902,14 @@ async fn the_plain_write_entry_refuses_core_verb_gated_families() {
 /// other family is core-verb-gated.
 #[test]
 fn the_catalog_admits_external_writes_only_for_the_resource_namespaces() {
-  for family in crate::storage::families::metadata_families() {
+  for family in families::metadata_families() {
     let namespace = family.namespace().unwrap();
-    let admitted = crate::storage::families::external_write_admitted(&namespace).unwrap();
+    let admitted = families::external_write_admitted(&namespace).unwrap();
     assert_eq!(
       admitted,
       matches!(
         family.namespace_tag(),
-        crate::storage::families::RESOURCE_RECORD_NAMESPACE
-          | crate::storage::families::RESOURCE_CHANGE_FEED_NAMESPACE
+        families::RESOURCE_RECORD_NAMESPACE | families::RESOURCE_CHANGE_FEED_NAMESPACE
       ),
       "family {}",
       family.namespace_tag()
@@ -930,7 +918,7 @@ fn the_catalog_admits_external_writes_only_for_the_resource_namespaces() {
   let unknown =
     StoreNamespace::new(QualifiedTag::parse("radiata.woooo.tech/metadata/not-a-family").unwrap());
   assert_eq!(
-    crate::storage::families::external_write_admitted(&unknown)
+    families::external_write_admitted(&unknown)
       .unwrap_err()
       .kind(),
     ErrorKind::InvalidInput,
@@ -947,12 +935,11 @@ fn the_resource_register_is_declared_publicly_readable() {
 
   // The declaration itself is pinned: exactly the resource register
   // carries PublicRead visibility.
-  for family in crate::storage::families::metadata_families() {
-    let public_read =
-      family.policy().visibility() == crate::storage::families::FamilyVisibility::PublicRead;
+  for family in families::metadata_families() {
+    let public_read = family.policy().visibility() == families::FamilyVisibility::PublicRead;
     assert_eq!(
       public_read,
-      family.namespace_tag() == crate::storage::families::RESOURCE_RECORD_NAMESPACE,
+      family.namespace_tag() == families::RESOURCE_RECORD_NAMESPACE,
       "family {}",
       family.namespace_tag()
     );

@@ -25,13 +25,22 @@
 //! `#[cfg(test)]`; the production surface stays exactly the record
 //! writer, decoder, and sweeps.
 
-use std::time::{Duration, SystemTime};
+use std::{
+  sync::Arc,
+  time::{Duration, SystemTime},
+};
 
 use minicbor::{Decode, Encode};
 
 use crate::{
-  Error, ErrorKind, NodeId, Result, TraceId, api::Entropy, packet::RouteState,
-  protocol::decode_canonical_strict, storage::MetadataStore, time::WallClock,
+  CommitOutcome, Digest, Error, ErrorKind, NodeId, Result, StoreExpectation, StoreKey,
+  StoreNamespace, StoreOperation, StoreValue, TraceId, TransactionId,
+  api::Entropy,
+  packet::RouteState,
+  protocol::{CONTROL_CBOR_LIMITS, decode_canonical_strict, encode_canonical},
+  provider::{commit_verdict, snapshot_expectation},
+  storage::{MetadataStore, families},
+  time::{WallClock, from_millis, to_millis},
 };
 
 /// The durable schema and namespace of one route-trace record.
@@ -234,7 +243,7 @@ struct TraceWire {
 
 fn encode_canonical_record(record: &TraceRecord) -> Result<Vec<u8>> {
   let (phase_code, failure) = persist_code(&record.phase)?;
-  crate::protocol::encode_canonical(
+  encode_canonical(
     &TraceWire {
       schema: TRACE_SCHEMA.to_owned(),
       record_version: 1,
@@ -244,20 +253,17 @@ fn encode_canonical_record(record: &TraceRecord) -> Result<Vec<u8>> {
       attempts: record.attempts,
       phase: phase_code,
       failure,
-      updated_at_millis: crate::time::to_millis(record.updated_at),
+      updated_at_millis: to_millis(record.updated_at),
     },
-    crate::protocol::CONTROL_CBOR_LIMITS,
+    CONTROL_CBOR_LIMITS,
   )
 }
 
 /// The single canonical trace-record decoder: canonical encoding, schema,
 /// version, and field validation fail closed.
 pub(crate) fn decode_trace_record(bytes: &[u8]) -> Result<TraceRecord> {
-  let wire: TraceWire = decode_canonical_strict(
-    bytes,
-    crate::protocol::CONTROL_CBOR_LIMITS,
-    "route trace canonical",
-  )?;
+  let wire: TraceWire =
+    decode_canonical_strict(bytes, CONTROL_CBOR_LIMITS, "route trace canonical")?;
   if wire.schema != TRACE_SCHEMA || wire.record_version != 1 {
     return Err(Error::invalid_input("route trace schema"));
   }
@@ -267,16 +273,16 @@ pub(crate) fn decode_trace_record(bytes: &[u8]) -> Result<TraceRecord> {
     destination: wire.destination.parse()?,
     attempts: wire.attempts,
     phase: phase_from_code(wire.phase, wire.failure)?,
-    updated_at: crate::time::from_millis(wire.updated_at_millis),
+    updated_at: from_millis(wire.updated_at_millis),
   })
 }
 
-fn namespace() -> Result<crate::StoreNamespace> {
-  crate::storage::families::namespace(TRACE_NAMESPACE)
+fn namespace() -> Result<StoreNamespace> {
+  families::namespace(TRACE_NAMESPACE)
 }
 
-fn key(trace_id: &TraceId) -> crate::StoreKey {
-  crate::StoreKey::new(std::sync::Arc::from(trace_id.as_str().as_bytes().to_vec()))
+fn key(trace_id: &TraceId) -> StoreKey {
+  StoreKey::new(Arc::from(trace_id.as_str().as_bytes().to_vec()))
 }
 
 /// Persists one route-trace record through one conditional transaction.
@@ -291,18 +297,18 @@ pub(crate) async fn put_trace(
   let space = namespace()?;
   let key = key(&record.trace_id);
   let snapshot = store.snapshot().await?;
-  let expected = crate::provider::snapshot_expectation(snapshot.as_ref(), &space, &key).await?;
+  let expected = snapshot_expectation(snapshot.as_ref(), &space, &key).await?;
   let transaction = store.prepare_core_verb_transaction(
-    crate::TransactionId::generate(entropy)?,
+    TransactionId::generate(entropy)?,
     snapshot.revision().clone(),
-    vec![crate::StoreOperation::Put {
+    vec![StoreOperation::Put {
       namespace: space,
       key,
       expected,
-      value: crate::StoreValue::new(std::sync::Arc::from(encoded)),
+      value: StoreValue::new(Arc::from(encoded)),
     }],
   )?;
-  crate::provider::commit_verdict(store.commit(transaction).await?, "route trace")?;
+  commit_verdict(store.commit(transaction).await?, "route trace")?;
   Ok(())
 }
 
@@ -347,7 +353,7 @@ pub(crate) async fn terminate_stale(
   let space = namespace()?;
   let snapshot = store.snapshot().await?;
   let mut scan = snapshot.scan(&space, &[]).await?;
-  let mut stale: Vec<(crate::StoreKey, crate::Digest, TraceRecord)> = Vec::new();
+  let mut stale: Vec<(StoreKey, Digest, TraceRecord)> = Vec::new();
   while let Some(entry) = scan.next().await? {
     let record = match decode_trace_record(entry.value().as_bytes()) {
       Ok(record) => record,
@@ -368,7 +374,7 @@ pub(crate) async fn terminate_stale(
       continue;
     }
     stale.push((
-      crate::StoreKey::new(std::sync::Arc::from(entry.key().as_bytes().to_vec())),
+      StoreKey::new(Arc::from(entry.key().as_bytes().to_vec())),
       entry.value().digest().clone(),
       record,
     ));
@@ -379,11 +385,11 @@ pub(crate) async fn terminate_stale(
   for (key, digest, mut record) in stale {
     record.updated_at = now;
     let value = record.failed(ErrorKind::StreamInterrupted).encode()?;
-    operations.push(crate::StoreOperation::Put {
+    operations.push(StoreOperation::Put {
       namespace: space.clone(),
       key,
-      expected: crate::StoreExpectation::Exact(digest),
-      value: crate::StoreValue::new(std::sync::Arc::from(value)),
+      expected: StoreExpectation::Exact(digest),
+      value: StoreValue::new(Arc::from(value)),
     });
   }
   apply_batched(store, entropy, operations).await
@@ -405,8 +411,8 @@ pub(crate) async fn sweep(
   let now = clock.now();
   let snapshot = store.snapshot().await?;
   let mut scan = snapshot.scan(&space, &[]).await?;
-  let mut expired: Vec<(crate::StoreKey, crate::Digest, SystemTime)> = Vec::new();
-  let mut fresh_terminals: Vec<(crate::StoreKey, crate::Digest, SystemTime)> = Vec::new();
+  let mut expired: Vec<(StoreKey, Digest, SystemTime)> = Vec::new();
+  let mut fresh_terminals: Vec<(StoreKey, Digest, SystemTime)> = Vec::new();
   while let Some(entry) = scan.next().await? {
     let record = match decode_trace_record(entry.value().as_bytes()) {
       Ok(record) => record,
@@ -428,7 +434,7 @@ pub(crate) async fn sweep(
       continue;
     }
     let item = (
-      crate::StoreKey::new(std::sync::Arc::from(entry.key().as_bytes().to_vec())),
+      StoreKey::new(Arc::from(entry.key().as_bytes().to_vec())),
       entry.value().digest().clone(),
       record.updated_at,
     );
@@ -447,7 +453,7 @@ pub(crate) async fn sweep(
   // them against the cap would evict fresh terminals below the caller's
   // bound. Enforce it oldest-first across the fresh terminals.
   let overflow = fresh_terminals.len().saturating_sub(terminal_cap);
-  let mut removals: Vec<(crate::StoreKey, crate::Digest)> = expired
+  let mut removals: Vec<(StoreKey, Digest)> = expired
     .into_iter()
     .map(|(key, digest, _)| (key, digest))
     .collect();
@@ -465,7 +471,7 @@ pub(crate) async fn sweep(
   // place for the next bounded pass to retry.
   let operations = removals
     .into_iter()
-    .map(|(key, digest)| crate::StoreOperation::Delete {
+    .map(|(key, digest)| StoreOperation::Delete {
       namespace: space.clone(),
       key,
       expected: digest,
@@ -477,7 +483,7 @@ pub(crate) async fn sweep(
 /// Applies up to [`MAX_BATCH_OPERATIONS`] conditional operations per
 /// transaction until the batch is exhausted.
 async fn apply_batched(
-  store: &MetadataStore, entropy: &dyn Entropy, operations: Vec<crate::StoreOperation>,
+  store: &MetadataStore, entropy: &dyn Entropy, operations: Vec<StoreOperation>,
 ) -> Result<usize> {
   let mut applied = 0_usize;
   for batch in operations.chunks(MAX_BATCH_OPERATIONS) {
@@ -487,12 +493,12 @@ async fn apply_batched(
 }
 
 async fn commit_batch(
-  store: &MetadataStore, entropy: &dyn Entropy, operations: Vec<crate::StoreOperation>,
+  store: &MetadataStore, entropy: &dyn Entropy, operations: Vec<StoreOperation>,
 ) -> Result<usize> {
   let count = operations.len();
   let snapshot = store.snapshot().await?;
   let transaction = store.prepare_core_verb_transaction(
-    crate::TransactionId::generate(entropy)?,
+    TransactionId::generate(entropy)?,
     snapshot.revision().clone(),
     operations,
   )?;
@@ -501,9 +507,9 @@ async fn commit_batch(
     // leaves every record in place, and the next bounded pass retries
     // the whole batch (same conservative shape as the resource removal
     // sweep).
-    crate::CommitOutcome::Committed(_) => Ok(count),
-    crate::CommitOutcome::Conflict | crate::CommitOutcome::Aborted => Ok(0),
-    crate::CommitOutcome::Unknown { .. } => {
+    CommitOutcome::Committed(_) => Ok(count),
+    CommitOutcome::Conflict | CommitOutcome::Aborted => Ok(0),
+    CommitOutcome::Unknown { .. } => {
       // Indeterminate is not a classification: leave the records in
       // place rather than guessing, and let the next pass finish the
       // job.

@@ -9,7 +9,7 @@
 
 use tokio::sync::watch;
 
-use crate::Error;
+use crate::{Error, Result};
 
 /// The node-side half of the membership revision: bumps the counter.
 /// Clone-scoped like the event hub; every bump pairs one-to-one with a
@@ -35,8 +35,8 @@ impl MemberRevisionSignal {
   /// One independent observer half over the same counter: the runtime's
   /// internal handle holders (the trigger engine's reconciler contexts)
   /// observe the same revision signal the node builder's handle does.
-  pub(crate) fn subscribe(&self) -> crate::MemberRevision {
-    crate::MemberRevision::new(self.revision.subscribe())
+  pub(crate) fn subscribe(&self) -> MemberRevision {
+    MemberRevision::new(self.revision.subscribe())
   }
 }
 
@@ -63,7 +63,7 @@ impl MemberRevision {
   /// Fails with `ShuttingDown` once the node (and every sender) is gone.
   /// The wait is value-based: bumps that fire between the action and
   /// this call are captured, never lost.
-  pub async fn changed(&mut self) -> crate::Result<u64> {
+  pub async fn changed(&mut self) -> Result<u64> {
     self
       .revision
       .changed()

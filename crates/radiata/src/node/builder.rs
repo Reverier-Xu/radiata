@@ -1,10 +1,14 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::{
   ExtensionRegistry, NodeConfig, NodeHandle, Result,
   api::{Entropy, SystemEntropy},
+  membership::sync::LeaveAppliedSignal,
+  node::{EventHub, MemberRevision, MemberRevisionSignal},
   provider::{KeyProvider, StorageFactory},
-  runtime::{RuntimeDependencies, spawn_runtime},
+  runtime::{
+    PACKET_CHANNEL_CAPACITY, RuntimeDependencies, SYNC_ROUND_CHANNEL_CAPACITY, spawn_runtime,
+  },
 };
 
 pub struct NodeBuilder {
@@ -82,13 +86,11 @@ impl NodeBuilder {
       self.config.endpoint_preference(),
     )?;
     let extensions = Arc::new(extensions);
-    let events = Arc::new(crate::node::EventHub::new());
+    let events = Arc::new(EventHub::new());
     let (revision_tx, revision_rx) = tokio::sync::watch::channel(0_u64);
-    let (round_tx, round_rx) =
-      tokio::sync::mpsc::channel(crate::runtime::SYNC_ROUND_CHANNEL_CAPACITY);
+    let (round_tx, round_rx) = tokio::sync::mpsc::channel(SYNC_ROUND_CHANNEL_CAPACITY);
     let client = {
-      let (packet_tx, packet_rx) =
-        tokio::sync::mpsc::channel(crate::runtime::PACKET_CHANNEL_CAPACITY);
+      let (packet_tx, packet_rx) = tokio::sync::mpsc::channel(PACKET_CHANNEL_CAPACITY);
       spawn_runtime(
         RuntimeDependencies {
           storage_factory: self.storage,
@@ -102,11 +104,11 @@ impl NodeBuilder {
           sessions: Default::default(),
           routes: Default::default(),
           events: Arc::clone(&events),
-          member_revision: crate::node::MemberRevisionSignal::new(revision_tx),
-          leave_applied: crate::membership::sync::LeaveAppliedSignal::new(),
+          member_revision: MemberRevisionSignal::new(revision_tx),
+          leave_applied: LeaveAppliedSignal::new(),
           reconcile: None,
           sync_round_requests: round_tx,
-          connection_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
+          connection_tasks: Arc::new(Mutex::new(Vec::new())),
           listeners: Default::default(),
           task_manager: None,
           tasks: None,
@@ -124,7 +126,7 @@ impl NodeBuilder {
       self.entropy,
       extensions,
       events,
-      crate::node::MemberRevision::new(revision_rx),
+      MemberRevision::new(revision_rx),
     ))
   }
 }

@@ -3,7 +3,7 @@ use std::{
     Arc,
     atomic::{AtomicUsize, Ordering},
   },
-  time::{Duration, UNIX_EPOCH},
+  time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use super::{
@@ -14,7 +14,8 @@ use super::{
   reference::*,
 };
 use crate::{
-  CommitOutcome, CommitReceipt, Digest, ReconcileOutcome, StoreExpectation, StoreOperation,
+  CommitOutcome, CommitReceipt, Digest, Error, ErrorKind, ReconcileOutcome, StoreExpectation,
+  StoreOperation,
   identity::testing::{CommitFault, FaultingFactory},
   provider::StorageFactory,
   storage::{
@@ -184,7 +185,7 @@ async fn identity_records_journaled_prepare_rejects_forbidden_caller_operations(
       )
       .await
       .unwrap_err();
-    assert_eq!(error.kind(), crate::ErrorKind::InvalidInput);
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
   }
   let error = store
     .prepare_journaled_transaction(
@@ -198,7 +199,7 @@ async fn identity_records_journaled_prepare_rejects_forbidden_caller_operations(
     )
     .await
     .unwrap_err();
-  assert_eq!(error.kind(), crate::ErrorKind::InvalidInput);
+  assert_eq!(error.kind(), ErrorKind::InvalidInput);
   let error = store
     .prepare_journaled_transaction(
       snapshot.as_ref(),
@@ -209,7 +210,7 @@ async fn identity_records_journaled_prepare_rejects_forbidden_caller_operations(
     )
     .await
     .unwrap_err();
-  assert_eq!(error.kind(), crate::ErrorKind::InvalidInput);
+  assert_eq!(error.kind(), ErrorKind::InvalidInput);
   drop(snapshot);
   assert_eq!(factory.commit_calls.load(Ordering::SeqCst), commits_before);
   assert_eq!(factory.state.lock().unwrap().entries, entries_before);
@@ -296,7 +297,7 @@ async fn identity_records_journaled_unknown_recovers_reconciles_and_cleans_up() 
     let unrelated = prepare_plain_put(&store, 422, 2).await;
     assert_eq!(
       store.commit(unrelated).await.unwrap_err().kind(),
-      crate::ErrorKind::NotReady
+      ErrorKind::NotReady
     );
 
     let snapshot = store.snapshot().await.unwrap();
@@ -501,7 +502,7 @@ async fn identity_records_journaled_recovered_digest_conflict_stays_frozen() {
   let unrelated = prepare_plain_put(&store, 433, 3).await;
   assert_eq!(
     store.commit(unrelated).await.unwrap_err().kind(),
-    crate::ErrorKind::NotReady
+    ErrorKind::NotReady
   );
 }
 
@@ -544,10 +545,7 @@ async fn identity_records_journaled_malformed_and_multiple_pending_fail_closed()
     (pending_namespace.clone(), pending_key.clone()),
     value(b"not a pending record"),
   );
-  assert_eq!(
-    open().await.unwrap_err().kind(),
-    crate::ErrorKind::StorageCorrupt
-  );
+  assert_eq!(open().await.unwrap_err().kind(), ErrorKind::StorageCorrupt);
 
   reference.state.lock().unwrap().entries.insert(
     (pending_namespace.clone(), pending_key.clone()),
@@ -558,12 +556,12 @@ async fn identity_records_journaled_malformed_and_multiple_pending_fail_closed()
   assert_eq!(identity.transaction(), &contract_transaction_id(440));
   assert_eq!(
     store.reconcile().await.unwrap_err().kind(),
-    crate::ErrorKind::StorageCorrupt
+    ErrorKind::StorageCorrupt
   );
   let unrelated = prepare_plain_put(&store, 441, 4).await;
   assert_eq!(
     store.commit(unrelated).await.unwrap_err().kind(),
-    crate::ErrorKind::NotReady
+    ErrorKind::NotReady
   );
   drop(store);
 
@@ -578,10 +576,7 @@ async fn identity_records_journaled_malformed_and_multiple_pending_fail_closed()
     (pending_namespace.clone(), pending_key.clone()),
     value(&mismatched),
   );
-  assert_eq!(
-    open().await.unwrap_err().kind(),
-    crate::ErrorKind::StorageCorrupt
-  );
+  assert_eq!(open().await.unwrap_err().kind(), ErrorKind::StorageCorrupt);
 
   let self_referencing = PendingTransactionV1::encode_for_test(
     JOURNAL_PURPOSE,
@@ -599,10 +594,7 @@ async fn identity_records_journaled_malformed_and_multiple_pending_fail_closed()
     (pending_namespace.clone(), pending_key.clone()),
     value(&self_referencing),
   );
-  assert_eq!(
-    open().await.unwrap_err().kind(),
-    crate::ErrorKind::StorageCorrupt
-  );
+  assert_eq!(open().await.unwrap_err().kind(), ErrorKind::StorageCorrupt);
 
   reference.state.lock().unwrap().entries.insert(
     (pending_namespace.clone(), pending_key.clone()),
@@ -615,10 +607,7 @@ async fn identity_records_journaled_malformed_and_multiple_pending_fail_closed()
     ),
     value(&valid),
   );
-  assert_eq!(
-    open().await.unwrap_err().kind(),
-    crate::ErrorKind::StorageCorrupt
-  );
+  assert_eq!(open().await.unwrap_err().kind(), ErrorKind::StorageCorrupt);
 
   reference.state.lock().unwrap().entries.remove(&(
     pending_namespace.clone(),
@@ -705,7 +694,7 @@ async fn identity_records_journaled_cleanup_unknown_stays_exact_and_restart_retr
     let unrelated = prepare_plain_put(&store, 462, 5).await;
     assert_eq!(
       store.commit(unrelated).await.unwrap_err().kind(),
-      crate::ErrorKind::NotReady
+      ErrorKind::NotReady
     );
     let reconciled = store.reconcile().await.unwrap();
     match mode {
@@ -822,7 +811,7 @@ async fn identity_records_same_purpose_journal_residue_resolves_twice_from_evide
   // The recovery resolutions are idempotent evidence reads: both return
   // committed, neither parks on the ready-state refusal, and both stay
   // well under the 5-second ready-refusal timeout.
-  let started = std::time::Instant::now();
+  let started = Instant::now();
   assert!(
     store
       .resolve_pending_journal(JOURNAL_PURPOSE)
@@ -876,9 +865,9 @@ async fn reconcile_on_a_ready_store_fails_immediately() {
   let store = MetadataStore::open_with_clock(&factory, Duration::from_secs(10), clock)
     .await
     .unwrap();
-  let started = std::time::Instant::now();
+  let started = Instant::now();
   let error = store.reconcile().await.unwrap_err();
-  assert_eq!(error.kind(), crate::ErrorKind::NotReady);
+  assert_eq!(error.kind(), ErrorKind::NotReady);
   assert!(started.elapsed() < Duration::from_secs(1));
 }
 
@@ -929,7 +918,7 @@ async fn identity_records_declared_uncommitted_resolution_is_durable() {
   let unrelated = prepare_plain_put(&store, 471, 7).await;
   assert_eq!(
     store.commit(unrelated).await.unwrap_err().kind(),
-    crate::ErrorKind::NotReady
+    ErrorKind::NotReady
   );
 
   // Every reconcile re-derives the same contradiction: journal present,
@@ -940,7 +929,7 @@ async fn identity_records_declared_uncommitted_resolution_is_durable() {
       .await
       .unwrap_err()
       .kind(),
-    crate::ErrorKind::StorageCorrupt
+    ErrorKind::StorageCorrupt
   );
   assert!(store.is_blocked().unwrap());
 
@@ -1057,7 +1046,7 @@ async fn identity_records_declared_uncommitted_resolution_refuses_unfrozen_and_n
         .await
         .unwrap_err()
         .kind(),
-      crate::ErrorKind::Conflict
+      ErrorKind::Conflict
     );
     assert!(!store.is_blocked().unwrap());
   }
@@ -1084,7 +1073,7 @@ async fn identity_records_declared_uncommitted_resolution_refuses_unfrozen_and_n
       .await
       .unwrap_err()
       .kind(),
-    crate::ErrorKind::Conflict
+    ErrorKind::Conflict
   );
   assert!(store.is_blocked().unwrap());
 }
@@ -1149,7 +1138,7 @@ async fn identity_records_declared_uncommitted_resolution_refuses_committed_evid
       .await
       .unwrap_err()
       .kind(),
-    crate::ErrorKind::StorageCorrupt
+    ErrorKind::StorageCorrupt
   );
   assert!(store.is_blocked().unwrap());
   let snapshot = store.snapshot().await.unwrap();
@@ -1211,7 +1200,7 @@ async fn identity_records_declared_uncommitted_unknown_delete_classifies_by_jour
       .await
       .unwrap_err()
       .kind(),
-    crate::ErrorKind::Conflict
+    ErrorKind::Conflict
   );
   assert!(store.is_blocked().unwrap());
   let snapshot = store.snapshot().await.unwrap();
@@ -1291,23 +1280,23 @@ async fn concurrent_same_purpose_journal_flows_serialize_without_not_ready() {
       store
         .resolve_pending_journal(JOURNAL_PURPOSE)
         .await
-        .map_err(|_| crate::Error::conflict("stage-resolve"))?;
+        .map_err(|_| Error::conflict("stage-resolve"))?;
       let prepared = prepare_journaled_owner_put(&store, 440 + offset).await;
       let outcome = store
         .commit(prepared)
         .await
-        .map_err(|_| crate::Error::conflict("stage-commit"))?;
+        .map_err(|_| Error::conflict("stage-commit"))?;
       match outcome {
         CommitOutcome::Committed(_) => {}
         CommitOutcome::Conflict | CommitOutcome::Aborted => {}
         CommitOutcome::Unknown { .. } => {
-          return Err(crate::Error::conflict("unexpected unknown outcome"));
+          return Err(Error::conflict("unexpected unknown outcome"));
         }
       }
       store
         .cleanup_pending(JOURNAL_PURPOSE, contract_transaction_id(450 + offset))
         .await
-        .map_err(|_| crate::Error::conflict("stage-cleanup"))?;
+        .map_err(|_| Error::conflict("stage-cleanup"))?;
       Ok(())
     }
   }))

@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use radiata_test_support::{
   Alias, AliasKind, AliasTable, NormalizedDropReason, NormalizedEvent, NormalizedEventSource,
   SourceError,
@@ -5,6 +7,7 @@ use radiata_test_support::{
 
 use crate::simulation::{
   event::{DropReason, EventRecord},
+  network,
   redaction::ArtifactCandidate,
   topology::{AddressId, LinkKey, NodeKey, PartitionId},
 };
@@ -31,17 +34,15 @@ impl ScenarioFixture {
   /// the scenario cannot silently desynchronize failure-artifact aliases.
   pub(crate) fn network_fault_matrix() -> Result<Self, SourceError> {
     let mut fixture = Self::empty();
-    for value in 1..=crate::simulation::network::MATRIX_NODE_COUNT {
+    for value in 1..=network::MATRIX_NODE_COUNT {
       fixture.register_node(NodeKey::new(value))?;
       fixture.register_endpoint(AddressId::new(value as u32 * 10))?;
     }
-    fixture.register_endpoint(AddressId::new(
-      crate::simulation::network::MATRIX_READDRESS_ENDPOINT,
-    ))?;
-    for (from, to) in crate::simulation::network::MATRIX_LINKS {
+    fixture.register_endpoint(AddressId::new(network::MATRIX_READDRESS_ENDPOINT))?;
+    for (from, to) in network::MATRIX_LINKS {
       fixture.register_path(LinkKey::new(NodeKey::new(from), NodeKey::new(to)))?;
     }
-    for value in 1..=crate::simulation::network::MATRIX_PARTITION_COUNT {
+    for value in 1..=network::MATRIX_PARTITION_COUNT {
       fixture.register_fault(PartitionId::new(value))?;
     }
     Ok(fixture)
@@ -238,7 +239,7 @@ impl<'a> SimulationEvidenceSource<'a> {
 
 struct SimulationEvents<'source, 'data> {
   source: &'source SimulationEvidenceSource<'data>,
-  indices: std::ops::Range<usize>,
+  indices: Range<usize>,
 }
 
 impl Iterator for SimulationEvents<'_, '_> {

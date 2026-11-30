@@ -66,7 +66,8 @@ use crate::{
   api::{BoxFuture, insert_once},
   protocol::wire::connection_frame_rules,
   transport::{
-    connection::Connection,
+    TransportName,
+    connection::{CHANNEL_BINDING_LEN, Connection, custom_channel_binding},
     endpoint::TransportScheme,
     framing::{MergeHint, shared_write},
     plain::PlainTransport,
@@ -190,7 +191,7 @@ pub(crate) trait Transport: fmt::Debug + Send + Sync + 'static {
 /// for the medium requirements (ordering, completeness, frame size) and
 /// the security model.
 pub trait TransportStream:
-  tokio::io::AsyncRead + tokio::io::AsyncWrite + std::fmt::Debug + Unpin + Send + 'static {
+  tokio::io::AsyncRead + tokio::io::AsyncWrite + fmt::Debug + Unpin + Send + 'static {
 }
 
 /// The listener half of a transport provider.
@@ -264,7 +265,7 @@ pub(crate) struct TransportProviderAdapter {
   /// of its registration. It labels diagnostics and derives the channel
   /// binding.
   selector: String,
-  binding: [u8; crate::transport::connection::CHANNEL_BINDING_LEN],
+  binding: [u8; CHANNEL_BINDING_LEN],
   /// The provider's declared admission state, carried unchanged into the
   /// internal [`Transport`] boundary so the admission plane reads one
   /// declaration for official and caller-defined transports alike.
@@ -285,10 +286,8 @@ impl TransportProviderAdapter {
   /// channel binding derives once from the canonical name, so every
   /// session over this transport salts its proofs with the same
   /// per-scheme constant.
-  pub(crate) fn new(
-    inner: Arc<dyn TransportProvider>, name: crate::transport::TransportName,
-  ) -> Result<Self> {
-    let binding = crate::transport::connection::custom_channel_binding(name.as_str())?;
+  pub(crate) fn new(inner: Arc<dyn TransportProvider>, name: TransportName) -> Result<Self> {
+    let binding = custom_channel_binding(name.as_str())?;
     let admission = inner.admission();
     Ok(Self {
       inner,
@@ -343,7 +342,7 @@ impl Transport for TransportProviderAdapter {
 /// layer and hands the session driver a framed [`Connection`].
 struct ProviderListenerAdapter {
   inner: Box<dyn ProviderListener>,
-  binding: [u8; crate::transport::connection::CHANNEL_BINDING_LEN],
+  binding: [u8; CHANNEL_BINDING_LEN],
   admission: TransportAdmission,
 }
 
@@ -400,7 +399,7 @@ impl TransportListener for ProviderListenerAdapter {
 /// caller already claimed; every other entry arrives through an explicit
 /// registration call.
 pub(crate) struct TransportRegistry {
-  transports: BTreeMap<crate::transport::TransportName, Arc<dyn Transport>>,
+  transports: BTreeMap<TransportName, Arc<dyn Transport>>,
 }
 
 impl TransportRegistry {
@@ -418,7 +417,7 @@ impl TransportRegistry {
   /// an explicit decision. Idempotent.
   pub(crate) fn register_default(&mut self) -> Result<&mut Self> {
     for scheme in TransportScheme::ALL {
-      let name = crate::transport::TransportName::from_scheme(scheme);
+      let name = TransportName::from_scheme(scheme);
       self
         .transports
         .entry(name)
@@ -430,7 +429,7 @@ impl TransportRegistry {
   /// Registers one caller-defined transport under its addressing scheme
   /// name. The name is unique per node: a duplicate is a conflict.
   pub(crate) fn register_transport(
-    &mut self, name: crate::transport::TransportName, transport: Arc<dyn TransportProvider>,
+    &mut self, name: TransportName, transport: Arc<dyn TransportProvider>,
   ) -> Result<&mut Self> {
     let adapter = Arc::new(TransportProviderAdapter::new(transport, name.clone())?);
     insert_once(
@@ -447,7 +446,7 @@ impl TransportRegistry {
   /// production.
   #[cfg(test)]
   pub(crate) fn register_named_transport(
-    &mut self, name: crate::transport::TransportName, value: Arc<dyn Transport>,
+    &mut self, name: TransportName, value: Arc<dyn Transport>,
   ) -> Result<&mut Self> {
     insert_once(&mut self.transports, name, value, "transport registration")?;
     Ok(self)
@@ -458,9 +457,7 @@ impl TransportRegistry {
   /// into one resolution namespace, and a name that resolves to nothing
   /// fails typed here, naming the scheme (the error context carries the
   /// offending value).
-  pub(crate) fn resolve_transport(
-    &self, name: &crate::transport::TransportName,
-  ) -> Result<Arc<dyn Transport>> {
+  pub(crate) fn resolve_transport(&self, name: &TransportName) -> Result<Arc<dyn Transport>> {
     self
       .transports
       .get(name)
@@ -471,9 +468,7 @@ impl TransportRegistry {
   /// The registered transport for one scheme name. Test-only: production
   /// resolves through [`Self::resolve_transport`].
   #[cfg(test)]
-  pub(crate) fn transport(
-    &self, name: &crate::transport::TransportName,
-  ) -> Option<&Arc<dyn Transport>> {
+  pub(crate) fn transport(&self, name: &TransportName) -> Option<&Arc<dyn Transport>> {
     self.transports.get(name)
   }
 

@@ -6,7 +6,7 @@
 
 use std::{
   sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
   },
   time::Duration,
@@ -37,7 +37,7 @@ impl SessionFrame {
 pub(super) struct QueueState {
   count: AtomicUsize,
   bytes: AtomicUsize,
-  admit: std::sync::Mutex<()>,
+  admit: Mutex<()>,
   /// Signalled by [`BoundedReceiver::recv`] after every reservation
   /// release, so waiting relays wake on progress instead of spinning.
   released: tokio::sync::Notify,
@@ -149,15 +149,15 @@ impl BoundedSender {
   /// regression tests observe the last strong reference dropping.
   #[cfg(test)]
   fn state_weak(&self) -> std::sync::Weak<QueueState> {
-    std::sync::Arc::downgrade(&self.state)
+    Arc::downgrade(&self.state)
   }
 
   /// Best-effort admission-status relay (single construction site): the
   /// encoded ack is enqueued when the bounded queue has room; a saturated
   /// queue drops the status and the upstream liveness policy bounds the
   /// wait regardless.
-  pub(crate) fn try_send_status(&self, trace_id: &TraceId, status: crate::packet::wire::AckStatus) {
-    if let Ok(body) = wire::encode_ack(&crate::packet::wire::AckFrame {
+  pub(crate) fn try_send_status(&self, trace_id: &TraceId, status: wire::AckStatus) {
+    if let Ok(body) = wire::encode_ack(&wire::AckFrame {
       trace_id: trace_id.clone(),
       status,
       admitted_at_millis: 0,
@@ -169,10 +169,8 @@ impl BoundedSender {
   /// Awaiting variant of [`Self::try_send_status`] used when tearing a
   /// session down: the drained queue has room and the interruption status
   /// must reach the upstream hop before the connection closes.
-  pub(crate) async fn send_status(
-    &self, trace_id: &TraceId, status: crate::packet::wire::AckStatus,
-  ) {
-    if let Ok(body) = wire::encode_ack(&crate::packet::wire::AckFrame {
+  pub(crate) async fn send_status(&self, trace_id: &TraceId, status: wire::AckStatus) {
+    if let Ok(body) = wire::encode_ack(&wire::AckFrame {
       trace_id: trace_id.clone(),
       status,
       admitted_at_millis: 0,

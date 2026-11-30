@@ -33,9 +33,25 @@
 //! caps every walk, and the per-hop predecessor check plus the visited
 //! chain give every node the facts it needs to forward or refuse.
 
-use std::{collections::BTreeSet, fmt, sync::Arc};
+use std::{
+  collections::{BTreeMap, BTreeSet},
+  fmt,
+  hash::{DefaultHasher, Hash, Hasher},
+  mem,
+  sync::{Arc, OnceLock, RwLock},
+};
 
-use crate::{Error, NodeId, QualifiedTag, Result, api::BoxFuture};
+use crate::{
+  ConnectivityStatus, Error, LabelKey, LabelSet, MemberPage, NodeId, PageCursor, QualifiedTag,
+  Result, RoutingPolicy, TraceId,
+  api::{BoxFuture, insert_once},
+  label::validate_bounded_value,
+  membership::{descriptor_namespace, member_view, page::decode_stored_row},
+  paging::{PAGE_MAX_ITEMS, finish_page, scan_paged},
+  protocol::tag::{CATEGORY_LABELS, CATEGORY_RESOURCES, require_caller_domain},
+  provider::StoreSnapshot,
+  resource::RESERVED_RESOURCE_LABEL_KEYS,
+};
 
 pub(crate) mod forward;
 pub(crate) mod graph;
@@ -229,12 +245,8 @@ impl<'a> SelectorParser<'a> {
     // The closed selector key space: custom labels live in the `labels`
     // category; the only `resources` keys are the reserved labels.
     match tag.category() {
-      crate::protocol::tag::CATEGORY_LABELS => Ok(tag),
-      crate::protocol::tag::CATEGORY_RESOURCES
-        if crate::resource::RESERVED_RESOURCE_LABEL_KEYS.contains(&tag.as_str()) =>
-      {
-        Ok(tag)
-      }
+      CATEGORY_LABELS => Ok(tag),
+      CATEGORY_RESOURCES if RESERVED_RESOURCE_LABEL_KEYS.contains(&tag.as_str()) => Ok(tag),
       _ => Err(Error::invalid_input("selector key")),
     }
   }
@@ -265,7 +277,7 @@ impl<'a> SelectorParser<'a> {
         }
       }
     }
-    crate::label::validate_bounded_value(&value, "selector value")?;
+    validate_bounded_value(&value, "selector value")?;
     Ok(Arc::from(value))
   }
 
@@ -449,10 +461,10 @@ impl Selector {
   /// Whether every predicate is satisfied by the node-owned `labels`.
   /// Node descriptors never carry reserved resource labels, so lookups
   /// resolve only the `labels` category.
-  pub(crate) fn matches(&self, labels: &crate::LabelSet) -> bool {
-    fn lookup<'a>(labels: &'a crate::LabelSet) -> impl Fn(&QualifiedTag) -> Option<&'a str> {
+  pub(crate) fn matches(&self, labels: &LabelSet) -> bool {
+    fn lookup<'a>(labels: &'a LabelSet) -> impl Fn(&QualifiedTag) -> Option<&'a str> {
       move |tag| {
-        crate::LabelKey::from_label_tag(tag)
+        LabelKey::from_label_tag(tag)
           .and_then(|key| labels.get(&key))
           .map(|value| value.as_str())
       }
@@ -477,8 +489,8 @@ pub trait CandidateNodeReader: private::Sealed + fmt::Debug + Send + Sync {
   /// Emits the next bounded page of descriptor-bearing members whose
   /// owned labels satisfy `selector`, in canonical node order.
   fn next_matching_nodes<'a>(
-    &'a self, selector: &'a Selector, cursor: Option<crate::PageCursor>, limit: usize,
-  ) -> BoxFuture<'a, Result<crate::MemberPage>>;
+    &'a self, selector: &'a Selector, cursor: Option<PageCursor>, limit: usize,
+  ) -> BoxFuture<'a, Result<MemberPage>>;
 }
 
 /// Prevents external implementations of the sealed reader traits.
@@ -502,7 +514,7 @@ pub trait LoadBalancingPolicy: fmt::Debug + Send + Sync + 'static {
 /// literal is a fixed canonical constant, so the impossible parse failure
 /// surfaces as an internal error instead of a panic.
 fn builtin_tag(
-  slot: &'static std::sync::OnceLock<std::result::Result<QualifiedTag, ()>>, literal: &'static str,
+  slot: &'static OnceLock<std::result::Result<QualifiedTag, ()>>, literal: &'static str,
   what: &'static str,
 ) -> Result<QualifiedTag> {
   slot
@@ -528,8 +540,7 @@ impl DefaultLoadBalancer {
   /// fixed canonical constant; the impossible parse failure surfaces as
   /// an internal error instead of a panic.
   pub(crate) fn tag() -> Result<QualifiedTag> {
-    static TAG: std::sync::OnceLock<std::result::Result<QualifiedTag, ()>> =
-      std::sync::OnceLock::new();
+    static TAG: OnceLock<std::result::Result<QualifiedTag, ()>> = OnceLock::new();
     builtin_tag(&TAG, Self::TAG, "built-in load balancer tag")
   }
 }
@@ -584,7 +595,7 @@ pub(crate) enum RouteProgress {
 /// never a field-for-field copy.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RouteContext {
-  trace_id: crate::TraceId,
+  trace_id: TraceId,
   source: NodeId,
   destination: NodeId,
   hop: HopState,
@@ -595,7 +606,7 @@ impl RouteContext {
   /// path is the route the attempt will walk (empty for a direct
   /// delivery), and the full caller-selected budget remains.
   pub(crate) fn new(
-    trace_id: crate::TraceId, source: NodeId, destination: NodeId, path: Vec<NodeId>, max_hops: u32,
+    trace_id: TraceId, source: NodeId, destination: NodeId, path: Vec<NodeId>, max_hops: u32,
   ) -> Self {
     Self {
       trace_id,
@@ -614,7 +625,7 @@ impl RouteContext {
   /// production reader and no fuzz target observes it, so it is not
   /// compiled into either shipped surface.
   #[cfg(test)]
-  pub fn trace_id(&self) -> &crate::TraceId {
+  pub fn trace_id(&self) -> &TraceId {
     &self.trace_id
   }
 
@@ -670,7 +681,7 @@ impl RouteContext {
   /// route state is a legacy direct delivery: the authenticated source
   /// held the packet and sent it directly.
   pub(crate) fn from_frame(
-    trace_id: crate::TraceId, source: NodeId, destination: NodeId, route: Option<HopState>,
+    trace_id: TraceId, source: NodeId, destination: NodeId, route: Option<HopState>,
   ) -> Self {
     match route {
       Some(hop) => Self {
@@ -744,7 +755,7 @@ impl RouteContext {
       validate_planned_path(&planned, self.hop.remaining_hops)?;
       planned
     } else {
-      std::mem::take(&mut self.hop.path)
+      mem::take(&mut self.hop.path)
     };
     let mut hops = path.into_iter();
     let next_hop = hops
@@ -762,7 +773,7 @@ impl RouteContext {
   /// the remaining path loses its head, and the budget decreases once.
   /// Called only through [`Self::receive`]'s checked continuation.
   fn forward(mut self, local: &NodeId, remaining: Vec<NodeId>) -> Self {
-    let previous = std::mem::replace(&mut self.hop.current, local.clone());
+    let previous = mem::replace(&mut self.hop.current, local.clone());
     self.hop.visited.push(previous);
     self.hop.path = remaining;
     self.hop.remaining_hops = self.hop.remaining_hops.saturating_sub(1);
@@ -828,8 +839,8 @@ pub(crate) fn path_duplicate_free(path: &[NodeId]) -> bool {
 /// outcome at this boundary — the frame either arrives exactly at `local`
 /// or fails closed — so the plan is hardcoded to a typed refusal.
 pub(crate) fn receive_open_envelope(
-  trace_id: crate::TraceId, source: NodeId, destination: NodeId, route: Option<HopState>,
-  local: &NodeId, peer: &NodeId,
+  trace_id: TraceId, source: NodeId, destination: NodeId, route: Option<HopState>, local: &NodeId,
+  peer: &NodeId,
 ) -> Result<RouteProgress> {
   RouteContext::from_frame(trace_id, source, destination, route)
     .receive(local, peer, |_| Err(Error::unsupported("route forwarding")))
@@ -841,11 +852,11 @@ pub(crate) fn receive_open_envelope(
 /// whole-population allocation).
 #[derive(Debug)]
 pub(crate) struct StoreCandidateReader {
-  snapshot: Box<dyn crate::provider::StoreSnapshot>,
+  snapshot: Box<dyn StoreSnapshot>,
 }
 
 impl StoreCandidateReader {
-  pub(crate) fn new(snapshot: Box<dyn crate::provider::StoreSnapshot>) -> Self {
+  pub(crate) fn new(snapshot: Box<dyn StoreSnapshot>) -> Self {
     Self { snapshot }
   }
 }
@@ -854,30 +865,30 @@ impl private::Sealed for StoreCandidateReader {}
 
 impl CandidateNodeReader for StoreCandidateReader {
   fn next_matching_nodes<'a>(
-    &'a self, selector: &'a Selector, cursor: Option<crate::PageCursor>, limit: usize,
-  ) -> BoxFuture<'a, Result<crate::MemberPage>> {
+    &'a self, selector: &'a Selector, cursor: Option<PageCursor>, limit: usize,
+  ) -> BoxFuture<'a, Result<MemberPage>> {
     Box::pin(async move {
-      let limit = limit.clamp(1, crate::paging::PAGE_MAX_ITEMS);
-      let namespace = crate::membership::descriptor_namespace()?;
+      let limit = limit.clamp(1, PAGE_MAX_ITEMS);
+      let namespace = descriptor_namespace()?;
       let snapshot = self.snapshot.as_ref();
-      let paged = crate::paging::scan_paged(
+      let paged = scan_paged(
         snapshot,
         &namespace,
         &[],
         cursor.as_ref().map(|cursor| cursor.as_bytes()),
         limit,
         |_key, bytes| {
-          let Ok(descriptor) = crate::membership::page::decode_stored_row(bytes) else {
+          let Ok(descriptor) = decode_stored_row(bytes) else {
             return Ok(None);
           };
           if !selector.matches(descriptor.labels()) {
             return Ok(None);
           }
-          crate::membership::member_view(&descriptor, crate::ConnectivityStatus::Unknown).map(Some)
+          member_view(&descriptor, ConnectivityStatus::Unknown).map(Some)
         },
       )
       .await?;
-      crate::paging::finish_page(paged, crate::MemberPage::new)
+      finish_page(paged, MemberPage::new)
     })
   }
 }
@@ -888,7 +899,7 @@ impl CandidateNodeReader for StoreCandidateReader {
 /// peers available as next hops (canonical order).
 #[derive(Debug)]
 pub struct NextHopView<'a> {
-  pub(crate) trace: &'a crate::TraceId,
+  pub(crate) trace: &'a TraceId,
   pub(crate) destination: &'a NodeId,
   pub(crate) local: &'a NodeId,
   pub(crate) peers: &'a [NodeId],
@@ -900,7 +911,7 @@ impl NextHopView<'_> {
   /// delivery attempt and fresh per retry, so a policy can spread retry
   /// attempts across candidate relays while staying deterministic for a
   /// given attempt.
-  pub fn trace(&self) -> &crate::TraceId {
+  pub fn trace(&self) -> &TraceId {
     self.trace
   }
 
@@ -999,8 +1010,7 @@ impl DefaultNextHop {
   /// fixed canonical constant; the impossible parse failure surfaces as
   /// an internal error instead of a panic.
   pub(crate) fn tag() -> Result<QualifiedTag> {
-    static TAG: std::sync::OnceLock<std::result::Result<QualifiedTag, ()>> =
-      std::sync::OnceLock::new();
+    static TAG: OnceLock<std::result::Result<QualifiedTag, ()>> = OnceLock::new();
     builtin_tag(&TAG, Self::TAG, "built-in next-hop policy tag")
   }
 
@@ -1014,10 +1024,10 @@ impl DefaultNextHop {
   /// by the current attempt's trace, so the same attempt ranks a peer
   /// identically at every evaluation and a retry attempt (fresh trace)
   /// ranks it independently.
-  fn rank(trace: &crate::TraceId, peer: &NodeId) -> u64 {
-    let mut hasher = std::hash::DefaultHasher::new();
-    std::hash::Hash::hash(&(trace.as_str(), peer.as_str()), &mut hasher);
-    std::hash::Hasher::finish(&hasher)
+  fn rank(trace: &TraceId, peer: &NodeId) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    Hash::hash(&(trace.as_str(), peer.as_str()), &mut hasher);
+    Hasher::finish(&hasher)
   }
 }
 
@@ -1081,9 +1091,8 @@ impl RouteNextHop for DirectRouting {
 /// caller-claimed core tag makes the default path conflict instead of
 /// overriding it: there is no override mechanism.
 pub(crate) struct RoutingRegistry {
-  next_hops: std::sync::RwLock<std::collections::BTreeMap<QualifiedTag, Arc<dyn RouteNextHop>>>,
-  routing_policies:
-    std::sync::RwLock<std::collections::BTreeMap<QualifiedTag, Arc<dyn RouteNextHop>>>,
+  next_hops: RwLock<BTreeMap<QualifiedTag, Arc<dyn RouteNextHop>>>,
+  routing_policies: RwLock<BTreeMap<QualifiedTag, Arc<dyn RouteNextHop>>>,
   /// The node-local learned topology: the routing plane records every
   /// observed route outcome here and the built-in policy plans over it.
   graph: Arc<TopologyGraph>,
@@ -1094,8 +1103,8 @@ impl RoutingRegistry {
   /// (explicitly, or through [`Self::register_default`]).
   pub(crate) fn new() -> Self {
     Self {
-      next_hops: std::sync::RwLock::new(std::collections::BTreeMap::new()),
-      routing_policies: std::sync::RwLock::new(std::collections::BTreeMap::new()),
+      next_hops: RwLock::new(BTreeMap::new()),
+      routing_policies: RwLock::new(BTreeMap::new()),
       graph: Arc::new(TopologyGraph::new()),
     }
   }
@@ -1112,9 +1121,9 @@ impl RoutingRegistry {
         .routing_policies
         .write()
         .map_err(|_| Error::poisoned("extension registry"))?;
-      crate::api::insert_once(
+      insert_once(
         &mut policies,
-        crate::RoutingPolicy::DIRECT.tag().clone(),
+        RoutingPolicy::DIRECT.tag().clone(),
         Arc::new(DirectRouting),
         "routing policy registration",
       )?;
@@ -1124,7 +1133,7 @@ impl RoutingRegistry {
         .next_hops
         .write()
         .map_err(|_| Error::poisoned("extension registry"))?;
-      crate::api::insert_once(
+      insert_once(
         &mut next_hops,
         next_hop_tag,
         Arc::new(DefaultNextHop::with_graph(Arc::clone(&self.graph))),
@@ -1149,7 +1158,7 @@ impl RoutingRegistry {
         .next_hops
         .write()
         .map_err(|_| Error::poisoned("extension registry"))?;
-      crate::api::insert_once(&mut policies, tag, value, "next-hop registration")?;
+      insert_once(&mut policies, tag, value, "next-hop registration")?;
     }
     Ok(self)
   }
@@ -1161,13 +1170,13 @@ impl RoutingRegistry {
   pub(crate) fn register_routing_policy(
     &mut self, tag: QualifiedTag, value: Arc<dyn RouteNextHop>,
   ) -> Result<&mut Self> {
-    crate::protocol::tag::require_caller_domain(tag.domain(), "routing policy tag")?;
+    require_caller_domain(tag.domain(), "routing policy tag")?;
     {
       let mut policies = self
         .routing_policies
         .write()
         .map_err(|_| Error::poisoned("extension registry"))?;
-      crate::api::insert_once(&mut policies, tag, value, "routing policy registration")?;
+      insert_once(&mut policies, tag, value, "routing policy registration")?;
     }
     Ok(self)
   }
@@ -1244,7 +1253,7 @@ impl fmt::Debug for RoutingRegistry {
 /// callers apply their own observability and fallback; the policy's own
 /// rejection propagates as `Err`.
 pub(crate) async fn resolve_plan(
-  registry: &RoutingRegistry, tag: &QualifiedTag, trace: &crate::TraceId, destination: &NodeId,
+  registry: &RoutingRegistry, tag: &QualifiedTag, trace: &TraceId, destination: &NodeId,
   local: &NodeId, peers: &[NodeId], remaining_hops: u32,
 ) -> Result<Option<Vec<NodeId>>> {
   let Some(policy) = registry.next_hop_policy(tag)? else {
@@ -1266,7 +1275,7 @@ pub(crate) async fn resolve_plan(
 /// (a stream's routing policy) instead of a node-level tag. `Ok(None)`
 /// is the policy's explicit defer signal.
 pub(crate) async fn plan_of(
-  policy: &dyn RouteNextHop, trace: &crate::TraceId, destination: &NodeId, local: &NodeId,
+  policy: &dyn RouteNextHop, trace: &TraceId, destination: &NodeId, local: &NodeId,
   peers: &[NodeId], remaining_hops: u32,
 ) -> Result<Option<Vec<NodeId>>> {
   policy

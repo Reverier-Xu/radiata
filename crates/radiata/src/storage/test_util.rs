@@ -1,12 +1,12 @@
 //! Shared value-construction helpers for storage test lanes.
 //!
 //! The JSON adapter lane (`json/helpers.rs`) and the backend-neutral
-//! contract suite (`contract.rs`) share these constructors; a single
+//! contract suite (`contract_suite.rs`) share these constructors; a single
 //! definition prevents them from drifting.
 
 use std::sync::Arc;
 
-use crate::{QualifiedTag, StoreKey, StoreNamespace, StoreValue, TransactionId};
+use crate::{QualifiedTag, StoreKey, StoreNamespace, StoreRequirements, StoreValue, TransactionId};
 
 pub(crate) fn namespace(name: &str) -> StoreNamespace {
   StoreNamespace::new(QualifiedTag::parse(&format!("radiata.woooo.tech/metadata/{name}")).unwrap())
@@ -29,23 +29,31 @@ pub(crate) fn transaction_id(index: u64) -> TransactionId {
 /// sufficient; other platforms must require process-crash atomicity
 /// explicitly.
 #[cfg_attr(not(feature = "json"), allow(dead_code))]
-pub(crate) fn crash_requirements() -> crate::StoreRequirements {
+pub(crate) fn crash_requirements() -> StoreRequirements {
   #[cfg(unix)]
   {
-    crate::StoreRequirements::metadata()
+    StoreRequirements::metadata()
   }
   #[cfg(not(unix))]
   {
-    crate::StoreRequirements::metadata()
+    StoreRequirements::metadata()
       .with_required_durability(crate::DurabilityLevel::ProcessCrashAtomic)
   }
 }
+
+#[cfg(all(test, any(feature = "json", feature = "redb")))]
+use std::{
+  env, fs, io,
+  path::{Path, PathBuf},
+  process,
+  time::Duration,
+};
 
 /// The crash-matrix child wait bound shared by every subprocess lane.
 /// The crash-matrix child timeout; crash-matrix lanes are test-only and
 /// never compile into fuzz builds.
 #[cfg(all(test, any(feature = "json", feature = "redb")))]
-pub(crate) const CRASH_CHILD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const CRASH_CHILD_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The environment variable through which a crash-matrix parent hands its
 /// child the path of the crash-point record. The path is the parent's
@@ -79,20 +87,20 @@ const CHILD_OUTPUT_TAIL_CHARS: usize = 2_000;
 /// unexplained missing record.
 #[cfg(all(test, any(feature = "json", feature = "redb")))]
 pub(crate) fn abort_at_crash_point(point: u8) -> ! {
-  let path = match std::env::var_os(CRASH_RECORD_ENV) {
-    Some(path) => std::path::PathBuf::from(path),
+  let path = match env::var_os(CRASH_RECORD_ENV) {
+    Some(path) => PathBuf::from(path),
     None => panic!(
       "crash point {point} reached but {CRASH_RECORD_ENV} is unset: only a crash-matrix parent \
        hands out a crash-point record path"
     ),
   };
-  if let Err(error) = std::fs::write(&path, point.to_string()) {
+  if let Err(error) = fs::write(&path, point.to_string()) {
     panic!(
       "crash point {point} reached but its record {} cannot be written: {error}",
       path.display()
     );
   }
-  std::process::abort()
+  process::abort()
 }
 
 /// Spawns the current test binary as one crash-matrix child (single
@@ -112,7 +120,7 @@ pub(crate) fn abort_at_crash_point(point: u8) -> ! {
 /// a re-run.
 #[cfg(all(test, any(feature = "json", feature = "redb")))]
 pub(crate) fn run_crash_child(
-  test_name: &str, dir_env: &str, point_env: &str, dir: &std::path::Path, point: u8, label: &str,
+  test_name: &str, dir_env: &str, point_env: &str, dir: &Path, point: u8, label: &str,
   extra_env: &[(&'static str, String)],
 ) {
   use std::{
@@ -130,7 +138,7 @@ pub(crate) fn run_crash_child(
   // the path by an earlier spawn must never stand in for it.
   match fs::remove_file(&record_path) {
     Ok(()) => {}
-    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
     Err(error) => panic!(
       "{label} crash child at point {point}: stale crash-point record {} cannot be removed: \
        {error}",
@@ -140,7 +148,7 @@ pub(crate) fn run_crash_child(
   let stdout_file = fs::File::create(&stdout_path).expect("crash child stdout capture");
   let stderr_file = fs::File::create(&stderr_path).expect("crash child stderr capture");
 
-  let executable = std::env::current_exe().unwrap();
+  let executable = env::current_exe().unwrap();
   let mut command = Command::new(executable);
   command
     .args(["--exact", test_name, "--ignored", "--nocapture"])
@@ -194,8 +202,8 @@ pub(crate) fn run_crash_child(
 /// stream: the child's own panic is the real cause of a missing
 /// crash-point record, and reporting it here saves a re-run.
 #[cfg(all(test, any(feature = "json", feature = "redb")))]
-fn captured_tail(path: &std::path::Path) -> String {
-  let bytes = std::fs::read(path).unwrap_or_default();
+fn captured_tail(path: &Path) -> String {
+  let bytes = fs::read(path).unwrap_or_default();
   let text = String::from_utf8_lossy(&bytes);
   let total = text.chars().count();
   if total <= CHILD_OUTPUT_TAIL_CHARS {
@@ -213,9 +221,15 @@ fn captured_tail(path: &std::path::Path) -> String {
 /// through a bare open.
 #[cfg(all(test, any(feature = "json", feature = "redb")))]
 pub(crate) mod crash_reopen {
-  use std::{sync::Arc, time::Duration};
+  use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+  };
 
-  use crate::{ErrorKind, provider::StorageFactory};
+  use crate::{
+    ErrorKind, StoreRequirements,
+    provider::{Storage, StorageFactory},
+  };
 
   /// Opens the store retrying the cross-process lock window: the
   /// crashed child releases its lock when the process dies, but a
@@ -235,13 +249,13 @@ pub(crate) mod crash_reopen {
   ) -> crate::storage::MetadataStore {
     use crate::storage::MetadataStore;
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
       match MetadataStore::open(factory, Duration::from_secs(10)).await {
         Ok(store) => return store,
         Err(error) if error.kind() == ErrorKind::StorageLocked => {
           assert!(
-            std::time::Instant::now() < deadline,
+            Instant::now() < deadline,
             "store lock never released: {error:?}"
           );
           tokio::time::sleep(Duration::from_millis(50)).await;
@@ -254,15 +268,15 @@ pub(crate) mod crash_reopen {
   /// The provider-level twin: the same lock-window retry for matrices
   /// that assert on the raw provider.
   pub(crate) async fn open_provider_with_lock_retry(
-    factory: &Arc<dyn StorageFactory>, requirements: crate::StoreRequirements,
-  ) -> Box<dyn crate::provider::Storage> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    factory: &Arc<dyn StorageFactory>, requirements: StoreRequirements,
+  ) -> Box<dyn Storage> {
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
       match factory.open(requirements).await {
         Ok(provider) => return provider,
         Err(error) if error.kind() == ErrorKind::StorageLocked => {
           assert!(
-            std::time::Instant::now() < deadline,
+            Instant::now() < deadline,
             "provider lock never released: {error:?}"
           );
           tokio::time::sleep(Duration::from_millis(50)).await;

@@ -20,11 +20,13 @@ use std::time::SystemTime;
 use minicbor::{Decode, Encode};
 
 use crate::{
-  Digest, Endpoint, Error, LabelKey, LabelSet, LabelValue, ListenerId, MemberStatus, NodeId,
-  PublicKey, ResourceLabels, ResourceMutationView, ResourceName, ResourceUri, ResourceVersion,
-  ResourceView, Result, TaskOutput,
+  CredentialIssued, Digest, Endpoint, Error, LabelKey, LabelSet, LabelValue, ListenerId,
+  ListenerView, MemberStatus, NodeId, PublicKey, ReceiptRetentionReport, ResourceLabels,
+  ResourceMutationView, ResourceName, ResourceUri, ResourceVersion, ResourceView, Result,
+  RevokeOutcome, TaskOutput,
   label::{LABEL_SET_MAX_ENTRIES, LABEL_VALUE_MAX_BYTES},
   protocol::{CborLimits, decode_canonical, encode_canonical, tag::MAX_TAG_LEN},
+  time::{from_millis, to_millis},
   view::{ConnectivityStatus, LeaveOutcome, MemberView, MergeView, RecoveryView},
 };
 
@@ -89,7 +91,7 @@ pub(crate) fn encode_checkpoint(watermark: i64) -> Result<TaskOutput> {
 }
 
 /// The listen result: the bound listener.
-pub(crate) fn encode_listen(view: &crate::ListenerView) -> Result<TaskOutput> {
+pub(crate) fn encode_listen(view: &ListenerView) -> Result<TaskOutput> {
   encode(&ListenerViewWire {
     id: view.id().as_str().to_owned(),
     endpoint: view.endpoint().as_str().to_owned(),
@@ -126,7 +128,7 @@ pub(crate) fn encode_member(view: &MemberView) -> Result<TaskOutput> {
 /// The credential result (issue or rotate): the non-secret expiry
 /// observation. The secret itself never enters the payload.
 pub(crate) fn encode_credential(expires_at: SystemTime) -> Result<TaskOutput> {
-  encode(&crate::time::to_millis(expires_at))
+  encode(&to_millis(expires_at))
 }
 
 /// The start-recovery result: the recovery controller's observation.
@@ -135,14 +137,12 @@ pub(crate) fn encode_recovery(view: &RecoveryView) -> Result<TaskOutput> {
     is_connected: view.is_connected(),
     unreachable_members: u64::try_from(view.unreachable_members())
       .map_err(|_| Error::internal("task output encode"))?,
-    next_attempt_at: view.next_attempt_at().map(crate::time::to_millis),
+    next_attempt_at: view.next_attempt_at().map(to_millis),
   })
 }
 
 /// The receipt-retention result: the pass report.
-pub(crate) fn encode_receipt_retention(
-  report: &crate::ReceiptRetentionReport,
-) -> Result<TaskOutput> {
+pub(crate) fn encode_receipt_retention(report: &ReceiptRetentionReport) -> Result<TaskOutput> {
   encode(&ReceiptRetentionReportWire {
     forgotten: report.forgotten(),
     remaining: report.remaining(),
@@ -151,7 +151,7 @@ pub(crate) fn encode_receipt_retention(
 
 /// The revoke result: the subject and whether this call performed the
 /// revocation transition.
-pub(crate) fn encode_revoke(outcome: &crate::RevokeOutcome) -> Result<TaskOutput> {
+pub(crate) fn encode_revoke(outcome: &RevokeOutcome) -> Result<TaskOutput> {
   encode(&RevokeOutcomeWire {
     subject: outcome.subject().as_str().to_owned(),
     was_already_revoked: outcome.was_already_revoked(),
@@ -189,9 +189,9 @@ pub(crate) fn decode_checkpoint(bytes: &[u8]) -> Result<i64> {
   decode(bytes)
 }
 
-pub(crate) fn decode_listen(bytes: &[u8]) -> Result<crate::ListenerView> {
+pub(crate) fn decode_listen(bytes: &[u8]) -> Result<ListenerView> {
   let wire: ListenerViewWire = decode(bytes)?;
-  Ok(crate::ListenerView::new(
+  Ok(ListenerView::new(
     decode_field(ListenerId::parse(&wire.id))?,
     decode_field(Endpoint::parse(&wire.endpoint))?,
   ))
@@ -224,16 +224,14 @@ pub(crate) fn decode_member(bytes: &[u8]) -> Result<MemberView> {
   Ok(view.with_status(member_status(wire.status)?))
 }
 
-pub(crate) fn decode_credential(bytes: &[u8]) -> Result<crate::CredentialIssued> {
+pub(crate) fn decode_credential(bytes: &[u8]) -> Result<CredentialIssued> {
   let expires_at: i64 = decode(bytes)?;
-  Ok(crate::CredentialIssued::new(crate::time::from_millis(
-    expires_at,
-  )))
+  Ok(CredentialIssued::new(from_millis(expires_at)))
 }
 
 pub(crate) fn decode_recovery(bytes: &[u8]) -> Result<RecoveryView> {
   let wire: RecoveryViewWire = decode(bytes)?;
-  let next_attempt_at = wire.next_attempt_at.map(crate::time::from_millis);
+  let next_attempt_at = wire.next_attempt_at.map(from_millis);
   Ok(RecoveryView::new(
     wire.is_connected,
     usize::try_from(wire.unreachable_members).map_err(|_| Error::internal(DECODE_FAILURE))?,
@@ -241,17 +239,14 @@ pub(crate) fn decode_recovery(bytes: &[u8]) -> Result<RecoveryView> {
   ))
 }
 
-pub(crate) fn decode_receipt_retention(bytes: &[u8]) -> Result<crate::ReceiptRetentionReport> {
+pub(crate) fn decode_receipt_retention(bytes: &[u8]) -> Result<ReceiptRetentionReport> {
   let wire: ReceiptRetentionReportWire = decode(bytes)?;
-  Ok(crate::ReceiptRetentionReport::new(
-    wire.forgotten,
-    wire.remaining,
-  ))
+  Ok(ReceiptRetentionReport::new(wire.forgotten, wire.remaining))
 }
 
-pub(crate) fn decode_revoke(bytes: &[u8]) -> Result<crate::RevokeOutcome> {
+pub(crate) fn decode_revoke(bytes: &[u8]) -> Result<RevokeOutcome> {
   let wire: RevokeOutcomeWire = decode(bytes)?;
-  Ok(crate::RevokeOutcome::new(
+  Ok(RevokeOutcome::new(
     decode_field(NodeId::parse(&wire.subject))?,
     wire.was_already_revoked,
   ))
@@ -284,7 +279,7 @@ fn resource_view_wire(view: &ResourceView) -> Result<ResourceViewWire> {
     resource_type: view.labels().resource_type().as_str().to_owned(),
     uri: view.labels().uri().as_str().to_owned(),
     custom: label_entries(view.labels().custom_labels()),
-    timestamp_millis: crate::time::to_millis(view.version().timestamp()),
+    timestamp_millis: to_millis(view.version().timestamp()),
     writer: view.version().writer().as_str().to_owned(),
     removal: view.version().is_removal(),
     digest: view.version().digest().as_bytes().to_vec(),
@@ -306,7 +301,7 @@ fn resource_view(wire: &ResourceViewWire) -> Result<ResourceView> {
     decode_field(ResourceName::parse(&wire.name))?,
     labels,
     ResourceVersion::from_parts(
-      crate::time::from_millis(wire.timestamp_millis),
+      from_millis(wire.timestamp_millis),
       decode_field(NodeId::parse(&wire.writer))?,
       wire.removal,
       decode_field(digest(&wire.digest))?,

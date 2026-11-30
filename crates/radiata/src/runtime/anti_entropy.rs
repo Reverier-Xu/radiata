@@ -4,9 +4,21 @@
 //! requests that run the identical round for deterministic convergence
 //! checks.
 
-use std::sync::Arc;
+use std::{
+  sync::{Arc, Mutex},
+  time::Duration,
+};
 
-use crate::{Endpoint, identity::lifecycle::LocalIdentityContext};
+use crate::{
+  Endpoint,
+  api::Entropy,
+  identity::lifecycle::LocalIdentityContext,
+  membership::sync::membership_maintenance_tick,
+  node::{EventHub, MemberRevisionSignal},
+  reconcile::plane::ReconcilePlane,
+  runtime::RuntimeClient,
+  trigger::{timestamp_now, wait_until},
+};
 
 /// Spawns the anti-entropy sync driver: every scheduled tick runs the
 /// membership maintenance (local descriptor publication) and drives the
@@ -23,13 +35,11 @@ use crate::{Endpoint, identity::lifecycle::LocalIdentityContext};
 /// run concurrently.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_sync_driver(
-  context: &Arc<LocalIdentityContext>, entropy: Arc<dyn crate::api::Entropy>,
-  runtime: crate::runtime::RuntimeClient,
-  published_endpoints: Arc<std::sync::Mutex<Vec<Endpoint>>>, schedule: &str,
+  context: &Arc<LocalIdentityContext>, entropy: Arc<dyn Entropy>, runtime: RuntimeClient,
+  published_endpoints: Arc<Mutex<Vec<Endpoint>>>, schedule: &str,
   shutdown: tokio::sync::watch::Receiver<()>,
   mut round_requests: tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<()>>,
-  events: Arc<crate::node::EventHub>, revision: crate::node::MemberRevisionSignal,
-  reconcile: Option<crate::reconcile::plane::ReconcilePlane>,
+  events: Arc<EventHub>, revision: MemberRevisionSignal, reconcile: Option<ReconcilePlane>,
 ) -> tokio::task::JoinHandle<()> {
   let driver_context = Arc::clone(context);
   let driver_entropy = entropy;
@@ -45,15 +55,12 @@ pub(super) fn spawn_sync_driver(
     // the reconciliation plane's tick.
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_round(
-      context: &Arc<LocalIdentityContext>, entropy: &Arc<dyn crate::api::Entropy>,
-      runtime: &crate::runtime::RuntimeClient, endpoints: &[Endpoint],
-      events: &Arc<crate::node::EventHub>, revision: &crate::node::MemberRevisionSignal,
-      reconcile: Option<&crate::reconcile::plane::ReconcilePlane>,
+      context: &Arc<LocalIdentityContext>, entropy: &Arc<dyn Entropy>, runtime: &RuntimeClient,
+      endpoints: &[Endpoint], events: &Arc<EventHub>, revision: &MemberRevisionSignal,
+      reconcile: Option<&ReconcilePlane>,
     ) {
-      if let Err(error) = crate::membership::sync::membership_maintenance_tick(
-        context, entropy, endpoints, events, revision,
-      )
-      .await
+      if let Err(error) =
+        membership_maintenance_tick(context, entropy, endpoints, events, revision).await
       {
         tracing::warn!(kind = ?error.kind(), "membership maintenance tick failed");
       }
@@ -101,11 +108,11 @@ pub(super) fn spawn_sync_driver(
       }
     };
     let mut trigger = sched::Trigger::new();
-    if let Err(error) = trigger.register_at(
-      crate::trigger::timestamp_now(),
-      &driver_schedule,
-      move |_scheduled_at| body(),
-    ) {
+    if let Err(error) =
+      trigger.register_at(timestamp_now(), &driver_schedule, move |_scheduled_at| {
+        body()
+      })
+    {
       tracing::error!(
         %error,
         schedule = %driver_schedule,
@@ -114,19 +121,19 @@ pub(super) fn spawn_sync_driver(
       return;
     }
     loop {
-      let now = crate::trigger::timestamp_now();
+      let now = timestamp_now();
       let next = trigger.next(now);
-      let wait = next.map(|at| crate::trigger::wait_until(now, at));
+      let wait = next.map(|at| wait_until(now, at));
       tokio::select! {
         changed = driver_shutdown.changed() => {
           let _ = changed;
           break;
         }
-        _ = tokio::time::sleep(wait.unwrap_or(std::time::Duration::ZERO)), if next.is_some() => {
+        _ = tokio::time::sleep(wait.unwrap_or(Duration::ZERO)), if next.is_some() => {
           let Some(scheduled_at) = next else {
             continue;
           };
-          let started_at = crate::trigger::timestamp_now();
+          let started_at = timestamp_now();
           // Run the scheduled round inline: the on-demand round and the
           // scheduled round share one serialized loop, never overlap.
           for run in trigger.fire_due(scheduled_at, started_at) {

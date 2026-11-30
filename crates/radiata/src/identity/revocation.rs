@@ -29,9 +29,12 @@ use super::{
 /// The durable namespace of revocation records.
 pub(crate) use crate::storage::families::REVOCATION_NAMESPACE;
 use crate::{
-  Error, NodeId, PublicKey, Result, StoreExpectation, StoreKey, StoreNamespace, StoreOperation,
+  CommitOutcome, CommitReceipt, Error, LabelSet, NodeId, ProviderErrorContext, ProviderErrorKind,
+  PublicKey, Result, Signature, StoreExpectation, StoreKey, StoreNamespace, StoreOperation,
   TransactionId,
   api::Entropy,
+  identity::{records, signature::verify_strict, trust::store::trusted_bindings},
+  provider::KeyProvider,
   storage::{MetadataStore, RowEnvelope},
 };
 
@@ -67,12 +70,12 @@ pub(crate) struct RevocationRecordV1 {
   subject: NodeId,
   subject_key: PublicKey,
   issuer: NodeId,
-  signature: crate::Signature,
+  signature: Signature,
 }
 
 impl RevocationRecordV1 {
   pub(crate) const fn new(
-    subject: NodeId, subject_key: PublicKey, issuer: NodeId, signature: crate::Signature,
+    subject: NodeId, subject_key: PublicKey, issuer: NodeId, signature: Signature,
   ) -> Self {
     Self {
       subject,
@@ -97,7 +100,7 @@ impl RevocationRecordV1 {
   /// Verifies the issuer signature against `issuer_key` (the issuer's
   /// permanently retained binding).
   pub(crate) fn verify(&self, issuer_key: &PublicKey) -> Result<()> {
-    crate::identity::signature::verify_strict(
+    verify_strict(
       REVOCATION_RECORD_DOMAIN,
       &Self::encode_signed_body(&self.subject, &self.subject_key, &self.issuer)?,
       issuer_key,
@@ -108,9 +111,9 @@ impl RevocationRecordV1 {
 }
 
 /// The retained-binding admission view the shared issuer/subject check
-/// (`crate::identity::records::verify_retained_bindings`) runs over for
+/// (`records::verify_retained_bindings`) runs over for
 /// this family.
-impl crate::identity::records::IssuerSignedTombstone for RevocationRecordV1 {
+impl records::IssuerSignedTombstone for RevocationRecordV1 {
   fn issuer_node(&self) -> &NodeId {
     self.issuer()
   }
@@ -134,17 +137,17 @@ impl crate::identity::records::IssuerSignedTombstone for RevocationRecordV1 {
 /// trusted key fails `Conflict`, so a stale or substituted revocation
 /// never signs.
 pub(crate) async fn sign_revocation_record(
-  context: &super::lifecycle::LocalIdentityContext, keys: &Arc<dyn crate::provider::KeyProvider>,
-  subject: &NodeId, expected_key: &PublicKey,
+  context: &super::lifecycle::LocalIdentityContext, keys: &Arc<dyn KeyProvider>, subject: &NodeId,
+  expected_key: &PublicKey,
 ) -> Result<RevocationRecordV1> {
-  let bindings = crate::identity::trust::store::trusted_bindings(context.store()).await?;
+  let bindings = trusted_bindings(context.store()).await?;
   match bindings.get(subject) {
     Some(bound) if bound == expected_key => {}
     Some(_) => return Err(Error::conflict("revocation key")),
     None => return Err(Error::not_found("revocation subject")),
   }
   let identity = context.identity();
-  let signature = crate::identity::records::sign_tombstone(
+  let signature = records::sign_tombstone(
     context,
     keys,
     REVOCATION_RECORD_DOMAIN,
@@ -161,7 +164,7 @@ pub(crate) async fn sign_revocation_record(
 }
 
 fn namespace() -> Result<StoreNamespace> {
-  crate::identity::records::metadata_namespace(REVOCATION_NAMESPACE)
+  records::metadata_namespace(REVOCATION_NAMESPACE)
 }
 
 /// The store key of one revocation tombstone: the subject's node text.
@@ -227,10 +230,7 @@ pub(crate) enum RevokeStoreOutcome {
   /// The record committed now; the caller closes sessions and emits the
   /// event when the transition is a new authorization boundary. The
   /// receipt proves the durable commit.
-  Committed(
-    RevocationTransition,
-    #[allow(dead_code)] crate::CommitReceipt,
-  ),
+  Committed(RevocationTransition, #[allow(dead_code)] CommitReceipt),
   /// The exact binding was already revoked and the stored evidence won;
   /// the operation is idempotent and reports no new transition.
   AlreadyRevoked,
@@ -265,8 +265,7 @@ pub(crate) async fn revoke_binding_ctx(
   store: &MetadataStore, entropy: &dyn Entropy, record: &RevocationRecordV1,
 ) -> Result<RevokeStoreOutcome> {
   let _permit = store.write_permit().await;
-  let (binding_namespace, binding_key) =
-    crate::identity::records::identity_binding_key(record.subject())?;
+  let (binding_namespace, binding_key) = records::identity_binding_key(record.subject())?;
   let namespace = namespace()?;
   let store_key = revocation_key(record.subject());
   let snapshot = store.snapshot().await?;
@@ -275,7 +274,7 @@ pub(crate) async fn revoke_binding_ctx(
     .await?
     .ok_or_else(|| Error::not_found("revocation subject"))?;
   let binding_digest = binding_value.digest().clone();
-  let binding = crate::identity::records::IdentityBindingV1::decode(
+  let binding = records::IdentityBindingV1::decode(
     &RowEnvelope::open(binding_value.as_bytes())
       .map_err(|_| Error::invalid_input("identity binding"))?,
   )
@@ -329,30 +328,30 @@ pub(crate) async fn revoke_binding_ctx(
           &namespace,
           &store_key,
           snapshot.revision(),
-          &crate::LabelSet::new(),
+          &LabelSet::new(),
           Arc::from(encoded),
         )?,
       },
     ],
   )?;
   match store.commit(transaction).await? {
-    crate::CommitOutcome::Committed(receipt) => {
+    CommitOutcome::Committed(receipt) => {
       // The persisted revocation is new tombstone evidence: the write
       // epoch arms the cadence for a next-tick push.
-      store.note_local_write_tag(crate::storage::families::REVOCATION_NAMESPACE);
+      store.note_local_write_tag(REVOCATION_NAMESPACE);
       Ok(RevokeStoreOutcome::Committed(transition, receipt))
     }
     // A raced exact revocation committed first: idempotent. Any other
     // interleaving fails closed and the caller retries the operation.
-    crate::CommitOutcome::Conflict | crate::CommitOutcome::Aborted => {
+    CommitOutcome::Conflict | CommitOutcome::Aborted => {
       match revoked_key_ctx(store, record.subject()).await? {
         Some(key) if key == *record.subject_key() => Ok(RevokeStoreOutcome::AlreadyRevoked),
         _ => Err(Error::conflict("revocation commit")),
       }
     }
-    crate::CommitOutcome::Unknown { .. } => Err(Error::provider(
-      crate::ProviderErrorKind::CommitUnknown,
-      crate::ProviderErrorContext::StorageCommit,
+    CommitOutcome::Unknown { .. } => Err(Error::provider(
+      ProviderErrorKind::CommitUnknown,
+      ProviderErrorContext::StorageCommit,
     )),
   }
 }
@@ -369,7 +368,7 @@ pub(crate) async fn persist_revocation_ctx(
   store: &MetadataStore, entropy: &dyn Entropy, record: &RevocationRecordV1,
 ) -> Result<RevocationTransition> {
   let _permit = store.write_permit().await;
-  crate::identity::records::verify_retained_bindings(
+  records::verify_retained_bindings(
     store,
     record,
     "revocation issuer",
@@ -380,7 +379,7 @@ pub(crate) async fn persist_revocation_ctx(
   // so the first-revocation verdict cannot race a concurrent record.
   let already_revoked =
     revoked_key_ctx(store, record.subject()).await?.as_ref() == Some(record.subject_key());
-  let install = crate::identity::records::persist_convergent_terminal_record(
+  let install = records::persist_convergent_terminal_record(
     store,
     entropy,
     namespace()?,
@@ -391,11 +390,9 @@ pub(crate) async fn persist_revocation_ctx(
   )
   .await?;
   Ok(match install {
-    crate::identity::records::TerminalInstall::Unchanged => RevocationTransition::Unchanged,
-    crate::identity::records::TerminalInstall::Installed if already_revoked => {
-      RevocationTransition::Replaced
-    }
-    crate::identity::records::TerminalInstall::Installed => RevocationTransition::Revoked,
+    records::TerminalInstall::Unchanged => RevocationTransition::Unchanged,
+    records::TerminalInstall::Installed if already_revoked => RevocationTransition::Replaced,
+    records::TerminalInstall::Installed => RevocationTransition::Revoked,
   })
 }
 
@@ -454,11 +451,11 @@ pub(crate) async fn purge_revocation_ctx(
   )?;
   drop(snapshot);
   match store.commit(transaction).await? {
-    crate::CommitOutcome::Committed(_) => {
+    CommitOutcome::Committed(_) => {
       // The purge is still a write the tombstone lane must observe (its
       // row set lost a member): the write epoch arms the cadence for a
       // next-tick rescan.
-      store.note_local_write_tag(crate::storage::families::REVOCATION_NAMESPACE);
+      store.note_local_write_tag(REVOCATION_NAMESPACE);
       Ok(())
     }
     // Defensive: under the exclusion this is unreachable in-process.

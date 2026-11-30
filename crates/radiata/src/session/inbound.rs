@@ -13,7 +13,11 @@
 
 use std::{
   collections::HashMap,
-  sync::{Arc, Mutex, atomic::Ordering},
+  mem,
+  sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+  },
   time::Duration,
 };
 
@@ -25,18 +29,22 @@ use super::{
   stream::{BoundedSender, SessionEntry, SessionFrame, SessionPacketContext, clock_seconds},
 };
 use crate::{
-  Error, ErrorKind, NodeId, ProtocolTag, Result, StreamMetadata, TraceId,
+  Digest, Error, ErrorKind, FeatureTag, NodeId, ProtocolTag, Result, StreamMetadata, TraceId,
+  identity::signature::body_digest,
   packet::{
     IncomingStream, PacketReplyContext, StreamItem, channel_body,
     wire::{self, AckFrame, AckStatus, ChunkFrame, EndFrame, EndReason, OpenFrame},
   },
-  protocol::wire::PacketKind,
+  protocol::wire::{self as protocol_wire, PacketKind},
   routing::{
+    RouteProgress,
     forward::{self, PendingAck, SessionIdentity},
+    receive_open_envelope,
     table::record_terminal_failure,
   },
   session::pending::PendingAdmissions,
-  transport::connection::ConnectionReader,
+  time::{WallClock, from_millis, to_millis},
+  transport::{Received, connection::ConnectionReader},
 };
 
 /// The number of body chunks buffered per admitted incoming stream: the
@@ -69,13 +77,11 @@ const INCOMING_STREAM_DRAIN_PATIENCE: Duration = Duration::from_millis(50);
 /// packet-protocol admission.
 pub(super) struct SessionGrant {
   identity: SessionIdentity,
-  selected_features: Vec<crate::FeatureTag>,
+  selected_features: Vec<FeatureTag>,
 }
 
 impl SessionGrant {
-  pub(super) const fn new(
-    identity: SessionIdentity, selected_features: Vec<crate::FeatureTag>,
-  ) -> Self {
+  pub(super) const fn new(identity: SessionIdentity, selected_features: Vec<FeatureTag>) -> Self {
     Self {
       identity,
       selected_features,
@@ -97,7 +103,7 @@ impl SessionGrant {
     self.identity.peer()
   }
 
-  pub(super) fn selected_features(&self) -> &[crate::FeatureTag] {
+  pub(super) fn selected_features(&self) -> &[FeatureTag] {
     &self.selected_features
   }
 }
@@ -111,7 +117,7 @@ impl SessionGrant {
 struct AdmittedStream {
   stream: mpsc::Sender<StreamItem>,
   next_sequence: u64,
-  context: crate::Digest,
+  context: Digest,
   admitted_at_millis: i64,
   /// Whether this stream already spent its single bounded drain grace. One
   /// grace per stream is what keeps the shared reader's stall bounded by
@@ -122,22 +128,18 @@ struct AdmittedStream {
 
 /// UNIX-milliseconds from the injected wall clock, used for the admission
 /// timestamps reported in acknowledgements so simulation controls them too.
-fn clock_millis(clock: &dyn crate::time::WallClock) -> i64 {
-  crate::time::to_millis(clock.now())
+fn clock_millis(clock: &dyn WallClock) -> i64 {
+  to_millis(clock.now())
 }
 
 /// The read loop's frame source: one receive wake. Abstracted so
 /// liveness tests can feed synthetic wakes without a TLS connection.
 pub(super) trait FrameSource {
-  fn receive_event(
-    &mut self,
-  ) -> futures_util::future::BoxFuture<'_, crate::Result<Option<crate::transport::Received>>>;
+  fn receive_event(&mut self) -> futures_util::future::BoxFuture<'_, Result<Option<Received>>>;
 }
 
 impl FrameSource for ConnectionReader {
-  fn receive_event(
-    &mut self,
-  ) -> futures_util::future::BoxFuture<'_, crate::Result<Option<crate::transport::Received>>> {
+  fn receive_event(&mut self) -> futures_util::future::BoxFuture<'_, Result<Option<Received>>> {
     Box::pin(ConnectionReader::receive_event(self))
   }
 }
@@ -156,12 +158,12 @@ impl FrameSource for ConnectionReader {
 /// context, so the spawn is always legal.
 struct ConsumerDrainGuard {
   consumers: JoinSet<()>,
-  drains: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+  drains: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
 impl Drop for ConsumerDrainGuard {
   fn drop(&mut self) {
-    let mut consumers = std::mem::take(&mut self.consumers);
+    let mut consumers = mem::take(&mut self.consumers);
     // Graceful consumer drain: handing the session's consumer tasks to a
     // node-scoped drain task means a teardown (Io error, deterministic
     // replacement, shutdown, or the read loop's own cancellation) can no
@@ -185,8 +187,7 @@ impl Drop for ConsumerDrainGuard {
 /// orderly exit below.
 pub(super) async fn read_loop(
   source: &mut impl FrameSource, grant: &SessionGrant, context: &SessionPacketContext,
-  frames: &BoundedSender, pending_acks: &PendingAdmissions,
-  last_activity: &Arc<std::sync::atomic::AtomicU64>,
+  frames: &BoundedSender, pending_acks: &PendingAdmissions, last_activity: &Arc<AtomicU64>,
 ) {
   // Registered at entry: the cancellation path must drain consumers too.
   let mut consumers = ConsumerDrainGuard {
@@ -213,8 +214,8 @@ pub(super) async fn read_loop(
 /// reap and the guard's teardown.
 async fn read_loop_frames(
   source: &mut impl FrameSource, grant: &SessionGrant, context: &SessionPacketContext,
-  frames: &BoundedSender, pending_acks: &PendingAdmissions,
-  last_activity: &Arc<std::sync::atomic::AtomicU64>, consumers: &mut ConsumerDrainGuard,
+  frames: &BoundedSender, pending_acks: &PendingAdmissions, last_activity: &Arc<AtomicU64>,
+  consumers: &mut ConsumerDrainGuard,
 ) {
   let mut incoming: HashMap<TraceId, AdmittedStream> = HashMap::new();
   loop {
@@ -225,8 +226,8 @@ async fn read_loop_frames(
     // remaining set to the node-scoped drain on every exit path.
     while consumers.consumers.try_join_next().is_some() {}
     let message = match source.receive_event().await {
-      Ok(Some(crate::transport::Received::Message(message))) => message,
-      Ok(Some(crate::transport::Received::Pong)) => {
+      Ok(Some(Received::Message(message))) => message,
+      Ok(Some(Received::Pong)) => {
         // A peer pong is a keepalive response: stamp the session's
         // activity mark from the injected clock so the liveness observer
         // sees one time source. This wake is what lets a frame-silent but
@@ -244,8 +245,7 @@ async fn read_loop_frames(
       }
     };
     last_activity.store(clock_seconds(context.clock.as_ref()), Ordering::Relaxed);
-    let Some(kind) = crate::protocol::wire::lookup_packet(message.schema_id, message.kind_id)
-    else {
+    let Some(kind) = protocol_wire::lookup_packet(message.schema_id, message.kind_id) else {
       // An established session carries packet kinds only.
       warn!(
         schema_id = message.schema_id,
@@ -454,7 +454,7 @@ async fn admit_open(
   // this admission boundary never branches a body, so any frame that does
   // not arrive exactly here fails closed without a consumer.
   let admission = if matches!(
-    crate::routing::receive_open_envelope(
+    receive_open_envelope(
       trace_id.clone(),
       open.source.clone(),
       open.destination.clone(),
@@ -462,7 +462,7 @@ async fn admit_open(
       &local,
       grant.peer(),
     ),
-    Ok(crate::routing::RouteProgress::Arrive)
+    Ok(RouteProgress::Arrive)
   ) {
     admit_stream(
       open,
@@ -508,9 +508,8 @@ async fn admit_open(
 /// nothing: the table lock the local delivery leg holds across it is
 /// never held across a suspension.
 fn admit_stream(
-  open: OpenFrame, owns_feature: impl Fn(&crate::FeatureTag) -> bool,
-  context: &SessionPacketContext, incoming: &mut HashMap<TraceId, AdmittedStream>,
-  consumers: &mut JoinSet<()>,
+  open: OpenFrame, owns_feature: impl Fn(&FeatureTag) -> bool, context: &SessionPacketContext,
+  incoming: &mut HashMap<TraceId, AdmittedStream>, consumers: &mut JoinSet<()>,
 ) -> Result<StreamAdmission> {
   let trace_id = open.trace_id.clone();
   let mut reack_admitted_at: Option<i64> = None;
@@ -707,7 +706,7 @@ impl LocalLeg {
     if let Some(PendingAck::Wait { notify, .. }) = self.plane.pending_acks.take(&self.trace_id) {
       let _ = notify.send(match admission.status.to_kind() {
         Some(kind) => Err(kind),
-        None => Ok(crate::time::from_millis(admission.admitted_at_millis)),
+        None => Ok(from_millis(admission.admitted_at_millis)),
       });
     }
     Ok(())
@@ -883,7 +882,7 @@ async fn deliver_chunk_local(
 /// compatibility weight.
 fn opening_context_digest(
   source: &NodeId, destination: &NodeId, protocol: &ProtocolTag, metadata: &StreamMetadata,
-) -> crate::Digest {
+) -> Digest {
   let mut bytes = Vec::with_capacity(128);
   bytes.extend_from_slice(source.as_str().as_bytes());
   bytes.push(0);
@@ -898,7 +897,7 @@ fn opening_context_digest(
     bytes.extend_from_slice(&(value.len() as u32).to_be_bytes());
     bytes.extend_from_slice(value);
   }
-  crate::identity::signature::body_digest(&bytes)
+  body_digest(&bytes)
 }
 
 /// One delivery leg of the origin-side outbound pump: the stream's next
@@ -926,7 +925,7 @@ impl DeliveryLeg {
 
   /// The leg's wall clock: the pending waiters' queue stamps come from
   /// the same clock the liveness observer reads.
-  pub(crate) fn clock(&self) -> &Arc<dyn crate::time::WallClock> {
+  pub(crate) fn clock(&self) -> &Arc<dyn WallClock> {
     match self {
       Self::Session(entry) => &entry.clock,
       Self::Local(leg) => &leg.packet.clock,

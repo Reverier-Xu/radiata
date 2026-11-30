@@ -29,6 +29,8 @@
 //! Enumeration is digest-ascending everywhere, the deterministic order
 //! the reconciliation rounds and the wire encoders build on.
 
+use std::mem;
+
 /// The digest-space bucket count as a power of two: 1024 buckets. The
 /// constant trades memory for scan bounds — a prefix query costs the
 /// Fenwick walk over 1024 slots plus one partial bucket scan, and an
@@ -219,7 +221,7 @@ impl<V> FingerprintIndex<V> {
     let position = bucket.entries.partition_point(|(held, _)| *held < digest);
     match bucket.entries.get_mut(position) {
       Some((held, previous)) if *held == digest => {
-        let previous = std::mem::replace(previous, value);
+        let previous = mem::replace(previous, value);
         // The digest set is unchanged: no aggregate moves.
         Some(previous)
       }

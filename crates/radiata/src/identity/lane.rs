@@ -8,8 +8,9 @@
 //! of the engines.
 
 use crate::{
-  NodeId, Result,
+  ErrorKind, NodeId, Result,
   api::BoxFuture,
+  identity::{records, trust::store as trust_store},
   provider::StoreSnapshot,
   reconcile::{
     lane::{Lane, LaneContext, LaneOutcome, LaneRows, decode_identified, scan_namespaces},
@@ -17,6 +18,7 @@ use crate::{
   },
   runtime::RuntimeClient,
   session::stream::{AuthorizationBoundary, SessionTable},
+  storage::{RowEnvelope, families::IDENTITY_BINDING_NAMESPACE},
 };
 
 /// The issuer-trust lane.
@@ -26,7 +28,7 @@ pub(crate) struct TrustLane;
 impl TrustLane {
   /// The lane's store namespaces: the lane↔namespace map (the lane
   /// registry projects it).
-  pub(crate) const NAMESPACES: [&str; 1] = [crate::storage::families::IDENTITY_BINDING_NAMESPACE];
+  pub(crate) const NAMESPACES: [&str; 1] = [IDENTITY_BINDING_NAMESPACE];
 
   /// The lane's immutable wire code: the frozen reconcile-wire v1 contract
   /// the registry's wire projections read.
@@ -43,9 +45,9 @@ impl Lane for TrustLane {
       scan_namespaces(snapshot, &Self::NAMESPACES, |_key, value| {
         // The binding family stores the row envelope; the lane carries the
         // envelope's payload element, the canonical binding record bytes.
-        crate::storage::RowEnvelope::open(value)
+        RowEnvelope::open(value)
           .ok()
-          .filter(|payload| crate::identity::records::IdentityBindingV1::decode(payload).is_ok())
+          .filter(|payload| records::IdentityBindingV1::decode(payload).is_ok())
       })
       .await
     })
@@ -66,7 +68,7 @@ impl Lane for TrustLane {
       let (decoded, mut refused) = decode_identified(
         rows,
         "binding",
-        crate::identity::records::IdentityBindingV1::decode,
+        records::IdentityBindingV1::decode,
         |binding| binding.node().as_str().as_bytes(),
       );
       for (binding_row, binding) in &decoded {
@@ -79,7 +81,7 @@ impl Lane for TrustLane {
         // these fire on honest input, so an abort here would wedge the
         // repair on every re-delivery). Everything else — provider
         // faults above all — is a real write fault and propagates.
-        if let Err(error) = crate::identity::trust::store::adopt_binding_ctx(
+        if let Err(error) = trust_store::adopt_binding_ctx(
           store,
           ctx.entropy.as_ref(),
           binding.node(),
@@ -89,10 +91,7 @@ impl Lane for TrustLane {
         {
           if matches!(
             error.kind(),
-            crate::ErrorKind::Conflict
-              | crate::ErrorKind::NotReady
-              | crate::ErrorKind::Revoked
-              | crate::ErrorKind::NotTrusted
+            ErrorKind::Conflict | ErrorKind::NotReady | ErrorKind::Revoked | ErrorKind::NotTrusted
           ) {
             tracing::warn!(
               node = %binding.node(),
@@ -104,10 +103,7 @@ impl Lane for TrustLane {
             // list so the receive boundary keeps them out of the
             // engines. Contention and not-ready are transient — the
             // row stays a repair candidate exactly as before.
-            if matches!(
-              error.kind(),
-              crate::ErrorKind::Revoked | crate::ErrorKind::NotTrusted
-            ) {
+            if matches!(error.kind(), ErrorKind::Revoked | ErrorKind::NotTrusted) {
               refused.push(rows[*binding_row].clone());
             }
             continue;

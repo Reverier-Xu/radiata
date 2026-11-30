@@ -24,11 +24,11 @@
 use std::sync::Arc;
 
 use crate::{
-  CommitOutcome, Digest, QualifiedTag, ReconcileOutcome, StoreExpectation, StoreKey,
-  StoreNamespace, StoreOperation, StoreRequirements, StoreRevision, StoreTransaction, StoreValue,
-  TransactionId,
+  CommitOutcome, Digest, Error, QualifiedTag, ReconcileOutcome, StoreEntry, StoreExpectation,
+  StoreKey, StoreNamespace, StoreOperation, StoreRequirements, StoreRevision, StoreTransaction,
+  StoreValue, TransactionId,
   provider::{StorageFactory, StoreScan},
-  storage::families::metadata_families,
+  storage::families::{self, metadata_families},
 };
 
 /// The full contract suite, five lanes in dependency order: snapshot
@@ -66,11 +66,11 @@ fn transaction_id(index: u64) -> TransactionId {
 
 fn transaction(
   index: u64, base_revision: StoreRevision, operations: Vec<StoreOperation>,
-) -> Result<StoreTransaction, crate::Error> {
+) -> Result<StoreTransaction, Error> {
   StoreTransaction::new(transaction_id(index), base_revision, operations)
 }
 
-async fn collect_scan(mut scan: Box<dyn StoreScan + '_>) -> Vec<crate::StoreEntry> {
+async fn collect_scan(mut scan: Box<dyn StoreScan + '_>) -> Vec<StoreEntry> {
   let mut entries = Vec::new();
   while let Some(entry) = scan.next().await.unwrap() {
     entries.push(entry);
@@ -604,7 +604,7 @@ async fn storage_contract_positioned_scans(factory: Arc<dyn StorageFactory>) {
   ));
 
   let current = storage.snapshot().await.unwrap();
-  let key_list = |entries: &[crate::StoreEntry]| {
+  let key_list = |entries: &[StoreEntry]| {
     entries
       .iter()
       .map(|entry| entry.key().as_bytes().to_vec())
@@ -738,7 +738,7 @@ const ROUNDTRIP_KEYS: [&[u8]; 3] = [b"", b"mid", b"\xFF\x00"];
 fn family_namespaces() -> Vec<StoreNamespace> {
   metadata_families()
     .iter()
-    .map(|family| crate::storage::families::namespace(family.namespace_tag()).unwrap())
+    .map(|family| families::namespace(family.namespace_tag()).unwrap())
     .collect()
 }
 
