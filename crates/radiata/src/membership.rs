@@ -21,7 +21,13 @@
 
 use minicbor::{Decode, Encode, bytes::ByteVec};
 
-use crate::{Endpoint, LabelSet, NodeId, PublicKey, Result, protocol::encode_canonical};
+use crate::{
+  ConnectivityStatus, Digest, Endpoint, Error, LabelSet, MemberStatus, MemberView, NodeId,
+  NodeMetadataPatch, PublicKey, Result, StoreNamespace,
+  identity::signature::body_digest,
+  protocol::{CONTROL_CBOR_LIMITS, encode_canonical},
+  storage::families,
+};
 
 /// The durable schema, namespace, and key of one node descriptor record.
 pub(crate) const NODE_DESCRIPTOR_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/node-descriptor";
@@ -30,8 +36,8 @@ pub(crate) use crate::storage::families::NODE_DESCRIPTOR_NAMESPACE;
 /// The descriptor family's store namespace: the single constructor for
 /// every reader inside and outside the module (the families registry
 /// applies the metadata-category invariant here).
-pub(crate) fn descriptor_namespace() -> Result<crate::StoreNamespace> {
-  crate::storage::families::namespace(NODE_DESCRIPTOR_NAMESPACE)
+pub(crate) fn descriptor_namespace() -> Result<StoreNamespace> {
+  families::namespace(NODE_DESCRIPTOR_NAMESPACE)
 }
 
 /// One owner-marked node descriptor.
@@ -115,7 +121,7 @@ impl NodeDescriptorV1 {
   }
 
   pub(crate) fn encode(&self) -> Result<Vec<u8>> {
-    encode_canonical(&self.wire(), crate::protocol::CONTROL_CBOR_LIMITS)
+    encode_canonical(&self.wire(), CONTROL_CBOR_LIMITS)
   }
 
   fn wire(&self) -> DescriptorWire {
@@ -164,10 +170,8 @@ struct DescriptorWireV1 {
 }
 
 /// The digest of one descriptor's canonical encoding, for public views.
-pub(crate) fn node_descriptor_digest(descriptor: &NodeDescriptorV1) -> Result<crate::Digest> {
-  Ok(crate::identity::signature::body_digest(
-    &descriptor.encode()?,
-  ))
+pub(crate) fn node_descriptor_digest(descriptor: &NodeDescriptorV1) -> Result<Digest> {
+  Ok(body_digest(&descriptor.encode()?))
 }
 
 /// Applies one owner-only metadata patch to a descriptor and returns the
@@ -186,13 +190,13 @@ pub(crate) fn node_descriptor_digest(descriptor: &NodeDescriptorV1) -> Result<cr
 /// listener stays bound is restored. Labels have no such interplay —
 /// the rewrite always carries the labels this patch installed.
 pub(crate) fn apply_metadata_patch(
-  descriptor: &NodeDescriptorV1, patch: crate::NodeMetadataPatch,
+  descriptor: &NodeDescriptorV1, patch: NodeMetadataPatch,
 ) -> Result<NodeDescriptorV1> {
   let parts = patch.into_parts();
   let mut endpoints: Vec<Endpoint> = descriptor.endpoints().to_vec();
   for endpoint in parts.add_endpoints {
     if endpoints.contains(&endpoint) {
-      return Err(crate::Error::conflict("node metadata endpoint"));
+      return Err(Error::conflict("node metadata endpoint"));
     }
     endpoints.push(endpoint);
   }
@@ -201,7 +205,7 @@ pub(crate) fn apply_metadata_patch(
       .iter()
       .position(|candidate| *candidate == endpoint)
     else {
-      return Err(crate::Error::not_found("node metadata endpoint"));
+      return Err(Error::not_found("node metadata endpoint"));
     };
     endpoints.remove(position);
   }
@@ -214,7 +218,7 @@ pub(crate) fn apply_metadata_patch(
   }
   for key in parts.remove_labels {
     if !labels.contains_key(&key) {
-      return Err(crate::Error::not_found("node metadata label"));
+      return Err(Error::not_found("node metadata label"));
     }
     labels.remove(&key);
   }
@@ -234,13 +238,13 @@ pub(crate) fn apply_metadata_patch(
 /// tombstone wins over a leave, and anything else is active. The view
 /// mapper and the recovery plane's departed exclusions both flow
 /// through here so the precedence cannot drift.
-pub(crate) fn member_status(cleaned: bool, left: bool) -> crate::MemberStatus {
+pub(crate) fn member_status(cleaned: bool, left: bool) -> MemberStatus {
   if cleaned {
-    crate::MemberStatus::Cleaned
+    MemberStatus::Cleaned
   } else if left {
-    crate::MemberStatus::Left
+    MemberStatus::Left
   } else {
-    crate::MemberStatus::Active
+    MemberStatus::Active
   }
 }
 
@@ -248,11 +252,11 @@ pub(crate) fn member_status(cleaned: bool, left: bool) -> crate::MemberStatus {
 /// authenticated session is `Connected`, and every other observed
 /// member is at least `Reachable`. The exact lookup and the paged
 /// population read both flow through here so the decision cannot drift.
-pub(crate) fn member_connectivity(connected: bool) -> crate::ConnectivityStatus {
+pub(crate) fn member_connectivity(connected: bool) -> ConnectivityStatus {
   if connected {
-    crate::ConnectivityStatus::Connected
+    ConnectivityStatus::Connected
   } else {
-    crate::ConnectivityStatus::Reachable
+    ConnectivityStatus::Reachable
   }
 }
 
@@ -262,9 +266,9 @@ pub(crate) fn member_connectivity(connected: bool) -> crate::ConnectivityStatus 
 /// routed candidate reads) flows through here so the view shape cannot
 /// drift between them.
 pub(crate) fn member_view(
-  descriptor: &NodeDescriptorV1, status: crate::ConnectivityStatus,
-) -> Result<crate::MemberView> {
-  Ok(crate::MemberView::new(
+  descriptor: &NodeDescriptorV1, status: ConnectivityStatus,
+) -> Result<MemberView> {
+  Ok(MemberView::new(
     descriptor.node().clone(),
     descriptor.public_key().clone(),
     descriptor.revision(),
@@ -284,12 +288,18 @@ pub(crate) mod sync;
 pub(crate) mod tombstone;
 
 pub(crate) mod store {
+  #[cfg(test)]
+  use std::time::Duration;
   use std::{collections::HashMap, sync::Arc};
 
-  use super::{NODE_DESCRIPTOR_NAMESPACE, NodeDescriptorV1};
+  use super::{NODE_DESCRIPTOR_NAMESPACE, NodeDescriptorV1, page};
   use crate::{
-    Error, NodeId, Result, StoreKey, StoreOperation, StoreValue, TransactionId, api::Entropy,
-    storage::MetadataStore,
+    CommitOutcome, Endpoint, Error, LabelSet, NodeId, PublicKey, Result, StoreKey, StoreOperation,
+    StoreValue, TransactionId,
+    api::Entropy,
+    identity::records::identity_binding_key,
+    provider::{commit_verdict, snapshot_expectation},
+    storage::{MetadataStore, RowEnvelope, RowVersion, incumbent},
   };
 
   fn descriptor_key(node: &NodeId) -> StoreKey {
@@ -307,9 +317,7 @@ pub(crate) mod store {
     let Some(value) = value else {
       return Ok(None);
     };
-    Ok(Some(crate::membership::page::decode_stored_row(
-      value.as_bytes(),
-    )?))
+    Ok(Some(page::decode_stored_row(value.as_bytes())?))
   }
 
   /// Reads one stored descriptor row as an optional incumbent for a
@@ -322,11 +330,8 @@ pub(crate) mod store {
   fn decode_stored_descriptor(value: &StoreValue, node: &NodeId) -> Option<NodeDescriptorV1> {
     // `decode_stored_row` is total on success, so `None` means exactly
     // one thing: the stored row did not decode.
-    let descriptor = crate::storage::incumbent::decode_or_absent(
-      value.as_bytes(),
-      crate::membership::page::decode_stored_row,
-      node.as_str(),
-    );
+    let descriptor =
+      incumbent::decode_or_absent(value.as_bytes(), page::decode_stored_row, node.as_str());
     if descriptor.is_none() {
       tracing::warn!(
         node = %node,
@@ -366,8 +371,7 @@ pub(crate) mod store {
     // The adopted-binding probe only matters for a skipped-revision
     // first install (see `descriptor_skip_reason`).
     let adopted = if existing.is_none() && descriptor.revision() > 1 {
-      let (binding_namespace, binding_key) =
-        crate::identity::records::identity_binding_key(descriptor.node())?;
+      let (binding_namespace, binding_key) = identity_binding_key(descriptor.node())?;
       snapshot
         .get(&binding_namespace, &binding_key)
         .await?
@@ -380,17 +384,16 @@ pub(crate) mod store {
     }
     // One snapshot view for both the per-key expectation and the CAS
     // revision, so a concurrent writer cannot make them disagree.
-    let expected =
-      crate::provider::snapshot_expectation(snapshot.as_ref(), &namespace, &key).await?;
+    let expected = snapshot_expectation(snapshot.as_ref(), &namespace, &key).await?;
     // The persisted body is the row envelope: the record bytes ride as
     // the payload element with the descriptor's own label vocabulary
     // beside them. The envelope version is the descriptor's own record
     // revision (the family's monotone-max ordering element), so a
     // converged descriptor row is byte-identical on every replica.
-    let value = crate::storage::RowEnvelope::seal_versioned(
+    let value = RowEnvelope::seal_versioned(
       &namespace,
       &key,
-      crate::storage::RowVersion::record_revision(descriptor.revision()),
+      RowVersion::record_revision(descriptor.revision()),
       descriptor.labels(),
       Arc::from(descriptor.encode()?),
     )?;
@@ -408,7 +411,7 @@ pub(crate) mod store {
     // Conflict (the register moved under the CAS) or an Aborted commit
     // (definitively not applied) must surface so the anti-entropy page
     // applies on a later tick instead of vanishing.
-    crate::provider::commit_verdict(store.commit(transaction).await?, "node descriptor revision")?;
+    commit_verdict(store.commit(transaction).await?, "node descriptor revision")?;
     // The committed descriptor belongs in some peer's diff: the write
     // epoch turns it into a next-tick push.
     store.note_local_write_tag(NODE_DESCRIPTOR_NAMESPACE);
@@ -458,8 +461,8 @@ pub(crate) mod store {
   /// the paired member-set notification so a watcher that subscribes
   /// before acting never misses the bump.
   pub(crate) async fn ensure_local_descriptor_ctx(
-    store: &MetadataStore, entropy: &dyn Entropy, node: &NodeId, public_key: &crate::PublicKey,
-    endpoints: Vec<crate::Endpoint>,
+    store: &MetadataStore, entropy: &dyn Entropy, node: &NodeId, public_key: &PublicKey,
+    endpoints: Vec<Endpoint>,
   ) -> Result<bool> {
     let existing = read_descriptor_ctx(store, node).await?;
     let changed = match &existing {
@@ -505,7 +508,7 @@ pub(crate) mod store {
     // break the unpublish contract of `stop_listener`.
     let labels = existing
       .as_ref()
-      .map_or_else(crate::LabelSet::new, |current| current.labels().clone());
+      .map_or_else(LabelSet::new, |current| current.labels().clone());
     let descriptor = NodeDescriptorV1::new(
       node.clone(),
       public_key.clone(),
@@ -622,8 +625,7 @@ pub(crate) mod store {
         // The adopted-binding probe only matters for a skipped-revision
         // first install (see `descriptor_skip_reason`).
         let adopted = if existing.is_none() && descriptor.revision() > 1 {
-          let (binding_namespace, binding_key) =
-            crate::identity::records::identity_binding_key(descriptor.node())?;
+          let (binding_namespace, binding_key) = identity_binding_key(descriptor.node())?;
           snapshot
             .get(&binding_namespace, &binding_key)
             .await?
@@ -641,18 +643,17 @@ pub(crate) mod store {
           skipped.push(descriptor.node().clone());
           continue;
         }
-        let expected =
-          crate::provider::snapshot_expectation(snapshot.as_ref(), &namespace, &key).await?;
+        let expected = snapshot_expectation(snapshot.as_ref(), &namespace, &key).await?;
         // The persisted body is the row envelope: the record bytes ride
         // as the payload element with the descriptor's own label
         // vocabulary beside them. The envelope version is the
         // descriptor's own record revision (the family's monotone-max
         // ordering element), so a converged descriptor row is
         // byte-identical on every replica.
-        let value = crate::storage::RowEnvelope::seal_versioned(
+        let value = RowEnvelope::seal_versioned(
           &namespace,
           &key,
-          crate::storage::RowVersion::record_revision(descriptor.revision()),
+          RowVersion::record_revision(descriptor.revision()),
           descriptor.labels(),
           Arc::from(descriptor.encode()?),
         )?;
@@ -674,7 +675,7 @@ pub(crate) mod store {
       )?;
       let outcome = store.commit(transaction).await?;
       match outcome {
-        crate::CommitOutcome::Committed(_) => {
+        CommitOutcome::Committed(_) => {
           // The committed descriptors belong in some peer's diff: the
           // write epoch turns them into a next-tick push.
           store.note_local_write_tag(NODE_DESCRIPTOR_NAMESPACE);
@@ -682,12 +683,12 @@ pub(crate) mod store {
         }
         // A conflict landed nothing: one re-decide from a fresh snapshot
         // is safe, a second one surfaces to the cadence.
-        crate::CommitOutcome::Conflict | crate::CommitOutcome::Aborted if attempt == 0 => {
+        CommitOutcome::Conflict | CommitOutcome::Aborted if attempt == 0 => {
           tracing::debug!("membership page batch conflicted; re-deciding from a fresh snapshot");
           attempt += 1;
         }
         outcome => {
-          crate::provider::commit_verdict(outcome, "membership page")?;
+          commit_verdict(outcome, "membership page")?;
         }
       }
     }
@@ -699,7 +700,7 @@ pub(crate) mod store {
   pub(crate) async fn read_descriptor(
     factory: &Arc<dyn crate::provider::StorageFactory>, node: &NodeId,
   ) -> Result<Option<NodeDescriptorV1>> {
-    let store = MetadataStore::open(factory, std::time::Duration::from_secs(10)).await?;
+    let store = MetadataStore::open(factory, Duration::from_secs(10)).await?;
     read_descriptor_ctx(&store, node).await
   }
 
@@ -708,7 +709,7 @@ pub(crate) mod store {
   pub(crate) async fn store_descriptor(
     factory: &Arc<dyn crate::provider::StorageFactory>, descriptor: &NodeDescriptorV1,
   ) -> Result<()> {
-    let store = MetadataStore::open(factory, std::time::Duration::from_secs(10)).await?;
+    let store = MetadataStore::open(factory, Duration::from_secs(10)).await?;
     store_descriptor_ctx(&store, &crate::api::SystemEntropy, descriptor).await
   }
 }

@@ -24,13 +24,17 @@
 
 #![cfg(test)]
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+  collections::{BTreeMap, BTreeSet, VecDeque},
+  mem,
+};
 
 use super::{
   engine::{Drive, Engine},
   wire::{LaneId, Message},
 };
 use crate::{
+  Result,
   reconcile::plane::{HELD_HINTS_PER_LANE, ROOT_EXCHANGE_WINDOW},
   sync_common::DETECTION_CADENCE_TICKS,
 };
@@ -344,7 +348,7 @@ impl Mesh {
 
   /// Queues one engine's output frames (a drive error is a harness
   /// bug: the engine is driven with well-formed input only).
-  fn emit(&mut self, from: usize, to: usize, out: crate::Result<Vec<Message>>) {
+  fn emit(&mut self, from: usize, to: usize, out: Result<Vec<Message>>) {
     for message in out.unwrap() {
       self.ledger.record(&message);
       self.frames.push_back(Frame { from, to, message });
@@ -470,8 +474,8 @@ impl Mesh {
     if self.nodes[index].lane_in_round(None) {
       return;
     }
-    let held = std::mem::take(&mut self.nodes[index].held);
-    let roots = std::mem::take(&mut self.nodes[index].held_roots);
+    let held = mem::take(&mut self.nodes[index].held);
+    let roots = mem::take(&mut self.nodes[index].held_roots);
     for (from, messages) in held {
       for message in messages {
         let out = self.nodes[index]

@@ -10,7 +10,12 @@
 //! seeded-entropy dry run — as committed or aborted, consistent with the
 //! observed content.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+  env,
+  path::PathBuf,
+  sync::Arc,
+  time::{Duration, Instant},
+};
 
 use tempfile::TempDir;
 
@@ -19,11 +24,12 @@ use super::{
   store::{ResourceCommitOutcome, commit_record_ctx, read_record_ctx},
 };
 use crate::{
-  CommitReceipt, LabelKey, LabelSet, LabelValue, NodeId, ReconcileOutcome, StoreRequirements,
-  TransactionId,
+  CommitOutcome, CommitReceipt, ErrorKind, LabelKey, LabelSet, LabelValue, NodeId, QualifiedTag,
+  ReconcileOutcome, ResourceUri, Result, StoreKey, StoreNamespace, StoreOperation,
+  StoreRequirements, StoreTransaction, TransactionId,
   api::SystemEntropy,
-  provider::StorageFactory,
-  storage::{MetadataStore, json::JsonStoreFactory},
+  provider::{Storage, StorageFactory},
+  storage::{MetadataStore, json, json::JsonStoreFactory, test_util},
   transport::testing::SeedEntropy,
 };
 
@@ -45,7 +51,7 @@ const DELETE_ENTROPY_SEED: u8 = 9;
 use crate::storage::json::LAST_POINT;
 
 fn requirements() -> StoreRequirements {
-  crate::storage::test_util::crash_requirements()
+  test_util::crash_requirements()
 }
 
 fn name() -> ResourceName {
@@ -66,7 +72,7 @@ fn record(timestamp_millis: i64, removed: bool, uri: &str) -> ResourceRecordV1 {
   ResourceRecordV1::new(
     name(),
     LabelValue::parse("document").unwrap(),
-    crate::ResourceUri::parse(uri).unwrap(),
+    ResourceUri::parse(uri).unwrap(),
     labels(),
     timestamp_millis,
     NodeId::parse("node-000000000000000000001").unwrap(),
@@ -87,7 +93,7 @@ fn new_record() -> ResourceRecordV1 {
 async fn open_store(factory: &Arc<dyn StorageFactory>) -> MetadataStore {
   // The crash child dies holding the store lock: tolerate the lock-
   // release window on loaded runners.
-  crate::storage::test_util::crash_reopen::open_store_with_lock_retry(factory).await
+  test_util::crash_reopen::open_store_with_lock_retry(factory).await
 }
 
 fn factory(dir: &TempDir) -> Arc<dyn StorageFactory> {
@@ -125,7 +131,7 @@ async fn child_identity() -> CommitReceipt {
 }
 
 fn run_child(dir: &TempDir, point: u8) {
-  crate::storage::test_util::run_crash_child(
+  test_util::run_crash_child(
     "resource::crash::resource_crash_child_entry",
     CRASH_DIR_ENV,
     CRASH_POINT_ENV,
@@ -139,20 +145,20 @@ fn run_child(dir: &TempDir, point: u8) {
 #[ignore = "resource crash-matrix child process entry point"]
 #[tokio::test]
 async fn resource_crash_child_entry() {
-  let _directory = std::env::var_os(CRASH_DIR_ENV).expect("crash directory");
-  let point: u8 = std::env::var(CRASH_POINT_ENV)
+  let _directory = env::var_os(CRASH_DIR_ENV).expect("crash directory");
+  let point: u8 = env::var(CRASH_POINT_ENV)
     .expect("crash point")
     .parse()
     .expect("numeric crash point");
-  crate::storage::json::select_crash_point(point);
-  let directory = std::path::PathBuf::from(_directory);
+  json::select_crash_point(point);
+  let directory = PathBuf::from(_directory);
   let factory: Arc<dyn StorageFactory> = Arc::new(JsonStoreFactory::new(directory));
   // The parent seeds the register before spawning this process; opening a
   // fresh store here would crash inside the seed commit instead of the
   // child's own routed-record transaction. The open retries the
   // cross-process lock window: a bare open racing the parent's release
   // would panic the child before its scripted crash point.
-  let store = crate::storage::test_util::crash_reopen::open_store_with_lock_retry(&factory).await;
+  let store = test_util::crash_reopen::open_store_with_lock_retry(&factory).await;
   let outcome = commit_record_ctx(&store, &SeedEntropy(CHILD_ENTROPY_SEED), &new_record())
     .await
     .unwrap();
@@ -165,19 +171,17 @@ async fn resource_crash_child_entry() {
 /// Opens the provider with a bounded retry: on overlay filesystems the
 /// crashed child's file lock can linger for a few milliseconds after the
 /// process is reaped, surfacing as one transient StorageLocked.
-async fn open_provider_with_retry(
-  factory: &Arc<dyn StorageFactory>,
-) -> crate::Result<Box<dyn crate::provider::Storage>> {
-  let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+async fn open_provider_with_retry(factory: &Arc<dyn StorageFactory>) -> Result<Box<dyn Storage>> {
+  let deadline = Instant::now() + Duration::from_secs(10);
   loop {
     match factory.open(requirements()).await {
       Ok(provider) => return Ok(provider),
-      Err(error) if error.kind() == crate::ErrorKind::StorageLocked => {
+      Err(error) if error.kind() == ErrorKind::StorageLocked => {
         assert!(
-          std::time::Instant::now() < deadline,
+          Instant::now() < deadline,
           "provider lock never released: {error:?}"
         );
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
       }
       Err(error) => return Err(error),
     }
@@ -278,19 +282,18 @@ async fn delete_identity() -> CommitReceipt {
   drop(store);
   let provider = factory.open(requirements()).await.unwrap();
   let snapshot = provider.snapshot().await.unwrap();
-  let namespace = crate::StoreNamespace::new(
-    crate::QualifiedTag::parse(super::store::RESOURCE_RECORD_NAMESPACE).unwrap(),
-  );
-  let key = crate::StoreKey::new(Arc::from(name().as_str().as_bytes().to_vec()));
+  let namespace =
+    StoreNamespace::new(QualifiedTag::parse(super::store::RESOURCE_RECORD_NAMESPACE).unwrap());
+  let key = StoreKey::new(Arc::from(name().as_str().as_bytes().to_vec()));
   let stored = snapshot
     .get(&namespace, &key)
     .await
     .unwrap()
     .expect("seeded removal must be present");
-  let transaction = crate::StoreTransaction::new(
+  let transaction = StoreTransaction::new(
     TransactionId::generate(&SeedEntropy(DELETE_ENTROPY_SEED)).unwrap(),
     snapshot.revision().clone(),
-    vec![crate::StoreOperation::Delete {
+    vec![StoreOperation::Delete {
       namespace,
       key,
       expected: stored.digest().clone(),
@@ -298,13 +301,13 @@ async fn delete_identity() -> CommitReceipt {
   )
   .unwrap();
   match provider.commit(transaction).await.unwrap() {
-    crate::CommitOutcome::Committed(receipt) => receipt,
+    CommitOutcome::Committed(receipt) => receipt,
     other => panic!("delete-lane dry run must commit, got {other:?}"),
   }
 }
 
 fn run_delete_child(dir: &TempDir, point: u8) {
-  crate::storage::test_util::run_crash_child(
+  test_util::run_crash_child(
     "resource::crash::resource_delete_child_entry",
     CRASH_DIR_ENV,
     CRASH_POINT_ENV,
@@ -318,33 +321,32 @@ fn run_delete_child(dir: &TempDir, point: u8) {
 #[ignore = "resource delete crash-matrix child process entry point"]
 #[tokio::test]
 async fn resource_delete_child_entry() {
-  let _directory = std::env::var_os(CRASH_DIR_ENV).expect("crash directory");
-  let point: u8 = std::env::var(CRASH_POINT_ENV)
+  let _directory = env::var_os(CRASH_DIR_ENV).expect("crash directory");
+  let point: u8 = env::var(CRASH_POINT_ENV)
     .expect("crash point")
     .parse()
     .expect("numeric crash point");
-  crate::storage::json::select_crash_point(point);
-  let directory = std::path::PathBuf::from(_directory);
+  json::select_crash_point(point);
+  let directory = PathBuf::from(_directory);
   let factory: Arc<dyn StorageFactory> = Arc::new(JsonStoreFactory::new(directory));
   // The parent seeded the register and released it; retry the release
   // window instead of panicking before the scripted crash point.
-  let store = crate::storage::test_util::crash_reopen::open_store_with_lock_retry(&factory).await;
+  let store = test_util::crash_reopen::open_store_with_lock_retry(&factory).await;
   drop(store);
   let provider = factory.open(requirements()).await.unwrap();
   let snapshot = provider.snapshot().await.unwrap();
-  let namespace = crate::StoreNamespace::new(
-    crate::QualifiedTag::parse(super::store::RESOURCE_RECORD_NAMESPACE).unwrap(),
-  );
-  let key = crate::StoreKey::new(Arc::from(name().as_str().as_bytes().to_vec()));
+  let namespace =
+    StoreNamespace::new(QualifiedTag::parse(super::store::RESOURCE_RECORD_NAMESPACE).unwrap());
+  let key = StoreKey::new(Arc::from(name().as_str().as_bytes().to_vec()));
   let stored = snapshot
     .get(&namespace, &key)
     .await
     .unwrap()
     .expect("seeded removal must be present before the child deletes it");
-  let transaction = crate::StoreTransaction::new(
+  let transaction = StoreTransaction::new(
     TransactionId::generate(&SeedEntropy(DELETE_ENTROPY_SEED)).unwrap(),
     snapshot.revision().clone(),
-    vec![crate::StoreOperation::Delete {
+    vec![StoreOperation::Delete {
       namespace,
       key,
       expected: stored.digest().clone(),
@@ -352,7 +354,7 @@ async fn resource_delete_child_entry() {
   )
   .unwrap();
   match provider.commit(transaction).await.unwrap() {
-    crate::CommitOutcome::Committed(_) => {}
+    CommitOutcome::Committed(_) => {}
     other => panic!("delete child must reach a decisive outcome, got {other:?}"),
   }
 }

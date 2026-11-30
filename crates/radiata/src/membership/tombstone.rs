@@ -12,31 +12,49 @@
 //! reconciliation lane's kind-prefixed rows, so both verify, persist,
 //! notify, and collect identically.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use super::sync::{MEMBERSHIP_SYNC_PROTOCOL, SyncPayload, member_changed};
 use crate::{
-  Error, NodeId, ProtocolTag, Result,
-  api::Entropy,
-  identity::{lifecycle::LocalIdentityContext, trust::store as trust_store},
+  Error, ErrorKind, NodeId, NodeRevoked, ProtocolTag, PublicKey, Result, SessionChanged,
+  api::{BoxFuture, Entropy},
+  audit::leave_record_persisted,
+  identity::{
+    cleanup::{
+      CHECKPOINT_KEY, CleanupCheckpointV1, CleanupRecordV1, checkpoint_key,
+      latest_checkpoint_millis, latest_checkpoint_millis_ctx, persist_checkpoint_ctx,
+      persist_cleanup_record_ctx,
+    },
+    leave::{LeaveRecordV1, persist_leave_record_ctx},
+    lifecycle::LocalIdentityContext,
+    records::TerminalInstall,
+    revocation::{RevocationRecordV1, persist_revocation_ctx},
+    trust::store as trust_store,
+  },
+  node::{EventHub, MemberRevisionSignal},
+  provider::StoreSnapshot,
+  reconcile::{
+    lane::{Lane, LaneContext, LaneOutcome, LaneRows, SweptBasis},
+    wire::{LaneId, TombstoneKind},
+  },
   runtime::RuntimeClient,
-  session::stream::{AuthorizationBoundary, SessionTable},
+  session::stream::{AuthorizationBoundary, SessionTable, retire_session},
+  storage::{MetadataStore, families::namespace as storage_namespace},
+  sync_common::{delivered_within_bound, send_payload},
 };
 
 /// The tombstone arms' shared verification context: the trusted-binding
 /// set plus the collected-tombstone watermark, loaded once per payload
 /// or row batch (every arm consults both).
 pub(super) struct TombstoneEvidence {
-  bindings: std::collections::BTreeMap<NodeId, crate::PublicKey>,
+  bindings: BTreeMap<NodeId, PublicKey>,
   checkpoint: Option<i64>,
 }
 
-pub(super) async fn tombstone_evidence(
-  store: &crate::storage::MetadataStore,
-) -> Result<TombstoneEvidence> {
+pub(super) async fn tombstone_evidence(store: &MetadataStore) -> Result<TombstoneEvidence> {
   Ok(TombstoneEvidence {
     bindings: trust_store::trusted_bindings(store).await?,
-    checkpoint: crate::identity::cleanup::latest_checkpoint_millis_ctx(store).await?,
+    checkpoint: latest_checkpoint_millis_ctx(store).await?,
   })
 }
 
@@ -63,18 +81,14 @@ pub(crate) fn collected_row(checkpoint: Option<i64>, key: &[u8], content: &[u8])
   let collected_record = |record_stamp: Option<i64>| {
     checkpoint.is_some_and(|watermark| record_stamp.is_some_and(|stamp| stamp <= watermark))
   };
-  match key
-    .first()
-    .copied()
-    .and_then(crate::reconcile::wire::TombstoneKind::from_prefix)
-  {
-    Some(crate::reconcile::wire::TombstoneKind::Leave) => collected_record(
-      crate::identity::leave::LeaveRecordV1::decode(content)
+  match key.first().copied().and_then(TombstoneKind::from_prefix) {
+    Some(TombstoneKind::Leave) => collected_record(
+      LeaveRecordV1::decode(content)
         .ok()
         .map(|record| record.timestamp_millis()),
     ),
-    Some(crate::reconcile::wire::TombstoneKind::Cleanup) => collected_record(
-      crate::identity::cleanup::CleanupRecordV1::decode(content)
+    Some(TombstoneKind::Cleanup) => collected_record(
+      CleanupRecordV1::decode(content)
         .ok()
         .map(|record| record.timestamp_millis()),
     ),
@@ -91,9 +105,8 @@ pub(crate) fn collected_row(checkpoint: Option<i64>, key: &[u8], content: &[u8])
 /// `runtime` and `source` are present.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn apply_leave_record(
-  store: &crate::storage::MetadataStore, entropy: &Arc<dyn Entropy>,
-  events: &Arc<crate::node::EventHub>, revision: &crate::node::MemberRevisionSignal,
-  evidence: &TombstoneEvidence, record: &crate::identity::leave::LeaveRecordV1,
+  store: &MetadataStore, entropy: &Arc<dyn Entropy>, events: &Arc<EventHub>,
+  revision: &MemberRevisionSignal, evidence: &TombstoneEvidence, record: &LeaveRecordV1,
   source: Option<&NodeId>, runtime: Option<&RuntimeClient>,
 ) -> Result<()> {
   if collected(evidence.checkpoint, record.timestamp_millis()) {
@@ -112,9 +125,7 @@ pub(super) async fn apply_leave_record(
   // A persist failure must be attributable at the apply site: the
   // sender keeps forwarding the record, so an unlogged failure here
   // looks like a receiver-side roster stall.
-  if let Err(error) =
-    crate::identity::leave::persist_leave_record_ctx(store, entropy.as_ref(), record).await
-  {
+  if let Err(error) = persist_leave_record_ctx(store, entropy.as_ref(), record).await {
     tracing::debug!(
       node = %record.node(),
       kind = ?error.kind(),
@@ -122,7 +133,7 @@ pub(super) async fn apply_leave_record(
     );
     return Err(error);
   }
-  crate::audit::leave_record_persisted(record.node().as_str());
+  leave_record_persisted(record.node().as_str());
   member_changed(events, revision, record.node().clone());
   let (Some(source), Some(runtime)) = (source, runtime) else {
     return Ok(());
@@ -140,10 +151,10 @@ pub(super) async fn apply_leave_record(
   // diagnostics only — the receipt is a hint, never a trust decision.
   let entropy = Arc::clone(entropy);
   let peer = source.clone();
-  match crate::sync_common::send_payload(runtime, &entropy, &peer, &protocol, &receipt).await {
+  match send_payload(runtime, &entropy, &peer, &protocol, &receipt).await {
     Ok(ack) => {
       tokio::spawn(async move {
-        if !crate::sync_common::delivered_within_bound(ack).await {
+        if !delivered_within_bound(ack).await {
           tracing::debug!(peer = %peer.as_str(), "leave applied receipt not admitted");
         }
       });
@@ -161,9 +172,8 @@ pub(super) async fn apply_leave_record(
 /// skipped; the ordering heals on the next pass.
 #[allow(clippy::too_many_arguments)]
 async fn apply_cleanup_record(
-  store: &crate::storage::MetadataStore, entropy: &Arc<dyn Entropy>,
-  events: &Arc<crate::node::EventHub>, revision: &crate::node::MemberRevisionSignal,
-  evidence: &TombstoneEvidence, record: &crate::identity::cleanup::CleanupRecordV1,
+  store: &MetadataStore, entropy: &Arc<dyn Entropy>, events: &Arc<EventHub>,
+  revision: &MemberRevisionSignal, evidence: &TombstoneEvidence, record: &CleanupRecordV1,
 ) -> Result<()> {
   if collected(evidence.checkpoint, record.timestamp_millis()) {
     tracing::debug!(subject = %record.subject(), "cleanup record skipped: already collected");
@@ -175,11 +185,10 @@ async fn apply_cleanup_record(
     tracing::debug!(subject = %record.subject(), "cleanup record skipped: bindings unknown");
     return Ok(());
   }
-  let install =
-    crate::identity::cleanup::persist_cleanup_record_ctx(store, entropy.as_ref(), record).await?;
+  let install = persist_cleanup_record_ctx(store, entropy.as_ref(), record).await?;
   // Only a real install changes the member set: an exact replay or a
   // legitimate losing record is a no-op success, not a notification.
-  if install == crate::identity::records::TerminalInstall::Installed {
+  if install == TerminalInstall::Installed {
     member_changed(events, revision, record.subject().clone());
   }
   Ok(())
@@ -202,11 +211,9 @@ async fn apply_cleanup_record(
 /// replacement or an unchanged replay.
 #[allow(clippy::too_many_arguments)]
 async fn apply_revocation_record(
-  store: &crate::storage::MetadataStore, entropy: &Arc<dyn Entropy>,
-  events: &Arc<crate::node::EventHub>, evidence: &TombstoneEvidence,
-  record: &crate::identity::revocation::RevocationRecordV1,
-  sessions: &crate::session::stream::SessionTable,
-  authorization: &crate::session::stream::AuthorizationBoundary,
+  store: &MetadataStore, entropy: &Arc<dyn Entropy>, events: &Arc<EventHub>,
+  evidence: &TombstoneEvidence, record: &RevocationRecordV1, sessions: &SessionTable,
+  authorization: &AuthorizationBoundary,
 ) -> Result<()> {
   if !evidence.bindings.contains_key(record.issuer())
     || !evidence.bindings.contains_key(record.subject())
@@ -223,19 +230,18 @@ async fn apply_revocation_record(
   // observes the record the durable install already made true. A failed
   // install takes no section at all and propagates as before, so a
   // refused revocation row leaves the authorization boundary untouched.
-  let transition =
-    crate::identity::revocation::persist_revocation_ctx(store, entropy.as_ref(), record).await?;
+  let transition = persist_revocation_ctx(store, entropy.as_ref(), record).await?;
   let mut revoked = authorization.section().await;
   revoked.record(record.subject());
-  crate::session::stream::retire_session(sessions, record.subject())?;
+  retire_session(sessions, record.subject())?;
   drop(revoked);
   // The paired notification the local revoke effect emits: the
   // retirement above removed the session-table entry, so the session
   // task's own exit path cannot report the change — this lane reports
   // it, SessionChanged first, then NodeRevoked.
   if transition.changed_authorization() {
-    events.emit(crate::SessionChanged::new(record.subject().clone()));
-    events.emit(crate::NodeRevoked::new(record.subject().clone()));
+    events.emit(SessionChanged::new(record.subject().clone()));
+    events.emit(NodeRevoked::new(record.subject().clone()));
   }
   Ok(())
 }
@@ -243,10 +249,9 @@ async fn apply_revocation_record(
 /// Applies one encoded cleanup checkpoint: unsigned hygiene knowledge,
 /// max-wins by watermark, never gating live entries or revocations.
 async fn apply_checkpoint_record(
-  store: &crate::storage::MetadataStore, entropy: &Arc<dyn Entropy>,
-  checkpoint: &crate::identity::cleanup::CleanupCheckpointV1,
+  store: &MetadataStore, entropy: &Arc<dyn Entropy>, checkpoint: &CleanupCheckpointV1,
 ) -> Result<()> {
-  crate::identity::cleanup::persist_checkpoint_ctx(store, entropy.as_ref(), checkpoint).await?;
+  persist_checkpoint_ctx(store, entropy.as_ref(), checkpoint).await?;
   Ok(())
 }
 
@@ -256,10 +261,10 @@ async fn apply_checkpoint_record(
 /// record's signature verifies), so the apply phase dispatches on the
 /// kind alone and never re-derives the attribution.
 enum TombstoneRow {
-  Leave(crate::identity::leave::LeaveRecordV1),
-  Cleanup(crate::identity::cleanup::CleanupRecordV1),
-  Revocation(crate::identity::revocation::RevocationRecordV1),
-  Checkpoint(crate::identity::cleanup::CleanupCheckpointV1),
+  Leave(LeaveRecordV1),
+  Cleanup(CleanupRecordV1),
+  Revocation(RevocationRecordV1),
+  Checkpoint(CleanupCheckpointV1),
 }
 
 /// Decodes one reconciliation row into the evidence of its kind: the key
@@ -278,7 +283,7 @@ fn decode_tombstone_row(key: &[u8], content: &[u8]) -> Option<TombstoneRow> {
   // The typed kind decoder the scan side builds row keys with: one
   // closed mapping on the wire contract, so the apply dispatch and
   // the scan cannot drift apart.
-  let kind = match crate::reconcile::wire::TombstoneKind::from_prefix(*prefix) {
+  let kind = match TombstoneKind::from_prefix(*prefix) {
     Some(kind) => kind,
     None => {
       tracing::debug!(
@@ -289,8 +294,8 @@ fn decode_tombstone_row(key: &[u8], content: &[u8]) -> Option<TombstoneRow> {
     }
   };
   match kind {
-    crate::reconcile::wire::TombstoneKind::Leave => {
-      let record = match crate::identity::leave::LeaveRecordV1::decode(content) {
+    TombstoneKind::Leave => {
+      let record = match LeaveRecordV1::decode(content) {
         Ok(record) if record.node().as_str().as_bytes() == subject => record,
         Ok(record) => {
           tracing::debug!(
@@ -322,8 +327,8 @@ fn decode_tombstone_row(key: &[u8], content: &[u8]) -> Option<TombstoneRow> {
       }
       Some(TombstoneRow::Leave(record))
     }
-    crate::reconcile::wire::TombstoneKind::Cleanup => {
-      let record = match crate::identity::cleanup::CleanupRecordV1::decode(content) {
+    TombstoneKind::Cleanup => {
+      let record = match CleanupRecordV1::decode(content) {
         Ok(record) if record.subject().as_str().as_bytes() == subject => record,
         Ok(record) => {
           tracing::debug!(
@@ -339,8 +344,8 @@ fn decode_tombstone_row(key: &[u8], content: &[u8]) -> Option<TombstoneRow> {
       };
       Some(TombstoneRow::Cleanup(record))
     }
-    crate::reconcile::wire::TombstoneKind::Revocation => {
-      let record = match crate::identity::revocation::RevocationRecordV1::decode(content) {
+    TombstoneKind::Revocation => {
+      let record = match RevocationRecordV1::decode(content) {
         Ok(record) if record.subject().as_str().as_bytes() == subject => record,
         Ok(record) => {
           tracing::debug!(
@@ -359,9 +364,9 @@ fn decode_tombstone_row(key: &[u8], content: &[u8]) -> Option<TombstoneRow> {
       };
       Some(TombstoneRow::Revocation(record))
     }
-    crate::reconcile::wire::TombstoneKind::Checkpoint => {
-      let checkpoint = match crate::identity::cleanup::CleanupCheckpointV1::decode(content) {
-        Ok(checkpoint) if subject == crate::identity::cleanup::CHECKPOINT_KEY => checkpoint,
+    TombstoneKind::Checkpoint => {
+      let checkpoint = match CleanupCheckpointV1::decode(content) {
+        Ok(checkpoint) if subject == CHECKPOINT_KEY => checkpoint,
         Ok(_) => {
           tracing::debug!("reconcile checkpoint row skipped: subject mismatch");
           return None;
@@ -386,9 +391,8 @@ fn decode_tombstone_row(key: &[u8], content: &[u8]) -> Option<TombstoneRow> {
 /// applied receipt's target, the peer that carried the row and the client
 /// that reaches it, present together or not at all.
 async fn apply_leave_row(
-  store: &crate::storage::MetadataStore, entropy: &Arc<dyn Entropy>,
-  events: &Arc<crate::node::EventHub>, revision: &crate::node::MemberRevisionSignal,
-  evidence: &TombstoneEvidence, record: &crate::identity::leave::LeaveRecordV1,
+  store: &MetadataStore, entropy: &Arc<dyn Entropy>, events: &Arc<EventHub>,
+  revision: &MemberRevisionSignal, evidence: &TombstoneEvidence, record: &LeaveRecordV1,
   receipt: Option<(&NodeId, &RuntimeClient)>,
 ) -> Result<()> {
   let (source, runtime) = receipt.unzip();
@@ -397,7 +401,7 @@ async fn apply_leave_row(
   )
   .await
   {
-    Err(error) if error.kind() == crate::ErrorKind::NotTrusted => {
+    Err(error) if error.kind() == ErrorKind::NotTrusted => {
       tracing::warn!(
         node = %record.node(),
         "reconcile leave row refused by policy: binding mismatch; skipping"
@@ -415,17 +419,14 @@ async fn apply_leave_row(
 /// continues, so one divergent record can never wedge the tombstone lane.
 /// Real store faults still propagate.
 async fn apply_cleanup_row(
-  store: &crate::storage::MetadataStore, entropy: &Arc<dyn Entropy>,
-  events: &Arc<crate::node::EventHub>, revision: &crate::node::MemberRevisionSignal,
-  evidence: &TombstoneEvidence, record: &crate::identity::cleanup::CleanupRecordV1,
+  store: &MetadataStore, entropy: &Arc<dyn Entropy>, events: &Arc<EventHub>,
+  revision: &MemberRevisionSignal, evidence: &TombstoneEvidence, record: &CleanupRecordV1,
 ) -> Result<()> {
   match apply_cleanup_record(store, entropy, events, revision, evidence, record).await {
     Err(error)
       if matches!(
         error.kind(),
-        crate::ErrorKind::Conflict
-          | crate::ErrorKind::NotTrusted
-          | crate::ErrorKind::AuthenticationFailed
+        ErrorKind::Conflict | ErrorKind::NotTrusted | ErrorKind::AuthenticationFailed
       ) =>
     {
       tracing::warn!(
@@ -444,11 +445,9 @@ async fn apply_cleanup_row(
 /// stored record refuses the row and the batch continues — while real
 /// store faults propagate.
 async fn apply_revocation_row(
-  store: &crate::storage::MetadataStore, entropy: &Arc<dyn Entropy>,
-  events: &Arc<crate::node::EventHub>, evidence: &TombstoneEvidence,
-  record: &crate::identity::revocation::RevocationRecordV1,
-  sessions: &crate::session::stream::SessionTable,
-  authorization: &crate::session::stream::AuthorizationBoundary,
+  store: &MetadataStore, entropy: &Arc<dyn Entropy>, events: &Arc<EventHub>,
+  evidence: &TombstoneEvidence, record: &RevocationRecordV1, sessions: &SessionTable,
+  authorization: &AuthorizationBoundary,
 ) -> Result<()> {
   match apply_revocation_record(
     store,
@@ -464,9 +463,7 @@ async fn apply_revocation_row(
     Err(error)
       if matches!(
         error.kind(),
-        crate::ErrorKind::Conflict
-          | crate::ErrorKind::NotTrusted
-          | crate::ErrorKind::AuthenticationFailed
+        ErrorKind::Conflict | ErrorKind::NotTrusted | ErrorKind::AuthenticationFailed
       ) =>
     {
       tracing::warn!(
@@ -489,8 +486,8 @@ async fn apply_revocation_row(
 pub(crate) struct TombstoneApply<'a> {
   pub(crate) context: &'a Arc<LocalIdentityContext>,
   pub(crate) entropy: &'a Arc<dyn Entropy>,
-  pub(crate) events: &'a Arc<crate::node::EventHub>,
-  pub(crate) revision: &'a crate::node::MemberRevisionSignal,
+  pub(crate) events: &'a Arc<EventHub>,
+  pub(crate) revision: &'a MemberRevisionSignal,
   pub(crate) sessions: &'a SessionTable,
   pub(crate) authorization: &'a AuthorizationBoundary,
 }
@@ -508,7 +505,7 @@ pub(crate) struct TombstoneApply<'a> {
 pub(crate) async fn apply_tombstone_rows(
   apply: &TombstoneApply<'_>, rows: &[(Vec<u8>, Vec<u8>)], source: Option<&NodeId>,
   runtime: Option<&RuntimeClient>,
-) -> Result<crate::reconcile::lane::LaneRows> {
+) -> Result<LaneRows> {
   let store = apply.context.store();
   let evidence = tombstone_evidence(store).await?;
   // Row-level fault tolerance, the scan side's corrupt-row policy: one
@@ -517,7 +514,7 @@ pub(crate) async fn apply_tombstone_rows(
   // the derived-view repair on the same poison row forever. The refusal is
   // collected for the receive boundary; store failures inside the apply
   // arms still propagate, because they are real write faults.
-  let mut refused = crate::reconcile::lane::LaneRows::new();
+  let mut refused = LaneRows::new();
   for (key, content) in rows {
     let Some(row) = decode_tombstone_row(key, content) else {
       refused.push((key.clone(), content.clone()));
@@ -577,10 +574,10 @@ impl TombstonesLane {
   /// single-sourced from the wire contract's kind table (the lane
   /// registry projects it).
   pub(crate) const NAMESPACES: [&str; 4] = [
-    crate::reconcile::wire::TombstoneKind::Leave.namespace_tag(),
-    crate::reconcile::wire::TombstoneKind::Cleanup.namespace_tag(),
-    crate::reconcile::wire::TombstoneKind::Revocation.namespace_tag(),
-    crate::reconcile::wire::TombstoneKind::Checkpoint.namespace_tag(),
+    TombstoneKind::Leave.namespace_tag(),
+    TombstoneKind::Cleanup.namespace_tag(),
+    TombstoneKind::Revocation.namespace_tag(),
+    TombstoneKind::Checkpoint.namespace_tag(),
   ];
 
   /// The lane's immutable wire code: the frozen reconcile-wire v1 contract
@@ -588,28 +585,24 @@ impl TombstonesLane {
   pub(crate) const CODE: u8 = 4;
 }
 
-impl crate::reconcile::lane::Lane for TombstonesLane {
-  fn id(&self) -> crate::reconcile::wire::LaneId {
-    crate::reconcile::wire::LaneId::Tombstones
+impl Lane for TombstonesLane {
+  fn id(&self) -> LaneId {
+    LaneId::Tombstones
   }
 
-  fn scan<'a>(
-    &self, snapshot: &'a dyn crate::provider::StoreSnapshot,
-  ) -> crate::api::BoxFuture<'a, Result<crate::reconcile::lane::LaneRows>> {
+  fn scan<'a>(&self, snapshot: &'a dyn StoreSnapshot) -> BoxFuture<'a, Result<LaneRows>> {
     Box::pin(async move {
-      use crate::reconcile::wire::TombstoneKind;
-
       // The lane's collected-row watermark, self-served from the scan's
       // own snapshot: the checkpoint singleton this scan reads anyway is
       // the row the watermark derives from, so the scan and its
       // collected-row filter judge one store instant.
-      let checkpoint = crate::identity::cleanup::latest_checkpoint_millis(snapshot).await?;
-      let mut rows = crate::reconcile::lane::LaneRows::new();
+      let checkpoint = latest_checkpoint_millis(snapshot).await?;
+      let mut rows = LaneRows::new();
       for kind in TombstoneKind::ALL {
         if kind == TombstoneKind::Checkpoint {
           // The cleanup checkpoint singleton: one row, max-wins at apply.
-          let namespace = crate::storage::families::namespace(kind.namespace_tag())?;
-          let key = crate::identity::cleanup::checkpoint_key();
+          let namespace = storage_namespace(kind.namespace_tag())?;
+          let key = checkpoint_key();
           if let Some(value) = snapshot.get(&namespace, &key).await? {
             // The checkpoint singleton rides as its payload element.
             let content = kind.content(key.as_bytes(), value.as_bytes());
@@ -619,8 +612,8 @@ impl crate::reconcile::lane::Lane for TombstonesLane {
           }
           continue;
         }
-        let namespace = crate::storage::families::namespace(kind.namespace_tag())?;
-        let mut raw = crate::reconcile::lane::LaneRows::new();
+        let namespace = storage_namespace(kind.namespace_tag())?;
+        let mut raw = LaneRows::new();
         let mut scan = snapshot.scan(&namespace, &[]).await?;
         while let Some(entry) = scan.next().await? {
           let key = entry.key().as_bytes().to_vec();
@@ -648,8 +641,8 @@ impl crate::reconcile::lane::Lane for TombstonesLane {
   }
 
   fn reclaimed(
-    &self, _key_present: bool, key: &[u8], content: &[u8],
-    _basis: &crate::reconcile::lane::SweptBasis, checkpoint: Option<i64>,
+    &self, _key_present: bool, key: &[u8], content: &[u8], _basis: &SweptBasis,
+    checkpoint: Option<i64>,
   ) -> bool {
     collected_row(checkpoint, key, content)
   }
@@ -659,28 +652,25 @@ impl crate::reconcile::lane::Lane for TombstonesLane {
   }
 
   fn receive<'a>(
-    &self, ctx: &'a crate::reconcile::lane::LaneContext<'a>,
-    _basis: &'a crate::reconcile::lane::SweptBasis, rows: &'a mut crate::reconcile::lane::LaneRows,
-  ) -> crate::api::BoxFuture<'a, Result<()>> {
+    &self, ctx: &'a LaneContext<'a>, _basis: &'a SweptBasis, rows: &'a mut LaneRows,
+  ) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
       // The collected-row receive filter: a leave or cleanup record at or
       // before the local checkpoint watermark never enters an engine (its
       // fingerprints, its fan-out, and its repair-set candidacy alike) —
       // re-admitting collected evidence is what made the GC rows
       // re-propagate forever.
-      let checkpoint =
-        crate::identity::cleanup::latest_checkpoint_millis_ctx(ctx.context.store()).await?;
+      let checkpoint = latest_checkpoint_millis_ctx(ctx.context.store()).await?;
       rows.retain(|(key, content)| !collected_row(checkpoint, key, content));
       Ok(())
     })
   }
 
   fn apply<'a>(
-    &self, ctx: &'a crate::reconcile::lane::LaneContext<'a>,
-    rows: &'a crate::reconcile::lane::LaneRows, source: Option<&'a NodeId>,
+    &self, ctx: &'a LaneContext<'a>, rows: &'a LaneRows, source: Option<&'a NodeId>,
     runtime: Option<&'a RuntimeClient>, sessions: &'a SessionTable,
     authorization: &'a AuthorizationBoundary,
-  ) -> crate::api::BoxFuture<'a, Result<crate::reconcile::lane::LaneOutcome>> {
+  ) -> BoxFuture<'a, Result<LaneOutcome>> {
     Box::pin(async move {
       let refused = apply_tombstone_rows(
         &TombstoneApply {
@@ -706,7 +696,7 @@ impl crate::reconcile::lane::Lane for TombstonesLane {
       // out: their retry is the designed transient path and lives in the
       // engine, so every such row stays a repair candidate until its
       // binding lands.
-      Ok(crate::reconcile::lane::LaneOutcome { refused })
+      Ok(LaneOutcome { refused })
     })
   }
 }

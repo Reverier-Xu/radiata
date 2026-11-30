@@ -26,13 +26,13 @@
 //! All bounds are fixed: data frames cannot exceed the aggregate WS
 //! message ceiling, and the hint payload is a fixed 17 bytes.
 
-use std::sync::Arc;
+use std::{io, sync::Arc};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::connection::{FrameRules, Message, SharedWrite, encode_frame_into};
 use crate::{
-  Error, Result,
+  Error, ProviderErrorContext, ProviderErrorKind, Result,
   protocol::{PRELUDE_LEN, Prelude, check_frame},
 };
 
@@ -136,11 +136,11 @@ pub(crate) async fn read_frame(
       Ok(tag) => tag,
       // An empty read is an orderly close; every later truncation is a
       // framing violation.
-      Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+      Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
       Err(_) => {
         return Err(Error::provider(
-          crate::ProviderErrorKind::Io,
-          crate::ProviderErrorContext::TransportReceive,
+          ProviderErrorKind::Io,
+          ProviderErrorContext::TransportReceive,
         ));
       }
     };
@@ -235,18 +235,15 @@ where
   write.flush().await.map_err(send_io)
 }
 
-fn hint_io(_: std::io::Error) -> Error {
+fn hint_io(_: io::Error) -> Error {
   Error::provider(
-    crate::ProviderErrorKind::Io,
-    crate::ProviderErrorContext::TransportReceive,
+    ProviderErrorKind::Io,
+    ProviderErrorContext::TransportReceive,
   )
 }
 
-fn send_io(_: std::io::Error) -> Error {
-  Error::provider(
-    crate::ProviderErrorKind::Io,
-    crate::ProviderErrorContext::TransportSend,
-  )
+fn send_io(_: io::Error) -> Error {
+  Error::provider(ProviderErrorKind::Io, ProviderErrorContext::TransportSend)
 }
 
 #[cfg(test)]

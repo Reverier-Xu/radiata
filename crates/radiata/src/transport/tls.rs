@@ -29,7 +29,7 @@ use rustls::{
 };
 
 use super::{cert::EphemeralCertificate, verify::BootstrapCertVerifier};
-use crate::{Error, Result};
+use crate::{Error, Result, api::Entropy};
 
 /// The aws-lc-rs-backed TLS 1.3-only provider.
 pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
@@ -81,7 +81,7 @@ pub(crate) fn merge_client_config() -> Result<Arc<ClientConfig>> {
 /// Generates the listener's ephemeral self-signed certificate from the
 /// injected entropy and builds its TLS 1.3 server configuration. Fresh
 /// per listener, memory-only, never a node identity or trust record.
-pub(crate) fn listener_tls(entropy: &dyn crate::api::Entropy) -> Result<Arc<ServerConfig>> {
+pub(crate) fn listener_tls(entropy: &dyn Entropy) -> Result<Arc<ServerConfig>> {
   let certificate = EphemeralCertificate::generate(entropy)?;
   server_config(&certificate)
 }

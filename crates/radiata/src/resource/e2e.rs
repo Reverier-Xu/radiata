@@ -13,17 +13,27 @@
 //! winner pages — the tests pin the exact re-transferred record count
 //! instead of claiming "nothing".
 
-use std::sync::Arc;
+use std::{
+  sync::Arc,
+  time::{Duration, Instant},
+};
 
 use ed25519_dalek::SigningKey;
 
 use crate::{
-  LabelKey, LabelSet, LabelValue, NodeId,
+  Endpoint, LabelKey, LabelSet, LabelValue, NodeId, PublicKey, ResourceUri,
   api::SystemEntropy,
-  membership::{NodeDescriptorV1, page as member_page, store as descriptor_store},
+  membership::{
+    NODE_DESCRIPTOR_NAMESPACE, NodeDescriptorV1, page as member_page, store as descriptor_store,
+  },
+  paging::PAGE_MAX_ITEMS,
   provider::StorageFactory,
   resource::{ResourceName, ResourceRecordV1, page as resource_page, store as resource_store},
-  storage::MetadataStore,
+  storage::{
+    MetadataStore,
+    contract::{ReferenceFactory, required_capabilities},
+    families,
+  },
 };
 
 /// The seeded record's deterministic writer key seeds: bounded and shared
@@ -59,7 +69,7 @@ fn resource(
   ResourceRecordV1::new(
     name.clone(),
     LabelValue::parse("document").unwrap(),
-    crate::ResourceUri::parse(uri).unwrap(),
+    ResourceUri::parse(uri).unwrap(),
     labels(),
     timestamp_millis,
     writer.clone(),
@@ -70,23 +80,19 @@ fn resource(
 }
 
 fn descriptor(node: &NodeId, revision: u64, seed: [u8; 32]) -> NodeDescriptorV1 {
-  let key = crate::PublicKey::from_bytes(SigningKey::from_bytes(&seed).verifying_key().to_bytes());
+  let key = PublicKey::from_bytes(SigningKey::from_bytes(&seed).verifying_key().to_bytes());
   NodeDescriptorV1::new(
     node.clone(),
     key,
-    vec![
-      crate::Endpoint::parse(&format!("wss://127.0.0.1:{:04}", revision * 1000 % 64000)).unwrap(),
-    ],
+    vec![Endpoint::parse(&format!("wss://127.0.0.1:{:04}", revision * 1000 % 64000)).unwrap()],
     revision,
     1,
   )
 }
 
 async fn open_store() -> (Arc<dyn StorageFactory>, MetadataStore) {
-  let factory: Arc<dyn StorageFactory> = Arc::new(crate::storage::contract::ReferenceFactory::new(
-    crate::storage::contract::required_capabilities(),
-  ));
-  let store = MetadataStore::open(&factory, std::time::Duration::from_secs(10))
+  let factory: Arc<dyn StorageFactory> = Arc::new(ReferenceFactory::new(required_capabilities()));
+  let store = MetadataStore::open(&factory, Duration::from_secs(10))
     .await
     .unwrap();
   (factory, store)
@@ -140,13 +146,9 @@ async fn converge(sides: [&MetadataStore; 2]) -> ConvergeCost {
       let receiver = sides[1 - index];
       let mut cursor: Option<Vec<u8>> = None;
       loop {
-        let page = resource_page::sync::emit_test_page(
-          emitter,
-          cursor.as_deref(),
-          crate::paging::PAGE_MAX_ITEMS,
-        )
-        .await
-        .unwrap();
+        let page = resource_page::sync::emit_test_page(emitter, cursor.as_deref(), PAGE_MAX_ITEMS)
+          .await
+          .unwrap();
         let done = page.cursor().is_none();
         cursor = page.cursor().map(|value| value.to_vec());
         total.records += page.records().len();
@@ -162,12 +164,10 @@ async fn converge(sides: [&MetadataStore; 2]) -> ConvergeCost {
       // gone), applied through the same batched commit.
       let mut descriptors = Vec::new();
       let snapshot = emitter.snapshot().await.unwrap();
-      let namespace =
-        crate::storage::families::namespace(crate::membership::NODE_DESCRIPTOR_NAMESPACE).unwrap();
+      let namespace = families::namespace(NODE_DESCRIPTOR_NAMESPACE).unwrap();
       let mut scan = snapshot.scan_from(&namespace, &[], None).await.unwrap();
       while let Some(entry) = scan.next().await.unwrap() {
-        if let Ok(descriptor) = crate::membership::page::decode_stored_row(entry.value().as_bytes())
-        {
+        if let Ok(descriptor) = member_page::decode_stored_row(entry.value().as_bytes()) {
           descriptors.push(descriptor);
         }
       }
@@ -270,18 +270,12 @@ async fn eight_plus_eight_components_merge_by_revision_and_tuple() {
     .await
     .unwrap()
     .unwrap();
-  assert_eq!(
-    r1.resource_uri(),
-    &crate::ResourceUri::parse("u://a1").unwrap()
-  );
+  assert_eq!(r1.resource_uri(), &ResourceUri::parse("u://a1").unwrap());
   let r2 = resource_store::read_record_ctx(&side_b, &name(2))
     .await
     .unwrap()
     .unwrap();
-  assert_eq!(
-    r2.resource_uri(),
-    &crate::ResourceUri::parse("u://b2").unwrap()
-  );
+  assert_eq!(r2.resource_uri(), &ResourceUri::parse("u://b2").unwrap());
   for seed in 1..=3_u8 {
     let left = resource_store::read_record_ctx(&side_a, &name(seed))
       .await
@@ -369,7 +363,7 @@ async fn one_thousand_twenty_four_profile_converges_without_a_ceiling() {
     let node = NodeId::parse(&format!("node-{index:021}")).unwrap();
     put_descriptor(&side_b, &descriptor(&node, 2, [3_u8; 32])).await;
   }
-  let started = std::time::Instant::now();
+  let started = Instant::now();
   let healed = converge([&side_a, &side_b]).await;
   assert!(healed.applied > 0);
 
@@ -378,13 +372,9 @@ async fn one_thousand_twenty_four_profile_converges_without_a_ceiling() {
   let mut cursor = None;
   let mut seen = 0;
   loop {
-    let page = resource_page::sync::emit_test_page(
-      &side_a,
-      cursor.as_deref(),
-      crate::paging::PAGE_MAX_ITEMS,
-    )
-    .await
-    .unwrap();
+    let page = resource_page::sync::emit_test_page(&side_a, cursor.as_deref(), PAGE_MAX_ITEMS)
+      .await
+      .unwrap();
     let done = page.cursor().is_none();
     cursor = page.cursor().map(|value| value.to_vec());
     seen += page.records().len();
@@ -427,7 +417,7 @@ async fn one_thousand_twenty_four_profile_converges_without_a_ceiling() {
   );
   // Hygiene guard only: this layer makes no latency qualification claim.
   // The bound tolerates parallel-test contention on slow CI runners.
-  assert!(started.elapsed() < std::time::Duration::from_secs(120));
+  assert!(started.elapsed() < Duration::from_secs(120));
 }
 
 /// Restart and readdress repair through the ordinary tick — never
@@ -456,7 +446,7 @@ async fn restart_and_readdress_repair_through_ordinary_pages() {
   // factory; the metadata survives and the ordinary tick machinery
   // reconciles without any reconnect-only repair path.
   drop(side_b);
-  let side_b = MetadataStore::open(&factory_b, std::time::Duration::from_secs(10))
+  let side_b = MetadataStore::open(&factory_b, Duration::from_secs(10))
     .await
     .unwrap();
 

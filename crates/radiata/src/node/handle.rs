@@ -1,16 +1,20 @@
-use std::sync::Arc;
+use std::{any::TypeId, sync::Arc};
 
 use crate::{
   Endpoint, Error, Event, EventOptions, EventSubscription, EventTag, MergeCredential, NodeId,
-  NodeMetadataPatch, NodeStatus, OutboundStream, ProtocolTag, PublicKey, Result, ShutdownOutcome,
-  ShutdownReason, StreamMetadata, StreamPolicy, StreamTarget, TaggedEvent, Task, TraceId,
+  NodeMetadataPatch, NodeStatus, OutboundStream, ProtocolTag, PublicKey, ResourceChanged, Result,
+  ShutdownOutcome, ShutdownReason, StreamMetadata, StreamPolicy, StreamTarget, TaggedEvent, Task,
+  TraceId,
   api::{BoxFuture, Entropy},
   extension_registry::ExtensionRegistry,
   node::{
-    Credentials, Listeners, Members, Resources, Routes, Sessions, Tasks, Topology, Triggers, Trust,
+    Credentials, EventHub, Listeners, MemberRevision, Members, Resources, Routes, Sessions, Tasks,
+    Topology, Triggers, Trust,
   },
-  packet::DeliveryAck,
-  runtime::{Control, RuntimeClient},
+  packet::{DeliveryAck, validate_caller_path},
+  protocol::tag::require_caller_domain,
+  resource::feed::{ResourceWatch, ResourceWatchOptions},
+  runtime::{self, Control, RuntimeClient},
   view::{
     ConnectionDegreeView, DeclareInterruptedTransactionUncommitted, LeaveOutcome, LocalNodeView,
     MemberView, MergeView, ObservabilitySnapshot, ReceiptRetentionReport, RecoveryView,
@@ -23,14 +27,14 @@ pub struct NodeHandle {
   runtime: RuntimeClient,
   entropy: Arc<dyn Entropy>,
   extensions: Arc<ExtensionRegistry>,
-  events: Arc<crate::node::EventHub>,
-  member_revision: crate::node::MemberRevision,
+  events: Arc<EventHub>,
+  member_revision: MemberRevision,
 }
 
 impl NodeHandle {
   pub(crate) fn new(
     runtime: RuntimeClient, entropy: Arc<dyn Entropy>, extensions: Arc<ExtensionRegistry>,
-    events: Arc<crate::node::EventHub>, member_revision: crate::node::MemberRevision,
+    events: Arc<EventHub>, member_revision: MemberRevision,
   ) -> Self {
     Self {
       runtime,
@@ -74,7 +78,7 @@ impl NodeHandle {
       }
     }
     if let StreamTarget::Path { destination, path } = &target {
-      crate::packet::validate_caller_path(destination, path, policy.max_hops())?;
+      validate_caller_path(destination, path, policy.max_hops())?;
     }
     if !self.extensions.has_protocol(&protocol)? {
       // The context names the offending tag: the error carries the
@@ -98,7 +102,7 @@ impl NodeHandle {
   /// after it reads the current revision immediately. Await
   /// `MemberRevision::changed` after driving an operation instead of
   /// polling the member pages with wall-clock sleeps.
-  pub fn member_revision(&self) -> crate::node::MemberRevision {
+  pub fn member_revision(&self) -> MemberRevision {
     self.member_revision.clone()
   }
 }
@@ -217,7 +221,7 @@ impl NodeHandle {
   pub async fn join(
     &self, receiver: Endpoint, credential: MergeCredential,
   ) -> Result<Task<MergeView>> {
-    crate::runtime::join(
+    runtime::join(
       &self.extensions,
       self.runtime.admit()?,
       receiver,
@@ -256,7 +260,7 @@ impl NodeHandle {
   pub async fn leave(
     &self, acknowledgement: ReplaceIdentityAndDeleteOldCoreMetadata,
   ) -> Result<Task<LeaveOutcome>> {
-    crate::runtime::leave(self.runtime.admit()?, acknowledgement).await
+    runtime::leave(self.runtime.admit()?, acknowledgement).await
   }
 
   /// Connects to an already-admitted peer using key trust only: no
@@ -283,7 +287,7 @@ impl NodeHandle {
   /// not resolve); the dial and handshake failures are effect-time and
   /// surface on the task's `wait`.
   pub async fn connect(&self, receiver: Endpoint, peer: NodeId) -> Result<Task<NodeId>> {
-    crate::runtime::connect(&self.extensions, self.runtime.admit()?, receiver, peer).await
+    runtime::connect(&self.extensions, self.runtime.admit()?, receiver, peer).await
   }
 
   /// Closes the authenticated session to one peer: the session is torn
@@ -297,7 +301,7 @@ impl NodeHandle {
   /// error), so a `wait` on the task fails only with a store or session
   /// table failure.
   pub async fn disconnect(&self, peer: NodeId) -> Result<Task<()>> {
-    crate::runtime::disconnect(self.runtime.admit()?, peer).await
+    runtime::disconnect(self.runtime.admit()?, peer).await
   }
 
   /// Updates the local node's own descriptor (owner-only node
@@ -313,7 +317,7 @@ impl NodeHandle {
   pub async fn patch_metadata(
     &self, expected_revision: u64, patch: NodeMetadataPatch,
   ) -> Result<Task<MemberView>> {
-    crate::runtime::patch_metadata(self.runtime.admit()?, expected_revision, patch).await
+    runtime::patch_metadata(self.runtime.admit()?, expected_revision, patch).await
   }
 
   // -- identity, trust, and cleanup ------------------------------------
@@ -333,7 +337,7 @@ impl NodeHandle {
   pub async fn revoke(
     &self, subject: NodeId, expected_key: PublicKey,
   ) -> Result<Task<RevokeOutcome>> {
-    crate::runtime::revoke(self.runtime.admit()?, subject, expected_key).await
+    runtime::revoke(self.runtime.admit()?, subject, expected_key).await
   }
 
   /// Explicitly clears the local revocation record for one subject.
@@ -344,7 +348,7 @@ impl NodeHandle {
   /// node); the frozen-store refusal is effect-time and surfaces on the
   /// task's `wait`.
   pub async fn purge_revocation(&self, subject: NodeId) -> Result<Task<()>> {
-    crate::runtime::purge_revocation(self.runtime.admit()?, subject).await
+    runtime::purge_revocation(self.runtime.admit()?, subject).await
   }
 
   /// Issues a convergent issuer-signed cleanup tombstone for one
@@ -361,7 +365,7 @@ impl NodeHandle {
   /// node); the frozen-store refusal and the self-subject refusal are
   /// effect-time and surface on the task's `wait`.
   pub async fn cleanup(&self, subject: NodeId) -> Result<Task<()>> {
-    crate::runtime::cleanup(self.runtime.admit()?, subject).await
+    runtime::cleanup(self.runtime.admit()?, subject).await
   }
 
   /// Starts a new cleanup checkpoint GC epoch at the current wall
@@ -379,7 +383,7 @@ impl NodeHandle {
   /// node); the frozen-store refusal and the member-connectivity
   /// precondition are effect-time and surface on the task's `wait`.
   pub async fn issue_cleanup_checkpoint(&self) -> Result<Task<i64>> {
-    crate::runtime::issue_cleanup_checkpoint(self.runtime.admit()?).await
+    runtime::issue_cleanup_checkpoint(self.runtime.admit()?).await
   }
 
   /// Resolves a metadata store frozen on a pending journal whose
@@ -416,7 +420,7 @@ impl NodeHandle {
   pub async fn resolve_frozen_journal(
     &self, acknowledgement: DeclareInterruptedTransactionUncommitted,
   ) -> Result<Task<()>> {
-    crate::runtime::resolve_frozen_journal(self.runtime.admit()?, acknowledgement).await
+    runtime::resolve_frozen_journal(self.runtime.admit()?, acknowledgement).await
   }
 
   // -- maintenance and diagnostics -------------------------------------
@@ -437,7 +441,7 @@ impl NodeHandle {
   /// Admission-time failures are the pure shape checks only (a stopped
   /// node); the cycle itself never fails the task.
   pub async fn start_recovery(&self) -> Result<Task<RecoveryView>> {
-    crate::runtime::start_recovery(self.runtime.admit()?).await
+    runtime::start_recovery(self.runtime.admit()?).await
   }
 
   /// The recovery plane's current observation: whether every known
@@ -491,7 +495,7 @@ impl NodeHandle {
   /// node); the frozen-store refusal is effect-time and surfaces on the
   /// task's `wait`.
   pub async fn apply_receipt_retention(&self) -> Result<Task<ReceiptRetentionReport>> {
-    crate::runtime::apply_receipt_retention(self.runtime.admit()?).await
+    runtime::apply_receipt_retention(self.runtime.admit()?).await
   }
 
   /// Runs one full sync round now — the membership maintenance tick
@@ -510,7 +514,7 @@ impl NodeHandle {
     let admission = self.runtime.admit().cloned();
     async move {
       let tasks = admission?;
-      crate::runtime::sync_round(&tasks).await?.wait().await
+      runtime::sync_round(&tasks).await?.wait().await
     }
   }
 
@@ -521,7 +525,7 @@ impl NodeHandle {
   /// and must re-read through the paged accessors.
   ///
   /// An [`EventOptions::predicate`] is accepted only on a
-  /// [`crate::ResourceChanged`] subscription — it is the only event type
+  /// [`ResourceChanged`] subscription — it is the only event type
   /// with a resource identity and label space to filter on — and any
   /// other event type fails closed here instead of silently ignoring
   /// the predicate.
@@ -549,11 +553,11 @@ impl NodeHandle {
   /// official events are the sealed types, so a caller event lives under
   /// a caller-owned [`EventTag`] domain and a reserved-domain tag is
   /// refused here. The only other failure is a node that is not running.
-  pub fn publish(&self, tag: EventTag, payload: std::sync::Arc<[u8]>) -> Result<()> {
+  pub fn publish(&self, tag: EventTag, payload: Arc<[u8]>) -> Result<()> {
     if self.runtime.status() != NodeStatus::Running {
       return Err(Error::shutting_down("tag-keyed event channel"));
     }
-    crate::protocol::tag::require_caller_domain(tag.domain(), "tag-keyed event channel")?;
+    require_caller_domain(tag.domain(), "tag-keyed event channel")?;
     self.events.publish(&tag, payload);
     Ok(())
   }
@@ -579,7 +583,7 @@ impl NodeHandle {
       // subscription predicate to evaluate, so it fails closed.
       return Err(Error::invalid_input("event subscription predicate"));
     }
-    crate::protocol::tag::require_caller_domain(tag.domain(), "tag-keyed event channel")?;
+    require_caller_domain(tag.domain(), "tag-keyed event channel")?;
     Ok(self.events.subscribe_tagged(tag, options))
   }
 
@@ -603,10 +607,10 @@ impl NodeHandle {
   /// The only failure is the command channel's own (a stopped node); feed
   /// read failures surface from [`crate::ResourceWatch::next`]. The watch
   /// holds the store open, so drop it before reopening the same storage.
-  pub async fn watch_resources(&self, from: Option<u64>) -> Result<crate::ResourceWatch> {
+  pub async fn watch_resources(&self, from: Option<u64>) -> Result<ResourceWatch> {
     let options = match from {
-      Some(version) => crate::ResourceWatchOptions::new().from(version),
-      None => crate::ResourceWatchOptions::new(),
+      Some(version) => ResourceWatchOptions::new().from(version),
+      None => ResourceWatchOptions::new(),
     };
     self.watch_resources_with(options).await
   }
@@ -620,9 +624,7 @@ impl NodeHandle {
   /// consumer resuming from it observes every later matching change.
   ///
   /// The only failure is the command channel's own (a stopped node).
-  pub async fn watch_resources_with(
-    &self, options: crate::ResourceWatchOptions,
-  ) -> Result<crate::ResourceWatch> {
+  pub async fn watch_resources_with(&self, options: ResourceWatchOptions) -> Result<ResourceWatch> {
     self
       .runtime
       .send_command(move |reply| Control::WatchResources { options, reply })
@@ -652,12 +654,10 @@ impl NodeHandle {
 
 /// Validates the typed watch's options against the subscribed event
 /// type: a subscription predicate is only meaningful on a
-/// [`crate::ResourceChanged`] subscription, and any other event type
+/// [`ResourceChanged`] subscription, and any other event type
 /// fails closed instead of silently ignoring the predicate.
 fn validate_typed_watch_options<E: Event>(options: &EventOptions) -> Result<()> {
-  if options.predicate_ref().is_some()
-    && std::any::TypeId::of::<E>() != std::any::TypeId::of::<crate::ResourceChanged>()
-  {
+  if options.predicate_ref().is_some() && TypeId::of::<E>() != TypeId::of::<ResourceChanged>() {
     return Err(Error::invalid_input("event subscription predicate"));
   }
   Ok(())

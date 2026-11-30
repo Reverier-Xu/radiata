@@ -17,6 +17,7 @@
 
 use std::{
   collections::HashMap,
+  mem,
   sync::{Arc, Mutex},
 };
 
@@ -136,7 +137,7 @@ impl PendingAdmissions {
   /// local waiters and relays the forwarded hops upstream.
   pub(crate) fn drain(&self) -> Vec<(TraceId, PendingAck)> {
     match self.entries.lock() {
-      Ok(mut entries) => std::mem::take(&mut *entries).into_iter().collect(),
+      Ok(mut entries) => mem::take(&mut *entries).into_iter().collect(),
       Err(_) => Vec::new(),
     }
   }

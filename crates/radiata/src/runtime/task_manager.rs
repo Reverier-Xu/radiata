@@ -22,7 +22,15 @@
 //! own success — and the lanes' runners are aborted when the manager
 //! drains, so a wedged hook never outlives the incarnation.
 
-use std::{collections::BTreeMap, pin::Pin, sync::Arc, time::Duration};
+use std::{
+  collections::BTreeMap,
+  fmt,
+  future::Future,
+  pin::Pin,
+  sync::Arc,
+  task::{Context, Poll},
+  time::Duration,
+};
 
 use tokio::{
   sync::{Semaphore, mpsc, oneshot, watch},
@@ -30,11 +38,13 @@ use tokio::{
 };
 
 use crate::{
-  BoxFuture, Error, IssuedMergeCredential, NodeId, Result, TaskId, TaskKind, TaskOutput, TaskPhase,
+  BoxFuture, Endpoint, Error, ExtensionRegistry, IssuedMergeCredential, NodeId, PublicKey, Result,
+  TaskChanged, TaskId, TaskKind, TaskOutput, TaskPhase,
   api::Entropy,
+  node::EventHub,
   task::{
-    Coalescing, CoreTaskKind, RetryClass, SlotClass, TaskError, TaskObserver, TaskReconcilePolicy,
-    TaskTable, output::encode_credential,
+    Coalescing, CoreTaskKind, ObservationLanes, RetryClass, SlotClass, TaskError, TaskObserver,
+    TaskReconcilePolicy, TaskTable, TaskTransition, notify_action_hooks, output::encode_credential,
   },
   time::WallClock,
 };
@@ -260,10 +270,7 @@ pub(crate) enum TaskPayload {
   /// peer. The endpoint is part of the compared payload — a coalesced
   /// submission may join an in-flight dial only when it targets the
   /// same endpoint, never silently smuggle a different one.
-  PeerDial {
-    endpoint: crate::Endpoint,
-    peer: NodeId,
-  },
+  PeerDial { endpoint: Endpoint, peer: NodeId },
   /// The full revoke intent: the subject plus the pinned expected key.
   /// The key is part of the compared payload — a coalesced submission
   /// may join an in-flight revoke only when it pins the same key, never
@@ -271,7 +278,7 @@ pub(crate) enum TaskPayload {
   /// (the revoke effect checks only the first caller's key).
   Revoke {
     subject: NodeId,
-    expected_key: crate::PublicKey,
+    expected_key: PublicKey,
   },
 }
 
@@ -367,8 +374,8 @@ pub(crate) struct TaskClient {
   pub(crate) observer: TaskObserver,
 }
 
-impl std::fmt::Debug for TaskClient {
-  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for TaskClient {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     formatter
       .debug_struct("TaskClient")
       .field("observer", &self.observer)
@@ -466,20 +473,20 @@ struct ManagerShared {
   /// its inbox fills, and the runners are aborted when this shared
   /// state drops — wedged observer code never accumulates unbounded
   /// and never outlives the incarnation.
-  observations: crate::task::ObservationLanes,
+  observations: ObservationLanes,
 }
 
 impl ManagerShared {
   /// The typed event hub: every phase transition emits its
   /// [`crate::TaskChanged`] through it.
-  fn events(&self) -> &Arc<crate::node::EventHub> {
+  fn events(&self) -> &Arc<EventHub> {
     self.operations.events()
   }
 
   /// The node-local extension registry: the source of the registered
   /// action hooks (and, for the verb stages, the resource hooks and
   /// custom-kind reconcilers).
-  fn extensions(&self) -> &Arc<crate::ExtensionRegistry> {
+  fn extensions(&self) -> &Arc<ExtensionRegistry> {
     self.operations.extensions()
   }
 }
@@ -548,7 +555,7 @@ impl ManagerShared {
   /// nothing a panicking effect could do remains on this path.
   fn publish_panicked(&self, id: &TaskId, kind: &TaskKind, error: Error) {
     if let Some(from) = self.record_failure(id, error) {
-      self.events().emit(crate::TaskChanged::new(
+      self.events().emit(TaskChanged::new(
         id.clone(),
         kind.clone(),
         TaskPhase::Failed,
@@ -604,17 +611,17 @@ impl ManagerShared {
   fn observe(&self, id: &TaskId, kind: &TaskKind, from: TaskPhase, to: TaskPhase) {
     self
       .events()
-      .emit(crate::TaskChanged::new(id.clone(), kind.clone(), to));
+      .emit(TaskChanged::new(id.clone(), kind.clone(), to));
     let hooks = self.extensions().action_hooks();
     if hooks.is_empty() {
       return;
     }
-    let transition = crate::task::TaskTransition::new(id.clone(), kind.clone(), from, to);
+    let transition = TaskTransition::new(id.clone(), kind.clone(), from, to);
     self.observations.schedule(
       id.as_str(),
       "action hook observation",
       Box::pin(async move {
-        crate::task::notify_action_hooks(&hooks, &transition).await;
+        notify_action_hooks(&hooks, &transition).await;
       }),
     );
   }
@@ -647,7 +654,7 @@ pub(crate) fn spawn_task_manager(deps: TaskManagerDeps) -> Result<(TaskClient, T
     operations: Arc::clone(&deps.operations),
     leave_signal: deps.leave_signal,
     slots,
-    observations: crate::task::ObservationLanes::new(),
+    observations: ObservationLanes::new(),
   });
   // The bounded observation lanes' scheduling half joins the operation
   // deps here — before any effect can run — so the resource-write
@@ -722,12 +729,10 @@ impl<T> Drop for AbortOnDrop<T> {
   }
 }
 
-impl<T> std::future::Future for AbortOnDrop<T> {
-  type Output = std::result::Result<T, tokio::task::JoinError>;
+impl<T> Future for AbortOnDrop<T> {
+  type Output = Result<T, tokio::task::JoinError>;
 
-  fn poll(
-    mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>,
-  ) -> std::task::Poll<Self::Output> {
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     Pin::new(&mut self.0).poll(cx)
   }
 }
@@ -1024,7 +1029,7 @@ fn admit_inner(
   // The admission transition is an event only: the action hooks first
   // observe at `Running`, because no caller code ever runs on the
   // manager task (the admission is crate-side bookkeeping).
-  shared.events().emit(crate::TaskChanged::new(
+  shared.events().emit(TaskChanged::new(
     id.clone(),
     kind.clone(),
     TaskPhase::Pending,

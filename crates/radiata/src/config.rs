@@ -1,6 +1,8 @@
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
-use crate::{Error, FeatureTag, Result};
+use crate::{
+  Error, FeatureTag, QualifiedTag, Result, TransportName, resource::retention as resource_retention,
+};
 
 /// The default anti-entropy cadence: every second. One fixed per-node
 /// cost paid N-wide every tick; fast deployments may tighten the
@@ -93,15 +95,15 @@ pub struct NodeConfig {
   keepalive_schedule: Option<Arc<sched::BoundSchedule>>,
   keepalive_timeout: Duration,
   trace_metadata_limits: TraceMetadataLimits,
-  route_policy: Option<crate::QualifiedTag>,
+  route_policy: Option<QualifiedTag>,
   // The caller-selected endpoint-selection policy tag, if any. Resolved
   // against the extension registry once in the registration channel (the
   // effective_route_policy discipline).
-  endpoint_policy: Option<crate::QualifiedTag>,
+  endpoint_policy: Option<QualifiedTag>,
   // The caller-declared transport scheme preference list, if any. Its
   // presence selects the built-in preference-order policy at resolution
   // time; unmatched candidate schemes fall back to published order.
-  endpoint_preference: Option<Vec<crate::TransportName>>,
+  endpoint_preference: Option<Vec<TransportName>>,
   receipt_retention: Duration,
   // The resource removal-evidence policy: how long a signed removal
   // record stays convergence-eligible after its own timestamp, and the
@@ -263,7 +265,7 @@ impl NodeConfig {
   /// through the built-in [`crate::routing::DefaultNextHop`] policy, so
   /// multi-hop routes work out of the box; setting a tag overrides the
   /// default.
-  pub fn with_route_policy(mut self, tag: crate::QualifiedTag) -> Self {
+  pub fn with_route_policy(mut self, tag: QualifiedTag) -> Self {
     self.route_policy = Some(tag);
     self
   }
@@ -275,7 +277,7 @@ impl NodeConfig {
   /// the node runs the built-in published-order rotation, or the built-in
   /// preference-order policy when a scheme preference list is declared
   /// with [`NodeConfig::with_endpoint_preference`].
-  pub fn with_endpoint_policy(mut self, tag: crate::QualifiedTag) -> Self {
+  pub fn with_endpoint_policy(mut self, tag: QualifiedTag) -> Self {
     self.endpoint_policy = Some(tag);
     self
   }
@@ -293,7 +295,7 @@ impl NodeConfig {
   /// preference-order policy rejects a declared list at node start (the
   /// list would silently do nothing); declaring the built-in
   /// preference-order tag carries the list.
-  pub fn with_endpoint_preference(mut self, preference: Vec<crate::TransportName>) -> Result<Self> {
+  pub fn with_endpoint_preference(mut self, preference: Vec<TransportName>) -> Result<Self> {
     if preference.is_empty() {
       return Err(Error::invalid_input("endpoint preference list"));
     }
@@ -543,7 +545,7 @@ impl NodeConfig {
   /// built-in default policy's tag when unset — resolves in the
   /// registration channel (the node builder, right after the default
   /// registry pass) and the runtime reads only the resolved tag.
-  pub(crate) const fn route_policy(&self) -> Option<&crate::QualifiedTag> {
+  pub(crate) const fn route_policy(&self) -> Option<&QualifiedTag> {
     self.route_policy.as_ref()
   }
 
@@ -554,13 +556,13 @@ impl NodeConfig {
   /// resolves in the registration channel (the node builder, right after
   /// the default registry pass) and the runtime reads only the resolved
   /// instance.
-  pub(crate) const fn endpoint_policy(&self) -> Option<&crate::QualifiedTag> {
+  pub(crate) const fn endpoint_policy(&self) -> Option<&QualifiedTag> {
     self.endpoint_policy.as_ref()
   }
 
   /// The caller-declared transport scheme preference list, if any.
   /// Consumed by the registration channel's policy resolution.
-  pub(crate) fn endpoint_preference(&self) -> Option<&[crate::TransportName]> {
+  pub(crate) fn endpoint_preference(&self) -> Option<&[TransportName]> {
     self.endpoint_preference.as_deref()
   }
 
@@ -670,8 +672,8 @@ impl Default for NodeConfig {
       // The shipped removal-evidence policy: one month of retention and
       // a quarter-million removal rows per node, the same defaults the
       // sweep carried before they became configurable.
-      resource_removal_retention: crate::resource::retention::RESOURCE_REMOVAL_RETENTION,
-      resource_removal_cap: crate::resource::retention::RESOURCE_REGISTER_CAP,
+      resource_removal_retention: resource_retention::RESOURCE_REMOVAL_RETENTION,
+      resource_removal_cap: resource_retention::RESOURCE_REGISTER_CAP,
       required_features: BTreeSet::new(),
       merge_admission: MergeAdmissionLimits::default(),
       connection_degree: 0,

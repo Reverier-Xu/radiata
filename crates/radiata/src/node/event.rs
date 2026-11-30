@@ -1,11 +1,17 @@
 use std::{
+  any::{Any, TypeId},
+  collections::{BTreeMap, HashMap},
+  mem,
   pin::Pin,
+  sync::{Arc, Mutex, MutexGuard},
   task::{Context, Poll},
 };
 
 use tokio::sync::broadcast;
 
-use crate::{Error, Event, EventTag, Result, operation::TaggedEvent};
+use crate::{
+  BoxFuture, Error, Event, EventTag, Result, SubscriptionPredicate, operation::TaggedEvent,
+};
 
 const DEFAULT_EVENT_CAPACITY: usize = 256;
 
@@ -16,7 +22,7 @@ pub struct EventOptions {
   /// [`crate::ResourceChanged`] subscription accepts one: the handle
   /// validates that at `watch` time, so a predicate attached to any
   /// other event type (or to the tag-keyed channel) fails closed.
-  predicate: Option<crate::SubscriptionPredicate>,
+  predicate: Option<SubscriptionPredicate>,
 }
 
 impl EventOptions {
@@ -35,14 +41,14 @@ impl EventOptions {
   /// committed record's labels are already in hand, and a
   /// non-matching event is never delivered to this subscriber. Absent
   /// predicate: every event, exactly as before.
-  pub fn predicate(mut self, predicate: crate::SubscriptionPredicate) -> Self {
+  pub fn predicate(mut self, predicate: SubscriptionPredicate) -> Self {
     self.predicate = Some(predicate);
     self
   }
 
   /// The attached predicate, when one is set (the handle's fail-closed
   /// validation reads this).
-  pub(crate) const fn predicate_ref(&self) -> Option<&crate::SubscriptionPredicate> {
+  pub(crate) const fn predicate_ref(&self) -> Option<&SubscriptionPredicate> {
     self.predicate.as_ref()
   }
 }
@@ -71,11 +77,11 @@ enum SubscriptionState<E: Event> {
   Terminated,
 }
 
-type RawReceive<E> = std::result::Result<E, broadcast::error::RecvError>;
+type RawReceive<E> = Result<E, broadcast::error::RecvError>;
 
 /// One parked receive future and the receiver it hands back on
 /// resolution.
-type PendingReceive<E> = crate::BoxFuture<'static, (RawReceive<E>, broadcast::Receiver<E>)>;
+type PendingReceive<E> = BoxFuture<'static, (RawReceive<E>, broadcast::Receiver<E>)>;
 
 /// Maps one raw broadcast receive to the contract item plus the terminal
 /// flag: `Closed` is terminal (yielded once, then the stream ends).
@@ -94,7 +100,7 @@ impl<E: Event> EventSubscription<E> {
   /// the receiver owned by the subscription instead of dropping it with
   /// the caller's frame. `None` once the subscription is terminal.
   fn park(&mut self) -> Option<&mut PendingReceive<E>> {
-    let state = std::mem::replace(&mut self.state, SubscriptionState::Terminated);
+    let state = mem::replace(&mut self.state, SubscriptionState::Terminated);
     self.state = match state {
       SubscriptionState::Terminated => return None,
       SubscriptionState::Idle(mut receiver) => {
@@ -135,7 +141,7 @@ impl<E: Event> EventSubscription<E> {
   /// leaves the parked receive (and the waker it registered) untouched,
   /// so the stream's owner still wakes on the next event.
   pub fn try_recv(&mut self) -> Result<EventReceive<E>> {
-    let state = std::mem::replace(&mut self.state, SubscriptionState::Terminated);
+    let state = mem::replace(&mut self.state, SubscriptionState::Terminated);
     match state {
       SubscriptionState::Terminated => Ok(EventReceive::Closed),
       SubscriptionState::Idle(mut receiver) => {
@@ -208,7 +214,7 @@ impl<E: Event> futures_core::Stream for EventSubscription<E> {
 /// non-matching event is never delivered to this subscriber.
 struct TypedSender<E: Event> {
   sender: broadcast::Sender<E>,
-  predicate: Option<crate::SubscriptionPredicate>,
+  predicate: Option<SubscriptionPredicate>,
 }
 
 /// The runtime event hub: one typed subscriber set per event type, plus
@@ -223,14 +229,10 @@ struct TypedSender<E: Event> {
 /// drops to zero is pruned on the next emission or subscription.
 #[derive(Debug, Default)]
 pub(crate) struct EventHub {
-  subscribers: std::sync::Mutex<
-    std::collections::HashMap<std::any::TypeId, Vec<Box<dyn std::any::Any + Send + Sync>>>,
-  >,
+  subscribers: Mutex<HashMap<TypeId, Vec<Box<dyn Any + Send + Sync>>>>,
   /// The tag-keyed subscriber sets: one bounded broadcast sender per
   /// live subscription, exactly like the typed sets.
-  tagged: std::sync::Mutex<
-    std::collections::BTreeMap<EventTag, Vec<Box<dyn std::any::Any + Send + Sync>>>,
-  >,
+  tagged: Mutex<BTreeMap<EventTag, Vec<Box<dyn Any + Send + Sync>>>>,
 }
 
 impl EventHub {
@@ -241,7 +243,7 @@ impl EventHub {
   /// Locks a subscriber map, recovering from a poisoned lock: the maps
   /// hold only plain subscriber vectors, so a panicking emitter cannot
   /// leave them inconsistent.
-  fn lock<M>(mutex: &std::sync::Mutex<M>) -> std::sync::MutexGuard<'_, M> {
+  fn lock<M>(mutex: &Mutex<M>) -> MutexGuard<'_, M> {
     mutex
       .lock()
       .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -254,9 +256,9 @@ impl EventHub {
   pub(crate) fn subscribe<E: Event>(&self, options: EventOptions) -> EventSubscription<E> {
     let (sender, receiver) = broadcast::channel(options.capacity);
     let mut subscribers = Self::lock(&self.subscribers);
-    let entries = subscribers.entry(std::any::TypeId::of::<E>()).or_default();
+    let entries = subscribers.entry(TypeId::of::<E>()).or_default();
     Self::prune::<E>(entries);
-    entries.push(Box::new(std::sync::Arc::new(TypedSender {
+    entries.push(Box::new(Arc::new(TypedSender {
       sender,
       predicate: options.predicate,
     })));
@@ -272,11 +274,11 @@ impl EventHub {
   /// zero extra I/O).
   pub(crate) fn emit<E: Event>(&self, event: E) {
     let mut subscribers = Self::lock(&self.subscribers);
-    let Some(entries) = subscribers.get_mut(&std::any::TypeId::of::<E>()) else {
+    let Some(entries) = subscribers.get_mut(&TypeId::of::<E>()) else {
       return;
     };
     for entry in entries.iter() {
-      if let Some(subscriber) = entry.downcast_ref::<std::sync::Arc<TypedSender<E>>>()
+      if let Some(subscriber) = entry.downcast_ref::<Arc<TypedSender<E>>>()
         && subscriber
           .predicate
           .as_ref()
@@ -291,10 +293,10 @@ impl EventHub {
   }
 
   /// Drops senders whose subscribers have all gone away.
-  fn prune<E: Event>(entries: &mut Vec<Box<dyn std::any::Any + Send + Sync>>) {
+  fn prune<E: Event>(entries: &mut Vec<Box<dyn Any + Send + Sync>>) {
     entries.retain(|entry| {
       entry
-        .downcast_ref::<std::sync::Arc<TypedSender<E>>>()
+        .downcast_ref::<Arc<TypedSender<E>>>()
         .is_some_and(|subscriber| subscriber.sender.receiver_count() > 0)
     });
   }
@@ -304,14 +306,14 @@ impl EventHub {
   /// [`EventTag`] as the key and the payload as opaque bytes. A publish
   /// with no live subscriber is dropped; a subscriber whose channel is
   /// full lags instead of blocking the publisher.
-  pub(crate) fn publish(&self, tag: &EventTag, payload: std::sync::Arc<[u8]>) {
+  pub(crate) fn publish(&self, tag: &EventTag, payload: Arc<[u8]>) {
     let event = TaggedEvent::new(tag.clone(), payload);
     let mut subscribers = Self::lock(&self.tagged);
     let Some(entries) = subscribers.get_mut(tag) else {
       return;
     };
     for entry in entries.iter() {
-      if let Some(subscriber) = entry.downcast_ref::<std::sync::Arc<TypedSender<TaggedEvent>>>() {
+      if let Some(subscriber) = entry.downcast_ref::<Arc<TypedSender<TaggedEvent>>>() {
         // A send error means this channel has no active receivers; the
         // transient event is gone and the next retain prunes the sender.
         let _ = subscriber.sender.send(event.clone());
@@ -332,7 +334,7 @@ impl EventHub {
     Self::prune::<TaggedEvent>(entries);
     // The tagged channel carries no filterable label space: the handle
     // refuses a predicate here, so the slot is always `None`.
-    entries.push(Box::new(std::sync::Arc::new(TypedSender {
+    entries.push(Box::new(Arc::new(TypedSender {
       sender,
       predicate: None,
     })));

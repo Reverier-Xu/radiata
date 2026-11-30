@@ -34,7 +34,7 @@
 
 use std::{
   fmt,
-  time::{SystemTime, UNIX_EPOCH},
+  time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// The injected wall-clock seam: production wires
@@ -104,15 +104,15 @@ pub(crate) fn now_millis() -> i64 {
 /// negative value is a pre-epoch instant).
 pub(crate) fn from_millis(millis: i64) -> SystemTime {
   if millis >= 0 {
-    UNIX_EPOCH + std::time::Duration::from_millis(millis as u64)
+    UNIX_EPOCH + Duration::from_millis(millis as u64)
   } else {
-    UNIX_EPOCH - std::time::Duration::from_millis(millis.unsigned_abs())
+    UNIX_EPOCH - Duration::from_millis(millis.unsigned_abs())
   }
 }
 
 /// Rebuilds a [`SystemTime`] from stored UNIX seconds.
 pub(crate) fn from_seconds(seconds: u64) -> SystemTime {
-  UNIX_EPOCH + std::time::Duration::from_secs(seconds)
+  UNIX_EPOCH + Duration::from_secs(seconds)
 }
 
 #[cfg(test)]

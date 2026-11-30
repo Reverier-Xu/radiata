@@ -26,7 +26,9 @@ use minicbor::{Decode, Decoder, Encode, bytes::ByteVec};
 
 use crate::{
   Error, Result,
+  identity::{cleanup, leave, revocation},
   protocol::{CborLimits, MAX_BODY_BYTES, decode_canonical_strict, encode_canonical},
+  storage::{RowEnvelope, families},
 };
 
 /// The maximum fingerprint-range entries one HINT or OFFER message, and
@@ -87,16 +89,16 @@ pub(crate) enum LaneId {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TombstoneKind {
   /// An issuer-signed leave record ([
-  /// crate::identity::leave::LeaveRecordV1]).
+  /// leave::LeaveRecordV1]).
   Leave,
   /// An issuer-signed cleanup record ([
-  /// crate::identity::cleanup::CleanupRecordV1]).
+  /// cleanup::CleanupRecordV1]).
   Cleanup,
   /// An issuer-signed revocation record ([
-  /// crate::identity::revocation::RevocationRecordV1]).
+  /// revocation::RevocationRecordV1]).
   Revocation,
   /// The cleanup checkpoint singleton ([
-  /// crate::identity::cleanup::CleanupCheckpointV1]).
+  /// cleanup::CleanupCheckpointV1]).
   Checkpoint,
 }
 
@@ -135,10 +137,10 @@ impl TombstoneKind {
   /// The store-family tag this kind scans.
   pub(crate) const fn namespace_tag(self) -> &'static str {
     match self {
-      Self::Leave => crate::storage::families::LEAVE_NAMESPACE,
-      Self::Cleanup => crate::storage::families::CLEANUP_NAMESPACE,
-      Self::Revocation => crate::storage::families::REVOCATION_NAMESPACE,
-      Self::Checkpoint => crate::storage::families::CHECKPOINT_NAMESPACE,
+      Self::Leave => families::LEAVE_NAMESPACE,
+      Self::Cleanup => families::CLEANUP_NAMESPACE,
+      Self::Revocation => families::REVOCATION_NAMESPACE,
+      Self::Checkpoint => families::CHECKPOINT_NAMESPACE,
     }
   }
 
@@ -157,15 +159,12 @@ impl TombstoneKind {
   /// the lane carries the envelope's payload element, the canonical
   /// record bytes the wire digests and the apply path decodes.
   pub(crate) fn content(self, key: &[u8], value: &[u8]) -> Option<Vec<u8>> {
-    let payload = crate::storage::RowEnvelope::open(value).ok()?;
+    let payload = RowEnvelope::open(value).ok()?;
     let decodes = match self {
-      Self::Leave => {
-        !crate::identity::leave::is_intent_key(key)
-          && crate::identity::leave::LeaveRecordV1::decode(&payload).is_ok()
-      }
-      Self::Cleanup => crate::identity::cleanup::CleanupRecordV1::decode(&payload).is_ok(),
-      Self::Revocation => crate::identity::revocation::RevocationRecordV1::decode(&payload).is_ok(),
-      Self::Checkpoint => crate::identity::cleanup::CleanupCheckpointV1::decode(&payload).is_ok(),
+      Self::Leave => !leave::is_intent_key(key) && leave::LeaveRecordV1::decode(&payload).is_ok(),
+      Self::Cleanup => cleanup::CleanupRecordV1::decode(&payload).is_ok(),
+      Self::Revocation => revocation::RevocationRecordV1::decode(&payload).is_ok(),
+      Self::Checkpoint => cleanup::CleanupCheckpointV1::decode(&payload).is_ok(),
     };
     decodes.then_some(payload)
   }

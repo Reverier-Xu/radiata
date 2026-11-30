@@ -1,4 +1,4 @@
-use std::{fmt, str::FromStr};
+use std::{fmt, str, str::FromStr};
 
 use crate::{Error, Result, api::Entropy};
 
@@ -35,7 +35,7 @@ pub(crate) fn encode_suffix(mut value: u128) -> Result<String> {
     suffix[index] = SUFFIX_ALPHABET[digit];
     value /= 36;
   }
-  core::str::from_utf8(&suffix)
+  str::from_utf8(&suffix)
     .map(str::to_owned)
     .map_err(|_| Error::internal("id suffix"))
 }

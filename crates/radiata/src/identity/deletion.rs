@@ -14,17 +14,19 @@ use std::sync::Arc;
 use super::{
   lifecycle::{
     CommitWithReconcile, cleanup_pending_exact, commit_with_reconcile, discover_local_identity,
-    discovery_corrupt,
+    discovery_corrupt, recover_journal_prologue,
   },
-  records::{KeyDeletedV1, KeyDeletionIntentV1, key_deleted_key, key_deletion_intent_key},
+  records::{
+    JournalPurpose, KeyDeletedV1, KeyDeletionIntentV1, key_deleted_key, key_deletion_intent_key,
+  },
 };
 use crate::{
-  Error, ErrorKind, KeyDeleteState, KeyHandle, KeyOperationId, Result, StoreExpectation,
-  StoreOperation, StoreValue, TransactionId,
+  Error, ErrorKind, KeyDeleteState, KeyHandle, KeyOperationId, LabelSet, ProviderErrorContext,
+  ProviderErrorKind, Result, StoreExpectation, StoreOperation, StoreValue, TransactionId,
   api::Entropy,
   provider::KeyProvider,
   storage::{
-    RowEnvelope,
+    MetadataStore, RowEnvelope, WriterPermit,
     receipt::{ReceiptReferenceChange, ReceiptReferenceToken},
   },
 };
@@ -45,15 +47,14 @@ use crate::{
 /// across its whole phase sequence) and receives the permit; the
 /// section's inner steps get the same permit instead of acquiring again.
 pub(crate) async fn delete_unreferenced_key(
-  permit: &crate::storage::WriterPermit<'_>, store: &crate::storage::MetadataStore,
-  keys: &Arc<dyn KeyProvider>, entropy: &dyn Entropy, operation: &KeyOperationId,
-  handle: &KeyHandle,
+  permit: &WriterPermit<'_>, store: &MetadataStore, keys: &Arc<dyn KeyProvider>,
+  entropy: &dyn Entropy, operation: &KeyOperationId, handle: &KeyHandle,
 ) -> Result<()> {
   let purpose = deletion_purpose(handle);
   // The deletion path reconciles a frozen store after journal recovery
   // too (a cheap no-op on a non-frozen store), matching its historical
   // unconditional reconcile.
-  crate::identity::lifecycle::recover_journal_prologue(
+  recover_journal_prologue(
     permit,
     store,
     entropy,
@@ -105,7 +106,7 @@ pub(crate) async fn delete_unreferenced_key(
           &intent_namespace,
           &intent_key,
           snapshot.revision(),
-          &crate::LabelSet::new(),
+          &LabelSet::new(),
           Arc::from(intent.encode()?),
         )?;
         // Transactional guard: pin the exact local-identity record this
@@ -162,9 +163,8 @@ pub(crate) async fn delete_unreferenced_key(
 /// for an installed deletion intent, still inside the caller's writer
 /// section.
 async fn delete_provider_step(
-  permit: &crate::storage::WriterPermit<'_>, store: &crate::storage::MetadataStore,
-  keys: &Arc<dyn KeyProvider>, entropy: &dyn Entropy, stored_intent: &StoreValue,
-  intent: &KeyDeletionIntentV1, resumed: bool,
+  permit: &WriterPermit<'_>, store: &MetadataStore, keys: &Arc<dyn KeyProvider>,
+  entropy: &dyn Entropy, stored_intent: &StoreValue, intent: &KeyDeletionIntentV1, resumed: bool,
 ) -> Result<()> {
   let purpose = deletion_purpose(intent.handle());
   let outcome = if resumed {
@@ -182,8 +182,8 @@ async fn delete_provider_step(
         KeyDeleteState::Absent | KeyDeleteState::Present => {}
         KeyDeleteState::Unknown => {
           return Err(Error::provider(
-            crate::ProviderErrorKind::CommitUnknown,
-            crate::ProviderErrorContext::KeyDelete,
+            ProviderErrorKind::CommitUnknown,
+            ProviderErrorContext::KeyDelete,
           ));
         }
       }
@@ -194,8 +194,8 @@ async fn delete_provider_step(
     KeyDeleteState::Absent | KeyDeleteState::Present => {}
     KeyDeleteState::Unknown => {
       return Err(Error::provider(
-        crate::ProviderErrorKind::CommitUnknown,
-        crate::ProviderErrorContext::KeyDelete,
+        ProviderErrorKind::CommitUnknown,
+        ProviderErrorContext::KeyDelete,
       ));
     }
   }
@@ -244,7 +244,7 @@ async fn delete_provider_step(
             &deleted_namespace,
             &deleted_key,
             snapshot.revision(),
-            &crate::LabelSet::new(),
+            &LabelSet::new(),
             Arc::from(tombstone.encode()?),
           )?,
         },
@@ -276,9 +276,7 @@ async fn delete_provider_step(
 
 /// Accepts a proven non-commit only when a fresh snapshot shows the exact
 /// final tombstone state.
-async fn accept_exact_tombstone(
-  store: &crate::storage::MetadataStore, tombstone: &KeyDeletedV1,
-) -> Result<()> {
+async fn accept_exact_tombstone(store: &MetadataStore, tombstone: &KeyDeletedV1) -> Result<()> {
   let snapshot = store.snapshot().await?;
   let (intent_namespace, intent_key) = key_deletion_intent_key(tombstone.handle())?;
   let (deleted_namespace, deleted_key) = key_deleted_key(tombstone.handle())?;
@@ -304,7 +302,7 @@ async fn accept_exact_tombstone(
 }
 
 fn deletion_purpose(handle: &KeyHandle) -> String {
-  crate::identity::records::JournalPurpose::KeyDeletion(handle.clone()).text()
+  JournalPurpose::KeyDeletion(handle.clone()).text()
 }
 
 /// Test entry point: the deletion section is inner to a journaled flow, so

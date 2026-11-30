@@ -15,12 +15,13 @@
 //! hard contract: the golden vector pins the exact encoding, and the
 //! decoder fails closed on every non-canonical or out-of-grammar shape.
 
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use minicbor::{Decode, Encode, bytes::ByteVec};
 
 use crate::{
-  LabelKey, LabelSet, LabelValue, StoreKey, StoreNamespace, StoreRevision, StoreValue,
+  Digest, Error, LabelKey, LabelSet, LabelValue, NodeId, Result, StoreKey, StoreNamespace,
+  StoreRevision, StoreValue,
   protocol::{CborLimits, Type, decode_canonical_strict, encode_canonical},
 };
 
@@ -53,8 +54,8 @@ impl RowName {
   }
 }
 
-impl std::fmt::Debug for RowName {
-  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for RowName {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     formatter
       .debug_struct("RowName")
       .field("namespace", &self.namespace.as_str())
@@ -91,9 +92,9 @@ pub(crate) enum RowVersion {
 #[derive(Clone, Eq, PartialEq)]
 pub(crate) struct RegisterTuple {
   pub(crate) timestamp_millis: i64,
-  pub(crate) writer: crate::NodeId,
+  pub(crate) writer: NodeId,
   pub(crate) removal_rank: u64,
-  pub(crate) digest: crate::Digest,
+  pub(crate) digest: Digest,
 }
 
 impl RowVersion {
@@ -109,8 +110,8 @@ impl RowVersion {
   }
 }
 
-impl std::fmt::Debug for RowVersion {
-  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for RowVersion {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::Revision(revision) => formatter
         .debug_tuple("RowVersion::Revision")
@@ -207,11 +208,10 @@ impl<'bytes, Ctx> Decode<'bytes, Ctx> for RowVersionWire {
           ));
         }
         let timestamp_millis = decoder.i64()?;
-        let writer =
-          crate::NodeId::parse(decoder.str()?).map_err(minicbor::decode::Error::message)?;
+        let writer = NodeId::parse(decoder.str()?).map_err(minicbor::decode::Error::message)?;
         let removal_rank = decoder.u64()?;
         let digest: ByteVec = decoder.decode()?;
-        let digest = crate::Digest::from_bytes(
+        let digest = Digest::from_bytes(
           digest[..]
             .try_into()
             .map_err(|_| minicbor::decode::Error::message("row envelope version digest"))?,
@@ -244,7 +244,7 @@ impl RowEnvelope {
   /// budget. A caller-supplied policy label — a core verb's encapsulated
   /// policy mutation — overrides the declaration stamp after passing the
   /// same vocabulary validation: an unknown value fails closed at seal.
-  fn resolved_labels(namespace: &StoreNamespace, labels: &LabelSet) -> crate::Result<LabelSet> {
+  fn resolved_labels(namespace: &StoreNamespace, labels: &LabelSet) -> Result<LabelSet> {
     let mut resolved = LabelSet::new();
     for (key, value) in labels.entries() {
       if key.as_str() == super::families::CLEANUP_POLICY_LABEL_KEY {
@@ -255,9 +255,9 @@ impl RowEnvelope {
       // the invariant local instead of an unreachable path.
       resolved = resolved
         .insert(key.clone(), value.clone())
-        .map_err(|_| crate::Error::invalid_input("row envelope labels"))?;
+        .map_err(|_| Error::invalid_input("row envelope labels"))?;
     }
-    let policy_key = crate::LabelKey::parse(super::families::CLEANUP_POLICY_LABEL_KEY)?;
+    let policy_key = LabelKey::parse(super::families::CLEANUP_POLICY_LABEL_KEY)?;
     if !resolved.contains_key(&policy_key)
       && let Ok(policy) = super::families::family_policy(namespace)
       && policy.cleanup() == super::families::FamilyCleanup::CheckpointCollected
@@ -265,9 +265,9 @@ impl RowEnvelope {
       resolved = resolved
         .insert(
           policy_key,
-          crate::LabelValue::parse(policy.cleanup().label_value())?,
+          LabelValue::parse(policy.cleanup().label_value())?,
         )
-        .map_err(|_| crate::Error::invalid_input("row envelope labels"))?;
+        .map_err(|_| Error::invalid_input("row envelope labels"))?;
     }
     Ok(resolved)
   }
@@ -281,7 +281,7 @@ impl RowEnvelope {
   pub(crate) fn seal(
     namespace: &StoreNamespace, key: &StoreKey, revision: &StoreRevision, labels: &LabelSet,
     payload: Arc<[u8]>,
-  ) -> crate::Result<StoreValue> {
+  ) -> Result<StoreValue> {
     Self::seal_versioned(
       namespace,
       key,
@@ -298,9 +298,9 @@ impl RowEnvelope {
   pub(crate) fn seal_versioned(
     namespace: &StoreNamespace, key: &StoreKey, version: RowVersion, labels: &LabelSet,
     payload: Arc<[u8]>,
-  ) -> crate::Result<StoreValue> {
+  ) -> Result<StoreValue> {
     if payload.is_empty() {
-      return Err(crate::Error::invalid_input("row envelope payload"));
+      return Err(Error::invalid_input("row envelope payload"));
     }
     let labels = Self::resolved_labels(namespace, labels)?;
     let envelope = Self {
@@ -314,7 +314,7 @@ impl RowEnvelope {
 
   /// Opens one stored row and returns its payload element: the canonical
   /// record bytes the family's own codec decodes.
-  pub(crate) fn open(bytes: &[u8]) -> crate::Result<Vec<u8>> {
+  pub(crate) fn open(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(Self::decode(bytes)?.payload.to_vec())
   }
 
@@ -333,11 +333,11 @@ impl RowEnvelope {
   /// unknown envelope versions, non-metadata namespaces, malformed
   /// labels, empty revisions or payloads, and out-of-grammar version
   /// elements before the caller can decode the payload.
-  pub(crate) fn decode(bytes: &[u8]) -> crate::Result<Self> {
+  pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
     let wire: RowEnvelopeWire =
       decode_canonical_strict(bytes, ROW_ENVELOPE_LIMITS, "row envelope canonical")?;
     if wire.schema != ROW_ENVELOPE_SCHEMA || wire.envelope_version != ROW_ENVELOPE_VERSION {
-      return Err(crate::Error::invalid_input("row envelope schema"));
+      return Err(Error::invalid_input("row envelope schema"));
     }
     let namespace = super::families::namespace(&wire.namespace)?;
     let mut labels = LabelSet::new();
@@ -354,7 +354,7 @@ impl RowEnvelope {
     if wire.payload.is_empty()
       || matches!(&version, RowVersion::Revision(revision) if revision.as_bytes().is_empty())
     {
-      return Err(crate::Error::invalid_input("row envelope"));
+      return Err(Error::invalid_input("row envelope"));
     }
     Ok(Self {
       name: RowName::new(namespace, StoreKey::new(Arc::from(wire.key.to_vec()))),
@@ -365,7 +365,7 @@ impl RowEnvelope {
   }
 
   /// Encodes the exact canonical envelope bytes (the stored row shape).
-  pub(crate) fn encode(&self) -> crate::Result<Vec<u8>> {
+  pub(crate) fn encode(&self) -> Result<Vec<u8>> {
     encode_canonical(
       &RowEnvelopeWire {
         schema: ROW_ENVELOPE_SCHEMA.to_owned(),
@@ -395,8 +395,8 @@ impl From<&RowVersion> for RowVersionWire {
   }
 }
 
-impl std::fmt::Debug for RowEnvelope {
-  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for RowEnvelope {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     formatter
       .debug_struct("RowEnvelope")
       .field("name", &self.name)

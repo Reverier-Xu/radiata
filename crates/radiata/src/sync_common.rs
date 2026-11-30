@@ -6,19 +6,25 @@
 //! window and the shared detection cadence below schedule its root
 //! exchanges.
 
-use std::{pin::Pin, sync::Arc};
+use std::{future, pin::Pin, sync::Arc, time::Duration};
 
 use futures_core::Stream;
 use minicbor::{Decode, Encode, bytes::ByteVec};
 
 use crate::{
-  Error, NodeId, ProtocolTag, Result, TraceId,
+  Error, ErrorKind, NodeId, ProtocolTag, Result, RoutingPolicy, StreamTarget, TraceId,
   api::Entropy,
   node::EventHub,
-  packet::RoutedAckOutcome,
-  routing::RouteTable,
+  packet::{
+    BodyStream, MAX_CHUNK_BYTES, OutboundRequest, RoutedAckOutcome, StaticBody, StreamMetadata,
+  },
+  protocol::{CONTROL_CBOR_LIMITS, decode_canonical_strict, encode_canonical},
+  routing::{RouteTable, outbound},
   runtime::RuntimeClient,
-  session::stream::{SessionEntry, SessionTable},
+  session::{
+    DeliveryLeg,
+    stream::{SessionEntry, SessionTable},
+  },
 };
 
 /// The receiver-side body cap for one sync stream: one page is at most a
@@ -34,7 +40,7 @@ pub(crate) async fn drain_body(
 ) -> Result<Vec<u8>> {
   let mut bytes = Vec::new();
   let mut chunks: usize = 0;
-  while let Some(chunk) = std::future::poll_fn(|cx| body.as_mut().poll_next(cx))
+  while let Some(chunk) = future::poll_fn(|cx| body.as_mut().poll_next(cx))
     .await
     .transpose()?
   {
@@ -54,9 +60,7 @@ pub(crate) async fn drain_body(
 /// `crate::paging`). The receiver's [`drain_body`] reassembles the chunk
 /// stream into one body.
 pub(crate) fn chunk_payload(encoded: &[u8]) -> impl Iterator<Item = Arc<[u8]>> + '_ {
-  encoded
-    .chunks(crate::packet::MAX_CHUNK_BYTES)
-    .map(Arc::from)
+  encoded.chunks(MAX_CHUNK_BYTES).map(Arc::from)
 }
 
 /// The kinded sync payload envelope: `[schema, kind, payload]`.
@@ -90,20 +94,20 @@ pub(crate) fn encode_sync_envelope(
   schema: &str, kind: Option<u8>, payload: ByteVec,
 ) -> Result<Vec<u8>> {
   match kind {
-    Some(kind) => crate::protocol::encode_canonical(
+    Some(kind) => encode_canonical(
       &KindedSyncEnvelopeWire {
         schema: schema.to_owned(),
         kind,
         payload,
       },
-      crate::protocol::CONTROL_CBOR_LIMITS,
+      CONTROL_CBOR_LIMITS,
     ),
-    None => crate::protocol::encode_canonical(
+    None => encode_canonical(
       &PlainSyncEnvelopeWire {
         schema: schema.to_owned(),
         payload,
       },
-      crate::protocol::CONTROL_CBOR_LIMITS,
+      CONTROL_CBOR_LIMITS,
     ),
   }
 }
@@ -114,11 +118,8 @@ pub(crate) fn encode_sync_envelope(
 pub(crate) fn decode_kinded_sync_envelope(
   bytes: &[u8], schema: &str, canonical_context: &'static str, schema_context: &'static str,
 ) -> Result<(u8, ByteVec)> {
-  let wire: KindedSyncEnvelopeWire = crate::protocol::decode_canonical_strict(
-    bytes,
-    crate::protocol::CONTROL_CBOR_LIMITS,
-    canonical_context,
-  )?;
+  let wire: KindedSyncEnvelopeWire =
+    decode_canonical_strict(bytes, CONTROL_CBOR_LIMITS, canonical_context)?;
   if wire.schema != schema {
     return Err(Error::invalid_input(schema_context));
   }
@@ -131,11 +132,8 @@ pub(crate) fn decode_kinded_sync_envelope(
 pub(crate) fn decode_plain_sync_envelope(
   bytes: &[u8], schema: &str, canonical_context: &'static str, schema_context: &'static str,
 ) -> Result<ByteVec> {
-  let wire: PlainSyncEnvelopeWire = crate::protocol::decode_canonical_strict(
-    bytes,
-    crate::protocol::CONTROL_CBOR_LIMITS,
-    canonical_context,
-  )?;
+  let wire: PlainSyncEnvelopeWire =
+    decode_canonical_strict(bytes, CONTROL_CBOR_LIMITS, canonical_context)?;
   if wire.schema != schema {
     return Err(Error::invalid_input(schema_context));
   }
@@ -167,8 +165,8 @@ pub(crate) fn alive_peers(sessions: &SessionTable) -> Result<Vec<NodeId>> {
 /// [`DISPATCH_RETRY_MAX_BACKOFF`], the budget rides out scheduler
 /// starvation windows at high fan-out while a persistently saturated
 /// channel still fails closed within roughly a second, exactly as before.
-const DISPATCH_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(25);
-const DISPATCH_RETRY_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
+const DISPATCH_RETRY_BACKOFF: Duration = Duration::from_millis(25);
+const DISPATCH_RETRY_MAX_BACKOFF: Duration = Duration::from_millis(200);
 const DISPATCH_RETRY_ATTEMPTS: u32 = 7;
 
 /// Sends one sync payload to one peer over the packet data plane as an
@@ -193,14 +191,11 @@ pub(crate) async fn send_payload(
     // The chunk vec owns its bytes, so the body stream is 'static and the
     // request never borrows this call's slice.
     let chunks: Vec<Arc<[u8]>> = chunk_payload(encoded).collect();
-    let body: crate::packet::BodyStream =
-      Box::pin(futures_util::stream::iter(chunks.into_iter().map(Ok)));
+    let body: BodyStream = Box::pin(futures_util::stream::iter(chunks.into_iter().map(Ok)));
     let (request, ack_rx) = outbound_request(peer, protocol, trace_id, body);
     match runtime.try_send_packet(request) {
       Ok(()) => return Ok(ack_rx),
-      Err(error)
-        if error.kind() == crate::ErrorKind::Overloaded && attempt < DISPATCH_RETRY_ATTEMPTS =>
-      {
+      Err(error) if error.kind() == ErrorKind::Overloaded && attempt < DISPATCH_RETRY_ATTEMPTS => {
         tracing::debug!(peer = %peer.as_str(), attempt, "sync dispatch channel saturated; retrying");
         tokio::time::sleep(backoff).await;
         backoff = backoff.saturating_mul(2).min(DISPATCH_RETRY_MAX_BACKOFF);
@@ -215,20 +210,20 @@ pub(crate) async fn send_payload(
 /// exact-peer target, single hop, no metadata, admission ack channel —
 /// the shape every session-carried payload shares.
 fn outbound_request(
-  peer: &NodeId, protocol: &ProtocolTag, trace_id: TraceId, body: crate::packet::BodyStream,
+  peer: &NodeId, protocol: &ProtocolTag, trace_id: TraceId, body: BodyStream,
 ) -> (
-  crate::packet::OutboundRequest,
+  OutboundRequest,
   tokio::sync::oneshot::Receiver<RoutedAckOutcome>,
 ) {
   let (ack_notify, ack_rx) = tokio::sync::oneshot::channel();
-  let request = crate::packet::OutboundRequest {
+  let request = OutboundRequest {
     trace_id,
-    target: crate::StreamTarget::Exact(peer.clone()),
-    routing_policy: crate::RoutingPolicy::DIRECT,
+    target: StreamTarget::Exact(peer.clone()),
+    routing_policy: RoutingPolicy::DIRECT,
     load_balancer: None,
     max_hops: 1,
     protocol: protocol.clone(),
-    metadata: crate::packet::StreamMetadata::new(),
+    metadata: StreamMetadata::new(),
     body,
     internal: true,
     ack_notify,
@@ -257,7 +252,7 @@ pub(crate) fn send_pumped_payload(
   tokio::task::JoinHandle<()>,
 )> {
   let trace_id = TraceId::generate(entropy.as_ref())?;
-  let body: crate::packet::BodyStream = Box::pin(crate::packet::StaticBody::new(Arc::from(
+  let body: BodyStream = Box::pin(StaticBody::new(Arc::from(
     encoded.to_vec().into_boxed_slice(),
   )));
   let (request, ack_rx) = outbound_request(peer, protocol, trace_id, body);
@@ -265,8 +260,8 @@ pub(crate) fn send_pumped_payload(
   // at admission and the task itself completes after the record body
   // flushed to the session. Control traffic is a single direct hop, so it
   // carries no route envelope and teaches the topology graph nothing.
-  let pump = tokio::spawn(crate::routing::outbound::run_outbound(
-    crate::session::DeliveryLeg::Session(context.entry),
+  let pump = tokio::spawn(outbound::run_outbound(
+    DeliveryLeg::Session(context.entry),
     context.local.clone(),
     request,
     context.routes.clone(),
@@ -317,7 +312,7 @@ pub(crate) async fn delivered_within_bound(
 /// without stalling anything. If admission latency ever grows with
 /// scale, the structural answer is receiver-side cursor evidence (a
 /// pull-based repair), not a larger timer.
-pub(crate) const SEND_ACK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const SEND_ACK_WAIT: Duration = Duration::from_secs(5);
 
 /// The fair rotation window over one canonical peer list: at most `cap`
 /// peers starting immediately after `after` (wrapping), so consecutive

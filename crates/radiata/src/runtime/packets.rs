@@ -12,14 +12,21 @@ use tracing::debug;
 
 use super::supervisor::Supervisor;
 use crate::{
-  Error, ErrorKind, ExtensionRegistry, NodeId, Result, Selector, StreamTarget, TraceId,
+  Error, ErrorKind, ExtensionRegistry, NodeId, QualifiedTag, Result, RouteChanged, RouteHandle,
+  RouteNextHop, Selector, StreamTarget, TraceId,
   identity::lifecycle::LocalIdentityContext,
-  packet::{OutboundRequest, RouteRecord},
-  routing::{RouteTable, insert_route, record_terminal_failure},
+  membership::store as membership_store,
+  node::EventHub,
+  packet::{OutboundRequest, RouteRecord, validate_caller_path},
+  routing::{
+    PlannedRoute, RouteTable, StoreCandidateReader, insert_route, plan_of, record_terminal_failure,
+    resolve_plan, validate_planned_path,
+  },
   session::{
     DeliveryLeg, LocalLeg,
-    stream::{SessionEntry, SessionTable},
+    stream::{SessionEntry, SessionPacketContext, SessionTable},
   },
+  sync_common::alive_peers,
 };
 
 /// One admitted route handed back to the control loop: the loop owns the
@@ -44,7 +51,7 @@ pub(super) struct PumpHandoff {
   /// The decided route — the planned path and the topology graph that
   /// observes its outcome — or `None` for a direct delivery (a local
   /// destination, or a remote one over its own session).
-  pub(super) route: Option<crate::routing::PlannedRoute>,
+  pub(super) route: Option<PlannedRoute>,
 }
 
 /// The admission plane's collaborators, cloned off the supervisor so one
@@ -67,13 +74,13 @@ pub(super) struct PacketAdmission {
   /// The node's effective next-hop route policy tag, resolved in the
   /// registration channel (the node builder) and shipped with the
   /// runtime dependencies.
-  route_policy: crate::QualifiedTag,
+  route_policy: QualifiedTag,
   extensions: Arc<ExtensionRegistry>,
   sessions: SessionTable,
   local: NodeId,
   routes: RouteTable,
   route_capacity: usize,
-  events: Arc<crate::node::EventHub>,
+  events: Arc<EventHub>,
 }
 
 impl PacketAdmission {
@@ -98,8 +105,8 @@ impl PacketAdmission {
   /// the node-shared packet context the local delivery leg pumps through;
   /// it is cloned into the leg, never held by this admission plane.
   pub(super) async fn admit(
-    &self, context: &Arc<LocalIdentityContext>,
-    packet: &Arc<crate::session::stream::SessionPacketContext>, mut request: OutboundRequest,
+    &self, context: &Arc<LocalIdentityContext>, packet: &Arc<SessionPacketContext>,
+    mut request: OutboundRequest,
   ) -> Result<Option<PumpHandoff>> {
     let trace_id = request.trace_id.clone();
     // A caller-named path is the stream's own routing decision: it is
@@ -158,7 +165,7 @@ impl PacketAdmission {
     };
     self
       .events
-      .emit(crate::RouteChanged::new(crate::RouteHandle::from_trace_id(
+      .emit(RouteChanged::new(RouteHandle::from_trace_id(
         trace_id.clone(),
       )));
     // The local node is both endpoints: the stream rides the pump's local
@@ -258,7 +265,7 @@ impl PacketAdmission {
     Ok(Some(PumpHandoff {
       leg: DeliveryLeg::Session(entry),
       request,
-      route: Some(crate::routing::PlannedRoute {
+      route: Some(PlannedRoute {
         path: route,
         graph: Arc::clone(self.extensions.routing().graph()),
       }),
@@ -291,8 +298,8 @@ impl PacketAdmission {
     &self, context: &Arc<LocalIdentityContext>, destination: &NodeId, path: &[NodeId],
     max_hops: u32,
   ) -> Result<Vec<NodeId>> {
-    crate::packet::validate_caller_path(destination, path, max_hops)?;
-    let peers = crate::sync_common::alive_peers(&self.sessions)?;
+    validate_caller_path(destination, path, max_hops)?;
+    let peers = alive_peers(&self.sessions)?;
     let Some(first) = path.first() else {
       return Err(Error::invalid_input("stream path"));
     };
@@ -300,7 +307,7 @@ impl PacketAdmission {
       return Err(Error::route_unavailable("stream path"));
     }
     for hop in path {
-      if crate::membership::store::read_descriptor_ctx(context.store(), hop)
+      if membership_store::read_descriptor_ctx(context.store(), hop)
         .await?
         .is_none()
       {
@@ -329,7 +336,7 @@ impl PacketAdmission {
     record_terminal_failure(&self.routes, self.route_capacity, trace_id, kind);
     self
       .events
-      .emit(crate::RouteChanged::new(crate::RouteHandle::from_trace_id(
+      .emit(RouteChanged::new(RouteHandle::from_trace_id(
         trace_id.clone(),
       )));
   }
@@ -342,12 +349,12 @@ impl PacketAdmission {
   /// at the destination, and starting at a live peer. `Ok(None)` means no
   /// eligible plan exists and the caller fails the route explicitly.
   async fn select_route(
-    &self, trace: &TraceId, destination: &NodeId, stream_policy: Arc<dyn crate::RouteNextHop>,
+    &self, trace: &TraceId, destination: &NodeId, stream_policy: Arc<dyn RouteNextHop>,
     max_hops: u32,
   ) -> Result<Option<Vec<NodeId>>> {
     let local = self.local.clone();
-    let peers = crate::sync_common::alive_peers(&self.sessions)?;
-    let path = match crate::routing::plan_of(
+    let peers = alive_peers(&self.sessions)?;
+    let path = match plan_of(
       stream_policy.as_ref(),
       trace,
       destination,
@@ -362,7 +369,7 @@ impl PacketAdmission {
       // planning (the direct policy's lane — no tag is special-cased).
       None => {
         let tag = self.route_policy.clone();
-        match crate::routing::resolve_plan(
+        match resolve_plan(
           self.extensions.routing(),
           &tag,
           trace,
@@ -382,7 +389,7 @@ impl PacketAdmission {
         }
       }
     };
-    crate::routing::validate_planned_path(&path, max_hops)?;
+    validate_planned_path(&path, max_hops)?;
     if !path.first().is_some_and(|first| peers.contains(first)) {
       // A plan that leaves along a node without a live session cannot
       // carry the frame; policies returning such paths fail closed here.
@@ -399,7 +406,7 @@ impl PacketAdmission {
   /// nonmatching node fails closed before any frame moves.
   async fn select_matching_destination(
     &self, context: &Arc<LocalIdentityContext>, selector: &Selector,
-    load_balancer: Option<&crate::QualifiedTag>,
+    load_balancer: Option<&QualifiedTag>,
   ) -> Result<NodeId> {
     let Some(load_balancer) = load_balancer else {
       return Err(Error::invalid_input("packet load balancer"));
@@ -409,11 +416,10 @@ impl PacketAdmission {
       .load_balancer(load_balancer)?
       .ok_or_else(|| Error::invalid_input("packet load balancer"))?;
     let snapshot = context.store().snapshot().await?;
-    let reader = crate::routing::StoreCandidateReader::new(snapshot);
+    let reader = StoreCandidateReader::new(snapshot);
     let selected = policy.select(selector, &reader).await?;
     // Authoritative re-validation of the selected destination.
-    let descriptor =
-      crate::membership::store::read_descriptor_ctx(context.store(), &selected).await?;
+    let descriptor = membership_store::read_descriptor_ctx(context.store(), &selected).await?;
     let Some(descriptor) = descriptor else {
       return Err(Error::not_found("packet destination"));
     };

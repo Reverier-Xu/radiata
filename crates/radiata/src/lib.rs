@@ -14,8 +14,7 @@
 //! routed packet data plane over pluggable transports. The facade exposes
 //! deterministic foundation values, provider boundaries, and the node
 //! lifecycle through this crate root and the [`extension`] module; every
-//! this crate root and the [`extension`] module; every implementation
-//! module remains private except the task-oriented [`guide`].
+//! implementation module remains private except the task-oriented [`guide`].
 
 mod api;
 mod audit;

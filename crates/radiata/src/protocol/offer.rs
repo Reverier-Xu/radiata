@@ -14,7 +14,7 @@ use super::{
   CONTROL_CBOR_LIMITS, FeatureTag, decode_canonical_strict, encode_canonical,
   feature::{FeatureRegistry, required_session_features},
 };
-use crate::{Digest, Error, Result};
+use crate::{Digest, Error, Result, hex};
 
 pub(crate) const MAX_SUPPORTED_LABELS: usize = 128;
 pub(crate) const MAX_REQUIRED_LABELS: usize = 128;
@@ -158,7 +158,7 @@ impl FeatureOffer {
       |entry| entry.label.as_str(),
       "feature offer supported ordering",
       |entry| {
-        let digest = crate::hex::fixed_bytes(entry.digest.as_slice(), "feature offer digest")?;
+        let digest = hex::fixed_bytes(entry.digest.as_slice(), "feature offer digest")?;
         Ok((FeatureTag::parse(&entry.label)?, Digest::from_bytes(digest)))
       },
     )?;

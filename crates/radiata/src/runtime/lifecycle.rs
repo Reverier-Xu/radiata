@@ -2,10 +2,14 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use super::task_manager::TaskClient;
 use crate::{
-  Error, LocalNodeView, NodeId, NodeStatus, Result, RouteStatusView, ShutdownOutcome,
-  ShutdownReason,
+  ConnectionDegreeView, Error, ErrorKind, ListenerPage, LocalNodeView, MemberPage, MemberView,
+  NodeId, NodeStatus, ObservabilitySnapshot, PageCursor, RecoveryView, ResourceName, ResourcePage,
+  ResourceView, ResourceWatch, ResourceWatchOptions, Result, RouteStatusView, Selector,
+  SessionPage, ShutdownOutcome, ShutdownReason, TaskId, TopologyPage, TrustPage,
   packet::{OutboundRequest, RouteHandle},
+  paging::MAX_VIEW_PAGE_ITEMS,
   routing::RouteTable,
+  view::{TaskPage, TaskView},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,7 +50,7 @@ impl LifecycleSnapshot {
   pub(crate) const fn failed() -> Self {
     Self {
       status: NodeStatus::Failed,
-      reason: Some(ShutdownReason::Fatal(crate::ErrorKind::Internal)),
+      reason: Some(ShutdownReason::Fatal(ErrorKind::Internal)),
     }
   }
 
@@ -70,7 +74,7 @@ pub(crate) enum LeaveSignal {
   /// The leave task published `Succeeded`.
   Complete,
   /// The leave failed after its teardown began.
-  Fatal(crate::ErrorKind),
+  Fatal(ErrorKind),
 }
 
 pub(crate) enum Control {
@@ -82,60 +86,60 @@ pub(crate) enum Control {
   },
   GetMember {
     node: NodeId,
-    reply: oneshot::Sender<Result<Option<crate::MemberView>>>,
+    reply: oneshot::Sender<Result<Option<MemberView>>>,
   },
   GetRecovery {
-    reply: oneshot::Sender<Result<crate::RecoveryView>>,
+    reply: oneshot::Sender<Result<RecoveryView>>,
   },
   GetConnectionDegree {
-    reply: oneshot::Sender<Result<crate::ConnectionDegreeView>>,
+    reply: oneshot::Sender<Result<ConnectionDegreeView>>,
   },
   PageMembers {
-    cursor: Option<crate::PageCursor>,
+    cursor: Option<PageCursor>,
     limit: usize,
-    reply: oneshot::Sender<Result<crate::MemberPage>>,
+    reply: oneshot::Sender<Result<MemberPage>>,
   },
   SelectResources {
-    selector: crate::Selector,
-    cursor: Option<crate::PageCursor>,
+    selector: Selector,
+    cursor: Option<PageCursor>,
     limit: usize,
-    reply: oneshot::Sender<Result<crate::ResourcePage>>,
+    reply: oneshot::Sender<Result<ResourcePage>>,
   },
   GetResource {
-    name: crate::ResourceName,
-    reply: oneshot::Sender<Result<Option<crate::ResourceView>>>,
+    name: ResourceName,
+    reply: oneshot::Sender<Result<Option<ResourceView>>>,
   },
   PageResources {
-    cursor: Option<crate::PageCursor>,
+    cursor: Option<PageCursor>,
     limit: usize,
-    reply: oneshot::Sender<Result<crate::ResourcePage>>,
+    reply: oneshot::Sender<Result<ResourcePage>>,
   },
   WatchResources {
-    options: crate::ResourceWatchOptions,
-    reply: oneshot::Sender<Result<crate::ResourceWatch>>,
+    options: ResourceWatchOptions,
+    reply: oneshot::Sender<Result<ResourceWatch>>,
   },
   PageListeners {
-    cursor: Option<crate::PageCursor>,
+    cursor: Option<PageCursor>,
     limit: usize,
-    reply: oneshot::Sender<Result<crate::ListenerPage>>,
+    reply: oneshot::Sender<Result<ListenerPage>>,
   },
   PageSessions {
-    cursor: Option<crate::PageCursor>,
+    cursor: Option<PageCursor>,
     limit: usize,
-    reply: oneshot::Sender<Result<crate::SessionPage>>,
+    reply: oneshot::Sender<Result<SessionPage>>,
   },
   PageTopology {
-    cursor: Option<crate::PageCursor>,
+    cursor: Option<PageCursor>,
     limit: usize,
-    reply: oneshot::Sender<Result<crate::TopologyPage>>,
+    reply: oneshot::Sender<Result<TopologyPage>>,
   },
   PageTrust {
-    cursor: Option<crate::PageCursor>,
+    cursor: Option<PageCursor>,
     limit: usize,
-    reply: oneshot::Sender<Result<crate::TrustPage>>,
+    reply: oneshot::Sender<Result<TrustPage>>,
   },
   Observability {
-    reply: oneshot::Sender<Result<crate::ObservabilitySnapshot>>,
+    reply: oneshot::Sender<Result<ObservabilitySnapshot>>,
   },
 }
 
@@ -226,18 +230,16 @@ impl RuntimeClient {
   /// history. The read is local (no supervisor round trip) and refuses
   /// typed once the node stopped: the table's post-shutdown state is not
   /// part of the public contract.
-  pub(crate) fn get_task(&self, id: crate::TaskId) -> Result<Option<crate::view::TaskView>> {
+  pub(crate) fn get_task(&self, id: TaskId) -> Result<Option<TaskView>> {
     self.require_running_tasks()?;
     Ok(self.task_client()?.observer.table.view(&id))
   }
 
   /// Tasks in canonical id order (= admission order, newest last). Local
   /// read like [`Self::get_task`]; see its shutdown note.
-  pub(crate) fn page_tasks(
-    &self, cursor: Option<&crate::PageCursor>, limit: usize,
-  ) -> Result<crate::view::TaskPage> {
+  pub(crate) fn page_tasks(&self, cursor: Option<&PageCursor>, limit: usize) -> Result<TaskPage> {
     self.require_running_tasks()?;
-    let limit = limit.clamp(1, crate::paging::MAX_VIEW_PAGE_ITEMS);
+    let limit = limit.clamp(1, MAX_VIEW_PAGE_ITEMS);
     self
       .task_client()?
       .observer
@@ -293,7 +295,7 @@ impl RuntimeClient {
       // The command's executor is gone: a shutdown races the reply, and
       // the lifecycle state names it instead of a generic internal error.
       Err(_) => {
-        if self.status() != crate::NodeStatus::Running {
+        if self.status() != NodeStatus::Running {
           return Err(Error::shutting_down("node control"));
         }
         Err(Error::internal("node control reply"))

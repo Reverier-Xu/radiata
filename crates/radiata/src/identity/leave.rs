@@ -23,23 +23,33 @@
 //! reopens to a reconciled phase and resumes, never to a mixed identity,
 //! a duplicate active key, or silently restored old membership.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use minicbor::{Decode, Encode, bytes::ByteVec};
 
 use super::{
   canonical::canonical_record,
   deletion::delete_unreferenced_key,
-  lifecycle::{CommitWithReconcile, LocalIdentityContext, commit_with_reconcile},
+  lifecycle::{
+    CommitWithReconcile, LocalIdentityContext, commit_with_reconcile, discover_local_identity,
+    reconcile_unknown, verify_provider_key,
+  },
   records,
   records::{FLAT_RECORD_LIMITS, LocalIdentityV1, local_identity_key},
+  signature::verify_strict,
 };
 use crate::{
-  Error, KeyHandle, KeyOperationId, NodeId, PublicKey, Result, StoreExpectation, StoreKey,
-  StoreNamespace, StoreOperation, StoreValue, TransactionId,
+  CreatedKey, Error, KeyCreateState, KeyHandle, KeyOperationId, LabelSet, NodeId, PublicKey,
+  Result, Signature, StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreValue,
+  TransactionId,
   api::Entropy,
+  protocol::CborLimits,
   provider::KeyProvider,
-  storage::{MetadataStore, RowEnvelope, WriterPermit},
+  storage::{
+    MetadataStore, RowEnvelope, WriterPermit,
+    families::{FamilyCleanup, MetadataDomain, metadata_families},
+  },
+  time::now_millis,
 };
 
 /// The durable schema of the leave-intent record.
@@ -47,7 +57,7 @@ pub(crate) const LEAVE_INTENT_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/leav
 pub(crate) use crate::storage::families::LEAVE_NAMESPACE;
 
 /// Canonical-decoder bounds for the flat intent record.
-const INTENT_LIMITS: crate::protocol::CborLimits = crate::protocol::CborLimits::new(4, 8, 1024);
+const INTENT_LIMITS: CborLimits = CborLimits::new(4, 8, 1024);
 
 const INTENT_VERSION: u16 = 1;
 const INTENT_KEY: &[u8] = b"leave";
@@ -109,7 +119,7 @@ impl LeaveIntentV1 {
 }
 
 fn leave_namespace() -> Result<StoreNamespace> {
-  crate::identity::records::metadata_namespace(LEAVE_NAMESPACE)
+  records::metadata_namespace(LEAVE_NAMESPACE)
 }
 
 fn leave_key() -> StoreKey {
@@ -155,12 +165,12 @@ pub(crate) struct LeaveRecordV1 {
   node: NodeId,
   public_key: PublicKey,
   timestamp_millis: i64,
-  signature: crate::Signature,
+  signature: Signature,
 }
 
 impl LeaveRecordV1 {
   pub(crate) const fn new(
-    node: NodeId, public_key: PublicKey, timestamp_millis: i64, signature: crate::Signature,
+    node: NodeId, public_key: PublicKey, timestamp_millis: i64, signature: Signature,
   ) -> Self {
     Self {
       node,
@@ -184,7 +194,7 @@ impl LeaveRecordV1 {
 
   /// Verifies the owner signature against the permanently retained binding.
   pub(crate) fn verify(&self) -> Result<()> {
-    crate::identity::signature::verify_strict(
+    verify_strict(
       LEAVE_RECORD_DOMAIN,
       &Self::encode_signed_body(&self.node, &self.public_key, self.timestamp_millis)?,
       &self.public_key,
@@ -200,7 +210,7 @@ pub(crate) async fn sign_leave_record(
   context: &LocalIdentityContext, keys: &Arc<dyn KeyProvider>,
 ) -> Result<LeaveRecordV1> {
   let identity = context.identity();
-  let timestamp_millis = crate::time::now_millis();
+  let timestamp_millis = now_millis();
   let signature = records::sign_tombstone(
     context,
     keys,
@@ -239,11 +249,10 @@ pub(crate) async fn persist_leave_record_ctx(
 ) -> Result<()> {
   let _permit = store.write_permit().await;
   record.verify()?;
-  let (binding_namespace, binding_key) =
-    crate::identity::records::identity_binding_key(record.node())?;
+  let (binding_namespace, binding_key) = records::identity_binding_key(record.node())?;
   let snapshot = store.snapshot().await?;
   if let Some(existing) = snapshot.get(&binding_namespace, &binding_key).await? {
-    let binding = crate::identity::records::IdentityBindingV1::decode(
+    let binding = records::IdentityBindingV1::decode(
       &RowEnvelope::open(existing.as_bytes())
         .map_err(|_| Error::invalid_input("leave record binding"))?,
     )
@@ -270,9 +279,7 @@ pub(crate) async fn is_left_ctx(store: &MetadataStore, node: &NodeId) -> Result<
 }
 
 /// Every known leave record's node, for exclusion sweeps.
-pub(crate) async fn left_nodes_ctx(
-  store: &MetadataStore,
-) -> Result<std::collections::BTreeSet<NodeId>> {
+pub(crate) async fn left_nodes_ctx(store: &MetadataStore) -> Result<BTreeSet<NodeId>> {
   Ok(records::collect_subjects(
     &known_leave_records_ctx(store, usize::MAX).await?,
     LeaveRecordV1::node,
@@ -403,22 +410,22 @@ pub(crate) async fn discover_leave_intent(
 /// derivation. The old identity's trust view is not a domain of its own:
 /// its durable families are derived from the catalog's cleanup
 /// declarations below.
-const WIPE_DOMAINS: &[crate::storage::families::MetadataDomain] = &[
-  crate::storage::families::MetadataDomain::Node,
-  crate::storage::families::MetadataDomain::Resource,
-  crate::storage::families::MetadataDomain::Route,
+const WIPE_DOMAINS: &[MetadataDomain] = &[
+  MetadataDomain::Node,
+  MetadataDomain::Resource,
+  MetadataDomain::Route,
 ];
 
 /// The domain metadata namespaces of the old identity, wiped by a leave:
 /// derived from the storage family registry so the wipe scope cannot
 /// silently miss a newly added member-visible family.
 pub(crate) fn wipe_namespaces() -> Vec<&'static str> {
-  crate::storage::families::metadata_families()
+  metadata_families()
     .into_iter()
     .filter(|family| {
       WIPE_DOMAINS.contains(&family.domain())
-        || (family.domain() == crate::storage::families::MetadataDomain::Identity
-          && family.policy().cleanup() == crate::storage::families::FamilyCleanup::LeaveWipe)
+        || (family.domain() == MetadataDomain::Identity
+          && family.policy().cleanup() == FamilyCleanup::LeaveWipe)
     })
     .map(|family| family.namespace_tag())
     .collect()
@@ -435,7 +442,7 @@ const WIPE_RETRIES: usize = 8;
 async fn wipe_family(
   permit: &WriterPermit<'_>, store: &MetadataStore, entropy: &dyn Entropy, namespace_tag: &str,
 ) -> Result<()> {
-  let namespace = crate::identity::records::metadata_namespace(namespace_tag)?;
+  let namespace = records::metadata_namespace(namespace_tag)?;
   let mut retries = 0_usize;
   loop {
     let snapshot = store.snapshot().await?;
@@ -492,26 +499,23 @@ async fn wipe_old_metadata(
 /// never duplicates the key.
 async fn replacement_key(
   keys: &Arc<dyn KeyProvider>, intent: &LeaveIntentV1,
-) -> Result<crate::CreatedKey> {
+) -> Result<CreatedKey> {
   let created = match keys.reconcile_create(&intent.replacement_operation).await? {
-    crate::KeyCreateState::Present(created) => created,
-    crate::KeyCreateState::Absent => {
-      match keys.create_ed25519(&intent.replacement_operation).await? {
-        crate::KeyCreateState::Present(created) => created,
-        crate::KeyCreateState::Absent => {
-          return Err(Error::not_ready("leave replacement key create"));
-        }
-        crate::KeyCreateState::Unknown => {
-          return Err(crate::identity::lifecycle::reconcile_unknown());
-        }
+    KeyCreateState::Present(created) => created,
+    KeyCreateState::Absent => match keys.create_ed25519(&intent.replacement_operation).await? {
+      KeyCreateState::Present(created) => created,
+      KeyCreateState::Absent => {
+        return Err(Error::not_ready("leave replacement key create"));
       }
-    }
-    crate::KeyCreateState::Unknown => {
-      return Err(crate::identity::lifecycle::reconcile_unknown());
+      KeyCreateState::Unknown => {
+        return Err(reconcile_unknown());
+      }
+    },
+    KeyCreateState::Unknown => {
+      return Err(reconcile_unknown());
     }
   };
-  crate::identity::lifecycle::verify_provider_key(keys, created.handle(), created.public_key())
-    .await?;
+  verify_provider_key(keys, created.handle(), created.public_key()).await?;
   Ok(created)
 }
 
@@ -520,7 +524,7 @@ async fn replacement_key(
 /// guards on the replacement handle).
 async fn swap_identity(
   permit: &WriterPermit<'_>, store: &MetadataStore, entropy: &dyn Entropy, intent: &LeaveIntentV1,
-  created: &crate::CreatedKey,
+  created: &CreatedKey,
 ) -> Result<()> {
   let replacement = LocalIdentityV1::new(
     intent.replacement_node.clone(),
@@ -550,7 +554,7 @@ async fn swap_identity(
     &local_namespace,
     &local_key,
     snapshot.revision(),
-    &crate::LabelSet::new(),
+    &LabelSet::new(),
     Arc::from(replacement.encode()?),
   )?;
   let prepared = store.prepare_core_verb_transaction(
@@ -608,11 +612,10 @@ pub(crate) async fn run_leave(
   intent: &LeaveIntentV1,
 ) -> Result<()> {
   let permit = store.write_permit().await;
-  let identity =
-    crate::identity::lifecycle::discover_local_identity(store.snapshot().await?.as_ref())
-      .await?
-      .ok_or_else(|| Error::internal("leave local identity"))?
-      .1;
+  let identity = discover_local_identity(store.snapshot().await?.as_ref())
+    .await?
+    .ok_or_else(|| Error::internal("leave local identity"))?
+    .1;
   if identity.node() == &intent.former_node {
     // The swap has not committed yet: create the replacement key and swap.
     let created = replacement_key(keys, intent).await?;
@@ -1227,12 +1230,13 @@ mod tests {
     assert_ne!(former, replacement);
 
     // The singleton identity is exactly the replacement.
-    let identity =
-      lifecycle::discover_local_identity(context.store().snapshot().await.unwrap().as_ref())
-        .await
-        .unwrap()
-        .unwrap()
-        .1;
+    let identity = crate::identity::lifecycle::discover_local_identity(
+      context.store().snapshot().await.unwrap().as_ref(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .1;
     assert_eq!(identity.node(), &replacement);
     assert_ne!(identity.handle(), &former_handle);
 
@@ -1278,12 +1282,13 @@ mod tests {
       .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::CommitUnknown);
     assert_eq!(context.identity().node(), &former_node);
-    let stored_identity =
-      lifecycle::discover_local_identity(context.store().snapshot().await.unwrap().as_ref())
-        .await
-        .unwrap()
-        .unwrap()
-        .1;
+    let stored_identity = crate::identity::lifecycle::discover_local_identity(
+      context.store().snapshot().await.unwrap().as_ref(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .1;
     assert_eq!(stored_identity.node(), &former_node);
     assert!(
       discover_leave_intent(context.store())

@@ -23,7 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{Endpoint, NodeId, Result, api::Entropy};
+use crate::{ConnectionDegreeState, Endpoint, NodeId, Result, api::Entropy};
 
 /// The fixed-point scale of the degree formula's probability arithmetic:
 /// `−ln(0.9)` and the isolated-vertex product are represented as
@@ -87,7 +87,7 @@ pub(crate) struct DegreePlan {
   /// The effective target: the operator override when nonzero, the
   /// derived `k(n)` otherwise.
   pub(crate) target: usize,
-  pub(crate) state: crate::ConnectionDegreeState,
+  pub(crate) state: ConnectionDegreeState,
   /// The dial budget for this tick: the session deficit, except that a
   /// fully offline node (zero sessions, cluster size > 1) dials nothing
   /// — the recovery plane's high-frequency backoff owns that case.
@@ -105,9 +105,9 @@ pub(crate) const fn degree_plan(n: usize, override_target: usize, sessions: usiz
     override_target
   };
   let state = if sessions >= target {
-    crate::ConnectionDegreeState::Healthy
+    ConnectionDegreeState::Healthy
   } else {
-    crate::ConnectionDegreeState::Unhealthy
+    ConnectionDegreeState::Unhealthy
   };
   let dial_budget = if sessions == 0 && n > 1 {
     // Fully offline: the recovery plane is already retrying the member

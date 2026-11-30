@@ -27,6 +27,7 @@
 
 use std::{
   collections::BTreeMap,
+  fmt,
   net::{IpAddr, SocketAddr},
   sync::{Arc, Mutex},
   time::{Duration, Instant},
@@ -314,8 +315,8 @@ pub(crate) struct MergeSlot {
   pool: AdmissionPool,
 }
 
-impl core::fmt::Debug for MergeSlot {
-  fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Debug for MergeSlot {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     formatter.write_str("MergeSlot(..)")
   }
 }

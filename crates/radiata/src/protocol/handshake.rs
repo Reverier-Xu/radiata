@@ -63,13 +63,13 @@ use super::{
   wire::HandshakeKind,
 };
 use crate::{
-  Digest, Error, NodeId, PublicKey, Signature,
+  Digest, Error, FeatureTag, NodeId, PublicKey, Signature, hex,
   protocol::{
     signature::{body_digest, signature_message, verify_strict},
     wire::MAGIC as PROTOCOL_MAGIC,
   },
 };
-const BASE_SCHEMA_ID: u64 = crate::protocol::wire::BASE_SCHEMA_ID as u64;
+const BASE_SCHEMA_ID: u64 = super::wire::BASE_SCHEMA_ID as u64;
 const PROTOCOL_POSITIONS: u8 = 5;
 const GENERATION_LEN: usize = 16;
 const NONCE_LEN: usize = 32;
@@ -304,7 +304,7 @@ impl Handshake {
   }
 
   /// The negotiated feature intersection, once selection completed.
-  pub(crate) fn selected_features(&self) -> Option<Vec<crate::FeatureTag>> {
+  pub(crate) fn selected_features(&self) -> Option<Vec<FeatureTag>> {
     self
       .selection
       .as_ref()
@@ -815,8 +815,7 @@ where
 fn fixed_bytes<const LENGTH: usize>(
   bytes: &ByteVec, context: &'static str,
 ) -> Result<[u8; LENGTH], HandshakeError> {
-  crate::hex::fixed_bytes(bytes.as_slice(), context)
-    .map_err(|_| HandshakeError::Malformed { context })
+  hex::fixed_bytes(bytes.as_slice(), context).map_err(|_| HandshakeError::Malformed { context })
 }
 
 fn optional_bytes<const LENGTH: usize>(

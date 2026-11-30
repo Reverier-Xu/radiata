@@ -44,11 +44,11 @@ use super::{ResourceName, ResourceRecordV1};
 /// The durable namespace holding the feed head and its entries.
 pub(crate) use crate::storage::families::RESOURCE_CHANGE_FEED_NAMESPACE;
 use crate::{
-  Error, ProviderErrorContext, Result, StoreExpectation, StoreKey, StoreNamespace, StoreOperation,
-  StoreValue,
+  Error, ProviderErrorContext, ResourceView, Result, StoreExpectation, StoreKey, StoreNamespace,
+  StoreOperation, StoreValue, SubscriptionPredicate,
   protocol::{CborLimits, decode_canonical_strict, encode_canonical},
-  provider::StoreSnapshot,
-  storage::MetadataStore,
+  provider::{StoreSnapshot, snapshot_expectation},
+  storage::{self, MetadataStore, families},
 };
 
 /// The periodic re-check interval of one parked watch: the commit path's
@@ -74,7 +74,7 @@ const HEAD_KEY: &[u8] = b"head";
 
 /// The feed's provider namespace.
 pub(crate) fn namespace() -> Result<StoreNamespace> {
-  crate::storage::families::namespace(RESOURCE_CHANGE_FEED_NAMESPACE)
+  families::namespace(RESOURCE_CHANGE_FEED_NAMESPACE)
 }
 
 fn entry_key(version: u64) -> StoreKey {
@@ -98,7 +98,7 @@ pub(crate) async fn read_head(snapshot: &dyn StoreSnapshot) -> Result<u64> {
   let bytes: [u8; 8] = value
     .as_bytes()
     .try_into()
-    .map_err(|_| crate::storage::storage_corrupt(ProviderErrorContext::StorageSnapshot))?;
+    .map_err(|_| storage::storage_corrupt(ProviderErrorContext::StorageSnapshot))?;
   Ok(u64::from_be_bytes(bytes))
 }
 
@@ -134,7 +134,7 @@ pub(crate) async fn append_operations(
     });
   }
   let key = head_key();
-  let expected = crate::provider::snapshot_expectation(snapshot, &namespace, &key).await?;
+  let expected = snapshot_expectation(snapshot, &namespace, &key).await?;
   operations.push(StoreOperation::Put {
     namespace: namespace.clone(),
     key,
@@ -275,7 +275,7 @@ impl ResourceChange {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ResourceChangeKind {
   /// The record became the register's stored winner.
-  Put(crate::ResourceView),
+  Put(ResourceView),
   /// The removal record became the register's stored winner: the name is
   /// no longer live.
   Removed,
@@ -309,7 +309,7 @@ pub enum ResourceFeedError {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ResourceWatchOptions {
   from: Option<u64>,
-  predicate: Option<crate::SubscriptionPredicate>,
+  predicate: Option<SubscriptionPredicate>,
 }
 
 impl ResourceWatchOptions {
@@ -330,7 +330,7 @@ impl ResourceWatchOptions {
   /// Pushes `predicate` down into the replay: entries whose committed
   /// record does not match are skipped during the replay scan and the
   /// live follow instead of being delivered.
-  pub fn predicate(mut self, predicate: crate::SubscriptionPredicate) -> Self {
+  pub fn predicate(mut self, predicate: SubscriptionPredicate) -> Self {
     self.predicate = Some(predicate);
     self
   }
@@ -365,7 +365,7 @@ pub struct ResourceWatch {
   /// evaluated per scanned entry against the committed record, so a
   /// non-matching entry is consumed (its version spent) but never
   /// delivered.
-  predicate: Option<crate::SubscriptionPredicate>,
+  predicate: Option<SubscriptionPredicate>,
   /// The last version this watch delivered (or the initial resume point).
   /// It advances only when an entry is popped, so it always names the
   /// exact resume point a consumer re-listing after an error needs.
@@ -466,7 +466,7 @@ impl ResourceWatch {
       if entry.key().as_bytes() != entry_key(change.version()).as_bytes()
         || change.version() <= self.scan_cursor
       {
-        return Err(ResourceFeedError::Storage(crate::storage::storage_corrupt(
+        return Err(ResourceFeedError::Storage(storage::storage_corrupt(
           ProviderErrorContext::StorageScan,
         )));
       }
@@ -488,7 +488,7 @@ impl ResourceWatch {
     // damaged: fail loudly instead of parking on a change that will never
     // arrive.
     if self.scan_cursor < head {
-      return Err(ResourceFeedError::Storage(crate::storage::storage_corrupt(
+      return Err(ResourceFeedError::Storage(storage::storage_corrupt(
         ProviderErrorContext::StorageScan,
       )));
     }

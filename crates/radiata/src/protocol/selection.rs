@@ -20,7 +20,7 @@ use minicbor::Encode;
 use super::{
   CONTROL_CBOR_LIMITS, FeatureTag, encode_canonical, feature::FeatureRegistry, offer::FeatureOffer,
 };
-use crate::Error;
+use crate::{Error, Result};
 
 /// The typed reason an authenticated feature selection failed.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -78,7 +78,7 @@ impl Selection {
 pub(crate) fn select(
   registry: &FeatureRegistry, local_offer: &FeatureOffer, remote_offer: &FeatureOffer,
   local_required: &[FeatureTag], remote_required: &[FeatureTag],
-) -> std::result::Result<Selection, SelectionError> {
+) -> Result<Selection, SelectionError> {
   // Steps 1 and 2: digest equality on every common label, then intersect.
   let mut selected: BTreeSet<&FeatureTag> = BTreeSet::new();
   for (tag, digest) in local_offer.supported() {

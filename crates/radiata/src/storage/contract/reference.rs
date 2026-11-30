@@ -6,13 +6,14 @@
 
 use std::{
   future,
-  sync::{Arc, Mutex},
+  sync::{Arc, Mutex, atomic::AtomicUsize},
 };
 
-pub(crate) use crate::storage::memory::ReferenceFactory;
+pub(crate) use super::super::memory::ReferenceFactory;
 use crate::{
-  BoxFuture, CommitOutcome, Digest, ReconcileOutcome, Result, StoreRequirements, TransactionId,
-  provider::{Storage, StorageFactory},
+  BoxFuture, CommitOutcome, Digest, ReconcileOutcome, Result, StoreCapabilities, StoreRequirements,
+  StoreTransaction, TransactionId,
+  provider::{Storage, StorageFactory, StoreSnapshot},
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -25,16 +26,16 @@ pub(crate) enum UnknownFaultMode {
 
 #[derive(Debug)]
 pub(crate) struct UnknownFaultFactory {
-  pub(crate) reference: Arc<crate::storage::memory::ReferenceFactory>,
+  pub(crate) reference: Arc<ReferenceFactory>,
   pub(crate) mode: UnknownFaultMode,
-  pub(crate) commit_calls: Arc<std::sync::atomic::AtomicUsize>,
+  pub(crate) commit_calls: Arc<AtomicUsize>,
 }
 
 #[derive(Debug)]
 struct UnknownFaultStorage {
   reference: Box<dyn Storage>,
   mode: UnknownFaultMode,
-  commit_calls: Arc<std::sync::atomic::AtomicUsize>,
+  commit_calls: Arc<AtomicUsize>,
   pending: Mutex<Option<(TransactionId, Digest)>>,
 }
 
@@ -57,17 +58,15 @@ impl StorageFactory for UnknownFaultFactory {
 }
 
 impl Storage for UnknownFaultStorage {
-  fn capabilities(&self) -> crate::StoreCapabilities {
+  fn capabilities(&self) -> StoreCapabilities {
     self.reference.capabilities()
   }
 
-  fn snapshot<'a>(&'a self) -> BoxFuture<'a, Result<Box<dyn crate::provider::StoreSnapshot>>> {
+  fn snapshot<'a>(&'a self) -> BoxFuture<'a, Result<Box<dyn StoreSnapshot>>> {
     self.reference.snapshot()
   }
 
-  fn commit<'a>(
-    &'a self, transaction: crate::StoreTransaction,
-  ) -> BoxFuture<'a, Result<CommitOutcome>> {
+  fn commit<'a>(&'a self, transaction: StoreTransaction) -> BoxFuture<'a, Result<CommitOutcome>> {
     use std::sync::atomic::Ordering;
 
     self.commit_calls.fetch_add(1, Ordering::SeqCst);

@@ -1,6 +1,6 @@
 use minicbor::{Decode, Decoder, Encode, Encoder, data::Type, encode::Write};
 
-use crate::{Error, Result};
+use crate::{Error, Result, hex};
 
 #[derive(Clone, Copy)]
 pub(crate) struct CborLimits {
@@ -55,7 +55,7 @@ impl LimitedWriter {
 impl Write for LimitedWriter {
   type Error = LimitedWriteError;
 
-  fn write_all(&mut self, buffer: &[u8]) -> core::result::Result<(), Self::Error> {
+  fn write_all(&mut self, buffer: &[u8]) -> Result<(), Self::Error> {
     let end = self
       .bytes
       .len()
@@ -108,7 +108,7 @@ pub(crate) enum StrictDecodeFailure {
 /// and byte-compare exactly once crate-wide.
 pub(crate) fn decode_canonical_strict_or<'bytes, T>(
   bytes: &'bytes [u8], limits: CborLimits,
-) -> std::result::Result<T, StrictDecodeFailure>
+) -> Result<T, StrictDecodeFailure>
 where
   T: Decode<'bytes, ()> + Encode<()>, {
   let value: T = decode_canonical(bytes, limits).map_err(StrictDecodeFailure::Decode)?;
@@ -407,7 +407,7 @@ fn read_array<const LENGTH: usize>(bytes: &[u8], start: usize) -> Result<[u8; LE
   let slice = bytes
     .get(first..last)
     .ok_or_else(|| Error::invalid_input("CBOR header"))?;
-  crate::hex::fixed_bytes(slice, "CBOR header")
+  hex::fixed_bytes(slice, "CBOR header")
 }
 
 #[cfg(test)]

@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as ShaDigest, Sha256};
 
 use crate::{
-  CommitReceipt, Digest, Error, Result, StoreRevision, TransactionId,
+  CommitReceipt, Digest, Error, QualifiedTag, Result, StoreRevision, TransactionId,
   hex::{decode as hex_decode_bytes, decode_array as hex_decode, encode as hex_encode},
+  identity::signature::body_digest,
 };
 
 pub(crate) const GENERATION_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/json-generation";
@@ -182,7 +183,7 @@ impl GenerationDocument {
       return Err(Error::invalid_input("json generation body length"));
     }
     for (namespace, key, value) in &document.entries {
-      crate::QualifiedTag::parse(namespace)?;
+      QualifiedTag::parse(namespace)?;
       hex_decode_bytes(key, "json entry key")?;
       hex_decode_bytes(value, "json entry value")?;
     }
@@ -227,7 +228,7 @@ impl GenerationDocument {
     // The canonical body digest is the identity signature module's
     // single-source SHA-256 digest: generation digests and record
     // digests must stay the exact same function.
-    crate::identity::signature::body_digest(bytes)
+    body_digest(bytes)
   }
 }
 

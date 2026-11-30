@@ -13,8 +13,9 @@
 
 use std::{
   collections::BTreeMap,
+  ops::Bound,
   sync::{
-    Arc, Mutex,
+    Arc, Mutex, MutexGuard,
     atomic::{AtomicUsize, Ordering},
   },
 };
@@ -90,7 +91,7 @@ fn generation_revision(generation: u64) -> Result<StoreRevision> {
 /// The shared-state lock mapper: a poisoned reference-state mutex is an
 /// implementation fault (the critical sections never panic), surfaced
 /// as one instead of panicking.
-fn lock_state(state: &Mutex<ReferenceState>) -> Result<std::sync::MutexGuard<'_, ReferenceState>> {
+fn lock_state(state: &Mutex<ReferenceState>) -> Result<MutexGuard<'_, ReferenceState>> {
   state
     .lock()
     .map_err(|_| Error::poisoned("reference store state"))
@@ -200,11 +201,11 @@ impl StoreSnapshot for ReferenceSnapshot {
     // strictly-greater positioned start; `next` filters namespace and
     // prefix, keeping out-of-bounds starts empty.
     let lower = match from {
-      None => std::ops::Bound::Included((namespace.clone(), StoreKey::new(Arc::from(prefix)))),
-      Some(from) => std::ops::Bound::Excluded((namespace.clone(), StoreKey::new(Arc::from(from)))),
+      None => Bound::Included((namespace.clone(), StoreKey::new(Arc::from(prefix)))),
+      Some(from) => Bound::Excluded((namespace.clone(), StoreKey::new(Arc::from(from)))),
     };
     let scan = ReferenceScan {
-      entries: self.entries.range((lower, std::ops::Bound::Unbounded)),
+      entries: self.entries.range((lower, Bound::Unbounded)),
       namespace,
       prefix,
     };

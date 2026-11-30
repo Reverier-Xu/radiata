@@ -4,14 +4,20 @@
 //! prove a nonempty lane. The all-family contract runs unchanged against
 //! the redb adapter through the shared contract runner.
 
-use std::sync::Arc;
+use std::{
+  io,
+  sync::Arc,
+  time::{Duration, Instant},
+};
 
 use tempfile::TempDir;
 
-use super::RedbStoreFactory;
+use super::{RedbStoreFactory, store};
 use crate::{
-  CommitOutcome, Digest, ErrorKind, StoreExpectation, StoreOperation, StoreRequirements,
-  StoreRevision, StoreTransaction, StoreValue, TransactionId, provider::StorageFactory,
+  CommitOutcome, Digest, ErrorKind, ReconcileOutcome, StoreExpectation, StoreNamespace,
+  StoreOperation, StoreRequirements, StoreRevision, StoreTransaction, StoreValue, TransactionId,
+  provider::{Storage, StorageFactory},
+  storage::{MetadataStore, contract, receipt, test_util},
 };
 
 fn factory(directory: &TempDir) -> Arc<dyn StorageFactory> {
@@ -20,7 +26,7 @@ fn factory(directory: &TempDir) -> Arc<dyn StorageFactory> {
 
 #[tokio::test]
 async fn redb_adapter_passes_the_unchanged_all_family_storage_contract() {
-  crate::storage::contract::run_storage_contract(|| {
+  contract::run_storage_contract(|| {
     let directory = TempDir::new().unwrap();
     Arc::new(RedbStoreFactory::new(directory.keep().join("store.redb"))) as Arc<dyn StorageFactory>
   })
@@ -48,13 +54,13 @@ async fn redb_adapter_reopen_preserves_entries_receipts_and_revision() {
     let factory = Arc::new(RedbStoreFactory::new(path.clone()));
     let storage = factory.open(StoreRequirements::metadata()).await.unwrap();
     let snapshot = storage.snapshot().await.unwrap();
-    let namespace = crate::storage::test_util::namespace("redb-reopen");
+    let namespace = test_util::namespace("redb-reopen");
     let transaction = StoreTransaction::new(
       transaction_id.clone(),
       snapshot.revision().clone(),
       vec![StoreOperation::Put {
         namespace,
-        key: crate::storage::test_util::key(b"persisted"),
+        key: test_util::key(b"persisted"),
         expected: StoreExpectation::Absent,
         value: StoreValue::new(Arc::from(b"survives-reopen".as_slice())),
       }],
@@ -68,15 +74,15 @@ async fn redb_adapter_reopen_preserves_entries_receipts_and_revision() {
       .reconcile(receipt.transaction(), receipt.operation_digest())
       .await
       .unwrap();
-    assert!(matches!(outcome, crate::ReconcileOutcome::Committed(_)));
+    assert!(matches!(outcome, ReconcileOutcome::Committed(_)));
   }
 
   let factory = Arc::new(RedbStoreFactory::new(path));
   let reopened = factory.open(StoreRequirements::metadata()).await.unwrap();
   let snapshot = reopened.snapshot().await.unwrap();
-  let namespace = crate::storage::test_util::namespace("redb-reopen");
+  let namespace = test_util::namespace("redb-reopen");
   let stored = snapshot
-    .get(&namespace, &crate::storage::test_util::key(b"persisted"))
+    .get(&namespace, &test_util::key(b"persisted"))
     .await
     .unwrap()
     .unwrap();
@@ -85,7 +91,7 @@ async fn redb_adapter_reopen_preserves_entries_receipts_and_revision() {
     .reconcile(&transaction_id, &Digest::from_bytes([0; 32]))
     .await
     .unwrap();
-  assert!(matches!(outcome, crate::ReconcileOutcome::DigestConflict));
+  assert!(matches!(outcome, ReconcileOutcome::DigestConflict));
 }
 
 /// Dropping a commit future's handle must not roll the commit back:
@@ -97,19 +103,19 @@ async fn redb_adapter_reopen_preserves_entries_receipts_and_revision() {
 async fn redb_adapter_dropped_commit_future_still_lands_durably() {
   let directory = TempDir::new().unwrap();
   let factory = factory(&directory);
-  let storage: Arc<dyn crate::provider::Storage> = factory
+  let storage: Arc<dyn Storage> = factory
     .open(StoreRequirements::metadata())
     .await
     .unwrap()
     .into();
   let base = storage.snapshot().await.unwrap().revision().clone();
-  let namespace = crate::storage::test_util::namespace("redb-detach");
+  let namespace = test_util::namespace("redb-detach");
   let transaction = StoreTransaction::new(
-    crate::storage::test_util::transaction_id(43),
+    test_util::transaction_id(43),
     base,
     vec![StoreOperation::Put {
       namespace: namespace.clone(),
-      key: crate::storage::test_util::key(b"detached"),
+      key: test_util::key(b"detached"),
       expected: StoreExpectation::Absent,
       value: StoreValue::new(Arc::from(b"lands-anyway".as_slice())),
     }],
@@ -123,16 +129,16 @@ async fn redb_adapter_dropped_commit_future_still_lands_durably() {
     let storage = Arc::clone(&storage);
     async move { storage.commit(transaction).await }
   }));
-  let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+  let deadline = Instant::now() + Duration::from_secs(5);
   loop {
     match storage.reconcile(&id, &digest).await.unwrap() {
-      crate::ReconcileOutcome::Committed(_) => break,
+      ReconcileOutcome::Committed(_) => break,
       outcome => {
         assert!(
-          std::time::Instant::now() < deadline,
+          Instant::now() < deadline,
           "detached commit never landed durably: {outcome:?}"
         );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
       }
     }
   }
@@ -140,7 +146,7 @@ async fn redb_adapter_dropped_commit_future_still_lands_durably() {
     .snapshot()
     .await
     .unwrap()
-    .get(&namespace, &crate::storage::test_util::key(b"detached"))
+    .get(&namespace, &test_util::key(b"detached"))
     .await
     .unwrap()
     .unwrap();
@@ -156,19 +162,19 @@ async fn redb_adapter_dropped_commit_future_still_lands_durably() {
 async fn redb_adapter_reconcile_waits_for_a_detached_landing_before_judging() {
   let directory = TempDir::new().unwrap();
   let factory = factory(&directory);
-  let storage: Arc<dyn crate::provider::Storage> = factory
+  let storage: Arc<dyn Storage> = factory
     .open(StoreRequirements::metadata())
     .await
     .unwrap()
     .into();
   let base = storage.snapshot().await.unwrap().revision().clone();
-  let namespace = crate::storage::test_util::namespace("redb-detach-reconcile");
+  let namespace = test_util::namespace("redb-detach-reconcile");
   let transaction = StoreTransaction::new(
-    crate::storage::test_util::transaction_id(44),
+    test_util::transaction_id(44),
     base,
     vec![StoreOperation::Put {
       namespace: namespace.clone(),
-      key: crate::storage::test_util::key(b"detached-verdict"),
+      key: test_util::key(b"detached-verdict"),
       expected: StoreExpectation::Absent,
       value: StoreValue::new(Arc::from(b"lands-anyway".as_slice())),
     }],
@@ -177,7 +183,7 @@ async fn redb_adapter_reconcile_waits_for_a_detached_landing_before_judging() {
   let id = transaction.id().clone();
   let digest = transaction.operation_digest().clone();
 
-  let hold = crate::storage::redb::store::LandingHold::arm();
+  let hold = store::LandingHold::arm();
   let task = tokio::spawn({
     let storage = Arc::clone(&storage);
     async move { storage.commit(transaction).await }
@@ -186,8 +192,8 @@ async fn redb_adapter_reconcile_waits_for_a_detached_landing_before_judging() {
   // record names the held transaction, so a concurrent test's commit
   // arriving at the armed hold first cannot satisfy the wait and let
   // the abort below land before this commit is even in flight.
-  tokio::time::timeout(std::time::Duration::from_secs(5), async {
-    while !crate::storage::redb::store::landing_hold_reached_by(&id) {
+  tokio::time::timeout(Duration::from_secs(5), async {
+    while !store::landing_hold_reached_by(&id) {
       tokio::task::yield_now().await;
     }
   })
@@ -204,11 +210,11 @@ async fn redb_adapter_reconcile_waits_for_a_detached_landing_before_judging() {
     let storage = Arc::clone(&storage);
     async move { storage.reconcile(&id, &digest).await }
   });
-  tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+  tokio::time::sleep(Duration::from_millis(50)).await;
   drop(hold);
   let outcome = reconcile.await.unwrap().unwrap();
   assert!(
-    matches!(outcome, crate::ReconcileOutcome::Committed(_)),
+    matches!(outcome, ReconcileOutcome::Committed(_)),
     "a detached landing was misjudged: {outcome:?}"
   );
 }
@@ -219,15 +225,15 @@ async fn redb_adapter_concurrent_same_generation_commits_exactly_once() {
   let factory = factory(&directory);
   let storage = Arc::new(factory.open(StoreRequirements::metadata()).await.unwrap());
   let base = storage.snapshot().await.unwrap().revision().clone();
-  let namespace = crate::storage::test_util::namespace("redb-race");
+  let namespace = test_util::namespace("redb-race");
 
   let make = |id: u64, value: &'static [u8]| {
     StoreTransaction::new(
-      crate::storage::test_util::transaction_id(id),
+      test_util::transaction_id(id),
       base.clone(),
       vec![StoreOperation::Put {
         namespace: namespace.clone(),
-        key: crate::storage::test_util::key(b"contended"),
+        key: test_util::key(b"contended"),
         expected: StoreExpectation::Absent,
         value: StoreValue::new(Arc::from(value)),
       }],
@@ -251,7 +257,7 @@ async fn redb_adapter_concurrent_same_generation_commits_exactly_once() {
 
   let snapshot = storage.snapshot().await.unwrap();
   let stored = snapshot
-    .get(&namespace, &crate::storage::test_util::key(b"contended"))
+    .get(&namespace, &test_util::key(b"contended"))
     .await
     .unwrap()
     .unwrap();
@@ -267,14 +273,14 @@ async fn redb_adapter_transaction_digest_conflicts_fail_closed() {
   let factory = factory(&directory);
   let storage = factory.open(StoreRequirements::metadata()).await.unwrap();
   let base = storage.snapshot().await.unwrap().revision().clone();
-  let namespace = crate::storage::test_util::namespace("redb-digest");
+  let namespace = test_util::namespace("redb-digest");
 
   let original = StoreTransaction::new(
     TransactionId::parse("txn-000000000000000000041").unwrap(),
     base,
     vec![StoreOperation::Put {
       namespace: namespace.clone(),
-      key: crate::storage::test_util::key(b"bound"),
+      key: test_util::key(b"bound"),
       expected: StoreExpectation::Absent,
       value: StoreValue::new(Arc::from(b"original".as_slice())),
     }],
@@ -292,7 +298,7 @@ async fn redb_adapter_transaction_digest_conflicts_fail_closed() {
     receipt.committed_revision().clone(),
     vec![StoreOperation::Put {
       namespace: namespace.clone(),
-      key: crate::storage::test_util::key(b"other"),
+      key: test_util::key(b"other"),
       expected: StoreExpectation::Absent,
       value: StoreValue::new(Arc::from(b"forged".as_slice())),
     }],
@@ -310,14 +316,14 @@ async fn redb_adapter_transaction_digest_conflicts_fail_closed() {
       .reconcile(receipt.transaction(), receipt.operation_digest())
       .await
       .unwrap(),
-    crate::ReconcileOutcome::Committed(_)
+    ReconcileOutcome::Committed(_)
   ));
   assert!(matches!(
     storage
       .reconcile(receipt.transaction(), &Digest::from_bytes([3; 32]))
       .await
       .unwrap(),
-    crate::ReconcileOutcome::DigestConflict
+    ReconcileOutcome::DigestConflict
   ));
 
   // Receipt cleanup removes only the exactly matching receipt and leaves
@@ -328,7 +334,7 @@ async fn redb_adapter_transaction_digest_conflicts_fail_closed() {
     other_base,
     vec![StoreOperation::Put {
       namespace: namespace.clone(),
-      key: crate::storage::test_util::key(b"other"),
+      key: test_util::key(b"other"),
       expected: StoreExpectation::Absent,
       value: StoreValue::new(Arc::from(b"other".as_slice())),
     }],
@@ -349,7 +355,7 @@ async fn redb_adapter_transaction_digest_conflicts_fail_closed() {
       },
       StoreOperation::Put {
         namespace: namespace.clone(),
-        key: crate::storage::test_util::key(b"must-not-commit"),
+        key: test_util::key(b"must-not-commit"),
         expected: StoreExpectation::Absent,
         value: StoreValue::new(Arc::from(b"x".as_slice())),
       },
@@ -365,7 +371,7 @@ async fn redb_adapter_transaction_digest_conflicts_fail_closed() {
       .reconcile(receipt.transaction(), receipt.operation_digest())
       .await
       .unwrap(),
-    crate::ReconcileOutcome::Committed(_)
+    ReconcileOutcome::Committed(_)
   ));
 
   let exact_forget = StoreTransaction::new(
@@ -386,7 +392,7 @@ async fn redb_adapter_transaction_digest_conflicts_fail_closed() {
       .reconcile(receipt.transaction(), receipt.operation_digest())
       .await
       .unwrap(),
-    crate::ReconcileOutcome::Aborted
+    ReconcileOutcome::Aborted
   ));
   assert!(matches!(
     storage
@@ -396,7 +402,7 @@ async fn redb_adapter_transaction_digest_conflicts_fail_closed() {
       )
       .await
       .unwrap(),
-    crate::ReconcileOutcome::Committed(_)
+    ReconcileOutcome::Committed(_)
   ));
 }
 
@@ -412,24 +418,23 @@ async fn redb_adapter_transaction_digest_conflicts_fail_closed() {
 async fn redb_adapter_outcome_unknown_commit_failure_freezes_the_store() {
   let directory = TempDir::new().unwrap();
   let factory = factory(&directory);
-  let store = crate::storage::MetadataStore::open(&factory, std::time::Duration::from_secs(30))
+  let store = MetadataStore::open(&factory, Duration::from_secs(30))
     .await
     .unwrap();
-  let namespace = crate::storage::test_util::namespace("redb-commit-unknown");
+  let namespace = test_util::namespace("redb-commit-unknown");
 
   async fn put(
-    store: &crate::storage::MetadataStore, namespace: &crate::StoreNamespace, id: u64,
-    key: &'static [u8],
-  ) -> crate::storage::receipt::PreparedTransaction {
+    store: &MetadataStore, namespace: &StoreNamespace, id: u64, key: &'static [u8],
+  ) -> receipt::PreparedTransaction {
     let base = store.snapshot().await.unwrap().revision().clone();
-    crate::storage::receipt::prepare_internal_transaction(
-      crate::storage::test_util::transaction_id(id),
+    receipt::prepare_internal_transaction(
+      test_util::transaction_id(id),
       base,
       vec![StoreOperation::Put {
         namespace: namespace.clone(),
-        key: crate::storage::test_util::key(key),
+        key: test_util::key(key),
         expected: StoreExpectation::Absent,
-        value: crate::storage::test_util::value(b"maybe-landed"),
+        value: test_util::value(b"maybe-landed"),
       }],
     )
     .unwrap()
@@ -438,9 +443,9 @@ async fn redb_adapter_outcome_unknown_commit_failure_freezes_the_store() {
   // An I/O failure during the durable write-out leaves the outcome
   // indeterminate: the commit surfaces Unknown and the store freezes.
   let first = put(&store, &namespace, 9001, b"io-failure").await;
-  crate::storage::redb::store::arm_commit_failure(
+  store::arm_commit_failure(
     first.id().clone(),
-    redb::CommitError::Storage(redb::StorageError::Io(std::io::Error::other(
+    redb::CommitError::Storage(redb::StorageError::Io(io::Error::other(
       "injected durable write-out failure",
     ))),
   );
@@ -457,13 +462,13 @@ async fn redb_adapter_outcome_unknown_commit_failure_freezes_the_store() {
   // only then does the store return to Ready.
   assert!(matches!(
     store.reconcile().await.unwrap(),
-    crate::ReconcileOutcome::Aborted
+    ReconcileOutcome::Aborted
   ));
   assert!(!store.is_blocked().unwrap());
   let snapshot = store.snapshot().await.unwrap();
   assert!(
     snapshot
-      .get(&namespace, &crate::storage::test_util::key(b"io-failure"))
+      .get(&namespace, &test_util::key(b"io-failure"))
       .await
       .unwrap()
       .is_none()
@@ -473,7 +478,7 @@ async fn redb_adapter_outcome_unknown_commit_failure_freezes_the_store() {
   // The sticky PreviousIo aftermath of a prior I/O failure classifies
   // the same way.
   let second = put(&store, &namespace, 9002, b"previous-io").await;
-  crate::storage::redb::store::arm_commit_failure(
+  store::arm_commit_failure(
     second.id().clone(),
     redb::CommitError::Storage(redb::StorageError::PreviousIo),
   );
@@ -484,7 +489,7 @@ async fn redb_adapter_outcome_unknown_commit_failure_freezes_the_store() {
   assert!(store.is_blocked().unwrap());
   assert!(matches!(
     store.reconcile().await.unwrap(),
-    crate::ReconcileOutcome::Aborted
+    ReconcileOutcome::Aborted
   ));
   assert!(!store.is_blocked().unwrap());
 }
@@ -506,14 +511,9 @@ async fn redb_adapter_corrupted_persisted_revision_surfaces_storage_corrupt() {
     let database = redb::Database::create(&path).unwrap();
     let write = database.begin_write().unwrap();
     {
-      let mut meta = write
-        .open_table(crate::storage::redb::store::META_TABLE)
-        .unwrap();
+      let mut meta = write.open_table(store::META_TABLE).unwrap();
       meta
-        .insert(
-          crate::storage::redb::store::REVISION_META_KEY,
-          b"malformed".as_slice(),
-        )
+        .insert(store::REVISION_META_KEY, b"malformed".as_slice())
         .unwrap();
     }
     write.commit().unwrap();
@@ -529,13 +529,13 @@ async fn redb_adapter_corrupted_persisted_revision_surfaces_storage_corrupt() {
   // an unreadable generation.
   let base = StoreRevision::new(Arc::from(0_u64.to_be_bytes())).unwrap();
   let transaction = StoreTransaction::new(
-    crate::storage::test_util::transaction_id(9004),
+    test_util::transaction_id(9004),
     base,
     vec![StoreOperation::Put {
-      namespace: crate::storage::test_util::namespace("redb-revision-corrupt"),
-      key: crate::storage::test_util::key(b"never-written"),
+      namespace: test_util::namespace("redb-revision-corrupt"),
+      key: test_util::key(b"never-written"),
       expected: StoreExpectation::Absent,
-      value: crate::storage::test_util::value(b"never-lands"),
+      value: test_util::value(b"never-lands"),
     }],
   )
   .unwrap();
@@ -551,23 +551,23 @@ async fn redb_adapter_corrupted_persisted_revision_surfaces_storage_corrupt() {
 async fn redb_adapter_definite_abort_commit_failure_returns_to_ready() {
   let directory = TempDir::new().unwrap();
   let factory = factory(&directory);
-  let store = crate::storage::MetadataStore::open(&factory, std::time::Duration::from_secs(30))
+  let store = MetadataStore::open(&factory, Duration::from_secs(30))
     .await
     .unwrap();
-  let namespace = crate::storage::test_util::namespace("redb-commit-definite");
+  let namespace = test_util::namespace("redb-commit-definite");
   let base = store.snapshot().await.unwrap().revision().clone();
-  let prepared = crate::storage::receipt::prepare_internal_transaction(
-    crate::storage::test_util::transaction_id(9003),
+  let prepared = receipt::prepare_internal_transaction(
+    test_util::transaction_id(9003),
     base,
     vec![StoreOperation::Put {
       namespace: namespace.clone(),
-      key: crate::storage::test_util::key(b"definitely-aborted"),
+      key: test_util::key(b"definitely-aborted"),
       expected: StoreExpectation::Absent,
-      value: crate::storage::test_util::value(b"never-lands"),
+      value: test_util::value(b"never-lands"),
     }],
   )
   .unwrap();
-  crate::storage::redb::store::arm_commit_failure(
+  store::arm_commit_failure(
     prepared.id().clone(),
     redb::CommitError::TransactionPoisoned,
   );

@@ -8,8 +8,8 @@ use std::{
 
 use super::{helpers::*, reference::*};
 use crate::{
-  CommitOutcome, CommitReceipt, Digest, NodeId, ReconcileOutcome, StoreExpectation, StoreOperation,
-  StoreValue,
+  CommitOutcome, CommitReceipt, Digest, ErrorKind, NodeId, ReconcileOutcome, StoreExpectation,
+  StoreOperation, StoreValue,
   identity::records::identity_binding_key,
   provider::StorageFactory,
   storage::{
@@ -490,7 +490,7 @@ async fn identity_records_receipt_change_requests_are_rejected_before_mutation()
       )
       .await
       .unwrap_err();
-    assert_eq!(error.kind(), crate::ErrorKind::InvalidInput, "case {index}");
+    assert_eq!(error.kind(), ErrorKind::InvalidInput, "case {index}");
   }
   for operation in [
     StoreOperation::Put {
@@ -513,7 +513,7 @@ async fn identity_records_receipt_change_requests_are_rejected_before_mutation()
       )
       .await
       .unwrap_err();
-    assert_eq!(error.kind(), crate::ErrorKind::InvalidInput);
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
   }
   drop(snapshot);
   assert_eq!(factory.commit_calls.load(Ordering::SeqCst), commits_before);
@@ -583,7 +583,7 @@ async fn identity_records_receipt_change_snapshot_mismatches_fail_before_mutatio
       )
       .await
       .unwrap_err();
-    assert_eq!(error.kind(), crate::ErrorKind::Conflict, "case {index}");
+    assert_eq!(error.kind(), ErrorKind::Conflict, "case {index}");
   }
   assert_eq!(factory.commit_calls.load(Ordering::SeqCst), commits_before);
   assert_eq!(factory.state.lock().unwrap().entries, entries_before);
@@ -620,11 +620,7 @@ async fn identity_records_receipt_change_snapshot_mismatches_fail_before_mutatio
       )
       .await
       .unwrap_err();
-    assert_eq!(
-      error.kind(),
-      crate::ErrorKind::StorageCorrupt,
-      "case {index}"
-    );
+    assert_eq!(error.kind(), ErrorKind::StorageCorrupt, "case {index}");
   }
   assert_eq!(factory.commit_calls.load(Ordering::SeqCst), commits_before);
   assert_eq!(factory.state.lock().unwrap().entries, orphan_state);
@@ -675,11 +671,7 @@ async fn identity_records_receipt_change_snapshot_mismatches_fail_before_mutatio
       )
       .await
       .unwrap_err();
-    assert_eq!(
-      error.kind(),
-      crate::ErrorKind::StorageCorrupt,
-      "case {index}"
-    );
+    assert_eq!(error.kind(), ErrorKind::StorageCorrupt, "case {index}");
   }
   assert_eq!(factory.commit_calls.load(Ordering::SeqCst), commits_before);
   assert_eq!(factory.state.lock().unwrap().entries, undercount_state);
@@ -703,7 +695,7 @@ async fn identity_records_receipt_change_snapshot_mismatches_fail_before_mutatio
       .await
       .unwrap_err()
       .kind(),
-    crate::ErrorKind::StorageCorrupt
+    ErrorKind::StorageCorrupt
   );
   drop(snapshot);
   assert_eq!(factory.commit_calls.load(Ordering::SeqCst), commits_before);
@@ -759,7 +751,7 @@ async fn identity_records_combined_commit_unknown_freezes_and_reconciles_exactly
     let unrelated = prepare_contract_put(&store, 361, 1).await;
     assert_eq!(
       store.commit(unrelated).await.unwrap_err().kind(),
-      crate::ErrorKind::NotReady
+      ErrorKind::NotReady
     );
     drop(store);
 
@@ -850,7 +842,7 @@ async fn identity_records_cancelled_combined_commit_stays_frozen_until_exact_rec
   let unrelated = prepare_contract_put(&store, 371, 2).await;
   assert_eq!(
     store.commit(unrelated).await.unwrap_err().kind(),
-    crate::ErrorKind::NotReady
+    ErrorKind::NotReady
   );
   assert!(matches!(
     store.reconcile().await.unwrap(),

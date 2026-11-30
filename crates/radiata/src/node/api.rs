@@ -11,11 +11,20 @@
 use std::sync::Arc;
 
 use crate::{
-  Endpoint, IssuedMergeCredential, ListenerId, NodeId, PageSpec, Result, RouteHandle,
-  RouteStatusView, Selector, Task, TaskKind, TaskOutput,
+  CustomTaskSpec, Endpoint, Error, IssuedMergeCredential, ListenerId, NodeHandle, NodeId,
+  NodeStatus, PageSpec, QualifiedTag, ReconcileContext, ReconcileDecision, ResourceName,
+  ResourceVersion, ResourceWrite, Result, RouteHandle, RouteStatusView, Selector, SessionPage,
+  SubscriptionPredicate, Task, TaskId, TaskKind, TaskOutput, TopologyPage, TrustPage,
   extension_registry::ExtensionRegistry,
-  runtime::{Control, EffectOutcome, RuntimeClient, TaskClient, TaskEffect, TaskPayload, TaskSpec},
-  view::{ListenerPage, ListenerView, MemberPage, MemberView, ResourcePage, ResourceView},
+  protocol::tag::BUILTIN_DOMAIN,
+  runtime::{
+    self, Control, EffectOutcome, RuntimeClient, TaskClient, TaskEffect, TaskPayload, TaskSpec,
+  },
+  trigger,
+  view::{
+    ListenerPage, ListenerView, MemberPage, MemberView, ResourceMutationView, ResourcePage,
+    ResourceView, TaskPage, TaskView,
+  },
 };
 
 /// The public membership observations.
@@ -69,13 +78,11 @@ pub struct Resources {
   /// The node-local extension registry: the resource hooks' admission
   /// source (validate and mutate run on the caller's task before any
   /// IO).
-  extensions: std::sync::Arc<ExtensionRegistry>,
+  extensions: Arc<ExtensionRegistry>,
 }
 
 impl Resources {
-  pub(crate) fn new(
-    runtime: &RuntimeClient, extensions: &std::sync::Arc<ExtensionRegistry>,
-  ) -> Self {
+  pub(crate) fn new(runtime: &RuntimeClient, extensions: &Arc<ExtensionRegistry>) -> Self {
     Self {
       runtime: runtime.clone(),
       extensions: extensions.clone(),
@@ -83,7 +90,7 @@ impl Resources {
   }
 
   /// Reads the live winner of one named resource, when present.
-  pub async fn get(self, name: crate::ResourceName) -> Result<Option<ResourceView>> {
+  pub async fn get(self, name: ResourceName) -> Result<Option<ResourceView>> {
     self
       .runtime
       .send_command(move |reply| Control::GetResource { name, reply })
@@ -130,10 +137,8 @@ impl Resources {
   /// a malformed write, a resource hook's rejection); the frozen-store
   /// refusal and every commit failure are effect-time and surface on
   /// the returned task's [`Task::wait`].
-  pub async fn put(
-    self, write: crate::ResourceWrite,
-  ) -> Result<Task<crate::view::ResourceMutationView>> {
-    crate::runtime::put_resource(&self.extensions, self.runtime.admit()?, write, None).await
+  pub async fn put(self, write: ResourceWrite) -> Result<Task<ResourceMutationView>> {
+    runtime::put_resource(&self.extensions, self.runtime.admit()?, write, None).await
   }
 
   /// Commits one resource write intent as a signed candidate record
@@ -147,9 +152,9 @@ impl Resources {
   /// effect-time and surfaces on the returned task's [`Task::wait`] (a
   /// lost race as [`crate::ErrorKind::Conflict`]).
   pub async fn put_expected(
-    self, write: crate::ResourceWrite, expected: crate::ResourceVersion,
-  ) -> Result<Task<crate::view::ResourceMutationView>> {
-    crate::runtime::put_resource(
+    self, write: ResourceWrite, expected: ResourceVersion,
+  ) -> Result<Task<ResourceMutationView>> {
+    runtime::put_resource(
       &self.extensions,
       self.runtime.admit()?,
       write,
@@ -169,9 +174,9 @@ impl Resources {
   /// node); the stale-observation conflict and every commit failure are
   /// effect-time and surface on the returned task's [`Task::wait`].
   pub async fn delete(
-    self, name: crate::ResourceName, expected: crate::ResourceVersion,
-  ) -> Result<Task<crate::view::ResourceMutationView>> {
-    crate::runtime::delete_resource(self.runtime.admit()?, name, expected).await
+    self, name: ResourceName, expected: ResourceVersion,
+  ) -> Result<Task<ResourceMutationView>> {
+    runtime::delete_resource(self.runtime.admit()?, name, expected).await
   }
 }
 
@@ -180,13 +185,11 @@ pub struct Listeners {
   runtime: RuntimeClient,
   /// The node-local extension registry: the listen admission resolves
   /// the endpoint's transport selector (a pure registry lookup).
-  extensions: std::sync::Arc<ExtensionRegistry>,
+  extensions: Arc<ExtensionRegistry>,
 }
 
 impl Listeners {
-  pub(crate) fn new(
-    runtime: &RuntimeClient, extensions: &std::sync::Arc<ExtensionRegistry>,
-  ) -> Self {
+  pub(crate) fn new(runtime: &RuntimeClient, extensions: &Arc<ExtensionRegistry>) -> Self {
     Self {
       runtime: runtime.clone(),
       extensions: extensions.clone(),
@@ -201,7 +204,7 @@ impl Listeners {
   /// registry); the bind syscall and the frozen-store refusal are
   /// effect-time and surface on the task's `wait`.
   pub async fn create(self, endpoint: Endpoint) -> Result<Task<ListenerView>> {
-    crate::runtime::listen(&self.extensions, self.runtime.admit()?, endpoint).await
+    runtime::listen(&self.extensions, self.runtime.admit()?, endpoint).await
   }
 
   /// Unbinds one listener by id through the admitted [`Task`], whose
@@ -211,7 +214,7 @@ impl Listeners {
   /// node); an unknown listener id is effect-time and surfaces on the
   /// task's `wait` as [`crate::ErrorKind::NotFound`].
   pub async fn delete(self, listener: ListenerId) -> Result<Task<()>> {
-    crate::runtime::stop_listener(self.runtime.admit()?, listener).await
+    runtime::stop_listener(self.runtime.admit()?, listener).await
   }
 
   /// Pages the node's bound listeners.
@@ -242,7 +245,7 @@ impl Sessions {
   }
 
   /// Pages the live authenticated sessions.
-  pub async fn list(self, page: PageSpec) -> Result<crate::SessionPage> {
+  pub async fn list(self, page: PageSpec) -> Result<SessionPage> {
     let cursor = page.cursor().cloned();
     let limit = page.limit();
     self
@@ -269,7 +272,7 @@ impl Topology {
   }
 
   /// Pages the public topology edges.
-  pub async fn list(self, page: PageSpec) -> Result<crate::TopologyPage> {
+  pub async fn list(self, page: PageSpec) -> Result<TopologyPage> {
     let cursor = page.cursor().cloned();
     let limit = page.limit();
     self
@@ -296,7 +299,7 @@ impl Trust {
   }
 
   /// Pages the public trust observations.
-  pub async fn list(self, page: PageSpec) -> Result<crate::TrustPage> {
+  pub async fn list(self, page: PageSpec) -> Result<TrustPage> {
     let cursor = page.cursor().cloned();
     let limit = page.limit();
     self
@@ -339,7 +342,7 @@ impl Credentials {
   /// frozen-store refusal is effect-time and surfaces on the task's
   /// `wait`.
   pub async fn issue(self) -> Result<Task<IssuedMergeCredential>> {
-    crate::runtime::issue_merge_credential(self.runtime.admit()?).await
+    runtime::issue_merge_credential(self.runtime.admit()?).await
   }
 
   /// Replaces the live join credential generation: the issued
@@ -355,7 +358,7 @@ impl Credentials {
   /// checks only (a stopped node); the frozen-store refusal is
   /// effect-time and surfaces on the task's `wait`.
   pub async fn rotate(self) -> Result<Task<IssuedMergeCredential>> {
-    crate::runtime::rotate_merge_credential(self.runtime.admit()?).await
+    runtime::rotate_merge_credential(self.runtime.admit()?).await
   }
 }
 
@@ -385,17 +388,16 @@ pub struct Tasks {
   runtime: RuntimeClient,
   /// The node-local extension registry: the custom-kind reconciler
   /// lookup behind `submit`.
-  extensions: std::sync::Arc<ExtensionRegistry>,
+  extensions: Arc<ExtensionRegistry>,
   /// The ordinary public handle the custom-kind reconcilers receive in
   /// their [`crate::ReconcileContext`]: a caller workflow over the
   /// public surface, never privileged core access.
-  handle: crate::NodeHandle,
+  handle: NodeHandle,
 }
 
 impl Tasks {
   pub(crate) fn new(
-    runtime: &RuntimeClient, extensions: &std::sync::Arc<ExtensionRegistry>,
-    handle: &crate::NodeHandle,
+    runtime: &RuntimeClient, extensions: &Arc<ExtensionRegistry>, handle: &NodeHandle,
   ) -> Self {
     Self {
       runtime: runtime.clone(),
@@ -410,13 +412,13 @@ impl Tasks {
   /// The read is local (no supervisor round trip) and refuses typed once
   /// the node stopped: the table's post-shutdown state is not part of
   /// the public contract.
-  pub async fn get(&self, id: crate::TaskId) -> Result<Option<crate::view::TaskView>> {
+  pub async fn get(&self, id: TaskId) -> Result<Option<TaskView>> {
     self.runtime.get_task(id)
   }
 
   /// Tasks in canonical id order (= admission order, newest last).
   /// Local read like [`Tasks::get`]; see its shutdown note.
-  pub async fn list(&self, page: PageSpec) -> Result<crate::view::TaskPage> {
+  pub async fn list(&self, page: PageSpec) -> Result<TaskPage> {
     let cursor = page.cursor().cloned();
     self.runtime.page_tasks(cursor.as_ref(), page.limit())
   }
@@ -430,7 +432,7 @@ impl Tasks {
   /// like [`crate::Task::wait`]). No timeout is built in: callers compose
   /// `tokio::time::timeout` over the runtime's own bounded retry
   /// schedules.
-  pub async fn wait(&self, id: crate::TaskId) -> Result<crate::view::TaskView> {
+  pub async fn wait(&self, id: TaskId) -> Result<TaskView> {
     self.require_running()?;
     let client = self.client()?;
     // The watch/shutdown arbitration is the observer's own (shared
@@ -441,7 +443,7 @@ impl Tasks {
       .observer
       .table
       .view(&id)
-      .ok_or_else(|| crate::Error::not_found("task"))
+      .ok_or_else(|| Error::not_found("task"))
   }
 
   /// Submits one custom-kind task. The kind tag must live under a
@@ -458,28 +460,22 @@ impl Tasks {
   /// the reserved domain, an unregistered kind); every reconciler error
   /// is effect-time and surfaces on the task's `wait`. Only the
   /// reconciler's explicit
-  /// [`ReconcileDecision::Retry`](crate::ReconcileDecision::Retry)
+  /// [`ReconcileDecision::Retry`](ReconcileDecision::Retry)
   /// decision re-arms the bounded extension retry schedule; a returned
   /// `Err` or an explicit
-  /// [`ReconcileDecision::Failed`](crate::ReconcileDecision::Failed)
+  /// [`ReconcileDecision::Failed`](ReconcileDecision::Failed)
   /// decision terminalizes the task as failed with that error, never
   /// retried — re-driving a failed workflow is the caller's own
   /// re-submission.
-  pub async fn submit(&self, spec: crate::CustomTaskSpec) -> Result<Task<()>> {
+  pub async fn submit(&self, spec: CustomTaskSpec) -> Result<Task<()>> {
     let client = self.client()?.clone();
-    if spec.kind().domain() == crate::protocol::tag::BUILTIN_DOMAIN {
+    if spec.kind().domain() == BUILTIN_DOMAIN {
       // Both refusals name the offending kind: the error context
       // carries the offending value (see `Error`'s full-detail stance).
-      return Err(crate::Error::unsupported(format!(
-        "task kind {}",
-        spec.kind()
-      )));
+      return Err(Error::unsupported(format!("task kind {}", spec.kind())));
     }
     let Some(reconciler) = self.extensions.task_reconciler(spec.kind()) else {
-      return Err(crate::Error::unsupported(format!(
-        "task kind {}",
-        spec.kind()
-      )));
+      return Err(Error::unsupported(format!("task kind {}", spec.kind())));
     };
     self.require_running()?;
     let kind = TaskKind::from(spec.kind().clone());
@@ -489,25 +485,24 @@ impl Tasks {
       let handle = handle.clone();
       let spec = spec.clone();
       Box::pin(async move {
-        let context =
-          crate::ReconcileContext::new(handle, spec, attempt.attempt, attempt.last_error);
+        let context = ReconcileContext::new(handle, spec, attempt.attempt, attempt.last_error);
         match reconciler.reconcile(context).await {
-          Ok(crate::ReconcileDecision::Succeeded) => {
+          Ok(ReconcileDecision::Succeeded) => {
             Ok(EffectOutcome::new(TaskOutput::new(Arc::from([]))))
           }
-          Ok(crate::ReconcileDecision::SucceededWithOutput(bytes)) => {
+          Ok(ReconcileDecision::SucceededWithOutput(bytes)) => {
             Ok(EffectOutcome::new(TaskOutput::new(bytes.into())))
           }
           // The explicit no-progress decision is the only re-arm path:
           // it rides the bounded extension schedule as the typed
           // overload marker the next attempt's context reads.
-          Ok(crate::ReconcileDecision::Retry) => Ok(EffectOutcome::Retry(
-            crate::Error::overloaded("custom task retry"),
-          )),
+          Ok(ReconcileDecision::Retry) => {
+            Ok(EffectOutcome::Retry(Error::overloaded("custom task retry")))
+          }
           // The explicit terminal-failure decision and a returned error
           // both terminalize the task with their error; nothing retries
           // either.
-          Ok(crate::ReconcileDecision::Failed(error)) => Err(error.into_error()),
+          Ok(ReconcileDecision::Failed(error)) => Err(error.into_error()),
           Err(error) => Err(error),
         }
       })
@@ -520,8 +515,8 @@ impl Tasks {
 
   /// The local shutdown gate shared by every accessor verb.
   fn require_running(&self) -> Result<()> {
-    if self.runtime.status() != crate::NodeStatus::Running {
-      return Err(crate::Error::shutting_down("node tasks"));
+    if self.runtime.status() != NodeStatus::Running {
+      return Err(Error::shutting_down("node tasks"));
     }
     Ok(())
   }
@@ -555,13 +550,11 @@ pub struct Triggers {
   runtime: RuntimeClient,
   /// The node-local extension registry: the target reconciler lookup
   /// behind registration.
-  extensions: std::sync::Arc<ExtensionRegistry>,
+  extensions: Arc<ExtensionRegistry>,
 }
 
 impl Triggers {
-  pub(crate) fn new(
-    runtime: &RuntimeClient, extensions: &std::sync::Arc<ExtensionRegistry>,
-  ) -> Self {
+  pub(crate) fn new(runtime: &RuntimeClient, extensions: &Arc<ExtensionRegistry>) -> Self {
     Self {
       runtime: runtime.clone(),
       extensions: extensions.clone(),
@@ -577,20 +570,19 @@ impl Triggers {
   /// durable write landed; a registration that keeps losing commit races
   /// fails typed.
   pub async fn register_time(
-    self, name: &str, pattern: &str, target: crate::QualifiedTag,
+    self, name: &str, pattern: &str, target: QualifiedTag,
   ) -> Result<Task<()>> {
-    crate::trigger::validate_trigger_target(&self.extensions, &target)?;
+    trigger::validate_trigger_target(&self.extensions, &target)?;
     // Parsing and zone binding are CPU work plus a possible first
     // timezone-database read: keep them off the async worker.
     let name = name.to_owned();
     let pattern = pattern.to_owned();
-    let prepared = tokio::task::spawn_blocking(move || {
-      crate::trigger::prepare_time_trigger(&name, &pattern, target)
-    })
-    .await
-    .map_err(|_| crate::Error::internal("trigger preparation"))??;
+    let prepared =
+      tokio::task::spawn_blocking(move || trigger::prepare_time_trigger(&name, &pattern, target))
+        .await
+        .map_err(|_| Error::internal("trigger preparation"))??;
     let client = self.admit_client().await?;
-    crate::runtime::register_trigger(&client, prepared).await
+    runtime::register_trigger(&client, prepared).await
   }
 
   /// Registers one event trigger: `predicate` filters the live resource
@@ -601,12 +593,12 @@ impl Triggers {
   /// resolves only after the durable write landed, and a registration
   /// that keeps losing commit races fails typed.
   pub async fn register_event(
-    self, name: &str, predicate: crate::SubscriptionPredicate, target: crate::QualifiedTag,
+    self, name: &str, predicate: SubscriptionPredicate, target: QualifiedTag,
   ) -> Result<Task<()>> {
-    let row = crate::trigger::prepare_event_trigger(name, predicate, target.clone())?;
-    crate::trigger::validate_trigger_target(&self.extensions, &target)?;
+    let row = trigger::prepare_event_trigger(name, predicate, target.clone())?;
+    trigger::validate_trigger_target(&self.extensions, &target)?;
     let client = self.admit_client().await?;
-    crate::runtime::register_trigger(&client, row).await
+    runtime::register_trigger(&client, row).await
   }
 
   /// Removes one trigger declaration by name. Idempotent: an absent
@@ -618,14 +610,14 @@ impl Triggers {
   /// name instead of a silent false success.
   pub async fn remove(self, name: &str) -> Result<Task<()>> {
     let client = self.admit_client().await?;
-    crate::runtime::remove_trigger(&client, name.to_owned()).await
+    runtime::remove_trigger(&client, name.to_owned()).await
   }
 
   /// The running-gated admission client (the same gate every mutating
   /// verb applies).
   async fn admit_client(&self) -> Result<TaskClient> {
-    if self.runtime.status() != crate::NodeStatus::Running {
-      return Err(crate::Error::shutting_down("node triggers"));
+    if self.runtime.status() != NodeStatus::Running {
+      return Err(Error::shutting_down("node triggers"));
     }
     Ok(self.runtime.task_client()?.clone())
   }

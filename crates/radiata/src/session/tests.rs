@@ -5,13 +5,20 @@
 //! member lane proves the credential-free reconnect mechanism both
 //! directions.
 
-use std::sync::{Arc, Mutex};
+use std::{
+  net::SocketAddr,
+  sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+  },
+  time::SystemTime,
+};
 
 use tokio::net::{TcpListener, TcpStream};
 
 use super::{SessionDriver, connection_frame_rules};
 use crate::{
-  Digest, ErrorKind, FeatureTag, NodeConfig,
+  Digest, ErrorKind, FeatureTag, MergeView, NodeConfig, NodeId,
   identity::{
     credential::MergeCredentialIssuer,
     lifecycle::{LocalIdentityContext, ensure_self_binding},
@@ -23,13 +30,14 @@ use crate::{
   protocol::{
     credential::CredentialSecret,
     feature::{
-      AUTH_ED25519_SESSION, DATA_MESSAGES, DIRECT_REQUEST, FeatureRegistry, SESSION_CORE,
-      required_session_features,
+      AUTH_ED25519_SESSION, DATA_MESSAGES, DIRECT_REQUEST, FeatureRegistry, ROUTED_DELIVERY,
+      SESSION_CORE, required_session_features,
     },
     offer::{FeatureOffer, node_offer},
   },
-  provider::ReconcileOutcome,
+  provider::{ReconcileOutcome, StorageFactory},
   transport::{
+    TransportAdmission,
     cert::EphemeralCertificate,
     connection::Connection,
     tls::{merge_client_config, server_config},
@@ -44,7 +52,7 @@ struct Node {
   entropy: Arc<SequenceEntropy>,
 }
 
-static NODE_OFFSET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static NODE_OFFSET: AtomicU64 = AtomicU64::new(1);
 
 async fn node() -> Node {
   let (_reference, factory) = fresh_reference();
@@ -52,8 +60,8 @@ async fn node() -> Node {
 }
 
 async fn node_from(
-  keys: Arc<ScriptedKeys>, entropy: Arc<SequenceEntropy>,
-  factory: Arc<dyn crate::provider::StorageFactory>, offer: FeatureOffer,
+  keys: Arc<ScriptedKeys>, entropy: Arc<SequenceEntropy>, factory: Arc<dyn StorageFactory>,
+  offer: FeatureOffer,
 ) -> Node {
   let context = Arc::new(open_context(&factory, &keys, &entropy).await.unwrap());
   // Born-with-cluster: every started node holds its own
@@ -82,8 +90,8 @@ async fn node_from(
   }
 }
 
-async fn node_with_factory(factory: Arc<dyn crate::provider::StorageFactory>) -> Node {
-  let ordinal = NODE_OFFSET.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+async fn node_with_factory(factory: Arc<dyn StorageFactory>) -> Node {
+  let ordinal = NODE_OFFSET.fetch_add(1, Ordering::SeqCst);
   let keys = ScriptedKeys::full_at(ordinal * 1_000);
   let offset = u128::from(ordinal) << 32;
   let entropy = Arc::new(SequenceEntropy::starting_at(offset));
@@ -94,8 +102,7 @@ async fn node_with_factory(factory: Arc<dyn crate::provider::StorageFactory>) ->
 /// Reopens a node on the same provider with the same keys and entropy so
 /// the persisted identity binding matches (authoritative reopen).
 async fn reopen_node(
-  keys: Arc<ScriptedKeys>, entropy: Arc<SequenceEntropy>,
-  factory: Arc<dyn crate::provider::StorageFactory>,
+  keys: Arc<ScriptedKeys>, entropy: Arc<SequenceEntropy>, factory: Arc<dyn StorageFactory>,
 ) -> Node {
   let offer = node_offer(&FeatureRegistry::builtin().unwrap(), &Default::default()).unwrap();
   node_from(keys, entropy, factory, offer).await
@@ -114,7 +121,7 @@ async fn has_self_binding(node: &Node) -> bool {
 async fn listen(
   node: &Node, with_hint: bool,
 ) -> (
-  std::net::SocketAddr,
+  SocketAddr,
   tokio::task::JoinHandle<crate::Result<super::driver::EstablishedSession>>,
 ) {
   let certificate = EphemeralCertificate::generate(node.entropy.as_ref()).unwrap();
@@ -133,7 +140,7 @@ async fn listen(
       tcp,
       config,
       connection_frame_rules().unwrap(),
-      crate::transport::TransportAdmission::PeerAddressed,
+      TransportAdmission::PeerAddressed,
       hint.as_ref(),
     )
     .await
@@ -143,7 +150,7 @@ async fn listen(
   (address, task)
 }
 
-async fn connect(address: std::net::SocketAddr) -> Connection {
+async fn connect(address: SocketAddr) -> Connection {
   let tcp = TcpStream::connect(address).await.unwrap();
   Connection::connect_tls_ws(
     tcp,
@@ -157,9 +164,7 @@ async fn connect(address: std::net::SocketAddr) -> Connection {
 
 fn credential_secret(issuer: &Arc<Mutex<MergeCredentialIssuer>>) -> CredentialSecret {
   let guard = issuer.lock().unwrap();
-  let credential = guard
-    .active_credential(std::time::SystemTime::now())
-    .unwrap();
+  let credential = guard.active_credential(SystemTime::now()).unwrap();
   CredentialSecret::from_credential(credential)
 }
 
@@ -171,7 +176,7 @@ async fn session_merge_then_member_reconnect_round_trips() {
     .issuer
     .lock()
     .unwrap()
-    .rotate(receiver.entropy.as_ref(), std::time::SystemTime::now())
+    .rotate(receiver.entropy.as_ref(), SystemTime::now())
     .unwrap();
 
   let (address, first_responder) = listen(&receiver, true).await;
@@ -236,13 +241,13 @@ async fn session_merge_rejects_wrong_credential_without_consuming() {
     .issuer
     .lock()
     .unwrap()
-    .rotate(receiver.entropy.as_ref(), std::time::SystemTime::now())
+    .rotate(receiver.entropy.as_ref(), SystemTime::now())
     .unwrap();
 
   // A wrong-but-canonical credential from an independent issuer.
   let mut other = MergeCredentialIssuer::new();
   let wrong = other
-    .rotate(receiver.entropy.as_ref(), std::time::SystemTime::now())
+    .rotate(receiver.entropy.as_ref(), SystemTime::now())
     .unwrap();
 
   let (address, responder) = listen(&receiver, true).await;
@@ -264,15 +269,11 @@ async fn session_merge_rejects_wrong_credential_without_consuming() {
   // no reservation).
   assert!(responder.await.unwrap().is_err());
   let guard = receiver.issuer.lock().unwrap();
-  assert!(
-    guard
-      .active_credential(std::time::SystemTime::now())
-      .is_ok()
-  );
+  assert!(guard.active_credential(SystemTime::now()).is_ok());
   drop(guard);
 }
 
-fn peer_return_marker(node: &Node) -> crate::NodeId {
+fn peer_return_marker(node: &Node) -> NodeId {
   node.context.identity().node().clone()
 }
 
@@ -302,7 +303,7 @@ async fn session_merge_precommit_abort_releases_generation_for_same_credential_r
     .issuer
     .lock()
     .unwrap()
-    .rotate(receiver.entropy.as_ref(), std::time::SystemTime::now())
+    .rotate(receiver.entropy.as_ref(), SystemTime::now())
     .unwrap();
 
   let (address, first_responder) = listen(&receiver, true).await;
@@ -341,7 +342,7 @@ async fn session_adoption_result_loss_recovers_via_member_reconnect() {
     .issuer
     .lock()
     .unwrap()
-    .rotate(receiver.entropy.as_ref(), std::time::SystemTime::now())
+    .rotate(receiver.entropy.as_ref(), SystemTime::now())
     .unwrap();
 
   // The merger's adoption commit applies but reports unknown, and the
@@ -409,7 +410,7 @@ async fn session_member_reconnect_preserves_exact_feature_selection() {
     .issuer
     .lock()
     .unwrap()
-    .rotate(receiver.entropy.as_ref(), std::time::SystemTime::now())
+    .rotate(receiver.entropy.as_ref(), SystemTime::now())
     .unwrap();
 
   let (address, first_responder) = listen(&receiver, true).await;
@@ -500,13 +501,13 @@ fn prior_family_offer(prior_only: Option<(&str, [u8; 32])>) -> FeatureOffer {
 fn current_routed_required_offer() -> FeatureOffer {
   let registry = FeatureRegistry::builtin().unwrap();
   let mut required = std::collections::BTreeSet::new();
-  required.insert(FeatureTag::parse(crate::protocol::feature::ROUTED_DELIVERY).unwrap());
+  required.insert(FeatureTag::parse(ROUTED_DELIVERY).unwrap());
   node_offer(&registry, &required).unwrap()
 }
 
 async fn node_with_offer(offer: FeatureOffer) -> Node {
   let (_reference, factory) = fresh_reference();
-  let ordinal = NODE_OFFSET.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+  let ordinal = NODE_OFFSET.fetch_add(1, Ordering::SeqCst);
   let keys = ScriptedKeys::full_at(ordinal * 1_000);
   let offset = u128::from(ordinal) << 32;
   let entropy = Arc::new(SequenceEntropy::starting_at(offset));
@@ -531,12 +532,12 @@ fn expected_mixed_selection() -> Vec<FeatureTag> {
 
 /// Merges `initiator` (prior) into `responder` (current) and asserts the
 /// exact intersection on both sides.
-async fn merge_and_assert_mixed_selection(responder: &Node, initiator: &Node) -> crate::MergeView {
+async fn merge_and_assert_mixed_selection(responder: &Node, initiator: &Node) -> MergeView {
   let issued = responder
     .issuer
     .lock()
     .unwrap()
-    .rotate(responder.entropy.as_ref(), std::time::SystemTime::now())
+    .rotate(responder.entropy.as_ref(), SystemTime::now())
     .unwrap();
   let (address, responder_task) = listen(responder, true).await;
   let mut connection = connect(address).await;
@@ -597,7 +598,7 @@ async fn mixed_current_required_routed_delivery_is_refused() {
     .issuer
     .lock()
     .unwrap()
-    .rotate(prior.entropy.as_ref(), std::time::SystemTime::now())
+    .rotate(prior.entropy.as_ref(), SystemTime::now())
     .unwrap();
   let (address, responder_task) = listen(&prior, true).await;
   let mut connection = connect(address).await;
@@ -630,7 +631,7 @@ async fn mixed_prior_required_unknown_feature_is_refused() {
     .issuer
     .lock()
     .unwrap()
-    .rotate(current.entropy.as_ref(), std::time::SystemTime::now())
+    .rotate(current.entropy.as_ref(), SystemTime::now())
     .unwrap();
   let (address, responder_task) = listen(&current, true).await;
   let mut connection = connect(address).await;

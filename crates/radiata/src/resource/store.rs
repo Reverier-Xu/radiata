@@ -18,11 +18,12 @@ use super::{ResourceName, ResourceRecordV1, ResourceVersion};
 pub(crate) use crate::storage::families::RESOURCE_RECORD_NAMESPACE;
 use crate::{
   CommitReceipt, Digest, Error, Result, StoreKey, StoreNamespace, StoreOperation, TransactionId,
-  api::Entropy, storage::MetadataStore,
+  api::Entropy,
+  storage::{MetadataStore, RegisterTuple, RowEnvelope, RowVersion, families},
 };
 
 pub(crate) fn namespace() -> Result<StoreNamespace> {
-  crate::storage::families::namespace(RESOURCE_RECORD_NAMESPACE)
+  families::namespace(RESOURCE_RECORD_NAMESPACE)
 }
 
 fn record_key(name: &ResourceName) -> StoreKey {
@@ -36,13 +37,13 @@ fn record_key(name: &ResourceName) -> StoreKey {
 /// select page, and the reconcile lane's projection) opens the envelope
 /// the same one way.
 pub(crate) fn decode_stored_row(bytes: &[u8]) -> Result<ResourceRecordV1> {
-  ResourceRecordV1::decode(&crate::storage::RowEnvelope::open(bytes)?)
+  ResourceRecordV1::decode(&RowEnvelope::open(bytes)?)
 }
 
 /// The register row's content-derived envelope version: the record's own
-/// writer-timestamp tuple (see [`crate::storage::RowVersion`]).
-fn register_row_version(record: &ResourceRecordV1) -> crate::storage::RowVersion {
-  crate::storage::RowVersion::register_tuple(crate::storage::RegisterTuple {
+/// writer-timestamp tuple (see [`RowVersion`]).
+fn register_row_version(record: &ResourceRecordV1) -> RowVersion {
+  RowVersion::register_tuple(RegisterTuple {
     timestamp_millis: record.timestamp_millis(),
     writer: record.writer().clone(),
     removal_rank: record.removal_rank(),
@@ -59,12 +60,8 @@ fn register_row_version(record: &ResourceRecordV1) -> crate::storage::RowVersion
 /// today.
 pub(crate) fn require_public_read() -> Result<()> {
   let namespace = namespace()?;
-  if crate::storage::families::family_policy(&namespace)?.visibility()
-    != crate::storage::families::FamilyVisibility::PublicRead
-  {
-    return Err(crate::Error::permission_denied(
-      "metadata family visibility",
-    ));
+  if families::family_policy(&namespace)?.visibility() != families::FamilyVisibility::PublicRead {
+    return Err(Error::permission_denied("metadata family visibility"));
   }
   Ok(())
 }
@@ -118,9 +115,9 @@ pub(crate) async fn read_record_ctx(
   let Some(value) = value else {
     return Ok(None);
   };
-  Ok(Some(ResourceRecordV1::decode(
-    &crate::storage::RowEnvelope::open(value.as_bytes())?,
-  )?))
+  Ok(Some(ResourceRecordV1::decode(&RowEnvelope::open(
+    value.as_bytes(),
+  )?)?))
 }
 
 /// Conditionally commits one resource record: the register accepts

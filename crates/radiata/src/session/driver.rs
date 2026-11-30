@@ -31,14 +31,17 @@ use std::{
 use tokio::time::timeout;
 
 use crate::{
-  Error, NodeId, PublicKey, Result,
+  Error, FeatureTag, NodeId, PublicKey, Result,
   api::Entropy,
+  config::MergeAdmissionLimits,
   identity::{
     credential::{GENERATION_ID_LEN, MergeCredentialIssuer},
     lifecycle::LocalIdentityContext,
     merge::{MergeProposal, adopt_merge, commit_merge},
-    merge_rate::MergeSource,
+    merge_rate::{AdmissionPool, MergeLimiter, MergeSource},
     records::{GenerationId, LocalIdentityV1, MergeGrantV1, MergeId},
+    revocation,
+    trust::store as trust_store,
   },
   protocol::{
     credential::CredentialSecret,
@@ -51,6 +54,7 @@ use crate::{
     wire::{BASE_SCHEMA_ID, HandshakeKind},
   },
   provider::KeyProvider,
+  time::now,
   transport::{
     connection::{Connection, Message},
     framing::MergeHint,
@@ -70,7 +74,7 @@ pub(crate) const CLOSE_DRAIN_GRACE: Duration = Duration::from_millis(250);
 #[derive(Clone, Debug)]
 pub(crate) struct EstablishedSession {
   peer: NodeId,
-  selected_features: Vec<crate::FeatureTag>,
+  selected_features: Vec<FeatureTag>,
 }
 
 impl EstablishedSession {
@@ -78,7 +82,7 @@ impl EstablishedSession {
     &self.peer
   }
 
-  pub(crate) fn selected_features(&self) -> &[crate::FeatureTag] {
+  pub(crate) fn selected_features(&self) -> &[FeatureTag] {
     &self.selected_features
   }
 
@@ -122,7 +126,7 @@ pub(crate) struct SessionDriver {
   /// builtin-only rebuild.
   features: Arc<FeatureRegistry>,
   authentication_deadline: Duration,
-  limiter: crate::identity::merge_rate::MergeLimiter,
+  limiter: MergeLimiter,
 }
 
 impl SessionDriver {
@@ -130,7 +134,7 @@ impl SessionDriver {
   pub(crate) fn new(
     context: Arc<LocalIdentityContext>, keys: Arc<dyn KeyProvider>, entropy: Arc<dyn Entropy>,
     issuer: Arc<Mutex<MergeCredentialIssuer>>, offer: FeatureOffer, features: Arc<FeatureRegistry>,
-    authentication_deadline: Duration, merge_admission: crate::config::MergeAdmissionLimits,
+    authentication_deadline: Duration, merge_admission: MergeAdmissionLimits,
   ) -> Self {
     Self {
       context,
@@ -140,7 +144,7 @@ impl SessionDriver {
       offer,
       features,
       authentication_deadline,
-      limiter: crate::identity::merge_rate::MergeLimiter::new(merge_admission),
+      limiter: MergeLimiter::new(merge_admission),
     }
   }
 
@@ -238,8 +242,8 @@ impl SessionDriver {
     let first = receive_kind(connection, HandshakeKind::InitiatorHello).await?;
     let peek = peek_initiator_hello(&first.body)?;
     let pool = match peek.mode {
-      HandshakeMode::Merge => crate::identity::merge_rate::AdmissionPool::Join,
-      HandshakeMode::Member => crate::identity::merge_rate::AdmissionPool::Member,
+      HandshakeMode::Merge => AdmissionPool::Join,
+      HandshakeMode::Member => AdmissionPool::Member,
     };
     let _slot = self.limiter.begin(source, pool)?;
     // The frozen-store gate refuses before credential verification or
@@ -251,16 +255,10 @@ impl SessionDriver {
     // A locally revoked or already-left identity never completes a new
     // merge through this node: the exact revoked or left binding fails
     // closed before any credential or signing work.
-    if crate::identity::trust::store::peer_is_terminal(self.context.store(), &peek.node_id).await? {
+    if trust_store::peer_is_terminal(self.context.store(), &peek.node_id).await? {
       return Err(Error::not_trusted("peer left"));
     }
-    if crate::identity::revocation::is_revoked_ctx(
-      self.context.store(),
-      &peek.node_id,
-      &peek.public_key,
-    )
-    .await?
-    {
+    if revocation::is_revoked_ctx(self.context.store(), &peek.node_id, &peek.public_key).await? {
       return Err(Error::revoked("join admission"));
     }
     let identity = self.context.identity();
@@ -278,7 +276,7 @@ impl SessionDriver {
             .issuer
             .lock()
             .map_err(|_| Error::poisoned("join credential issuer"))?;
-          let now = crate::time::now();
+          let now = now();
           let active_generation = issuer
             .generation_id()
             .ok_or_else(|| Error::authentication_failed("join credential"))?;
@@ -294,9 +292,7 @@ impl SessionDriver {
         (None, Some(active.0), Some(active.1))
       }
       HandshakeMode::Member => {
-        let binding =
-          crate::identity::trust::store::trusted_binding(self.context.store(), &peek.node_id)
-            .await?;
+        let binding = trust_store::trusted_binding(self.context.store(), &peek.node_id).await?;
         // Early rejection: the advertised public key must match the trusted
         // binding before any signing work. A missing binding already
         // surfaced as the retryable NotFound above; a mismatching one is
@@ -454,9 +450,7 @@ impl SessionDriver {
     // A newly presented raw grant whose issuer is already locally revoked
     // is rejected even when its signature verifies; bindings accepted
     // anywhere before the revoke still converge through snapshots.
-    if crate::identity::revocation::is_revoked_ctx(self.context.store(), grant.issuer(), issuer_key)
-      .await?
-    {
+    if revocation::is_revoked_ctx(self.context.store(), grant.issuer(), issuer_key).await? {
       return Err(Error::revoked("merge grant issuer"));
     }
     adopt_merge(&self.context, self.entropy.as_ref(), &grant, issuer_key).await?;
@@ -491,8 +485,7 @@ impl SessionDriver {
     &self, connection: &mut Connection, peer: &NodeId,
   ) -> Result<EstablishedSession> {
     self.require_unblocked()?;
-    let binding =
-      crate::identity::trust::store::trusted_binding(self.context.store(), peer).await?;
+    let binding = trust_store::trusted_binding(self.context.store(), peer).await?;
     let identity = self.context.identity();
     let mut nonce = [0_u8; 32];
     self.entropy.fill(&mut nonce)?;

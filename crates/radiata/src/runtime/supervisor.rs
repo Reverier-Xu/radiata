@@ -1,4 +1,10 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+  collections::BTreeMap,
+  sync::{
+    Arc, Mutex,
+    atomic::{AtomicU32, AtomicUsize},
+  },
+};
 
 use tokio::{
   runtime::Handle,
@@ -13,22 +19,43 @@ use super::{
   task_manager::{TaskClient, TaskManagerHandle, spawn_task_manager},
 };
 use crate::{
-  Endpoint, Error, NodeConfig, Result, ShutdownOutcome, ShutdownReason,
+  Endpoint, EndpointSelectionPolicy, EndpointSelector, Error, ErrorKind, ListenerId, NodeConfig,
+  NodeHandle, QualifiedTag, Result, ShutdownOutcome, ShutdownReason,
   api::Entropy,
   extension_registry::ExtensionRegistry,
   identity::{
     credential::MergeCredentialIssuer,
     lifecycle::{LocalIdentityContext, ensure_self_binding, open_local_identity},
   },
-  protocol::offer::node_offer,
+  membership::{
+    recovery::RecoveryController,
+    sync::{LeaveAppliedSignal, MembershipSyncConsumer, sync_protocol_definition},
+  },
+  node::{EventHub, MemberRevisionSignal},
+  packet::OutboundRequest,
+  protocol::{
+    CONTROL_CBOR_LIMITS,
+    feature::FeatureRegistry,
+    offer::{FeatureOffer, node_offer},
+  },
   provider::{KeyProvider, StorageFactory},
-  routing::{RouteTable, outbound::run_outbound},
+  reconcile::plane::{ReconcileConsumer, ReconcilePlane},
+  routing::{
+    RouteTable,
+    outbound::run_outbound,
+    trace::{TraceSink, terminate_stale},
+  },
   runtime::{Control, LeaveSignal, LifecycleSnapshot, RuntimeClient},
   session::{
     SessionDriver,
-    stream::{SessionPacketContext, SessionTable},
+    stream::{
+      AuthorizationBoundary, RoutingPlaneContext, SessionPacketContext, SessionPolicy,
+      SessionTable, retire_all_sessions,
+    },
   },
+  time::HostWallClock,
   transport::registry::TransportListener,
+  trigger::{TRIGGER_FIRE_QUEUE, TriggerState},
 };
 
 /// Depth of the node's control channel, the API verbs' command queue:
@@ -119,13 +146,12 @@ const _: () = assert!(
 
 /// One bound listener's supervisor-side entry: the published endpoint,
 /// the listener handle, and the abort handle of its accept loop.
-pub(crate) type ListenerEntry = (Endpoint, std::sync::Arc<dyn TransportListener>, AbortHandle);
+pub(crate) type ListenerEntry = (Endpoint, Arc<dyn TransportListener>, AbortHandle);
 
 /// The node's bound listeners, shared by the supervisor's pages, the
 /// leave teardown, and the task manager's listen/stop effects: one
 /// registry, mutated under one lock.
-pub(crate) type ListenerRegistry =
-  Arc<std::sync::Mutex<BTreeMap<crate::identity::ListenerId, ListenerEntry>>>;
+pub(crate) type ListenerRegistry = Arc<Mutex<BTreeMap<ListenerId, ListenerEntry>>>;
 
 pub(super) struct LifecyclePublisher {
   state: watch::Sender<LifecycleSnapshot>,
@@ -172,7 +198,7 @@ pub(crate) struct RuntimeDependencies {
   /// the registration channel (the node builder, after the default
   /// registry pass) and read everywhere the runtime plans a node-level
   /// route. The runtime never defaults the policy itself.
-  pub(crate) route_policy: crate::QualifiedTag,
+  pub(crate) route_policy: QualifiedTag,
   /// The node's effective endpoint-selection policy: the caller's
   /// selection, or the built-in preference-order policy over a declared
   /// scheme preference list, or the built-in published-order rotation —
@@ -180,33 +206,33 @@ pub(crate) struct RuntimeDependencies {
   /// the default registry pass) and wrapped with the per-member rotation
   /// serials every dial plane shares. The runtime never defaults the
   /// policy itself.
-  pub(crate) endpoint_policy: Arc<dyn crate::EndpointSelectionPolicy>,
+  pub(crate) endpoint_policy: Arc<dyn EndpointSelectionPolicy>,
   pub(crate) entropy: Arc<dyn Entropy>,
   pub(crate) extensions: Arc<ExtensionRegistry>,
   pub(crate) sessions: SessionTable,
   pub(crate) routes: RouteTable,
   /// The typed event hub shared with every node handle.
-  pub(crate) events: Arc<crate::node::EventHub>,
+  pub(crate) events: Arc<EventHub>,
   /// The node's member-set revision signal: bumped one-to-one with the
   /// MemberChanged emissions so observers await changes instead of
   /// polling pages.
-  pub(crate) member_revision: crate::node::MemberRevisionSignal,
+  pub(crate) member_revision: MemberRevisionSignal,
   /// The leave-plane applied-receipt signal: the membership sync
   /// consumer bumps it when this node durably installs a peer's leave
   /// applied receipt addressed to this node.
-  pub(crate) leave_applied: crate::membership::sync::LeaveAppliedSignal,
+  pub(crate) leave_applied: LeaveAppliedSignal,
   /// The reconciliation plane shared by the registered consumer and the
   /// anti-entropy driver: created in `spawn_runtime` when the
   /// reconcile v1 protocol registers, consumed by `supervise` when the
   /// sync driver spawns.
-  pub(crate) reconcile: Option<crate::reconcile::plane::ReconcilePlane>,
+  pub(crate) reconcile: Option<ReconcilePlane>,
   /// Requests for one immediate anti-entropy round, forwarded to the
   /// sync driver (the cursor owner) by the RunSyncRound command.
   pub(crate) sync_round_requests: tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<()>>,
   /// Node-scoped task handles: connection tasks plus the graceful
   /// consumer-drain tasks. Shutdown awaits them and the recovery tick
   /// reaps finished ones (bounded task accounting).
-  pub(crate) connection_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+  pub(crate) connection_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
   /// The node's bound listeners: the supervisor's pages and leave teardown
   /// read the same registry the task manager's listen/stop effects mutate.
   pub(crate) listeners: ListenerRegistry,
@@ -224,7 +250,7 @@ pub(crate) struct RuntimeDependencies {
   /// the event-trigger cache the evaluation pass refreshes and the
   /// bounded fire queue the dispatch engine drains. Fixture-built
   /// dependencies carry `None` (the default state, closed queue).
-  pub(crate) triggers: Option<crate::trigger::TriggerState>,
+  pub(crate) triggers: Option<TriggerState>,
   /// The node-shared operation handles: the session driver, packet
   /// context, shutdown signal, and the effect-side collaborators every
   /// migrated mutating verb reads. Built here (one construction site)
@@ -240,8 +266,8 @@ pub(crate) struct RuntimeDependencies {
 pub(crate) async fn spawn_runtime(
   mut dependencies: RuntimeDependencies,
   packets: (
-    mpsc::Sender<crate::packet::OutboundRequest>,
-    mpsc::Receiver<crate::packet::OutboundRequest>,
+    mpsc::Sender<OutboundRequest>,
+    mpsc::Receiver<OutboundRequest>,
   ),
   sync_rounds: mpsc::Receiver<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<RuntimeClient> {
@@ -274,14 +300,14 @@ pub(crate) async fn spawn_runtime(
   // The core membership sync protocol is registered before the runtime is
   // marked ready: a caller that registered the same tag fails `start`
   // with a typed conflict instead of a spawned-task panic.
-  let sync_definition = crate::membership::sync::sync_protocol_definition()?;
+  let sync_definition = sync_protocol_definition()?;
   let runtime_context = Arc::clone(
     dependencies
       .context
       .as_ref()
       .ok_or_else(|| Error::internal("runtime context"))?,
   );
-  let sync_consumer = Arc::new(crate::membership::sync::MembershipSyncConsumer::new(
+  let sync_consumer = Arc::new(MembershipSyncConsumer::new(
     Arc::clone(&runtime_context),
     dependencies.entropy.clone(),
     dependencies.events.clone(),
@@ -299,8 +325,8 @@ pub(crate) async fn spawn_runtime(
   // boundary, so a sync-delivered revocation
   // tombstone and a finishing handshake's publication serialize
   // exactly like the local revoke effect does.
-  let authorization = crate::session::stream::AuthorizationBoundary::default();
-  let reconcile_plane = crate::reconcile::plane::ReconcilePlane::new(
+  let authorization = AuthorizationBoundary::default();
+  let reconcile_plane = ReconcilePlane::new(
     Arc::clone(&runtime_context),
     dependencies.entropy.clone(),
     dependencies.events.clone(),
@@ -311,13 +337,10 @@ pub(crate) async fn spawn_runtime(
     // window the periodic sweep deletes on.
     dependencies.config.resource_removal_retention(),
   );
-  let reconcile_consumer = Arc::new(crate::reconcile::plane::ReconcileConsumer::new(
-    reconcile_plane.shared(),
-  ));
-  dependencies.extensions.register_core_protocol(
-    crate::reconcile::plane::ReconcilePlane::protocol_definition()?,
-    reconcile_consumer,
-  )?;
+  let reconcile_consumer = Arc::new(ReconcileConsumer::new(reconcile_plane.shared()));
+  dependencies
+    .extensions
+    .register_core_protocol(ReconcilePlane::protocol_definition()?, reconcile_consumer)?;
   dependencies.reconcile = Some(reconcile_plane);
   // The negotiation registry and the node offer are built before the
   // runtime is marked ready (the core protocols above joined the feature
@@ -330,9 +353,7 @@ pub(crate) async fn spawn_runtime(
   // The merged registry is shared with the session driver (Arc): the same
   // set that built the node offer drives every handshake selection, so
   // caller-registered features survive into the negotiated intersection.
-  let registry = Arc::new(crate::protocol::feature::FeatureRegistry::build(
-    definitions,
-  )?);
+  let registry = Arc::new(FeatureRegistry::build(definitions)?);
   let offer = node_offer(&registry, dependencies.config.required_features())?;
   let routes = dependencies.routes.clone();
   let (control_tx, control_rx) = mpsc::channel(CONTROL_CAPACITY);
@@ -347,9 +368,8 @@ pub(crate) async fn spawn_runtime(
   // The trigger engine's shared state is installed before the operation
   // planes are built: the evaluation pass reaches the fire queue through
   // them, and the dispatch engine owns the receiving end.
-  let (trigger_fires, trigger_fires_rx) =
-    tokio::sync::mpsc::channel(crate::trigger::TRIGGER_FIRE_QUEUE);
-  dependencies.triggers = Some(crate::trigger::TriggerState::new(trigger_fires));
+  let (trigger_fires, trigger_fires_rx) = tokio::sync::mpsc::channel(TRIGGER_FIRE_QUEUE);
+  dependencies.triggers = Some(TriggerState::new(trigger_fires));
   // The node-shared operation handles are built here rather than inside
   // the supervisor: the supervisor's own fields, the verb effects, and
   // every node handle must read the same session driver (one credential
@@ -369,7 +389,7 @@ pub(crate) async fn spawn_runtime(
   // the runtime dependencies (so the shutdown path drains it in order).
   let (task_client, task_manager) = spawn_task_manager(super::task_manager::TaskManagerDeps {
     entropy: dependencies.entropy.clone(),
-    clock: Arc::new(crate::time::HostWallClock),
+    clock: Arc::new(HostWallClock),
     operations: Arc::clone(&operations),
     leave_signal,
   })?;
@@ -399,7 +419,7 @@ pub(crate) async fn spawn_runtime(
   let trigger_engine = runtime.spawn(super::trigger_engine::run_trigger_engine(
     operations,
     task_client,
-    crate::NodeHandle::new(
+    NodeHandle::new(
       RuntimeClient::internal_engine_client(
         state_rx,
         routes,
@@ -460,8 +480,8 @@ struct TerminalPhase {
 async fn supervise(
   dependencies: RuntimeDependencies,
   packets: (
-    mpsc::Sender<crate::packet::OutboundRequest>,
-    mpsc::Receiver<crate::packet::OutboundRequest>,
+    mpsc::Sender<OutboundRequest>,
+    mpsc::Receiver<OutboundRequest>,
   ),
   sync_rounds: mpsc::Receiver<tokio::sync::oneshot::Sender<()>>, signals: RuntimeSignals,
 ) {
@@ -575,10 +595,10 @@ fn announce_running(lifecycle: &mut LifecyclePublisher, ready: oneshot::Sender<(
 /// startup continues — a stale record must never keep a node from running.
 async fn terminate_stale_traces(supervisor: &Supervisor) {
   if let Some(context) = supervisor.dependencies.context.as_ref()
-    && let Err(error) = crate::routing::trace::terminate_stale(
+    && let Err(error) = terminate_stale(
       context.store(),
       supervisor.dependencies.entropy.as_ref(),
-      &crate::time::HostWallClock,
+      &HostWallClock,
     )
     .await
   {
@@ -595,15 +615,15 @@ async fn terminate_stale_traces(supervisor: &Supervisor) {
 /// tasks for the node's lifetime, aborted and awaited by the shutdown
 /// path — never one spawned task per tick.
 fn spawn_tick_workers(supervisor: &Supervisor) -> Result<Vec<tokio::task::JoinHandle<()>>> {
-  let ticks = std::sync::Arc::new(supervisor.tick_state()?);
+  let ticks = Arc::new(supervisor.tick_state()?);
   let recovery_schedule = supervisor
     .dependencies
     .config
     .recovery_schedule()
     .to_owned();
   let degree_schedule = supervisor.dependencies.config.degree_schedule().to_owned();
-  let recovery_ticks = std::sync::Arc::clone(&ticks);
-  let degree_ticks = std::sync::Arc::clone(&ticks);
+  let recovery_ticks = Arc::clone(&ticks);
+  let degree_ticks = Arc::clone(&ticks);
   Ok(vec![
     tokio::spawn(async move {
       super::recovery::run_recovery_worker_with_schedule(recovery_ticks, &recovery_schedule).await;
@@ -622,8 +642,8 @@ fn spawn_tick_workers(supervisor: &Supervisor) -> Result<Vec<tokio::task::JoinHa
 /// loop's own state machine, not the supervisor's.
 async fn run_control_loop(
   supervisor: &mut Supervisor, control: &mut mpsc::Receiver<Control>,
-  leave_signal: &mut mpsc::Receiver<LeaveSignal>,
-  packet_rx: &mut mpsc::Receiver<crate::packet::OutboundRequest>, tasks: &mut JoinSet<()>,
+  leave_signal: &mut mpsc::Receiver<LeaveSignal>, packet_rx: &mut mpsc::Receiver<OutboundRequest>,
+  tasks: &mut JoinSet<()>,
 ) -> TerminalPhase {
   // The packet admission plane: target
   // resolution, descriptor validation, first-hop selection, and the route
@@ -839,13 +859,13 @@ async fn serve_control_command(
 /// terminal decision.
 fn admit_packet(
   supervisor: &Supervisor, admission: &PacketAdmission, pump_tx: &mpsc::Sender<PumpHandoff>,
-  tasks: &mut JoinSet<()>, permit: OwnedSemaphorePermit, request: crate::packet::OutboundRequest,
+  tasks: &mut JoinSet<()>, permit: OwnedSemaphorePermit, request: OutboundRequest,
 ) {
   // The identity context (and the store handle it carries) is cloned per
   // admission and lives only inside the admission task: a long-lived clone
   // here would survive the shutdown path's storage drain.
   let Some(context) = supervisor.dependencies.context.clone() else {
-    request.reject(crate::ErrorKind::Internal);
+    request.reject(ErrorKind::Internal);
     return;
   };
   let admission = admission.clone();
@@ -910,7 +930,7 @@ fn pump_outbound(supervisor: &Supervisor, tasks: &mut JoinSet<()>, handoff: Pump
 /// the set stays bounded by the live
 /// admission-plus-pump count, and a join error (a panicked or aborted task)
 /// stays visible as a diagnostic.
-fn reap_packet_task(finished: Option<std::result::Result<(), tokio::task::JoinError>>) {
+fn reap_packet_task(finished: Option<Result<(), tokio::task::JoinError>>) {
   if let Some(Err(error)) = finished {
     tracing::warn!(%error, "packet task exited abnormally");
   }
@@ -925,8 +945,7 @@ pub(super) struct Supervisor {
   /// plane and the tick workers: one controller truth per incarnation,
   /// briefly locked (never across an await) by the read view, the
   /// recovery worker's tick, and the effect alike.
-  pub(super) recovery:
-    std::sync::Arc<std::sync::Mutex<crate::membership::recovery::RecoveryController>>,
+  pub(super) recovery: Arc<Mutex<RecoveryController>>,
   /// Memoized departed-members exclusion set, keyed by the store
   /// revision it was computed at: the set only changes when a leave or
   /// cleanup tombstone lands or gets GC'd, and every such change commits
@@ -947,11 +966,11 @@ pub(super) struct Supervisor {
   // aborted and awaited by `into_dependencies` — a fixed two-handle
   // population, never one task per tick.
   pub(super) tick_workers: Vec<tokio::task::JoinHandle<()>>,
-  pub(super) trace_sink: crate::routing::trace::TraceSink,
+  pub(super) trace_sink: TraceSink,
   // Approximate live durable trace-record population, shared with the
   // sink (incremented per successful persistence) and decremented by the
   // retention sweep's removals; zero means sweeps can stay skipped.
-  pub(super) trace_records: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+  pub(super) trace_records: Arc<AtomicUsize>,
 }
 
 /// The periodic planes' shared state: everything the recovery-observation
@@ -975,7 +994,7 @@ pub(super) struct TickState {
   /// one truth per collaborator.
   pub(super) operations: Arc<super::task_effects::OperationDeps>,
   pub(super) extensions: Arc<ExtensionRegistry>,
-  pub(super) events: Arc<crate::node::EventHub>,
+  pub(super) events: Arc<EventHub>,
   /// The graceful-shutdown signal: each worker clones its receiver and
   /// exits cooperatively; the abort in `into_dependencies` is the
   /// backstop for a mid-tick stall.
@@ -983,29 +1002,29 @@ pub(super) struct TickState {
   /// The approximate live durable trace-record population the trace
   /// retention sweep decrements (the same counter the observability
   /// view reads).
-  pub(super) trace_records: Arc<std::sync::atomic::AtomicUsize>,
+  pub(super) trace_records: Arc<AtomicUsize>,
   /// In-flight recovery dials: bounds the isolated node's dial fan-out
   /// (the counter bounds in-flight dials, not lifetime volume).
-  pub(super) recovery_pending: Arc<std::sync::atomic::AtomicUsize>,
+  pub(super) recovery_pending: Arc<AtomicUsize>,
   /// In-flight connection-degree maintenance dials: bounds one tick's
   /// batch so a slow mesh never doubles its own dial load every cadence
   /// (see `runtime/degree.rs`).
-  pub(super) maintenance_pending: Arc<std::sync::atomic::AtomicUsize>,
+  pub(super) maintenance_pending: Arc<AtomicUsize>,
   /// The bridge-probe cadence bracket: maintenance ticks an otherwise
   /// quiescent healthy node waits before its next cross-partition probe
   /// dial (the plane's residual boundary — see `runtime/degree.rs`).
   /// Only the maintenance worker mutates it, so a racing read at worst
   /// shifts one probe by one tick.
-  pub(super) bridge_probe_ticks: Arc<std::sync::atomic::AtomicU32>,
+  pub(super) bridge_probe_ticks: Arc<AtomicU32>,
   /// The bridge-probe plane's own ledger: the probe edge it holds (with
   /// its age in probe intervals) and the peer it just released, so the
   /// one-edge cap is bounded in time instead of forever (see
   /// `runtime/degree.rs`).
-  pub(super) probe_ledger: std::sync::Mutex<super::degree::ProbeLedger>,
+  pub(super) probe_ledger: Mutex<super::degree::ProbeLedger>,
   /// Recovery-tick cooldown before the next redundant-edge cut. Only
   /// the recovery worker mutates it; a racing read at worst shifts one
   /// cut by one tick.
-  pub(super) prune_cooldown: Arc<std::sync::atomic::AtomicU32>,
+  pub(super) prune_cooldown: Arc<AtomicU32>,
   /// The task manager's client half, when the incarnation carries a
   /// manager (production always does): the controller submissions run
   /// the sweeps on the task machinery. `None` — the fixture-built
@@ -1025,7 +1044,7 @@ impl TickState {
   }
 
   /// The node's entropy source (through the operation planes).
-  pub(super) fn entropy(&self) -> &Arc<dyn crate::api::Entropy> {
+  pub(super) fn entropy(&self) -> &Arc<dyn Entropy> {
     &self.operations.planes().entropy
   }
 
@@ -1046,17 +1065,13 @@ impl TickState {
 
   /// The tracked connection tasks the recovery tick reaps (through the
   /// operation planes).
-  pub(super) fn connection_tasks(
-    &self,
-  ) -> &Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> {
+  pub(super) fn connection_tasks(&self) -> &Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> {
     &self.operations.planes().connection_tasks
   }
 
   /// The recovery controller (the same instance the supervisor's read
   /// view locks; through the operation planes).
-  pub(super) fn recovery(
-    &self,
-  ) -> &Arc<std::sync::Mutex<crate::membership::recovery::RecoveryController>> {
+  pub(super) fn recovery(&self) -> &Arc<Mutex<RecoveryController>> {
     &self.operations.planes().recovery
   }
 
@@ -1070,7 +1085,7 @@ impl TickState {
   /// The node's endpoint selector: the registration-channel-resolved
   /// policy wrapped with the per-member rotation serials every dial
   /// plane shares (through the operation planes).
-  pub(super) fn endpoint_selector(&self) -> &Arc<crate::EndpointSelector> {
+  pub(super) fn endpoint_selector(&self) -> &Arc<EndpointSelector> {
     &self.operations.planes().endpoint_selector
   }
 
@@ -1087,9 +1102,8 @@ impl TickState {
 /// would compile and silently miswire.
 fn session_packet_context(
   context: &Arc<LocalIdentityContext>, dependencies: &RuntimeDependencies,
-  packet_tx: mpsc::Sender<crate::packet::OutboundRequest>,
-  policy: crate::session::stream::SessionPolicy,
-  authorization: crate::session::stream::AuthorizationBoundary,
+  packet_tx: mpsc::Sender<OutboundRequest>, policy: SessionPolicy,
+  authorization: AuthorizationBoundary,
 ) -> Result<SessionPacketContext> {
   // The effective route policy tag was resolved in the registration
   // channel (the node builder) and ships with the dependencies.
@@ -1100,23 +1114,23 @@ fn session_packet_context(
   // loop's late-failure revisions share one bounded queue and one
   // live-record counter with the retention sweep and the observability
   // view.
-  let trace_records = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-  let trace_sink = crate::routing::trace::TraceSink::new(
+  let trace_records = Arc::new(AtomicUsize::new(0));
+  let trace_sink = TraceSink::new(
     Arc::clone(context),
     dependencies.entropy.clone(),
-    Arc::new(crate::time::HostWallClock),
+    Arc::new(HostWallClock),
     Arc::clone(&trace_records),
   );
   Ok(SessionPacketContext::new(
     context.identity().node().clone(),
     dependencies.extensions.clone(),
     policy,
-    crate::runtime::RuntimeClient::routing_only(packet_tx, dependencies.routes.clone()),
-    std::sync::Arc::new(crate::time::HostWallClock),
+    RuntimeClient::routing_only(packet_tx, dependencies.routes.clone()),
+    Arc::new(HostWallClock),
     dependencies.entropy.clone(),
     dependencies.events.clone(),
     dependencies.sessions.clone(),
-    crate::session::stream::RoutingPlaneContext::new(
+    RoutingPlaneContext::new(
       route_policy,
       dependencies.routes.clone(),
       Some(trace_sink),
@@ -1128,7 +1142,7 @@ fn session_packet_context(
       dependencies.config.relay_hop_deadline(),
     ),
     Arc::clone(&dependencies.connection_tasks),
-    crate::protocol::CONTROL_CBOR_LIMITS,
+    CONTROL_CBOR_LIMITS,
     authorization,
   ))
 }
@@ -1139,16 +1153,14 @@ fn session_packet_context(
 /// Called once by `spawn_runtime`, and by the supervisor unit tests that
 /// build a standalone supervisor without the runtime's task manager.
 pub(super) fn operation_deps(
-  dependencies: &RuntimeDependencies, packet_tx: mpsc::Sender<crate::packet::OutboundRequest>,
-  offer: crate::protocol::offer::FeatureOffer,
-  features: std::sync::Arc<crate::protocol::feature::FeatureRegistry>,
-  authorization: crate::session::stream::AuthorizationBoundary,
+  dependencies: &RuntimeDependencies, packet_tx: mpsc::Sender<OutboundRequest>,
+  offer: FeatureOffer, features: Arc<FeatureRegistry>, authorization: AuthorizationBoundary,
   leave_signal: mpsc::Sender<LeaveSignal>,
 ) -> Result<Arc<super::task_effects::OperationDeps>> {
   let Some(context) = dependencies.context.clone() else {
     return Err(Error::internal("runtime context"));
   };
-  let policy = crate::session::stream::SessionPolicy::from_config(&dependencies.config);
+  let policy = SessionPolicy::from_config(&dependencies.config);
   let packet = Arc::new(session_packet_context(
     &context,
     dependencies,
@@ -1161,7 +1173,7 @@ pub(super) fn operation_deps(
     Arc::clone(&context),
     context.keys().clone(),
     dependencies.entropy.clone(),
-    Arc::new(std::sync::Mutex::new(MergeCredentialIssuer::new())),
+    Arc::new(Mutex::new(MergeCredentialIssuer::new())),
     offer,
     features,
     dependencies.config.authentication_deadline(),
@@ -1180,9 +1192,9 @@ impl Supervisor {
   /// Builds the supervisor; provisioning failures return the dependencies
   /// so the caller can still run a clean shutdown instead of panicking.
   pub(super) fn new(
-    dependencies: RuntimeDependencies, packet_tx: mpsc::Sender<crate::packet::OutboundRequest>,
+    dependencies: RuntimeDependencies, packet_tx: mpsc::Sender<OutboundRequest>,
     sync_rounds: mpsc::Receiver<tokio::sync::oneshot::Sender<()>>,
-  ) -> std::result::Result<Self, Box<(Error, RuntimeDependencies)>> {
+  ) -> Result<Self, Box<(Error, RuntimeDependencies)>> {
     let Some(context) = dependencies.context.clone() else {
       return Err(Box::new((Error::internal("runtime context"), dependencies)));
     };
@@ -1216,7 +1228,7 @@ impl Supervisor {
     let sync_driver = Some(spawn_sync_driver(
       &sync_context,
       dependencies.entropy.clone(),
-      crate::runtime::RuntimeClient::routing_only(packet_tx.clone(), dependencies.routes.clone()),
+      RuntimeClient::routing_only(packet_tx.clone(), dependencies.routes.clone()),
       Arc::clone(&published_endpoints),
       dependencies.config.anti_entropy_schedule(),
       shutdown_tx.subscribe(),
@@ -1225,7 +1237,7 @@ impl Supervisor {
       dependencies.member_revision.clone(),
       dependencies.reconcile.clone(),
     ));
-    let recovery = std::sync::Arc::clone(&operations.planes().recovery);
+    let recovery = Arc::clone(&operations.planes().recovery);
     Ok(Self {
       dependencies,
       shutdown_tx,
@@ -1258,13 +1270,11 @@ impl Supervisor {
       shutdown: self.shutdown_tx.subscribe(),
       trace_records: Arc::clone(&self.trace_records),
       tasks: self.dependencies.tasks.clone(),
-      recovery_pending: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-      maintenance_pending: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-      bridge_probe_ticks: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(
-        super::degree::BRIDGE_PROBE_INTERVAL_TICKS,
-      )),
-      probe_ledger: std::sync::Mutex::new(super::degree::ProbeLedger::default()),
-      prune_cooldown: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+      recovery_pending: Arc::new(AtomicUsize::new(0)),
+      maintenance_pending: Arc::new(AtomicUsize::new(0)),
+      bridge_probe_ticks: Arc::new(AtomicU32::new(super::degree::BRIDGE_PROBE_INTERVAL_TICKS)),
+      probe_ledger: Mutex::new(super::degree::ProbeLedger::default()),
+      prune_cooldown: Arc::new(AtomicU32::new(0)),
     })
   }
 
@@ -1313,7 +1323,7 @@ impl Supervisor {
     // session tasks run their exit cleanup, but an abort landing first
     // skips it — draining the table here drops each entry's frame sender
     // so the detached writer task still exits and the connection closes.
-    if let Err(error) = crate::session::stream::retire_all_sessions(&self.dependencies.sessions) {
+    if let Err(error) = retire_all_sessions(&self.dependencies.sessions) {
       tracing::warn!(kind = ?error.kind(), "session table teardown failed");
     }
     (self.dependencies, drained)

@@ -12,7 +12,7 @@ pub(crate) mod ephemeral;
 pub(crate) mod file;
 pub(crate) mod metadata;
 
-use std::sync::Arc;
+use std::{io, str, sync::Arc};
 
 use ed25519_dalek::SigningKey;
 use zeroize::Zeroizing;
@@ -21,6 +21,7 @@ use crate::{
   CreatedKey, Error, KeyHandle, KeyOperationId, ProviderErrorContext, ProviderErrorKind, PublicKey,
   Result,
   api::{Entropy, SystemEntropy},
+  storage,
 };
 
 /// Builds the create outcome for one minted or proven signing key: the
@@ -60,7 +61,7 @@ pub(crate) fn handle_for(operation: &KeyOperationId) -> Result<KeyHandle> {
 /// names. A handle issued by another provider is a caller error, never
 /// a lookup or a deletion.
 pub(crate) fn operation_from_handle(handle: &KeyHandle) -> Result<KeyOperationId> {
-  let text = std::str::from_utf8(handle.expose_provider_handle())
+  let text = str::from_utf8(handle.expose_provider_handle())
     .map_err(|_| Error::invalid_input("key handle"))?;
   KeyOperationId::parse(text)
 }
@@ -78,9 +79,9 @@ pub(crate) fn validate_delete_pair(operation: &KeyOperationId, handle: &KeyHandl
 /// Maps one filesystem error onto the typed provider error for
 /// `context`: permission problems keep their kind, everything else is
 /// the retriable io kind (the runtime fails the operation closed).
-pub(crate) fn io_error(error: &std::io::Error, context: ProviderErrorContext) -> Error {
+pub(crate) fn io_error(error: &io::Error, context: ProviderErrorContext) -> Error {
   let kind = match error.kind() {
-    std::io::ErrorKind::PermissionDenied => ProviderErrorKind::PermissionDenied,
+    io::ErrorKind::PermissionDenied => ProviderErrorKind::PermissionDenied,
     _ => ProviderErrorKind::Io,
   };
   Error::provider(kind, context)
@@ -90,5 +91,5 @@ pub(crate) fn io_error(error: &std::io::Error, context: ProviderErrorContext) ->
 /// prove the key it once held (a missing or unparseable key artifact),
 /// so no key state may be fabricated from it.
 pub(crate) fn custody_corrupt(context: ProviderErrorContext) -> Error {
-  crate::storage::storage_corrupt(context)
+  storage::storage_corrupt(context)
 }

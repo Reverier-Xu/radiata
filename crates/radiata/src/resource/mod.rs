@@ -22,14 +22,18 @@
 //! descriptors are: the session is the trust boundary, so a row may reach
 //! a replica through intermediate members without a writer signature.
 
-use std::{fmt, sync::Arc};
+use std::{cmp::Ordering, fmt, str::FromStr, sync::Arc, time::SystemTime};
 
 use minicbor::{Decode, Encode, bytes::ByteVec};
 
 use crate::{
-  Digest, Error, LabelSet, LabelValue, NodeId, QualifiedTag, Result,
+  Digest, Error, LabelKey, LabelSet, LabelValue, NodeId, QualifiedTag, Result,
   identity::signature::body_digest,
-  protocol::{CborLimits, decode_canonical_strict, encode_canonical},
+  label::validate_bounded_value,
+  protocol::{
+    CborLimits, decode_canonical_strict, encode_canonical,
+    tag::{CATEGORY_RESOURCES, fold_tag_domain},
+  },
   time,
 };
 
@@ -71,8 +75,8 @@ impl ResourceName {
   /// onto the canonical name and lookups cannot be split across case
   /// forgeries.
   pub fn parse(value: &str) -> Result<Self> {
-    let tag = QualifiedTag::parse(&crate::protocol::tag::fold_tag_domain(value))?;
-    if tag.category() != crate::protocol::tag::CATEGORY_RESOURCES {
+    let tag = QualifiedTag::parse(&fold_tag_domain(value))?;
+    if tag.category() != CATEGORY_RESOURCES {
       return Err(Error::invalid_input("resource name"));
     }
     Ok(Self(tag))
@@ -104,7 +108,7 @@ impl fmt::Debug for ResourceName {
   }
 }
 
-impl std::str::FromStr for ResourceName {
+impl FromStr for ResourceName {
   type Err = Error;
 
   fn from_str(value: &str) -> Result<Self> {
@@ -125,7 +129,7 @@ impl ResourceUri {
   /// Validates and stores one URI value: non-empty, at most the shared
   /// label-value byte budget of UTF-8 text.
   pub fn parse(value: &str) -> Result<Self> {
-    crate::label::validate_bounded_value(value, "resource uri")?;
+    validate_bounded_value(value, "resource uri")?;
     Ok(Self(Arc::from(value)))
   }
 
@@ -134,7 +138,7 @@ impl ResourceUri {
   }
 }
 
-impl std::str::FromStr for ResourceUri {
+impl FromStr for ResourceUri {
   type Err = Error;
 
   fn from_str(value: &str) -> Result<Self> {
@@ -183,7 +187,7 @@ impl ResourceLabels {
 
   /// Inserts one custom label, enforcing uniqueness and the bounded-set
   /// limits of the underlying [`LabelSet`].
-  pub fn custom(mut self, key: crate::LabelKey, value: LabelValue) -> Result<Self> {
+  pub fn custom(mut self, key: LabelKey, value: LabelValue) -> Result<Self> {
     self.custom = self.custom.insert(key, value)?;
     Ok(self)
   }
@@ -232,7 +236,7 @@ impl fmt::Debug for ResourceLabels {
 /// guarantee.
 #[derive(Clone, Eq, PartialEq)]
 pub struct ResourceVersion {
-  timestamp: std::time::SystemTime,
+  timestamp: SystemTime,
   writer: NodeId,
   removal: bool,
   digest: Digest,
@@ -245,9 +249,7 @@ impl ResourceVersion {
   /// boundary (an HTTP service, a job queue) must be able to put the
   /// tuple back together; every field is already public through the
   /// accessors, so the constructor adds no new disclosure.
-  pub fn from_parts(
-    timestamp: std::time::SystemTime, writer: NodeId, removal: bool, digest: Digest,
-  ) -> Self {
+  pub fn from_parts(timestamp: SystemTime, writer: NodeId, removal: bool, digest: Digest) -> Self {
     Self {
       timestamp,
       writer,
@@ -257,7 +259,7 @@ impl ResourceVersion {
   }
 
   /// The host wall-clock instant of the winning write.
-  pub fn timestamp(&self) -> std::time::SystemTime {
+  pub fn timestamp(&self) -> SystemTime {
     self.timestamp
   }
 
@@ -465,7 +467,7 @@ impl ResourceRecordV1 {
   }
 
   /// The host wall-clock instant of this write.
-  pub(crate) fn timestamp(&self) -> std::time::SystemTime {
+  pub(crate) fn timestamp(&self) -> SystemTime {
     time::from_millis(self.timestamp_millis)
   }
 
@@ -532,7 +534,7 @@ impl ResourceRecordV1 {
     let resource_uri = ResourceUri::parse(&wire.resource_uri)?;
     let mut labels = LabelSet::new();
     for (key, value) in wire.labels {
-      labels = labels.insert(crate::LabelKey::parse(&key)?, LabelValue::parse(&value)?)?;
+      labels = labels.insert(LabelKey::parse(&key)?, LabelValue::parse(&value)?)?;
     }
     let writer = NodeId::parse(&wire.writer)?;
     let record = Self {
@@ -581,7 +583,7 @@ impl ResourceRecordV1 {
   /// break ties on writer, then removal rank, then digest, so
   /// byte-identical replays are idempotent and equivocating writes
   /// converge to one deterministic winner.
-  pub(crate) fn tuple_order(&self, other: &Self) -> std::cmp::Ordering {
+  pub(crate) fn tuple_order(&self, other: &Self) -> Ordering {
     self
       .timestamp_millis
       .cmp(&other.timestamp_millis)
@@ -592,7 +594,7 @@ impl ResourceRecordV1 {
 
   /// Whether this record deterministically wins over `other`.
   pub(crate) fn wins_over(&self, other: &Self) -> bool {
-    self.tuple_order(other) == std::cmp::Ordering::Greater
+    self.tuple_order(other) == Ordering::Greater
   }
 }
 

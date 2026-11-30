@@ -1,6 +1,8 @@
 use std::{
   cmp::{Ordering, Reverse},
   collections::BinaryHeap,
+  env,
+  time::Duration,
 };
 
 use crate::{
@@ -8,7 +10,8 @@ use crate::{
   simulation::{
     event::{DropReason, EventKey, EventLog, EventRecord, FrameId},
     topology::{
-      AddressId, EndpointStamp, LinkKey, NodeKey, PartitionId, SimResult, SimulationError, Topology,
+      AddressId, EndpointStamp, LinkKey, LinkPolicy, NodeKey, PartitionId, SimResult,
+      SimulationError, SimulationLimits, Topology,
     },
   },
 };
@@ -532,7 +535,7 @@ pub(crate) const MATRIX_PARTITION_COUNT: u32 = 3;
 pub(crate) const MATRIX_READDRESS_ENDPOINT: u32 = 99;
 
 pub(crate) fn run_fault_matrix_seed(seed: u64) -> SimResult<MatrixRun> {
-  let limits = crate::simulation::topology::SimulationLimits::new(4, 8, 64, 8_192, 512, 256)?;
+  let limits = SimulationLimits::new(4, 8, 64, 8_192, 512, 256)?;
   let mut topology = Topology::new(limits);
   for value in 1..=MATRIX_NODE_COUNT {
     topology.add_node(NodeKey::new(value), AddressId::new(value as u32 * 10))?;
@@ -863,19 +866,19 @@ fn observed_joint_fault(
 
 fn matrix_policy(
   delay: u64, jitter: u64, loss: u32, duplicate: u32, reorder: u32, window: u64,
-) -> SimResult<crate::simulation::topology::LinkPolicy> {
-  crate::simulation::topology::LinkPolicy::new(
-    std::time::Duration::from_nanos(delay),
-    std::time::Duration::from_nanos(jitter),
+) -> SimResult<LinkPolicy> {
+  LinkPolicy::new(
+    Duration::from_nanos(delay),
+    Duration::from_nanos(jitter),
     loss,
     duplicate,
     reorder,
-    std::time::Duration::from_nanos(window),
+    Duration::from_nanos(window),
   )
 }
 
 fn forced_replay_seed() -> SimResult<u64> {
-  let value = std::env::var("RADIATA_SIM_SEED").map_err(|_| SimulationError::InvalidLimit)?;
+  let value = env::var("RADIATA_SIM_SEED").map_err(|_| SimulationError::InvalidLimit)?;
   let bytes = value.as_bytes();
   if bytes.is_empty()
     || bytes.len() > 20

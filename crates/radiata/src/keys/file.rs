@@ -28,7 +28,9 @@
 //! signing key relies on ed25519-dalek's zeroizing drop.
 
 use std::{
+  fmt,
   fs::{self, File},
+  io,
   io::Read as _,
   path::{Path, PathBuf},
   time::{Duration, Instant},
@@ -44,7 +46,7 @@ use super::{
 };
 use crate::{
   BoxFuture, KeyCapabilities, KeyCreateState, KeyDeleteState, KeyHandle, KeyOperationId,
-  ProviderErrorContext, PublicKey, Result, Signature, provider::KeyProvider,
+  ProviderErrorContext, PublicKey, Result, Signature, hex, provider::KeyProvider,
 };
 
 /// Suffix of the durable key artifact: the raw 32-byte Ed25519 seed.
@@ -92,7 +94,7 @@ impl FileKeyStore {
   /// one canonical name per handle, independent of any filesystem
   /// encoding rules.
   fn artifact_path(&self, handle: &KeyHandle, suffix: &str) -> PathBuf {
-    let name = crate::hex::encode(handle.expose_provider_handle());
+    let name = hex::encode(handle.expose_provider_handle());
     self.root.join(name + suffix)
   }
 
@@ -144,7 +146,7 @@ impl FileKeyStore {
   fn load_artifact(&self, path: &Path, context: ProviderErrorContext) -> Result<LoadedArtifact> {
     let metadata = match fs::metadata(path) {
       Ok(metadata) => metadata,
-      Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+      Err(error) if error.kind() == io::ErrorKind::NotFound => {
         return Ok(LoadedArtifact::Missing);
       }
       Err(error) => return Err(io_error(&error, context)),
@@ -189,7 +191,7 @@ impl FileKeyStore {
   fn artifact_exists(&self, path: &Path, context: ProviderErrorContext) -> Result<bool> {
     match fs::metadata(path) {
       Ok(_) => Ok(true),
-      Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+      Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
       Err(error) => Err(io_error(&error, context)),
     }
   }
@@ -203,7 +205,7 @@ impl FileKeyStore {
   ) -> Result<Option<IntentMarker>> {
     let bytes = match fs::read(path) {
       Ok(bytes) => bytes,
-      Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+      Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
       Err(error) => return Err(io_error(&error, context)),
     };
     Ok(Some(IntentMarker::from_bytes(&bytes)))
@@ -231,7 +233,7 @@ impl FileKeyStore {
   fn discard_artifact(&self, path: &Path, context: ProviderErrorContext) -> Result<bool> {
     match fs::remove_file(path) {
       Ok(()) => Ok(true),
-      Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+      Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
       Err(error) => Err(io_error(&error, context)),
     }
   }
@@ -249,7 +251,7 @@ impl FileKeyStore {
     });
     match outcome {
       Ok(()) => Ok(Mint::Won),
-      Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(Mint::Lost),
+      Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(Mint::Lost),
       Err(error) => {
         // Best effort: this seed never landed, so leave the operation
         // restartable instead of bricking it behind a torn artifact.
@@ -313,8 +315,8 @@ enum LoadedArtifact {
   Torn,
 }
 
-impl std::fmt::Debug for LoadedArtifact {
-  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for LoadedArtifact {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     let name = match self {
       Self::Missing => "Missing",
       Self::Empty => "Empty",
@@ -356,7 +358,7 @@ impl IntentMarker {
 /// from the first byte on unix. Platforms without the unix open mode
 /// rely on their volume defaults; the key store never chmods after the
 /// fact, so this adapter introduces no permission window of its own.
-fn open_exclusive(path: &Path) -> std::io::Result<File> {
+fn open_exclusive(path: &Path) -> io::Result<File> {
   #[cfg(unix)]
   {
     use std::os::unix::fs::OpenOptionsExt as _;
@@ -536,7 +538,7 @@ impl KeyProvider for FileKeyStore {
         Ok(()) => {}
         // A concurrent deleter removed it first: the post-state is the
         // same, and the post-state is what the tri-state reports.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
           self.discard_artifact(&intent_path, ProviderErrorContext::KeyDelete)?;
           return Ok(KeyDeleteState::Absent);
         }

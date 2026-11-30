@@ -12,9 +12,10 @@ use std::sync::Arc;
 use ed25519_dalek::SigningKey;
 
 use crate::{
-  Endpoint, LabelKey, LabelSet, LabelValue, NodeId, ProtocolTag, PublicKey, ResourceName,
-  ResourceUri, StreamMetadata, TraceId,
+  Endpoint, LabelKey, LabelSet, LabelValue, NodeId, ProtocolTag, PublicKey, QualifiedTag,
+  ResourceName, ResourceUri, StreamMetadata, TraceId,
   hex::decode as hex_decode,
+  identity::records,
   membership::{NODE_DESCRIPTOR_SCHEMA, NodeDescriptorV1, page::decode_descriptor},
   packet::{RouteState, wire},
   protocol::{CONTROL_CBOR_LIMITS, wire as protocol_wire},
@@ -22,6 +23,7 @@ use crate::{
   resource::{RESOURCE_RECORD_SCHEMA, ResourceRecordV1},
   routing::trace::{TRACE_SCHEMA, TraceRecord, decode_trace_record},
   storage::migration::{METADATA_SCHEMA_V1, decode_schema_record, encode_schema_record},
+  time::from_millis,
 };
 
 /// The frozen previous-shape node descriptor (record version 1, no
@@ -118,20 +120,20 @@ fn unsupported_format_versions_fail_closed() {
     ),
     (
       TRACE_SCHEMA,
-      TraceRecord::new(trace(), node(1), node(3), crate::time::from_millis(4_000))
+      TraceRecord::new(trace(), node(1), node(3), from_millis(4_000))
         .encode()
         .unwrap(),
       |bytes| decode_trace_record(bytes).is_err(),
     ),
     (
-      crate::identity::records::KEY_DELETED_SCHEMA,
-      crate::identity::records::KeyDeletedV1::new(
+      records::KEY_DELETED_SCHEMA,
+      records::KeyDeletedV1::new(
         KeyOperationId::parse("keyop-aaaaaaaaaaaaaaaaaaaaa").unwrap(),
         KeyHandle::from_provider_bytes(Arc::from(b"provider-handle-01".as_slice())).unwrap(),
       )
       .encode()
       .unwrap(),
-      |bytes| crate::identity::records::KeyDeletedV1::decode(bytes).is_err(),
+      |bytes| records::KeyDeletedV1::decode(bytes).is_err(),
     ),
   ];
   for (tag, raw, decode_fails) in cases {
@@ -163,13 +165,13 @@ fn unsupported_format_versions_fail_closed() {
 /// Decoded trace records preserve their exact phase and endpoints.
 #[test]
 fn trace_vectors_decode_to_exact_phases() {
-  let routing = TraceRecord::new(trace(), node(1), node(3), crate::time::from_millis(4_000));
+  let routing = TraceRecord::new(trace(), node(1), node(3), from_millis(4_000));
   let decoded = decode_trace_record(&routing.encode().unwrap()).unwrap();
   assert_eq!(decoded.phase(), &RouteState::Routing);
   assert_eq!(decoded.source(), &node(1));
   assert_eq!(decoded.destination(), &node(3));
   let delivered = routing
-    .with_transition(RouteState::Delivered, crate::time::from_millis(5_000))
+    .with_transition(RouteState::Delivered, from_millis(5_000))
     .encode()
     .unwrap();
   let decoded = decode_trace_record(&delivered).unwrap();
@@ -180,7 +182,7 @@ fn trace_vectors_decode_to_exact_phases() {
 fn open_frame_bytes() -> Vec<u8> {
   let metadata = StreamMetadata::new()
     .insert(
-      crate::QualifiedTag::parse("radiata.woooo.tech/labels/example").unwrap(),
+      QualifiedTag::parse("radiata.woooo.tech/labels/example").unwrap(),
       Arc::from(b"frozen".as_slice()),
     )
     .unwrap();

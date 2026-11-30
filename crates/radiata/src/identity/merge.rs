@@ -19,16 +19,17 @@ use std::sync::Arc;
 use super::{
   lifecycle::{
     CommitWithReconcile, LocalIdentityContext, cleanup_pending_exact, commit_with_reconcile,
-    discover_local_identity, discovery_corrupt,
+    discover_local_identity, discovery_corrupt, recover_journal_prologue,
   },
   records::{
-    CredentialUseV1, GenerationId, IdentityBindingV1, MergeGrantV1, MergeId, credential_use_key,
-    identity_binding_key, local_identity_key, merge_grant_key,
+    CredentialUseV1, GenerationId, IdentityBindingV1, JournalPurpose, MergeGrantV1, MergeId,
+    credential_use_key, identity_binding_key, local_identity_key, merge_grant_key,
   },
   signature::{MERGE_GRANT_DOMAIN, signature_message},
 };
 use crate::{
-  Error, NodeId, PublicKey, Result, StoreExpectation, StoreOperation, TransactionId,
+  Error, ErrorKind, LabelSet, NodeId, PublicKey, Result, StoreExpectation, StoreOperation,
+  TransactionId,
   api::Entropy,
   provider::KeyProvider,
   storage::{
@@ -127,15 +128,7 @@ pub(crate) async fn commit_merge(
   // The section's helpers receive this permit instead of acquiring again.
   let permit = store.write_permit().await;
   let purpose = merge_purpose(&proposal.generation);
-  if crate::identity::lifecycle::recover_journal_prologue(
-    &permit,
-    store,
-    entropy,
-    &purpose,
-    "merge pending cleanup",
-  )
-  .await?
-  {
+  if recover_journal_prologue(&permit, store, entropy, &purpose, "merge pending cleanup").await? {
     return match merge_state(context, proposal).await? {
       MergeState::Consumed(_, grant) => Ok(*grant),
       MergeState::Aborted => Err(discovery_corrupt()),
@@ -182,7 +175,7 @@ pub(crate) async fn commit_merge(
     return match merge_state(context, proposal).await {
       Ok(MergeState::Consumed(_, existing)) => Ok(*existing),
       Ok(MergeState::Aborted) => Err(discovery_corrupt()),
-      Err(error) if error.kind() == crate::ErrorKind::StorageCorrupt => Err(error),
+      Err(error) if error.kind() == ErrorKind::StorageCorrupt => Err(error),
       // Same (generation, subject) with a fresh merge id: the credential
       // still authorizes this subject, so the committed grant is
       // returned idempotently (re-admission, e.g. a restarted member
@@ -256,7 +249,7 @@ pub(crate) async fn commit_merge(
         &binding_namespace,
         &binding_key,
         snapshot.revision(),
-        &crate::LabelSet::new(),
+        &LabelSet::new(),
         Arc::from(binding.encode()?),
       )?,
     });
@@ -273,7 +266,7 @@ pub(crate) async fn commit_merge(
       &use_namespace,
       &use_key,
       snapshot.revision(),
-      &crate::LabelSet::new(),
+      &LabelSet::new(),
       Arc::from(credential_use.encode()?),
     )?,
   });
@@ -285,7 +278,7 @@ pub(crate) async fn commit_merge(
       &grant_namespace,
       &grant_key,
       snapshot.revision(),
-      &crate::LabelSet::new(),
+      &LabelSet::new(),
       Arc::from(grant.encode()?),
     )?,
   });
@@ -345,7 +338,7 @@ pub(crate) async fn adopt_merge(
   // Same-purpose serialization: see the note on `commit_merge`.
   let permit = store.write_permit().await;
   let purpose = merge_adoption_purpose(grant.merge());
-  if crate::identity::lifecycle::recover_journal_prologue(
+  if recover_journal_prologue(
     &permit,
     store,
     entropy,
@@ -423,7 +416,7 @@ pub(crate) async fn adopt_merge(
         &binding_namespace,
         &binding_key,
         snapshot.revision(),
-        &crate::LabelSet::new(),
+        &LabelSet::new(),
         Arc::from(binding.encode()?),
       )?,
     });
@@ -441,7 +434,7 @@ pub(crate) async fn adopt_merge(
         &grant_namespace,
         &grant_key,
         snapshot.revision(),
-        &crate::LabelSet::new(),
+        &LabelSet::new(),
         Arc::from(grant.encode()?),
       )?,
     });
@@ -547,7 +540,7 @@ async fn merge_adoption_state(
 }
 
 fn merge_adoption_purpose(merge: &MergeId) -> String {
-  crate::identity::records::JournalPurpose::MergeAdoption(merge.clone()).text()
+  JournalPurpose::MergeAdoption(merge.clone()).text()
 }
 
 /// Re-admission classification: the (generation, subject) pair is already
@@ -686,7 +679,7 @@ pub(crate) async fn merge_state(
 }
 
 fn merge_purpose(generation: &GenerationId) -> String {
-  crate::identity::records::JournalPurpose::Merge(generation.clone()).text()
+  JournalPurpose::Merge(generation.clone()).text()
 }
 
 #[cfg(test)]

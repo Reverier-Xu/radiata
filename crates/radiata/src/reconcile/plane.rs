@@ -105,8 +105,10 @@
 
 use std::{
   collections::{BTreeMap, BTreeSet},
-  sync::{Arc, Mutex},
-  time::Duration,
+  fmt::{Debug, Formatter},
+  mem,
+  sync::{Arc, Mutex, MutexGuard, OnceLock, Weak},
+  time::{Duration, Instant},
 };
 
 use minicbor::bytes::ByteVec;
@@ -117,14 +119,23 @@ use super::{
   wire::{self, LaneId, Message},
 };
 use crate::{
-  Error, IncomingStream, NodeId, ProtocolTag, Result,
+  Error, FeatureTag, IncomingStream, NodeId, ProtocolTag, Result, StoreNamespace,
   api::{BoxFuture, Entropy},
   extension_registry::{PacketConsumer, ProtocolDefinition},
-  identity::lifecycle::LocalIdentityContext,
+  identity::{
+    cleanup::latest_checkpoint_millis_ctx, lifecycle::LocalIdentityContext,
+    trust::store::has_more_than_bindings,
+  },
   node::{EventHub, MemberRevisionSignal},
+  protocol::feature::DATA_MESSAGES,
   runtime::RuntimeClient,
   session::stream::{AuthorizationBoundary, SessionTable},
-  sync_common::alive_peers,
+  storage::MetadataStore,
+  sync_common::{
+    DETECTION_CADENCE_TICKS, alive_peers, decode_plain_sync_envelope, delivered_within_bound,
+    drain_body, encode_sync_envelope, rotation_window, send_payload,
+  },
+  time::now,
 };
 
 /// The canonical protocol tag of the reconciliation stream.
@@ -342,7 +353,7 @@ struct PlaneState {
   /// round per session" to "one round per node". Responses are never
   /// held (a peer's initiation must always answer, or two nodes holding
   /// each other's hints would deadlock).
-  held_hints: BTreeMap<LaneId, Vec<(NodeId, Vec<crate::reconcile::wire::RangeFingerprint>)>>,
+  held_hints: BTreeMap<LaneId, Vec<(NodeId, Vec<wire::RangeFingerprint>)>>,
   /// Root-exchange drives waiting out their lane's open round: the
   /// prime's and the cadence's initiations, re-driven at the release
   /// point when the lane goes quiet (a fresh whole-lane claim then
@@ -461,7 +472,7 @@ pub(crate) struct PlaneShared {
   // pins the node's metadata store after shutdown (the same rule the
   // membership sync consumer follows); a frame or tick arriving after
   // the runtime dropped is rejected as shutting down.
-  context: std::sync::Weak<LocalIdentityContext>,
+  context: Weak<LocalIdentityContext>,
   entropy: Arc<dyn Entropy>,
   events: Arc<EventHub>,
   revision: MemberRevisionSignal,
@@ -479,14 +490,14 @@ pub(crate) struct PlaneShared {
   /// [`crate::NodeConfig::resource_removal_retention`]); a drifted copy
   /// would either resurrect swept rows through the derived-view repair
   /// or drop live evidence at the receive filter.
-  resource_removal_retention: std::time::Duration,
+  resource_removal_retention: Duration,
   state: Mutex<PlaneState>,
 }
 
 impl PlaneShared {
   /// Locks the plane state; poisoning only follows a panic inside a
   /// drive, which is a bug, not an input condition.
-  fn lock(&self) -> Result<std::sync::MutexGuard<'_, PlaneState>> {
+  fn lock(&self) -> Result<MutexGuard<'_, PlaneState>> {
     self
       .state
       .lock()
@@ -514,7 +525,7 @@ impl ReconcilePlane {
   pub(crate) fn new(
     context: Arc<LocalIdentityContext>, entropy: Arc<dyn Entropy>, events: Arc<EventHub>,
     revision: MemberRevisionSignal, sessions: SessionTable, authorization: AuthorizationBoundary,
-    resource_removal_retention: std::time::Duration,
+    resource_removal_retention: Duration,
   ) -> Self {
     Self {
       shared: Arc::new(PlaneShared {
@@ -549,7 +560,7 @@ impl ReconcilePlane {
   pub(crate) fn protocol_definition() -> Result<ProtocolDefinition> {
     Ok(ProtocolDefinition::new(
       ProtocolTag::parse(RECONCILE_PROTOCOL)?,
-      crate::FeatureTag::parse(crate::protocol::feature::DATA_MESSAGES)?,
+      FeatureTag::parse(DATA_MESSAGES)?,
     ))
   }
 
@@ -575,11 +586,11 @@ impl ReconcilePlane {
     // same predicate the apply boundary fails open on). One read per
     // pass keeps every row judged against one instant.
     let basis = SweptBasis {
-      swept_at: crate::time::now(),
+      swept_at: now(),
       removal_retention: self.shared.resource_removal_retention,
     };
     let checkpoint = if plan.iter().any(|lane| lane.policy().reads_checkpoint()) {
-      crate::identity::cleanup::latest_checkpoint_millis_ctx(store).await?
+      latest_checkpoint_millis_ctx(store).await?
     } else {
       None
     };
@@ -638,8 +649,8 @@ impl ReconcilePlane {
   /// cleared, or no session is live, and with nothing deliverable the
   /// per-peer engines are dropped so a returning peer is caught up in
   /// full, including everything written while it was unreachable.
-  async fn live_peers(&self, store: &crate::storage::MetadataStore) -> Result<Option<Vec<NodeId>>> {
-    if !crate::identity::trust::store::has_more_than_bindings(store, 1).await? {
+  async fn live_peers(&self, store: &MetadataStore) -> Result<Option<Vec<NodeId>>> {
+    if !has_more_than_bindings(store, 1).await? {
       return Ok(None);
     }
     let peers = alive_peers(&self.shared.sessions)?;
@@ -662,7 +673,7 @@ impl ReconcilePlane {
   /// cover can never hide a change). The same pass retires the peers no
   /// live session carries any more and advances the tick clock.
   fn scan_plan(
-    &self, store: &crate::storage::MetadataStore, epoch: u64, peers: &[NodeId],
+    &self, store: &MetadataStore, epoch: u64, peers: &[NodeId],
   ) -> Result<BTreeSet<LaneId>> {
     let mut guard = self.shared.lock()?;
     // One set-membership test per live peer, not a linear scan per
@@ -673,13 +684,13 @@ impl ReconcilePlane {
     let has_unprimed = peers
       .iter()
       .any(|peer| guard.peers.get(peer).is_none_or(|state| !state.primed));
-    let forced = std::mem::take(&mut guard.force_rescan);
+    let forced = mem::take(&mut guard.force_rescan);
     // The cross-lane repair retry: an epoch advance with any lane
     // still carrying a repair set rescans those lanes (a refused
     // tombstone heals on the binding lane's write, never its own).
     let epoch_advanced = epoch != guard.install_epoch;
     let repair_lanes = if epoch_advanced {
-      std::mem::take(&mut guard.repair_pending)
+      mem::take(&mut guard.repair_pending)
     } else {
       BTreeSet::new()
     };
@@ -782,7 +793,7 @@ impl ReconcilePlane {
       revision: &self.shared.revision,
     };
     let basis = SweptBasis {
-      swept_at: crate::time::now(),
+      swept_at: now(),
       removal_retention: self.shared.resource_removal_retention,
     };
     lane.policy().receive(&lane_context, &basis, rows).await
@@ -994,7 +1005,7 @@ fn carried_rows(message: &Message) -> LaneRows {
 fn retain_rows(message: Message, rows: &LaneRows) -> Message {
   let retained_rows = rows
     .iter()
-    .map(|(key, content)| crate::reconcile::wire::Row {
+    .map(|(key, content)| wire::Row {
       key: key.clone(),
       content: content.clone(),
     })
@@ -1242,8 +1253,7 @@ fn cadence_window(plane: &mut PlaneState) -> Outbound {
     .iter()
     .filter(|(_, state)| state.primed)
     .filter(|(_, state)| {
-      let cadence =
-        crate::sync_common::DETECTION_CADENCE_TICKS / state.profile.cadence_divisor().max(1);
+      let cadence = DETECTION_CADENCE_TICKS / state.profile.cadence_divisor().max(1);
       state.ticks_since_exchange >= cadence.max(1)
     })
     .map(|(peer, _)| peer.clone())
@@ -1251,8 +1261,7 @@ fn cadence_window(plane: &mut PlaneState) -> Outbound {
   for state in plane.peers.values_mut() {
     state.ticks_since_exchange = state.ticks_since_exchange.saturating_add(1);
   }
-  let (window, rotation) =
-    crate::sync_common::rotation_window(&due, plane.rotation.as_ref(), ROOT_EXCHANGE_WINDOW);
+  let (window, rotation) = rotation_window(&due, plane.rotation.as_ref(), ROOT_EXCHANGE_WINDOW);
   plane.rotation = rotation.cloned();
   for peer in window.iter().copied() {
     // The cadence's per-lane gating, computed ahead of the state borrow.
@@ -1360,8 +1369,8 @@ impl ReconcileConsumer {
   }
 }
 
-impl std::fmt::Debug for ReconcileConsumer {
-  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for ReconcileConsumer {
+  fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
     formatter.write_str("ReconcileConsumer(..)")
   }
 }
@@ -1371,8 +1380,8 @@ impl PacketConsumer for ReconcileConsumer {
     Box::pin(async move {
       let source = packet.source().clone();
       let runtime = packet.reply_runtime();
-      let bytes = crate::sync_common::drain_body(packet.body(), "reconcile body").await?;
-      let payload = crate::sync_common::decode_plain_sync_envelope(
+      let bytes = drain_body(packet.body(), "reconcile body").await?;
+      let payload = decode_plain_sync_envelope(
         &bytes,
         RECONCILE_SCHEMA,
         "reconcile frame canonical form",
@@ -1393,7 +1402,7 @@ impl PacketConsumer for ReconcileConsumer {
 /// well-formed); a failure there skips the dispatch exactly like an
 /// encode failure.
 fn reconcile_protocol_tag() -> Option<&'static ProtocolTag> {
-  static TAG: std::sync::OnceLock<Option<ProtocolTag>> = std::sync::OnceLock::new();
+  static TAG: OnceLock<Option<ProtocolTag>> = OnceLock::new();
   TAG
     .get_or_init(|| ProtocolTag::parse(RECONCILE_PROTOCOL).ok())
     .as_ref()
@@ -1414,9 +1423,9 @@ fn send_message(
     Message::Rows { rows, .. } | Message::Hint { rows, .. } => rows.len(),
     _ => 0,
   };
-  let Ok(encoded) = wire::encode(&message).and_then(|body| {
-    crate::sync_common::encode_sync_envelope(RECONCILE_SCHEMA, None, ByteVec::from(body))
-  }) else {
+  let Ok(encoded) = wire::encode(&message)
+    .and_then(|body| encode_sync_envelope(RECONCILE_SCHEMA, None, ByteVec::from(body)))
+  else {
     tracing::debug!(lane = ?lane, "reconcile message encode failed");
     return;
   };
@@ -1438,14 +1447,10 @@ fn send_message(
   let shared = Arc::clone(shared);
   let is_hint = matches!(message, Message::Hint { .. });
   let retry_message = (is_hint && rows == 0).then(|| message.clone());
-  let sent_at = std::time::Instant::now();
+  let sent_at = Instant::now();
   tokio::spawn(async move {
-    let delivered = match crate::sync_common::send_payload(
-      &runtime, &entropy, &peer, &protocol, &encoded,
-    )
-    .await
-    {
-      Ok(ack) => crate::sync_common::delivered_within_bound(ack).await,
+    let delivered = match send_payload(&runtime, &entropy, &peer, &protocol, &encoded).await {
+      Ok(ack) => delivered_within_bound(ack).await,
       Err(error) => {
         tracing::debug!(peer = %peer.as_str(), kind = ?error.kind(), "reconcile dispatch failed");
         false
@@ -1489,7 +1494,7 @@ fn send_message(
 /// lane↔namespace map ([`LaneId::namespaces`]). A namespace outside every
 /// lane's key space maps to nothing (its writes cannot change any lane's
 /// row set, so no scan is armed for them).
-fn lane_of_namespace(namespace: &crate::StoreNamespace) -> Option<LaneId> {
+fn lane_of_namespace(namespace: &StoreNamespace) -> Option<LaneId> {
   let tag = namespace.as_str();
   LaneId::all().find(|lane| lane.namespaces().contains(&tag))
 }
@@ -1499,9 +1504,7 @@ fn lane_of_namespace(namespace: &crate::StoreNamespace) -> Option<LaneId> {
 /// its decode gate, and the reclaimed evidence it skips at the boundary
 /// (so collected evidence never enters the derived view and never primes a
 /// new peer either).
-async fn scan_lanes(
-  store: &crate::storage::MetadataStore, plan: &BTreeSet<LaneId>,
-) -> Result<LaneScan> {
+async fn scan_lanes(store: &MetadataStore, plan: &BTreeSet<LaneId>) -> Result<LaneScan> {
   let snapshot = store.snapshot().await?;
   let mut lanes = Vec::new();
   for lane in active_lanes() {
@@ -1556,11 +1559,47 @@ async fn apply_rows(
 mod tests {
   use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    str,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime},
   };
 
   use super::{super::wire::LaneId, active_lanes, lane_of_namespace, scan_lanes};
-  use crate::identity::lifecycle::LocalIdentityContext;
+  use crate::{
+    Endpoint, EventOptions, EventReceive, LabelSet, LabelValue, NodeId, PublicKey, ResourceChanged,
+    ResourceName, ResourceOrigin, ResourceUri, Signature, StoreKey,
+    api::SystemEntropy,
+    identity::{
+      leave::{is_left_ctx, sign_leave_record},
+      lifecycle::LocalIdentityContext,
+      records::{IdentityBindingV1, identity_binding_key},
+      revocation::RevocationRecordV1,
+      testing::{
+        ScriptedKeys, SequenceEntropy, fresh_reference, inject_enveloped_entry, open_context,
+        scripted_signing,
+      },
+      trust::store::{adopt_binding_ctx, trusted_bindings},
+    },
+    membership::{
+      NodeDescriptorV1,
+      store::{read_descriptor_ctx, store_descriptor_ctx},
+      tombstone::collected_row,
+    },
+    node::{EventHub, MemberRevisionSignal},
+    packet::RoutedAck,
+    reconcile::wire::{self, Message},
+    resource::{
+      ResourceRecordV1,
+      retention::{RESOURCE_REMOVAL_RETENTION, reclaimed, sweep_removed_ctx},
+      store::{commit_record_ctx, read_record_ctx},
+    },
+    routing::RouteTable,
+    runtime::RuntimeClient,
+    session::stream::{AuthorizationBoundary, SessionTable, test_entry},
+    storage::families::{REVOCATION_NAMESPACE, TRACE_NAMESPACE, namespace},
+    sync_common::{decode_plain_sync_envelope, drain_body},
+    time::{HostWallClock, now_millis},
+  };
 
   /// The plane carries exactly the wire contract's lane set (the active
   /// lanes derive from [`LaneId::all`]), and the namespace→lane dictionary
@@ -1573,7 +1612,7 @@ mod tests {
     assert_eq!(active, every);
     for lane in &every {
       for tag in lane.namespaces() {
-        let namespace = crate::storage::families::namespace(tag).unwrap();
+        let namespace = namespace(tag).unwrap();
         assert_eq!(
           lane_of_namespace(&namespace),
           Some(*lane),
@@ -1582,34 +1621,28 @@ mod tests {
       }
     }
     // A namespace outside every lane's key space arms no scan.
-    let unrelated =
-      crate::storage::families::namespace(crate::storage::families::TRACE_NAMESPACE).unwrap();
+    let unrelated = namespace(TRACE_NAMESPACE).unwrap();
     assert_eq!(lane_of_namespace(&unrelated), None);
   }
 
-  fn node(value: u64) -> crate::NodeId {
-    crate::NodeId::parse(&format!("node-{value:021}")).unwrap()
+  fn node(value: u64) -> NodeId {
+    NodeId::parse(&format!("node-{value:021}")).unwrap()
   }
 
-  fn key(value: u64) -> crate::PublicKey {
-    let signing = crate::identity::testing::scripted_signing(value);
-    crate::PublicKey::from_bytes(signing.verifying_key().to_bytes())
+  fn key(value: u64) -> PublicKey {
+    let signing = scripted_signing(value);
+    PublicKey::from_bytes(signing.verifying_key().to_bytes())
   }
 
   async fn context_with_bindings(bindings: &[u64]) -> Arc<LocalIdentityContext> {
-    let (_reference, factory) = crate::identity::testing::fresh_reference();
-    let keys = crate::identity::testing::ScriptedKeys::full_at(9_100);
-    let entropy = Arc::new(crate::identity::testing::SequenceEntropy::default());
-    let context = Arc::new(
-      crate::identity::testing::open_context(&factory, &keys, &entropy)
-        .await
-        .unwrap(),
-    );
+    let (_reference, factory) = fresh_reference();
+    let keys = ScriptedKeys::full_at(9_100);
+    let entropy = Arc::new(SequenceEntropy::default());
+    let context = Arc::new(open_context(&factory, &keys, &entropy).await.unwrap());
     for value in bindings {
-      let (namespace, store_key) =
-        crate::identity::records::identity_binding_key(&node(*value)).unwrap();
-      let binding = crate::identity::records::IdentityBindingV1::new(node(*value), key(*value));
-      crate::identity::trust::store::adopt_binding_ctx(
+      let (namespace, store_key) = identity_binding_key(&node(*value)).unwrap();
+      let binding = IdentityBindingV1::new(node(*value), key(*value));
+      adopt_binding_ctx(
         context.store(),
         entropy.as_ref(),
         &node(*value),
@@ -1636,7 +1669,7 @@ mod tests {
       .unwrap();
     assert_eq!(trust.1.len(), 2, "one row per adopted binding");
     for (row_key, _) in &trust.1 {
-      let text = std::str::from_utf8(row_key).unwrap();
+      let text = str::from_utf8(row_key).unwrap();
       assert!(text.starts_with("node-"), "keys are node ids: {text}");
     }
   }
@@ -1654,13 +1687,12 @@ mod tests {
     let writer = node(7);
     let mut rows = Vec::new();
     for index in 0..4_u64 {
-      let name =
-        crate::ResourceName::parse(&format!("example.org/resources/unknown-{index}")).unwrap();
+      let name = ResourceName::parse(&format!("example.org/resources/unknown-{index}")).unwrap();
       let record = ResourceRecordV1::new(
         name.clone(),
-        crate::LabelValue::parse("document").unwrap(),
-        crate::ResourceUri::parse("u://unknown").unwrap(),
-        crate::LabelSet::new(),
+        LabelValue::parse("document").unwrap(),
+        ResourceUri::parse("u://unknown").unwrap(),
+        LabelSet::new(),
         1_000 + index as i64,
         writer.clone(),
         0,
@@ -1682,9 +1714,9 @@ mod tests {
     // Every row installed: the session is the trust boundary, so an
     // unknown writer is no reason to skip or defer a row.
     for (row_key, _) in &rows {
-      let name = crate::ResourceName::parse(std::str::from_utf8(row_key).unwrap()).unwrap();
+      let name = ResourceName::parse(str::from_utf8(row_key).unwrap()).unwrap();
       assert!(
-        crate::resource::store::read_record_ctx(context.store(), &name)
+        read_record_ctx(context.store(), &name)
           .await
           .unwrap()
           .is_some(),
@@ -1706,10 +1738,10 @@ mod tests {
     let shared = plane_shared(&context).await;
 
     // Descriptors: one good row, one undecodable, one misattributed key.
-    let good = crate::membership::NodeDescriptorV1::new(
+    let good = NodeDescriptorV1::new(
       node(51),
       key(51),
-      vec![crate::Endpoint::parse("wss://good:9000").unwrap()],
+      vec![Endpoint::parse("wss://good:9000").unwrap()],
       1,
       1,
     );
@@ -1730,7 +1762,7 @@ mod tests {
     .await
     .unwrap();
     assert!(
-      crate::membership::store::read_descriptor_ctx(context.store(), &node(51))
+      read_descriptor_ctx(context.store(), &node(51))
         .await
         .unwrap()
         .is_some(),
@@ -1749,7 +1781,7 @@ mod tests {
     .unwrap();
 
     // Trust: one good binding, one undecodable, one misattributed key.
-    let binding = crate::identity::records::IdentityBindingV1::new(node(54), key(54));
+    let binding = IdentityBindingV1::new(node(54), key(54));
     let binding_rows = vec![
       (
         node(54).as_str().as_bytes().to_vec(),
@@ -1767,9 +1799,7 @@ mod tests {
     super::apply_rows(shared.as_ref(), &LaneId::Trust, &binding_rows, None, None)
       .await
       .unwrap();
-    let bindings = crate::identity::trust::store::trusted_bindings(context.store())
-      .await
-      .unwrap();
+    let bindings = trusted_bindings(context.store()).await.unwrap();
     assert_eq!(
       bindings.get(&node(54)),
       Some(&key(54)),
@@ -1792,26 +1822,22 @@ mod tests {
     let shared = plane_shared(&context).await;
     // The writer is trusted: its descriptor is in the local store.
     let writer = node(57);
-    let descriptor = crate::membership::NodeDescriptorV1::new(
+    let descriptor = NodeDescriptorV1::new(
       writer.clone(),
       key(57),
-      vec![crate::Endpoint::parse("wss://writer:9000").unwrap()],
+      vec![Endpoint::parse("wss://writer:9000").unwrap()],
       1,
       1,
     );
-    crate::membership::store::store_descriptor_ctx(
-      context.store(),
-      &crate::api::SystemEntropy,
-      &descriptor,
-    )
-    .await
-    .unwrap();
-    let name = crate::ResourceName::parse("example.org/resources/good").unwrap();
+    store_descriptor_ctx(context.store(), &SystemEntropy, &descriptor)
+      .await
+      .unwrap();
+    let name = ResourceName::parse("example.org/resources/good").unwrap();
     let record = ResourceRecordV1::new(
       name.clone(),
-      crate::LabelValue::parse("document").unwrap(),
-      crate::ResourceUri::parse("u://good").unwrap(),
-      crate::LabelSet::new(),
+      LabelValue::parse("document").unwrap(),
+      ResourceUri::parse("u://good").unwrap(),
+      LabelSet::new(),
       1_000,
       writer,
       0,
@@ -1841,7 +1867,7 @@ mod tests {
     .await
     .unwrap();
     assert!(
-      crate::resource::store::read_record_ctx(context.store(), &name)
+      read_record_ctx(context.store(), &name)
         .await
         .unwrap()
         .is_some(),
@@ -1860,17 +1886,15 @@ mod tests {
     // A properly signed leave for the context's own node; its binding
     // is adopted into the trusted set first, so the evidence gate
     // passes and the signature verifies.
-    crate::identity::trust::store::adopt_binding_ctx(
+    adopt_binding_ctx(
       context.store(),
-      &crate::api::SystemEntropy,
+      &SystemEntropy,
       context.identity().node(),
       context.identity().public_key(),
     )
     .await
     .unwrap();
-    let record = crate::identity::leave::sign_leave_record(&context, context.keys())
-      .await
-      .unwrap();
+    let record = sign_leave_record(&context, context.keys()).await.unwrap();
     let leaver = context.identity().node().clone();
     let mut key = vec![1_u8];
     key.extend_from_slice(leaver.as_str().as_bytes());
@@ -1887,7 +1911,7 @@ mod tests {
       (vec![9_u8], record.encode().unwrap()),
     ];
     let apply = |rows: Vec<_>| {
-      let shared = std::sync::Arc::clone(&shared);
+      let shared = Arc::clone(&shared);
       async move {
         super::apply_rows(
           shared.as_ref(),
@@ -1902,9 +1926,7 @@ mod tests {
     apply(rows.clone()).await.unwrap();
     apply(rows).await.unwrap();
     assert!(
-      crate::identity::leave::is_left_ctx(context.store(), &leaver)
-        .await
-        .unwrap(),
+      is_left_ctx(context.store(), &leaver).await.unwrap(),
       "the good leave row applied behind the poison rows"
     );
   }
@@ -1916,38 +1938,33 @@ mod tests {
   /// shape re-applies without wedging.
   #[tokio::test]
   async fn a_revoked_subjects_binding_row_skips_without_wedging_the_batch() {
-    let (reference, factory) = crate::identity::testing::fresh_reference();
-    let keys = crate::identity::testing::ScriptedKeys::full_at(9_700);
-    let entropy = std::sync::Arc::new(crate::identity::testing::SequenceEntropy::default());
-    let context = std::sync::Arc::new(
-      crate::identity::testing::open_context(&factory, &keys, &entropy)
-        .await
-        .unwrap(),
-    );
+    let (reference, factory) = fresh_reference();
+    let keys = ScriptedKeys::full_at(9_700);
+    let entropy = Arc::new(SequenceEntropy::default());
+    let context = Arc::new(open_context(&factory, &keys, &entropy).await.unwrap());
     let shared = plane_shared(&context).await;
     // The revocation tombstone for node(61) arrives first: a stored
     // revocation record outranks any later binding row.
     let revoked = node(61);
-    let revocation = crate::identity::revocation::RevocationRecordV1::new(
+    let revocation = RevocationRecordV1::new(
       revoked.clone(),
       key(61),
       context.identity().node().clone(),
-      crate::Signature::from_bytes([0_u8; 64]),
+      Signature::from_bytes([0_u8; 64]),
     );
     let (namespace, store_key) = (
-      crate::storage::families::namespace(crate::storage::families::REVOCATION_NAMESPACE).unwrap(),
-      crate::StoreKey::new(std::sync::Arc::from(revoked.as_str().as_bytes().to_vec())),
+      namespace(REVOCATION_NAMESPACE).unwrap(),
+      StoreKey::new(Arc::from(revoked.as_str().as_bytes().to_vec())),
     );
-    crate::identity::testing::inject_enveloped_entry(
+    inject_enveloped_entry(
       &reference,
       &namespace,
       &store_key,
       revocation.encode().unwrap(),
     );
     // The batch: the revoked subject's binding row, then a good row.
-    let revoked_binding =
-      crate::identity::records::IdentityBindingV1::new(revoked.clone(), key(61));
-    let good_binding = crate::identity::records::IdentityBindingV1::new(node(62), key(62));
+    let revoked_binding = IdentityBindingV1::new(revoked.clone(), key(61));
+    let good_binding = IdentityBindingV1::new(node(62), key(62));
     let rows = vec![
       (
         revoked.as_str().as_bytes().to_vec(),
@@ -1976,9 +1993,7 @@ mod tests {
     )
     .await
     .unwrap();
-    let bindings = crate::identity::trust::store::trusted_bindings(context.store())
-      .await
-      .unwrap();
+    let bindings = trusted_bindings(context.store()).await.unwrap();
     assert!(
       !bindings.contains_key(&revoked),
       "the revoked subject's binding row was refused"
@@ -1993,18 +2008,14 @@ mod tests {
   /// One plane-shared fixture around a context, carrying the shipped
   /// removal-evidence window.
   async fn plane_shared(context: &Arc<LocalIdentityContext>) -> Arc<super::PlaneShared> {
-    plane_shared_with_retention(
-      context,
-      crate::resource::retention::RESOURCE_REMOVAL_RETENTION,
-    )
-    .await
+    plane_shared_with_retention(context, RESOURCE_REMOVAL_RETENTION).await
   }
 
   /// One plane-shared fixture around a context with an explicit
   /// removal-evidence window: the reclaimed-knowledge predicate must read
   /// the caller's configured window, not the shipped default.
   async fn plane_shared_with_retention(
-    context: &Arc<LocalIdentityContext>, resource_removal_retention: std::time::Duration,
+    context: &Arc<LocalIdentityContext>, resource_removal_retention: Duration,
   ) -> Arc<super::PlaneShared> {
     // The plane's transaction ids start far past the context setup's
     // draws: a zero-based sequence would replay the identity receipts
@@ -2012,20 +2023,17 @@ mod tests {
     // and the store's receipt-replay precheck answers a foreign digest
     // with a Conflict — the same hazard `SequenceEntropy::starting_at`
     // exists to prevent between test nodes.
-    let entropy = std::sync::Arc::new(crate::identity::testing::SequenceEntropy::starting_at(
-      9_000_000,
-    ));
-    let events = Arc::new(crate::node::EventHub::new());
+    let entropy = Arc::new(SequenceEntropy::starting_at(9_000_000));
+    let events = Arc::new(EventHub::new());
     let (revision_tx, _revision_rx) = tokio::sync::watch::channel(0_u64);
-    let sessions: crate::session::stream::SessionTable =
-      Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let sessions: SessionTable = Arc::new(Mutex::new(BTreeMap::new()));
     super::ReconcilePlane::new(
       Arc::clone(context),
       entropy,
       events,
-      crate::node::MemberRevisionSignal::new(revision_tx),
+      MemberRevisionSignal::new(revision_tx),
       sessions,
-      crate::session::stream::AuthorizationBoundary::default(),
+      AuthorizationBoundary::default(),
       resource_removal_retention,
     )
     .shared()
@@ -2035,19 +2043,18 @@ mod tests {
   /// alive peer, and the runtime's packet channel drains (and acks) in
   /// the background so the plane's fire-and-forget dispatches never
   /// wedge the tick.
-  fn live_peer(shared: &Arc<super::PlaneShared>) -> (crate::NodeId, crate::runtime::RuntimeClient) {
+  fn live_peer(shared: &Arc<super::PlaneShared>) -> (NodeId, RuntimeClient) {
     let peer = node(900);
-    let (entry, _rx) = crate::session::stream::test_entry(shared.entropy.as_ref());
+    let (entry, _rx) = test_entry(shared.entropy.as_ref());
     shared.sessions.lock().unwrap().insert(peer.clone(), entry);
     let (packet_tx, mut packet_rx) = tokio::sync::mpsc::channel(64);
-    let routes: crate::routing::RouteTable =
-      Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
-    let runtime = crate::runtime::RuntimeClient::routing_only(packet_tx, routes);
+    let routes: RouteTable = Arc::new(Mutex::new(BTreeMap::new()));
+    let runtime = RuntimeClient::routing_only(packet_tx, routes);
     tokio::spawn(async move {
       while let Some(request) = packet_rx.recv().await {
-        let _ = request.ack_notify.send(Ok(crate::packet::RoutedAck {
-          by: crate::NodeId::parse("node-000000000000000000090").unwrap(),
-          admitted_at: std::time::SystemTime::now(),
+        let _ = request.ack_notify.send(Ok(RoutedAck {
+          by: NodeId::parse("node-000000000000000000090").unwrap(),
+          admitted_at: SystemTime::now(),
         }));
       }
     });
@@ -2056,7 +2063,7 @@ mod tests {
 
   /// The peer's engine row count for one lane.
   fn engine_rows(
-    shared: &Arc<super::PlaneShared>, peer: &crate::NodeId, lane: LaneId,
+    shared: &Arc<super::PlaneShared>, peer: &NodeId, lane: LaneId,
   ) -> Vec<(Vec<u8>, Vec<u8>)> {
     let guard = shared.state.lock().unwrap();
     guard
@@ -2130,7 +2137,7 @@ mod tests {
         state.profile.observe(None);
       }
       state.hint_retry = Some(super::PendingHint {
-        message: crate::reconcile::wire::Message::Hint {
+        message: Message::Hint {
           lane: LaneId::Trust,
           ranges: Vec::new(),
           rows: Vec::new(),
@@ -2191,7 +2198,7 @@ mod tests {
   /// Counts the hint re-sends the recording sink holds: a bare hint
   /// is the retry slot's own dispatch, distinct from a piggybacked
   /// rows-carrying hint.
-  fn hint_count(recorded: &Arc<std::sync::Mutex<Vec<&'static str>>>) -> usize {
+  fn hint_count(recorded: &Mutex<Vec<&'static str>>) -> usize {
     recorded
       .lock()
       .unwrap()
@@ -2214,10 +2221,8 @@ mod tests {
   /// fails a genuinely missing send, with everything the sink did
   /// record, and a count past `expected` fails at once — a stray send
   /// cannot hide behind the wait.
-  async fn await_hint_count(
-    recorded: &Arc<std::sync::Mutex<Vec<&'static str>>>, expected: usize,
-  ) -> usize {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+  async fn await_hint_count(recorded: &Mutex<Vec<&'static str>>, expected: usize) -> usize {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
       let count = hint_count(recorded);
       assert!(
@@ -2233,7 +2238,7 @@ mod tests {
         "the wire held only {count} of the {expected} hint sends expected so far: {:?}",
         *recorded.lock().unwrap(),
       );
-      tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+      tokio::time::sleep(Duration::from_millis(5)).await;
     }
   }
 
@@ -2243,8 +2248,8 @@ mod tests {
   /// reached, so a stray send the last ticks spawned still needs a
   /// time-bounded negative check to be seen — but only there, where
   /// the schedule itself says the wire must stay quiet.
-  async fn quiet_hint_window(recorded: &Arc<std::sync::Mutex<Vec<&'static str>>>, before: usize) {
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+  async fn quiet_hint_window(recorded: &Mutex<Vec<&'static str>>, before: usize) {
+    tokio::time::sleep(Duration::from_millis(100)).await;
     let after = hint_count(recorded);
     assert_eq!(
       after,
@@ -2268,47 +2273,45 @@ mod tests {
     let context = context_with_bindings(&[101, 102]).await;
     let shared = plane_shared(&context).await;
     let peer = node(900);
-    let (entry, _rx) = crate::session::stream::test_entry(shared.entropy.as_ref());
+    let (entry, _rx) = test_entry(shared.entropy.as_ref());
     shared.sessions.lock().unwrap().insert(peer.clone(), entry);
     // A recording sink: every dispatch decodes to its reconcile message
     // kind and is admitted, so the profile samples flow exactly as they
     // would against a live peer.
     let (packet_tx, mut packet_rx) = tokio::sync::mpsc::channel(64);
-    let routes: crate::routing::RouteTable =
-      Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
-    let runtime = crate::runtime::RuntimeClient::routing_only(packet_tx, routes);
-    let recorded: Arc<std::sync::Mutex<Vec<&'static str>>> =
-      Arc::new(std::sync::Mutex::new(Vec::new()));
+    let routes: RouteTable = Arc::new(Mutex::new(BTreeMap::new()));
+    let runtime = RuntimeClient::routing_only(packet_tx, routes);
+    let recorded: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
     let recorder = Arc::clone(&recorded);
     let acker = peer.clone();
     tokio::spawn(async move {
       while let Some(mut request) = packet_rx.recv().await {
-        let bytes = crate::sync_common::drain_body(request.body.as_mut(), "reconcile body")
+        let bytes = drain_body(request.body.as_mut(), "reconcile body")
           .await
           .unwrap_or_default();
-        let decoded = crate::sync_common::decode_plain_sync_envelope(
+        let decoded = decode_plain_sync_envelope(
           &bytes,
           super::RECONCILE_SCHEMA,
           "reconcile frame canonical form",
           "reconcile frame schema",
         )
         .ok()
-        .and_then(|payload| crate::reconcile::wire::decode(payload.as_ref()).ok());
+        .and_then(|payload| wire::decode(payload.as_ref()).ok());
         if let Some(message) = decoded {
           let kind = match message {
-            crate::reconcile::wire::Message::Root { .. } => "root",
-            crate::reconcile::wire::Message::Hint { rows, .. } if rows.is_empty() => "hint",
-            crate::reconcile::wire::Message::Hint { .. } => "hint-rows",
-            crate::reconcile::wire::Message::Rows { .. }
-            | crate::reconcile::wire::Message::Offer { .. }
-            | crate::reconcile::wire::Message::Need { .. }
-            | crate::reconcile::wire::Message::Done { .. } => "other",
+            Message::Root { .. } => "root",
+            Message::Hint { rows, .. } if rows.is_empty() => "hint",
+            Message::Hint { .. } => "hint-rows",
+            Message::Rows { .. }
+            | Message::Offer { .. }
+            | Message::Need { .. }
+            | Message::Done { .. } => "other",
           };
           recorder.lock().unwrap().push(kind);
         }
-        let _ = request.ack_notify.send(Ok(crate::packet::RoutedAck {
+        let _ = request.ack_notify.send(Ok(RoutedAck {
           by: acker.clone(),
-          admitted_at: std::time::SystemTime::now(),
+          admitted_at: SystemTime::now(),
         }));
       }
     });
@@ -2327,7 +2330,7 @@ mod tests {
         state.profile.observe(None);
       }
       state.hint_retry = Some(super::PendingHint {
-        message: crate::reconcile::wire::Message::Hint {
+        message: Message::Hint {
           lane: LaneId::Trust,
           ranges: Vec::new(),
           rows: Vec::new(),
@@ -2409,26 +2412,22 @@ mod tests {
     };
     // A removal record committed directly into the store.
     let writer = node(701);
-    let descriptor = crate::membership::NodeDescriptorV1::new(
+    let descriptor = NodeDescriptorV1::new(
       writer.clone(),
       key(701),
-      vec![crate::Endpoint::parse("wss://127.0.0.1:3").unwrap()],
+      vec![Endpoint::parse("wss://127.0.0.1:3").unwrap()],
       1,
       1,
     );
-    crate::membership::store::store_descriptor_ctx(
-      context.store(),
-      &crate::api::SystemEntropy,
-      &descriptor,
-    )
-    .await
-    .unwrap();
+    store_descriptor_ctx(context.store(), &SystemEntropy, &descriptor)
+      .await
+      .unwrap();
     let name = ResourceName::parse("radiata.woooo.tech/resources/swept").unwrap();
     let removal = ResourceRecordV1::new(
       name.clone(),
-      crate::LabelValue::parse("document").unwrap(),
-      crate::ResourceUri::parse("file:///swept").unwrap(),
-      crate::LabelSet::new(),
+      LabelValue::parse("document").unwrap(),
+      ResourceUri::parse("file:///swept").unwrap(),
+      LabelSet::new(),
       1_000,
       writer,
       1,
@@ -2436,13 +2435,9 @@ mod tests {
     )
     .unwrap();
     let encoded = removal.encode().unwrap();
-    crate::resource::store::commit_record_ctx(
-      context.store(),
-      &crate::api::SystemEntropy,
-      &removal,
-    )
-    .await
-    .unwrap();
+    commit_record_ctx(context.store(), &SystemEntropy, &removal)
+      .await
+      .unwrap();
     // The plane primes: the removal row is live data (within any
     // retention window) and enters the engines.
     plane.tick(&runtime).await.unwrap();
@@ -2454,14 +2449,9 @@ mod tests {
     );
 
     // The retention sweep reclaims it (zero window, immediate).
-    let swept = crate::resource::retention::sweep_removed_ctx(
-      context.store(),
-      &crate::time::HostWallClock,
-      std::time::Duration::ZERO,
-      0,
-    )
-    .await
-    .unwrap();
+    let swept = sweep_removed_ctx(context.store(), &HostWallClock, Duration::ZERO, 0)
+      .await
+      .unwrap();
     assert_eq!(swept, 1, "the removal swept");
     // The sweep-noted epoch pass prunes the row out of the engines
     // instead of feeding it to the repair set.
@@ -2472,7 +2462,7 @@ mod tests {
       "the swept removal row left the engines, not the repair set"
     );
     assert!(
-      crate::resource::store::read_record_ctx(context.store(), &name)
+      read_record_ctx(context.store(), &name)
         .await
         .unwrap()
         .is_none(),
@@ -2485,9 +2475,9 @@ mod tests {
       .deliver(
         &runtime,
         &peer,
-        crate::reconcile::wire::Message::Rows {
+        Message::Rows {
           lane: LaneId::Resources,
-          rows: vec![crate::reconcile::wire::Row {
+          rows: vec![wire::Row {
             key: name.as_str().as_bytes().to_vec(),
             content: encoded.clone(),
           }],
@@ -2500,7 +2490,7 @@ mod tests {
       "the swept row never re-enters the engine"
     );
     assert!(
-      crate::resource::store::read_record_ctx(context.store(), &name)
+      read_record_ctx(context.store(), &name)
         .await
         .unwrap()
         .is_none(),
@@ -2511,10 +2501,11 @@ mod tests {
     // current row set — the historical removal is gone with the sweep.
     shared.sessions.lock().unwrap().clear();
     plane.tick(&runtime).await.unwrap();
-    shared.sessions.lock().unwrap().insert(
-      peer.clone(),
-      crate::session::stream::test_entry(shared.entropy.as_ref()).0,
-    );
+    shared
+      .sessions
+      .lock()
+      .unwrap()
+      .insert(peer.clone(), test_entry(shared.entropy.as_ref()).0);
     plane.tick(&runtime).await.unwrap();
     assert!(
       engine_rows(&shared, &peer, LaneId::Resources).is_empty(),
@@ -2525,32 +2516,28 @@ mod tests {
   /// Stores one writer's descriptor so the resources lane sees the
   /// writer as a known member of the mesh.
   async fn trusted_resource_writer(context: &Arc<LocalIdentityContext>, value: u64) {
-    let descriptor = crate::membership::NodeDescriptorV1::new(
+    let descriptor = NodeDescriptorV1::new(
       node(value),
       key(value),
-      vec![crate::Endpoint::parse("wss://127.0.0.1:3").unwrap()],
+      vec![Endpoint::parse("wss://127.0.0.1:3").unwrap()],
       1,
       1,
     );
-    crate::membership::store::store_descriptor_ctx(
-      context.store(),
-      &crate::api::SystemEntropy,
-      &descriptor,
-    )
-    .await
-    .unwrap();
+    store_descriptor_ctx(context.store(), &SystemEntropy, &descriptor)
+      .await
+      .unwrap();
   }
 
   /// One resources-lane record row for `name`: the row shape
   /// `(key, content)` exactly as a peer's ROWS message carries it.
   fn resource_row(
-    name: &crate::ResourceName, writer_value: u64, stamp: i64, removed: bool,
+    name: &ResourceName, writer_value: u64, stamp: i64, removed: bool,
   ) -> (Vec<u8>, Vec<u8>) {
-    let record = crate::resource::ResourceRecordV1::new(
+    let record = ResourceRecordV1::new(
       name.clone(),
-      crate::LabelValue::parse("document").unwrap(),
-      crate::ResourceUri::parse("file:///record").unwrap(),
-      crate::LabelSet::new(),
+      LabelValue::parse("document").unwrap(),
+      ResourceUri::parse("file:///record").unwrap(),
+      LabelSet::new(),
       stamp,
       node(writer_value),
       if removed { 1 } else { 0 },
@@ -2574,10 +2561,10 @@ mod tests {
     };
     let mut events = shared
       .events
-      .subscribe::<crate::ResourceChanged>(crate::EventOptions::new());
+      .subscribe::<ResourceChanged>(EventOptions::new());
     trusted_resource_writer(&context, 761).await;
-    let name = crate::ResourceName::parse("radiata.woooo.tech/resources/remote-event").unwrap();
-    let fresh = crate::time::now_millis();
+    let name = ResourceName::parse("radiata.woooo.tech/resources/remote-event").unwrap();
+    let fresh = now_millis();
     let (row_key, live) = resource_row(&name, 761, fresh - 1_000, false);
     let (_, removal) = resource_row(&name, 761, fresh, true);
 
@@ -2585,9 +2572,9 @@ mod tests {
       .deliver(
         &runtime,
         &peer,
-        crate::reconcile::wire::Message::Rows {
+        Message::Rows {
           lane: LaneId::Resources,
-          rows: vec![crate::reconcile::wire::Row {
+          rows: vec![wire::Row {
             key: row_key.clone(),
             content: live,
           }],
@@ -2596,9 +2583,9 @@ mod tests {
       .await
       .unwrap();
     match events.try_recv().unwrap() {
-      crate::EventReceive::Item(changed) => {
+      EventReceive::Item(changed) => {
         assert_eq!(changed.resource(), &name);
-        assert_eq!(changed.origin(), crate::ResourceOrigin::Remote);
+        assert_eq!(changed.origin(), ResourceOrigin::Remote);
         assert!(!changed.removal());
       }
       _ => panic!("expected the remote put event"),
@@ -2608,9 +2595,9 @@ mod tests {
       .deliver(
         &runtime,
         &peer,
-        crate::reconcile::wire::Message::Rows {
+        Message::Rows {
           lane: LaneId::Resources,
-          rows: vec![crate::reconcile::wire::Row {
+          rows: vec![wire::Row {
             key: row_key,
             content: removal,
           }],
@@ -2619,9 +2606,9 @@ mod tests {
       .await
       .unwrap();
     match events.try_recv().unwrap() {
-      crate::EventReceive::Item(changed) => {
+      EventReceive::Item(changed) => {
         assert_eq!(changed.resource(), &name);
-        assert_eq!(changed.origin(), crate::ResourceOrigin::Remote);
+        assert_eq!(changed.origin(), ResourceOrigin::Remote);
         assert!(changed.removal());
       }
       _ => panic!("expected the remote removal event"),
@@ -2635,17 +2622,16 @@ mod tests {
   /// the sweep deletes and never re-admits.
   #[test]
   fn the_swept_predicate_needs_the_retention_deadline_not_key_absence() {
-    let fresh_stamp = crate::time::now_millis();
+    let fresh_stamp = now_millis();
     let expired_stamp = 1_000_i64;
-    let name = crate::ResourceName::parse("radiata.woooo.tech/resources/predicate").unwrap();
-    let now = std::time::SystemTime::now();
-    let retention = crate::resource::retention::RESOURCE_REMOVAL_RETENTION;
+    let name = ResourceName::parse("radiata.woooo.tech/resources/predicate").unwrap();
+    let now = SystemTime::now();
+    let retention = RESOURCE_REMOVAL_RETENTION;
     let (_key, fresh_removal) = resource_row(&name, 721, fresh_stamp, true);
     let (_, expired_removal) = resource_row(&name, 721, expired_stamp, true);
     let (_, live_row) = resource_row(&name, 721, fresh_stamp, false);
-    let reclaimed = |key_present: bool, content: &[u8]| {
-      crate::resource::retention::reclaimed(key_present, content, now, retention)
-    };
+    let reclaimed =
+      |key_present: bool, content: &[u8]| reclaimed(key_present, content, now, retention);
     // An absent key with a fresh removal is an unseen resource: the
     // deletion evidence stays legitimate within the retention contract.
     assert!(
@@ -2678,18 +2664,17 @@ mod tests {
   /// first half and fail the second.
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn the_receive_filter_reads_the_configured_removal_window() {
-    let name =
-      crate::ResourceName::parse("radiata.woooo.tech/resources/configured-window").unwrap();
+    let name = ResourceName::parse("radiata.woooo.tech/resources/configured-window").unwrap();
     // Stamped an hour ago: inside the shipped month, outside an hour.
-    let stamp = crate::time::now_millis().saturating_sub(60 * 60 * 1_000);
+    let stamp = now_millis().saturating_sub(60 * 60 * 1_000);
     let (key, removal) = resource_row(&name, 731, stamp, true);
 
     // A fresh store per window: the admitted pass installs the removal,
     // and the swept predicate only reclaims a key the store no longer
     // holds.
     for (retention, admitted) in [
-      (crate::resource::retention::RESOURCE_REMOVAL_RETENTION, true),
-      (std::time::Duration::from_secs(60 * 60), false),
+      (RESOURCE_REMOVAL_RETENTION, true),
+      (Duration::from_secs(60 * 60), false),
     ] {
       let context = context_with_bindings(&[101, 102]).await;
       trusted_resource_writer(&context, 731).await;
@@ -2702,9 +2687,9 @@ mod tests {
         .deliver(
           &runtime,
           &peer,
-          crate::reconcile::wire::Message::Rows {
+          Message::Rows {
             lane: LaneId::Resources,
-            rows: vec![crate::reconcile::wire::Row {
+            rows: vec![wire::Row {
               key: key.clone(),
               content: removal.clone(),
             }],
@@ -2736,9 +2721,8 @@ mod tests {
       shared: Arc::clone(&shared),
     };
     trusted_resource_writer(&context, 731).await;
-    let name =
-      crate::ResourceName::parse("radiata.woooo.tech/resources/unseen-removal-first").unwrap();
-    let fresh = crate::time::now_millis();
+    let name = ResourceName::parse("radiata.woooo.tech/resources/unseen-removal-first").unwrap();
+    let fresh = now_millis();
     let (removal_key, removal) = resource_row(&name, 731, fresh, true);
     let (_, older_live) = resource_row(&name, 731, fresh - 60_000, false);
 
@@ -2747,9 +2731,9 @@ mod tests {
       .deliver(
         &runtime,
         &peer,
-        crate::reconcile::wire::Message::Rows {
+        Message::Rows {
           lane: LaneId::Resources,
-          rows: vec![crate::reconcile::wire::Row {
+          rows: vec![wire::Row {
             key: removal_key.clone(),
             content: removal.clone(),
           }],
@@ -2757,7 +2741,7 @@ mod tests {
       )
       .await
       .unwrap();
-    let stored = crate::resource::store::read_record_ctx(context.store(), &name)
+    let stored = read_record_ctx(context.store(), &name)
       .await
       .unwrap()
       .expect("the fresh deletion installed as the register's winner");
@@ -2776,9 +2760,9 @@ mod tests {
       .deliver(
         &runtime,
         &peer,
-        crate::reconcile::wire::Message::Rows {
+        Message::Rows {
           lane: LaneId::Resources,
-          rows: vec![crate::reconcile::wire::Row {
+          rows: vec![wire::Row {
             key: removal_key.clone(),
             content: older_live.clone(),
           }],
@@ -2786,7 +2770,7 @@ mod tests {
       )
       .await
       .unwrap();
-    let stored = crate::resource::store::read_record_ctx(context.store(), &name)
+    let stored = read_record_ctx(context.store(), &name)
       .await
       .unwrap()
       .expect("the register still holds the deletion");
@@ -2816,9 +2800,8 @@ mod tests {
       shared: Arc::clone(&shared),
     };
     trusted_resource_writer(&context, 741).await;
-    let name =
-      crate::ResourceName::parse("radiata.woooo.tech/resources/unseen-live-first").unwrap();
-    let fresh = crate::time::now_millis();
+    let name = ResourceName::parse("radiata.woooo.tech/resources/unseen-live-first").unwrap();
+    let fresh = now_millis();
     let (row_key, older_live) = resource_row(&name, 741, fresh - 60_000, false);
     let (_, removal) = resource_row(&name, 741, fresh, true);
 
@@ -2832,9 +2815,9 @@ mod tests {
           .deliver(
             runtime_ref,
             peer_ref,
-            crate::reconcile::wire::Message::Rows {
+            Message::Rows {
               lane: LaneId::Resources,
-              rows: vec![crate::reconcile::wire::Row { key, content }],
+              rows: vec![wire::Row { key, content }],
             },
           )
           .await
@@ -2845,7 +2828,7 @@ mod tests {
     // Live first: the node never saw the resource, so the live value
     // installs as the first winner.
     deliver_row(older_live).await;
-    let stored = crate::resource::store::read_record_ctx(context.store(), &name)
+    let stored = read_record_ctx(context.store(), &name)
       .await
       .unwrap()
       .expect("the live value installed");
@@ -2854,7 +2837,7 @@ mod tests {
     // The fresh removal wins the register — delivered twice.
     deliver_row(removal.clone()).await;
     deliver_row(removal.clone()).await;
-    let stored = crate::resource::store::read_record_ctx(context.store(), &name)
+    let stored = read_record_ctx(context.store(), &name)
       .await
       .unwrap()
       .expect("the register holds a record");
@@ -2883,15 +2866,15 @@ mod tests {
       shared: Arc::clone(&shared),
     };
     trusted_resource_writer(&context, 751).await;
-    let name = crate::ResourceName::parse("radiata.woooo.tech/resources/expired-unseen").unwrap();
+    let name = ResourceName::parse("radiata.woooo.tech/resources/expired-unseen").unwrap();
     let (row_key, expired) = resource_row(&name, 751, 1_000, true);
     plane
       .deliver(
         &runtime,
         &peer,
-        crate::reconcile::wire::Message::Rows {
+        Message::Rows {
           lane: LaneId::Resources,
-          rows: vec![crate::reconcile::wire::Row {
+          rows: vec![wire::Row {
             key: row_key,
             content: expired,
           }],
@@ -2900,7 +2883,7 @@ mod tests {
       .await
       .unwrap();
     assert!(
-      crate::resource::store::read_record_ctx(context.store(), &name)
+      read_record_ctx(context.store(), &name)
         .await
         .unwrap()
         .is_none(),
@@ -2925,20 +2908,16 @@ mod tests {
     let plane = super::ReconcilePlane {
       shared: Arc::clone(&shared),
     };
-    let descriptor = crate::membership::NodeDescriptorV1::new(
+    let descriptor = NodeDescriptorV1::new(
       node(700),
       key(700),
-      vec![crate::Endpoint::parse("wss://127.0.0.1:1").unwrap()],
+      vec![Endpoint::parse("wss://127.0.0.1:1").unwrap()],
       1,
       1,
     );
-    crate::membership::store::store_descriptor_ctx(
-      context.store(),
-      &crate::api::SystemEntropy,
-      &descriptor,
-    )
-    .await
-    .unwrap();
+    store_descriptor_ctx(context.store(), &SystemEntropy, &descriptor)
+      .await
+      .unwrap();
     plane.tick(&runtime).await.unwrap();
     let primed = engine_rows(&shared, &peer, LaneId::Descriptors);
     assert_eq!(primed.len(), 1, "the engine holds the one descriptor row");
@@ -2946,20 +2925,16 @@ mod tests {
 
     // The revision bump: the same key under new content supersedes the
     // primed identity.
-    let bumped = crate::membership::NodeDescriptorV1::new(
+    let bumped = NodeDescriptorV1::new(
       node(700),
       key(700),
-      vec![crate::Endpoint::parse("wss://127.0.0.1:2").unwrap()],
+      vec![Endpoint::parse("wss://127.0.0.1:2").unwrap()],
       2,
       1,
     );
-    crate::membership::store::store_descriptor_ctx(
-      context.store(),
-      &crate::api::SystemEntropy,
-      &bumped,
-    )
-    .await
-    .unwrap();
+    store_descriptor_ctx(context.store(), &SystemEntropy, &bumped)
+      .await
+      .unwrap();
     plane.tick(&runtime).await.unwrap();
     let pruned = engine_rows(&shared, &peer, LaneId::Descriptors);
     assert_eq!(
@@ -2979,10 +2954,11 @@ mod tests {
     // identity never re-crosses.
     shared.sessions.lock().unwrap().clear();
     plane.tick(&runtime).await.unwrap();
-    shared.sessions.lock().unwrap().insert(
-      peer.clone(),
-      crate::session::stream::test_entry(shared.entropy.as_ref()).0,
-    );
+    shared
+      .sessions
+      .lock()
+      .unwrap()
+      .insert(peer.clone(), test_entry(shared.entropy.as_ref()).0);
     plane.tick(&runtime).await.unwrap();
     let reprimed = engine_rows(&shared, &peer, LaneId::Descriptors);
     assert_eq!(
@@ -3011,28 +2987,24 @@ mod tests {
     };
     // The store holds node(700) at revision 2 (its binding is adopted,
     // so the first install at revision 1 was healable and applied).
-    let stale = crate::membership::NodeDescriptorV1::new(
+    let stale = NodeDescriptorV1::new(
       node(700),
       key(700),
-      vec![crate::Endpoint::parse("wss://127.0.0.1:1").unwrap()],
+      vec![Endpoint::parse("wss://127.0.0.1:1").unwrap()],
       1,
       1,
     );
-    let current = crate::membership::NodeDescriptorV1::new(
+    let current = NodeDescriptorV1::new(
       node(700),
       key(700),
-      vec![crate::Endpoint::parse("wss://127.0.0.1:2").unwrap()],
+      vec![Endpoint::parse("wss://127.0.0.1:2").unwrap()],
       2,
       1,
     );
     for descriptor in [&stale, &current] {
-      crate::membership::store::store_descriptor_ctx(
-        context.store(),
-        &crate::api::SystemEntropy,
-        descriptor,
-      )
-      .await
-      .unwrap();
+      store_descriptor_ctx(context.store(), &SystemEntropy, descriptor)
+        .await
+        .unwrap();
     }
     plane.tick(&runtime).await.unwrap();
     assert_eq!(
@@ -3046,9 +3018,9 @@ mod tests {
       .deliver(
         &runtime,
         &peer,
-        crate::reconcile::wire::Message::Rows {
+        Message::Rows {
           lane: LaneId::Descriptors,
-          rows: vec![crate::reconcile::wire::Row {
+          rows: vec![wire::Row {
             key: node(700).as_str().as_bytes().to_vec(),
             content: stale.encode().unwrap(),
           }],
@@ -3064,11 +3036,11 @@ mod tests {
     );
     assert_eq!(rows[0].1, current.encode().unwrap(), "the current row only");
     assert_eq!(
-      crate::membership::store::read_descriptor_ctx(context.store(), &node(700))
+      read_descriptor_ctx(context.store(), &node(700))
         .await
         .unwrap()
         .as_ref()
-        .map(crate::membership::NodeDescriptorV1::revision),
+        .map(NodeDescriptorV1::revision),
       Some(2),
       "the store kept the newer revision"
     );
@@ -3098,10 +3070,10 @@ mod tests {
     plane.tick(&runtime).await.unwrap();
     // node(700) has no binding here and no stored descriptor: revision 3
     // is an unhealable first install.
-    let orphan = crate::membership::NodeDescriptorV1::new(
+    let orphan = NodeDescriptorV1::new(
       node(700),
       key(700),
-      vec![crate::Endpoint::parse("wss://127.0.0.1:1").unwrap()],
+      vec![Endpoint::parse("wss://127.0.0.1:1").unwrap()],
       3,
       1,
     );
@@ -3109,9 +3081,9 @@ mod tests {
       .deliver(
         &runtime,
         &peer,
-        crate::reconcile::wire::Message::Rows {
+        Message::Rows {
           lane: LaneId::Descriptors,
-          rows: vec![crate::reconcile::wire::Row {
+          rows: vec![wire::Row {
             key: node(700).as_str().as_bytes().to_vec(),
             content: orphan.encode().unwrap(),
           }],
@@ -3124,7 +3096,7 @@ mod tests {
       "the unhealable first install never entered the engine"
     );
     assert!(
-      crate::membership::store::read_descriptor_ctx(context.store(), &node(700))
+      read_descriptor_ctx(context.store(), &node(700))
         .await
         .unwrap()
         .is_none(),
@@ -3145,45 +3117,41 @@ mod tests {
   /// will refuse again.
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn a_revoked_binding_row_never_enters_the_engines() {
-    let (reference, factory) = crate::identity::testing::fresh_reference();
-    let keys = crate::identity::testing::ScriptedKeys::full_at(9_700);
-    let entropy = Arc::new(crate::identity::testing::SequenceEntropy::default());
-    let context = Arc::new(
-      crate::identity::testing::open_context(&factory, &keys, &entropy)
-        .await
-        .unwrap(),
-    );
+    let (reference, factory) = fresh_reference();
+    let keys = ScriptedKeys::full_at(9_700);
+    let entropy = Arc::new(SequenceEntropy::default());
+    let context = Arc::new(open_context(&factory, &keys, &entropy).await.unwrap());
     let shared = plane_shared(&context).await;
     let (peer, runtime) = live_peer(&shared);
     let plane = super::ReconcilePlane {
       shared: Arc::clone(&shared),
     };
     let revoked = node(61);
-    let revocation = crate::identity::revocation::RevocationRecordV1::new(
+    let revocation = RevocationRecordV1::new(
       revoked.clone(),
       key(61),
       context.identity().node().clone(),
-      crate::Signature::from_bytes([0_u8; 64]),
+      Signature::from_bytes([0_u8; 64]),
     );
     let (namespace, store_key) = (
-      crate::storage::families::namespace(crate::storage::families::REVOCATION_NAMESPACE).unwrap(),
-      crate::StoreKey::new(Arc::from(revoked.as_str().as_bytes().to_vec())),
+      namespace(REVOCATION_NAMESPACE).unwrap(),
+      StoreKey::new(Arc::from(revoked.as_str().as_bytes().to_vec())),
     );
-    crate::identity::testing::inject_enveloped_entry(
+    inject_enveloped_entry(
       &reference,
       &namespace,
       &store_key,
       revocation.encode().unwrap(),
     );
     plane.tick(&runtime).await.unwrap();
-    let binding = crate::identity::records::IdentityBindingV1::new(revoked.clone(), key(61));
+    let binding = IdentityBindingV1::new(revoked.clone(), key(61));
     plane
       .deliver(
         &runtime,
         &peer,
-        crate::reconcile::wire::Message::Rows {
+        Message::Rows {
           lane: LaneId::Trust,
-          rows: vec![crate::reconcile::wire::Row {
+          rows: vec![wire::Row {
             key: revoked.as_str().as_bytes().to_vec(),
             content: binding.encode().unwrap(),
           }],
@@ -3206,32 +3174,26 @@ mod tests {
   #[tokio::test]
   async fn collected_tombstone_rows_stay_out_of_the_scan() {
     let context = context_with_bindings(&[101, 102]).await;
-    let record = crate::identity::leave::sign_leave_record(&context, context.keys())
-      .await
-      .unwrap();
+    let record = sign_leave_record(&context, context.keys()).await.unwrap();
     let stamp = record.timestamp_millis();
     let leaver = context.identity().node().clone();
     let mut key = vec![1_u8];
     key.extend_from_slice(leaver.as_str().as_bytes());
     let content = record.encode().unwrap();
     // The checkpoint sits past the record's stamp: the row is collected.
-    let collected = crate::membership::tombstone::collected_row(Some(stamp), &key, &content);
+    let collected = collected_row(Some(stamp), &key, &content);
     assert!(collected, "a record at the watermark is collected");
     assert!(
-      !crate::membership::tombstone::collected_row(Some(stamp - 1), &key, &content),
+      !collected_row(Some(stamp - 1), &key, &content),
       "a record after the watermark is live"
     );
     assert!(
-      !crate::membership::tombstone::collected_row(None, &key, &content),
+      !collected_row(None, &key, &content),
       "no checkpoint means nothing is collected"
     );
     // The revocation and checkpoint rows are never collected evidence.
     let revocation_key = vec![3_u8];
-    assert!(!crate::membership::tombstone::collected_row(
-      Some(i64::MAX),
-      &revocation_key,
-      &content
-    ));
+    assert!(!collected_row(Some(i64::MAX), &revocation_key, &content));
   }
 
   /// The link profile's knob curve. A fresh session (no
@@ -3259,7 +3221,7 @@ mod tests {
     // Recovery: delivered traffic decays the loss EWMA below the
     // threshold (0.8 × 0.875ⁿ < 0.10 needs n ≥ 15).
     for _ in 0..16 {
-      profile.observe(Some(std::time::Duration::from_micros(400)));
+      profile.observe(Some(Duration::from_micros(400)));
     }
     assert!(!profile.weak(), "a recovered link is healthy again");
     assert!(profile.eager_delta());
@@ -3268,7 +3230,7 @@ mod tests {
     // alone — a 3 s admission latency crosses the 1.5 s threshold even
     // with zero loss.
     let mut slow = super::LinkProfile::default();
-    slow.observe(Some(std::time::Duration::from_secs(3)));
+    slow.observe(Some(Duration::from_secs(3)));
     assert!(slow.weak(), "a slow link is weak");
     assert_eq!(slow.cadence_divisor(), 4);
     assert!(!slow.eager_delta());

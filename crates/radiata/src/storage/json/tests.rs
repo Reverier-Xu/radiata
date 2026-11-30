@@ -488,7 +488,9 @@ async fn json_adapter_reports_process_crash_only_and_refuses_os_crash_requiremen
 async fn json_adapter_reference_contract_parity() {
   use tempfile::TempDir;
 
-  crate::storage::contract::run_storage_contract(|| {
+  use crate::storage::contract::run_storage_contract;
+
+  run_storage_contract(|| {
     let dir = TempDir::new().unwrap();
     Arc::new(JsonStoreFactory::new(dir.keep())) as Arc<dyn StorageFactory>
   })

@@ -16,6 +16,8 @@ use std::{future::Future, time::Duration};
 
 use tokio::sync::watch;
 
+use crate::trigger;
+
 /// Runs `body` on the `expression` schedule until `shutdown` fires.
 ///
 /// The first occurrence is computed at registration from the host wall
@@ -28,11 +30,11 @@ where
   F: FnMut() -> Fut + Send + 'static,
   Fut: Future<Output = ()> + Send + 'static, {
   let mut trigger = sched::Trigger::new();
-  if let Err(error) = trigger.register_at(
-    crate::trigger::timestamp_now(),
-    expression,
-    move |_scheduled_at| body(),
-  ) {
+  if let Err(error) =
+    trigger.register_at(trigger::timestamp_now(), expression, move |_scheduled_at| {
+      body()
+    })
+  {
     tracing::error!(
       %error,
       schedule = expression,
@@ -41,16 +43,16 @@ where
     return;
   }
   loop {
-    let now = crate::trigger::timestamp_now();
+    let now = trigger::timestamp_now();
     let next = trigger.next(now);
-    let wait = next.map(|at| crate::trigger::wait_until(now, at));
+    let wait = next.map(|at| trigger::wait_until(now, at));
     tokio::select! {
       _ = shutdown.changed() => break,
       _ = tokio::time::sleep(wait.unwrap_or(Duration::ZERO)), if next.is_some() => {
         let Some(scheduled_at) = next else {
           continue;
         };
-        let started_at = crate::trigger::timestamp_now();
+        let started_at = trigger::timestamp_now();
         // Run the body inline: the old interval workers serialized the
         // pass with their loop, and a slow pass must delay (and let
         // `sched` skip) the next tick, never overlap it.
