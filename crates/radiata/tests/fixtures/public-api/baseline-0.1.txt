@@ -47,7 +47,7 @@ pub radiata::ConnectionDegreeState::Unhealthy
 pub radiata::ConnectivityStatus::Connected
 pub radiata::ConnectivityStatus::Reachable
 pub radiata::ConnectivityStatus::Unknown
-pub enum radiata::DialObservation
+#[non_exhaustive] pub enum radiata::DialObservation
 pub radiata::DialObservation::Delivered(core::time::Duration)
 pub radiata::DialObservation::Failed
 #[non_exhaustive] pub enum radiata::DurabilityLevel
@@ -200,7 +200,7 @@ pub radiata::TaskPhase::Running
 pub radiata::TaskPhase::Succeeded
 impl radiata::TaskPhase
 pub const fn radiata::TaskPhase::is_terminal(self) -> bool
-pub enum radiata::TransportAdmission
+#[non_exhaustive] pub enum radiata::TransportAdmission
 pub radiata::TransportAdmission::Addressless
 pub radiata::TransportAdmission::PeerAddressed
 #[non_exhaustive] pub enum radiata::TransportScheme

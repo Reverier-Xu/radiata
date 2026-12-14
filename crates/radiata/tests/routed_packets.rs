@@ -646,6 +646,32 @@ async fn routed_packets_cross_three_hops_and_interrupt_explicitly() {
     .wait()
     .await
     .unwrap();
+  // The disconnect reply retires the session entry; the session task
+  // and the forwarding hops it owns tear down asynchronously. Wait for
+  // the far end to observe the connection closing before releasing the
+  // body, or a fast runner can flush the whole stream through the dying
+  // session and the interruption under test never happens.
+  let leg_deadline = std::time::Instant::now() + Duration::from_secs(15);
+  loop {
+    let sessions = nodes[3]
+      .handle
+      .sessions()
+      .list(radiata::PageSpec::first(64).unwrap())
+      .await
+      .unwrap();
+    if sessions
+      .items()
+      .iter()
+      .all(|session| session.peer() != nodes[2].id())
+    {
+      break;
+    }
+    assert!(
+      std::time::Instant::now() < leg_deadline,
+      "the far end never observed the last leg's teardown"
+    );
+    tokio::time::sleep(Duration::from_millis(5)).await;
+  }
 
   // The gated body observes the release only now; whatever happens next,
   // the route must end explicitly and never continue.
