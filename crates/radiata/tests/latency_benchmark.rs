@@ -373,18 +373,26 @@ fn self_signed() -> (
 fn tls_connector(cert: &rustls::pki_types::CertificateDer<'static>) -> tokio_rustls::TlsConnector {
   let mut roots = rustls::RootCertStore::empty();
   roots.add(cert.clone()).unwrap();
-  let config = rustls::ClientConfig::builder()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+  let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+    rustls::crypto::aws_lc_rs::default_provider(),
+  ))
+  .with_safe_default_protocol_versions()
+  .unwrap()
+  .with_root_certificates(roots)
+  .with_no_client_auth();
   tokio_rustls::TlsConnector::from(Arc::new(config))
 }
 
 async fn lane_bare_tls() {
   let (cert, key) = self_signed();
-  let server_config = rustls::ServerConfig::builder()
-    .with_no_client_auth()
-    .with_single_cert(vec![cert.clone()], key)
-    .unwrap();
+  let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+    rustls::crypto::aws_lc_rs::default_provider(),
+  ))
+  .with_safe_default_protocol_versions()
+  .unwrap()
+  .with_no_client_auth()
+  .with_single_cert(vec![cert.clone()], key)
+  .unwrap();
   let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
   let connector = tls_connector(&cert);
 
