@@ -176,6 +176,7 @@ impl Node {
 /// configuration and no registered policy at all (the default lane).
 async fn start_node(
   seed: u64, collector: Arc<Collector>, policy_table: Option<SharedTable>,
+  recovery_schedule: Option<&str>,
 ) -> Node {
   let keys = Arc::new(ScriptedKeys::full_at(800_000 + seed * 1_000));
   let factory: Arc<dyn radiata::extension::StorageFactory> =
@@ -200,6 +201,9 @@ async fn start_node(
   // the five-minute bridge-probe bracket sits far outside the test
   // bound.
   let mut config = NodeConfig::new().with_connection_degree(1);
+  if let Some(schedule) = recovery_schedule {
+    config = config.with_recovery_schedule(schedule).unwrap();
+  }
   if let Some(table) = policy_table {
     registry
       .register_next_hop(
@@ -342,10 +346,19 @@ async fn boot_linear_four(with_policy: bool) -> (Vec<Node>, SharedTable) {
   let collectors: Vec<Arc<Collector>> = (0..4).map(|_| Arc::new(Collector::default())).collect();
 
   // Start all four nodes before identities exist to fill the policy map.
+  // The chain's tail never runs recovery: once the last leg is cut it is
+  // the only isolated member, and the default ten-second cadence
+  // re-dials the head of the chain on a slow runner before the
+  // post-partition assertions run, which would hand the head a direct
+  // route to the tail and defeat the "no route continues" contract. The
+  // cadence names February 30th, a date that never exists, so the bound
+  // schedule has no next occurrence and the controller never ticks.
+  let never = "{*}-02-30T{*}:{*}:{*}Z";
   let mut nodes = Vec::new();
   for (seed, collector) in collectors.iter().enumerate() {
     let policy_table = with_policy.then(|| Arc::clone(&table));
-    nodes.push(start_node(seed as u64, Arc::clone(collector), policy_table).await);
+    let recovery = (seed == 3).then_some(never);
+    nodes.push(start_node(seed as u64, Arc::clone(collector), policy_table, recovery).await);
   }
 
   // Merge anchor: A's own identity comes from its local view; members
