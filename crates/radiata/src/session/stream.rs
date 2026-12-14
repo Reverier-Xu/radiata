@@ -511,6 +511,11 @@ pub(crate) struct SessionEntry {
   /// and lock discipline, so no caller locks it directly.
   pub(crate) pending_acks: PendingAdmissions,
   pub(crate) clock: Arc<dyn crate::time::WallClock>,
+  /// How long an origin pump waits for the peer's admission before it
+  /// fails the stream typed. The one bound on the admission wait when
+  /// session liveness is disabled (the liveness observer otherwise expires
+  /// it after one idle timeout).
+  pub(crate) admission_deadline: Duration,
   /// The public session metadata.
   pub(crate) meta: Arc<SessionMeta>,
   alive: Arc<AtomicBool>,
@@ -568,6 +573,7 @@ impl SessionEntry {
       frames,
       pending_acks: PendingAdmissions::new(1),
       clock: Arc::new(crate::time::HostWallClock),
+      admission_deadline: test_admission_deadline(),
       meta: Arc::new(SessionMeta {
         id: crate::SessionId::generate(entropy)?,
         generation: 0,
@@ -627,6 +633,7 @@ pub(crate) async fn run_session(
     frames: frames.clone(),
     pending_acks: pending_acks.clone(),
     clock: context.clock.clone(),
+    admission_deadline: context.routing.relay_hop_deadline(),
     meta: Arc::new(SessionMeta {
       id: session_id,
       generation: 0, // resolved against the previous entry at insert
@@ -924,6 +931,13 @@ async fn run_writer(
 
 /// Test-only: a live session entry around a test queue, so sync-layer
 /// tests can drive per-peer dispatch without a real connection.
+/// The admission deadline `test_entry` installs, shared with the tests
+/// that assert against it.
+#[cfg(test)]
+pub(crate) const fn test_admission_deadline() -> Duration {
+  Duration::from_secs(5)
+}
+
 #[cfg(test)]
 pub(crate) fn test_entry(entropy: &dyn crate::api::Entropy) -> (SessionEntry, BoundedReceiver) {
   let (frames, receiver) = test_queue(256, 8 * 1_024 * 1_024);
@@ -931,6 +945,7 @@ pub(crate) fn test_entry(entropy: &dyn crate::api::Entropy) -> (SessionEntry, Bo
     frames,
     pending_acks: PendingAdmissions::new(MAX_PENDING_ADMISSIONS),
     clock: Arc::new(crate::time::HostWallClock),
+    admission_deadline: test_admission_deadline(),
     meta: Arc::new(SessionMeta {
       id: crate::SessionId::generate(entropy).unwrap(),
       generation: 0,
@@ -1095,6 +1110,7 @@ mod pending_admission_tests {
       frames,
       pending_acks,
       clock: Arc::new(ManualClock::new(UNIX_EPOCH + Duration::from_secs(1))),
+      admission_deadline: super::test_admission_deadline(),
       meta: Arc::new(SessionMeta {
         id: crate::SessionId::parse("session-000000000000000000001").unwrap(),
         generation: 1,

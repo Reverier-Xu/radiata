@@ -951,6 +951,17 @@ impl DeliveryLeg {
     }
   }
 
+  /// How long the pump waits for the open's admission before failing the
+  /// stream typed. The session leg carries the configured budget; the
+  /// local leg resolves admission synchronously, so the value is never
+  /// reached there.
+  pub(crate) fn admission_deadline(&self) -> Duration {
+    match self {
+      Self::Session(entry) => entry.admission_deadline,
+      Self::Local(_) => Duration::MAX,
+    }
+  }
+
   /// Delivers the open frame: the session leg encodes it and queues it on
   /// the session's bounded frame queue; the local leg admits the stream
   /// and resolves the pump's pending waiter on the spot. The pump awaits

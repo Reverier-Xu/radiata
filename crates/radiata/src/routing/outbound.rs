@@ -241,7 +241,20 @@ pub(crate) async fn run_outbound(
 
   // Wait for the destination's current-process admission before streaming
   // body chunks; a dead session resolves the wait with StreamInterrupted.
-  let outcome: AckOutcome = ack_rx.await.unwrap_or(Err(ErrorKind::StreamInterrupted));
+  // The wait is bounded by the admission deadline: a peer that accepts
+  // the open but never acknowledges it fails the stream typed instead of
+  // parking the pump, which is the only bound left when session liveness
+  // is disabled.
+  let deadline = leg.admission_deadline();
+  let outcome: AckOutcome = match tokio::time::timeout(deadline, ack_rx).await {
+    Ok(outcome) => outcome.unwrap_or(Err(ErrorKind::StreamInterrupted)),
+    Err(_elapsed) => {
+      leg.withdraw_pending(&trace_id);
+      request.reject(ErrorKind::StreamInterrupted);
+      terminal!(ErrorKind::StreamInterrupted);
+      return;
+    }
+  };
   let failure = outcome.as_ref().err().copied();
   let routed_ack: RoutedAckOutcome = outcome.map(|admitted_at| RoutedAck {
     by: destination.clone(),
@@ -856,6 +869,73 @@ mod learned_topology_tests {
       internal: false,
       ack_notify,
     }
+  }
+
+  /// A peer that accepts the open but never acknowledges it must not park
+  /// the origin pump forever: the admission wait is bounded by the
+  /// session's admission deadline, after which the stream fails typed and
+  /// the pending entry leaves the map. This is the only bound left when
+  /// session liveness is disabled, so it must hold on its own.
+  #[tokio::test]
+  async fn an_unacknowledged_open_fails_typed_at_the_admission_deadline() {
+    let destination = node(3);
+    let trace_id = trace(60);
+    let routes: RouteTable = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+    crate::routing::insert_route(
+      &routes,
+      8,
+      RouteRecord::new(trace_id.clone(), destination.clone()),
+    )
+    .unwrap();
+    let (entry, _receiver) =
+      crate::session::stream::test_entry(&crate::identity::testing::SequenceEntropy::default());
+    let pending = entry.pending_acks.clone();
+    let (ack_notify, mut ack_rx) = oneshot::channel();
+    let mut req = request(trace_id.clone(), &destination);
+    req.ack_notify = ack_notify;
+
+    // No `arm_admission`: the peer never acknowledges.
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    run_outbound(
+      DeliveryLeg::Session(entry),
+      node(1),
+      req,
+      Arc::clone(&routes),
+      None,
+      None,
+      Arc::new(crate::node::EventHub::new()),
+    )
+    .await;
+    let elapsed = started.elapsed();
+
+    let deadline = crate::session::stream::test_admission_deadline();
+    assert!(
+      elapsed >= deadline,
+      "the pump must wait the full admission deadline, gave up after {elapsed:?}"
+    );
+    let state = routes
+      .lock()
+      .unwrap()
+      .get(&trace_id)
+      .map(|record| record.state.clone())
+      .unwrap();
+    assert_eq!(
+      state,
+      RouteState::Failed(ErrorKind::StreamInterrupted),
+      "an unacknowledged open ends as a typed interruption"
+    );
+    assert!(
+      matches!(
+        ack_rx.try_recv(),
+        Ok(Err(ErrorKind::StreamInterrupted))
+      ),
+      "the caller receives the typed interruption, never an admission"
+    );
+    assert!(
+      !pending.contains(&trace_id),
+      "the expired admission leaves the pending map"
+    );
   }
 
   /// The pump feeds the learned topology: a delivered attempt lowers the

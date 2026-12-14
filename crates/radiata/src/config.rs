@@ -465,11 +465,13 @@ impl NodeConfig {
   /// Sets the per-hop relay budget: how long one forwarded-open hop
   /// waits for its downstream acknowledgment before the attempt fails
   /// locally (the branch search continues, or the typed `Failed`
-  /// surfaces upstream). Each hop bounds its own branch and the value
-  /// never crosses the wire, but uniform values keep a k-hop attempt's
-  /// latency predictable at `k ×` this budget. Without a budget at all
-  /// a stuck hop would hang to the transitive liveness bound of the
-  /// sessions on the path.
+  /// surfaces upstream). The same budget bounds the origin pump's wait
+  /// for its own open's admission, so a peer that accepts the open but
+  /// never acknowledges it fails the stream typed instead of parking the
+  /// pump. Each hop bounds its own branch and the value never crosses the
+  /// wire, but uniform values keep a k-hop attempt's latency predictable
+  /// at `k ×` this budget. Without a budget at all a stuck hop would hang
+  /// to the transitive liveness bound of the sessions on the path.
   pub fn with_relay_hop_deadline(mut self, value: Duration) -> Result<Self> {
     value.zero_checked("relay hop deadline")?;
     self.relay_hop_deadline = value;
