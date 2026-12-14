@@ -69,6 +69,11 @@ pub(crate) struct SessionPolicy {
   pub(crate) idle_timeout: Duration,
   pub(crate) keepalive_schedule: Option<Arc<sched::BoundSchedule>>,
   pub(crate) keepalive_timeout: Duration,
+  /// How long the session reader waits, per consumer stall, for a live
+  /// consumer to free a slot in a full chunk window before the stream
+  /// is terminated as overloaded (see
+  /// `NodeConfig::with_session_stream_drain_patience`).
+  pub(crate) stream_drain_patience: Duration,
 }
 
 /// The fixed per-session bound on concurrent admissions awaiting their
@@ -80,6 +85,7 @@ impl SessionPolicy {
   pub(crate) fn new(
     queue_messages: usize, queue_bytes: usize, idle_timeout: Duration,
     keepalive_schedule: Option<Arc<sched::BoundSchedule>>, keepalive_timeout: Duration,
+    stream_drain_patience: Duration,
   ) -> Self {
     Self {
       queue_messages,
@@ -88,6 +94,7 @@ impl SessionPolicy {
       idle_timeout,
       keepalive_schedule,
       keepalive_timeout,
+      stream_drain_patience,
     }
   }
 
@@ -100,6 +107,7 @@ impl SessionPolicy {
       config.session_idle_timeout(),
       config.keepalive_schedule(),
       config.keepalive_timeout(),
+      config.stream_drain_patience(),
     )
   }
 }

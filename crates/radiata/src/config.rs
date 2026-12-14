@@ -94,6 +94,11 @@ pub struct NodeConfig {
   // `None` disables keepalive.
   keepalive_schedule: Option<Arc<sched::BoundSchedule>>,
   keepalive_timeout: Duration,
+  // How long the shared session reader waits, once per consumer stall,
+  // for a live consumer to free a slot in a full chunk window before it
+  // applies the overload policy. Local scheduling slack only — it never
+  // crosses the wire, so per-device scaling is safe.
+  stream_drain_patience: Duration,
   trace_metadata_limits: TraceMetadataLimits,
   route_policy: Option<QualifiedTag>,
   // The caller-selected endpoint-selection policy tag, if any. Resolved
@@ -246,6 +251,24 @@ impl NodeConfig {
     self.session_idle_timeout = idle_timeout;
     self.keepalive_schedule = keepalive;
     self.keepalive_timeout = keepalive_timeout;
+    Ok(self)
+  }
+
+  /// Sets the inbound stream drain patience: how long the shared session
+  /// reader waits, each time an admitted stream's chunk window is full,
+  /// for its consumer to free a slot before the stream is terminated as
+  /// overloaded. The wait is local scheduling slack — it never crosses the
+  /// wire, so per-device scaling is safe — but it is also the longest a
+  /// single stalled stream can hold up every other frame of its session
+  /// (keepalive results, acknowledgements, other streams), so keep it well
+  /// under the session liveness deadlines. The default (200 ms) covers
+  /// one cgroup CPU-quota period and a typical durable-write tail; a
+  /// consumer that stalls longer than this mid-stream loses the stream.
+  /// The value must be nonzero: a zero patience would terminate a stream
+  /// on the first full window without ever giving its consumer a chance.
+  pub fn with_session_stream_drain_patience(mut self, value: Duration) -> Result<Self> {
+    value.zero_checked("session stream drain patience")?;
+    self.stream_drain_patience = value;
     Ok(self)
   }
 
@@ -537,6 +560,12 @@ impl NodeConfig {
     self.keepalive_timeout
   }
 
+  /// How long the session reader waits for a stalled consumer per full
+  /// chunk window before terminating the stream as overloaded.
+  pub(crate) const fn stream_drain_patience(&self) -> Duration {
+    self.stream_drain_patience
+  }
+
   pub(crate) const fn trace_metadata_limits(&self) -> &TraceMetadataLimits {
     &self.trace_metadata_limits
   }
@@ -664,6 +693,11 @@ impl Default for NodeConfig {
       session_idle_timeout: Duration::from_secs(90),
       keepalive_schedule: default_keepalive_schedule(),
       keepalive_timeout: Duration::from_secs(60),
+      // Two hundred milliseconds per stall: long enough to ride out one
+      // cgroup CPU-quota period (100 ms by default) or a durable-write
+      // tail, short enough that a stalled stream holds up its session's
+      // other frames for well under a keepalive interval.
+      stream_drain_patience: Duration::from_millis(200),
       trace_metadata_limits: TraceMetadataLimits::default(),
       route_policy: None,
       endpoint_policy: None,
@@ -1059,6 +1093,8 @@ mod tests {
       .unwrap()
       .with_relay_hop_deadline(Duration::from_secs(9))
       .unwrap()
+      .with_session_stream_drain_patience(Duration::from_millis(750))
+      .unwrap()
       .with_receipt_retention(Duration::from_secs(7))
       .unwrap()
       .with_resource_removal_retention(Duration::from_secs(3_600), 1_024)
@@ -1073,6 +1109,10 @@ mod tests {
       Duration::from_secs(45)
     );
     assert_eq!(configured.relay_hop_deadline(), Duration::from_secs(9));
+    assert_eq!(
+      configured.stream_drain_patience(),
+      Duration::from_millis(750)
+    );
     assert_eq!(configured.receipt_retention(), Duration::from_secs(7));
     assert_eq!(
       configured.resource_removal_retention(),
@@ -1092,6 +1132,9 @@ mod tests {
         .unwrap_err(),
       NodeConfig::new()
         .with_relay_hop_deadline(Duration::ZERO)
+        .unwrap_err(),
+      NodeConfig::new()
+        .with_session_stream_drain_patience(Duration::ZERO)
         .unwrap_err(),
       NodeConfig::new()
         .with_receipt_retention(Duration::ZERO)
@@ -1171,6 +1214,10 @@ mod tests {
     assert!(config.recovery().maximum_backoff >= config.recovery().initial_backoff);
     // A k-hop relay attempt is bounded by k x the per-hop budget.
     assert_eq!(config.relay_hop_deadline(), Duration::from_secs(5));
+    // One consumer stall rides out a cgroup CPU-quota period (100 ms by
+    // default) or a durable-write tail, and stays well inside the
+    // keepalive interval it can hold up.
+    assert_eq!(config.stream_drain_patience(), Duration::from_millis(200));
   }
 
   /// The liveness setter accepts every disabled/ordered shape and the

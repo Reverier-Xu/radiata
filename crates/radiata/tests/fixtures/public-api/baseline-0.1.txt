@@ -550,6 +550,7 @@ pub fn radiata::NodeConfig::with_resource_removal_retention(self, core::time::Du
 pub fn radiata::NodeConfig::with_route_policy(self, radiata::QualifiedTag) -> Self
 pub fn radiata::NodeConfig::with_session_liveness(self, core::time::Duration, &str, core::time::Duration) -> radiata::Result<Self>
 pub fn radiata::NodeConfig::with_session_queue_limits(self, usize, usize) -> radiata::Result<Self>
+pub fn radiata::NodeConfig::with_session_stream_drain_patience(self, core::time::Duration) -> radiata::Result<Self>
 pub fn radiata::NodeConfig::with_task_reconcile_controller_slots(self, usize) -> radiata::Result<Self>
 pub fn radiata::NodeConfig::with_task_reconcile_extension_slots(self, usize) -> radiata::Result<Self>
 pub fn radiata::NodeConfig::with_task_reconcile_slots(self, usize, usize) -> radiata::Result<Self>

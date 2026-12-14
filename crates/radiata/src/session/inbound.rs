@@ -59,18 +59,6 @@ const INCOMING_STREAM_CHUNKS: usize = 8;
 /// bounded channel still never grows beyond window plus terminal.
 const INCOMING_STREAM_TERMINAL_SLOTS: usize = 1;
 
-/// How long the shared session reader waits for a live consumer to free a
-/// slot in its chunk window before it applies the overload policy, on the
-/// same scale as the session queue's `WAIT_BACKSTOP`. A burst above the
-/// window can reach the reader before the consumer task is first scheduled
-/// — the frames were already in the connection's receive buffer — so
-/// terminating on the spot would misread a healthy consumer as a stalled
-/// one. Each admitted stream spends this grace once: a consumer that frees
-/// a slot proves it is alive and the burst continues, while a consumer that
-/// never drains costs the shared reader one bounded patience and then ends
-/// through the explicit overload policy.
-const INCOMING_STREAM_DRAIN_PATIENCE: Duration = Duration::from_millis(50);
-
 /// The authenticated grant one established session confers on its read
 /// loop: the exact session incarnation (the identity forwarded hops bind
 /// their ownership to), the peer, and the negotiated feature set that gates
@@ -119,10 +107,12 @@ struct AdmittedStream {
   next_sequence: u64,
   context: Digest,
   admitted_at_millis: i64,
-  /// Whether this stream already spent its single bounded drain grace. One
-  /// grace per stream is what keeps the shared reader's stall bounded by
-  /// [`INCOMING_STREAM_DRAIN_PATIENCE`] independently of the stream's
-  /// length: after it, a full window is overload, not backpressure.
+  /// Whether this stream is currently spending its bounded drain grace.
+  /// The grace is per stall, not per stream: every chunk the reader
+  /// queues after a stall proves the consumer is draining again and
+  /// re-arms the grace, so a consumer that pauses briefly many times
+  /// across a long body is never terminated — only one that stays
+  /// stalled past the patience is.
   drain_grace_spent: bool,
 }
 
@@ -336,7 +326,14 @@ async fn handle_chunk(
   let trace = chunk.trace_id.clone();
   if forward::contains(&context.routing.forwarding, &trace) {
     forward::relay_chunk(&context.routing.forwarding, chunk).await;
-  } else if !deliver_chunk_local(chunk, incoming, frames).await {
+  } else if !deliver_chunk_local(
+    chunk,
+    incoming,
+    frames,
+    context.policy.stream_drain_patience,
+  )
+  .await
+  {
     warn!(trace_id = %trace, "incoming chunk sequence violation; closing session");
     return false;
   }
@@ -780,19 +777,25 @@ impl Drop for LocalLeg {
 /// session reader must stay responsive to the pongs, acknowledgements, and
 /// other streams of the same session, so one stalled consumer cannot park
 /// the whole connection. The per-stream window is the
-/// flow-control bound. A full window first spends the stream's single
-/// [`INCOMING_STREAM_DRAIN_PATIENCE`] grace — a burst whose frames were
-/// already buffered by the transport can reach the reader before the
-/// consumer task is first scheduled, and a live consumer frees a slot well
-/// inside that patience. A window still full on expiry is the stream's own
-/// overload: the stream is terminated — its consumer observes exactly one
-/// typed `StreamInterrupted` through the closed body channel — and the
-/// origin learns the interruption through a best-effort failed
-/// acknowledgement, exactly the status a destination-side mid-stream
-/// failure reports. The terminal slot stays reserved for the typed end, so
-/// a body that fits its window still completes cleanly.
+/// flow-control bound. A full window first spends a bounded `patience`
+/// grace — a burst whose frames were already buffered by the transport
+/// can reach the reader before the consumer task is first scheduled, and a
+/// live consumer frees a slot well inside that patience. A window still
+/// full on expiry is the stream's own overload: the stream is terminated
+/// — its consumer observes exactly one typed `StreamInterrupted` through
+/// the closed body channel — and the origin learns the interruption
+/// through a best-effort failed acknowledgement, exactly the status a
+/// destination-side mid-stream failure reports. The terminal slot stays
+/// reserved for the typed end, so a body that fits its window still
+/// completes cleanly.
+///
+/// The grace is per stall, not per stream: every chunk queued after a
+/// stall re-arms it, so a consumer that pauses briefly many times across a
+/// long body is never terminated. Only a consumer that stays stalled past
+/// the patience is.
 async fn deliver_chunk_local(
   chunk: ChunkFrame, incoming: &mut HashMap<TraceId, AdmittedStream>, frames: &BoundedSender,
+  patience: Duration,
 ) -> bool {
   let Some(admitted) = incoming.get_mut(&chunk.trace_id) else {
     // Unknown or already-terminated stream: drop the chunk.
@@ -821,14 +824,13 @@ async fn deliver_chunk_local(
     Err(mpsc::error::TrySendError::Full(chunk_item))
   } else {
     admitted.drain_grace_spent = true;
-    // Spend the stream's one grace on the first full window: wait, bounded
-    // by the patience, until the consumer frees a chunk slot *and* the
-    // terminal slot the window keeps in reserve. Reserving both is what
-    // keeps the policy honest — waiting for one slot alone would spend the
-    // terminal reservation and turn a live consumer's burst into a false
-    // overload.
+    // Spend the grace on this stall: wait, bounded by the patience, until
+    // the consumer frees a chunk slot *and* the terminal slot the window
+    // keeps in reserve. Reserving both is what keeps the policy honest —
+    // waiting for one slot alone would spend the terminal reservation and
+    // turn a live consumer's burst into a false overload.
     match tokio::time::timeout(
-      INCOMING_STREAM_DRAIN_PATIENCE,
+      patience,
       admitted
         .stream
         .reserve_many(INCOMING_STREAM_TERMINAL_SLOTS + 1),
@@ -850,7 +852,15 @@ async fn deliver_chunk_local(
     }
   };
   match delivered {
-    Ok(()) => true,
+    Ok(()) => {
+      // Every queued chunk proves the consumer is draining: re-arm the
+      // stall grace so the next full window gets its own bounded
+      // patience. A consumer that pauses briefly many times across a long
+      // body is never terminated; only one that stays stalled past the
+      // patience is.
+      admitted.drain_grace_spent = false;
+      true
+    }
     Err(error) => {
       // The consumer is gone (closed) or stayed stalled through its grace
       // (full). Either way this stream ends here, explicitly: dropping the

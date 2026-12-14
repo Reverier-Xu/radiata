@@ -39,6 +39,7 @@ fn test_context(
       Duration::from_secs(30),
       None,
       Duration::from_secs(15),
+      Duration::from_millis(200),
     ),
     crate::runtime::RuntimeClient::routing_only(
       mpsc::channel(4).0,
@@ -1449,7 +1450,7 @@ mod slow_consumer_tests {
   }
 
   /// Builds the registry + read loop plumbing around one consumer.
-  fn session_for(consumer: Arc<DrainingConsumer>) -> SessionPacketContext {
+  fn session_for(consumer: Arc<dyn PacketConsumer>) -> SessionPacketContext {
     let mut registry = ExtensionRegistry::new();
     registry.register_default().unwrap();
     registry
@@ -1458,7 +1459,7 @@ mod slow_consumer_tests {
           ProtocolTag::parse(PROTOCOL).unwrap(),
           FeatureTag::parse(FEATURE).unwrap(),
         ),
-        Arc::clone(&consumer) as Arc<dyn PacketConsumer>,
+        consumer,
       )
       .unwrap();
     context(registry)
@@ -1485,7 +1486,7 @@ mod slow_consumer_tests {
   #[tokio::test]
   async fn the_local_terminal_reaches_a_consumer_with_a_full_window() {
     let consumer = Arc::new(DrainingConsumer::new(None));
-    let context = Arc::new(session_for(Arc::clone(&consumer)));
+    let context = Arc::new(session_for(Arc::clone(&consumer) as Arc<dyn PacketConsumer>));
     let seed = 21_u32;
     let mut leg = LocalLeg::new(&context, trace(seed));
 
@@ -1722,7 +1723,7 @@ mod slow_consumer_tests {
   #[tokio::test]
   async fn a_burst_above_the_window_with_a_live_consumer_stays_byte_exact() {
     let consumer = Arc::new(DrainingConsumer::new(None));
-    let context = session_for(Arc::clone(&consumer));
+    let context = session_for(Arc::clone(&consumer) as Arc<dyn PacketConsumer>);
     let grant = grant();
     let (frames, mut frames_rx) = test_queue(16, 1 << 20);
     let pending_acks = PendingAdmissions::new(crate::session::stream::MAX_PENDING_ADMISSIONS);
@@ -1789,7 +1790,7 @@ mod slow_consumer_tests {
   async fn a_stalled_consumer_overloads_after_its_grace_without_holding_the_session() {
     let stalled = trace(20);
     let consumer = Arc::new(DrainingConsumer::new(Some(stalled.clone())));
-    let context = session_for(Arc::clone(&consumer));
+    let context = session_for(Arc::clone(&consumer) as Arc<dyn PacketConsumer>);
     let grant = grant();
     let (frames, mut frames_rx) = test_queue(16, 1 << 20);
     let pending_acks = PendingAdmissions::new(crate::session::stream::MAX_PENDING_ADMISSIONS);
@@ -1861,6 +1862,140 @@ mod slow_consumer_tests {
         .all(|(recorded, _)| recorded != &trace(20)),
       "the stalled consumer never completed a body"
     );
+  }
+
+  /// The drain grace is per stall, not per stream: a consumer that
+  /// pauses briefly before every read, so that every chunk past the
+  /// window finds it full and spends a grace, still receives the whole
+  /// body byte-exact. Under a per-stream grace the second full window
+  /// would terminate the stream; here each queued chunk re-arms the
+  /// grace for the next stall.
+  #[tokio::test]
+  async fn repeated_short_stalls_each_get_their_own_grace() {
+    const PAUSE: Duration = Duration::from_millis(20);
+    const CHUNKS: u64 = 6 * INCOMING_STREAM_CHUNKS as u64;
+
+    let consumer = Arc::new(PausingConsumer {
+      pause: PAUSE,
+      bodies: Arc::default(),
+      terminals: Arc::default(),
+    });
+    let context = session_for(Arc::clone(&consumer) as Arc<dyn PacketConsumer>);
+    let grant = grant();
+    let (frames, mut frames_rx) = test_queue(16, 1 << 20);
+    let pending_acks = PendingAdmissions::new(crate::session::stream::MAX_PENDING_ADMISSIONS);
+    let last_activity = Arc::new(std::sync::atomic::AtomicU64::new(1));
+
+    let mut expected = Vec::new();
+    let mut messages = Vec::new();
+    messages.push(open_frame(30));
+    for sequence in 0..CHUNKS {
+      let bytes = sequence.to_be_bytes();
+      expected.extend_from_slice(&bytes);
+      messages.push(chunk_frame_with(30, sequence, &bytes));
+    }
+    messages.push(end_frame(30));
+    let mut source = FramesSource {
+      messages: messages.into(),
+    };
+
+    tokio::time::timeout(
+      Duration::from_secs(10),
+      read_loop(
+        &mut source,
+        &grant,
+        &context,
+        &frames,
+        &pending_acks,
+        &last_activity,
+      ),
+    )
+    .await
+    .expect("the read loop must not stall on a consumer that keeps draining");
+
+    // Admission is the only acknowledgement: no stall ever reached the
+    // overload policy.
+    let ack = frames_rx.recv().await.unwrap();
+    let ack = crate::packet::wire::decode_ack(&ack.body, CONTROL_CBOR_LIMITS).unwrap();
+    assert_eq!(ack.status, AckStatus::Admitted);
+    assert!(
+      tokio::time::timeout(Duration::from_millis(100), frames_rx.recv())
+        .await
+        .is_err(),
+      "no stall may surface a failed acknowledgement"
+    );
+
+    let (body, terminal) = consumer.body_of(&trace(30)).await;
+    assert_eq!(terminal, None, "the body must complete, not interrupt");
+    assert_eq!(body, expected, "the body must arrive byte-exact");
+  }
+
+  /// A consumer that pauses before every read by `pause`, so the reader
+  /// meets a full window on every chunk past the first window and spends
+  /// a grace each time. Records each body and its terminal like
+  /// `DrainingConsumer`.
+  #[derive(Debug)]
+  struct PausingConsumer {
+    pause: Duration,
+    bodies: RecordedBodies,
+    terminals: RecordedTerminals,
+  }
+
+  impl PausingConsumer {
+    /// Waits (bounded) for the recorded body of `trace`, as
+    /// `DrainingConsumer::body_of` does.
+    async fn body_of(&self, trace: &TraceId) -> (Vec<u8>, Option<crate::ErrorKind>) {
+      let deadline = std::time::Instant::now() + Duration::from_secs(10);
+      loop {
+        let terminal = self
+          .terminals
+          .lock()
+          .unwrap()
+          .iter()
+          .find(|(recorded, _)| recorded == trace)
+          .map(|(_, terminal)| *terminal);
+        if let Some(terminal) = terminal {
+          let body = self
+            .bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(recorded, _)| recorded == trace)
+            .map(|(_, body)| body.clone())
+            .unwrap_or_default();
+          return (body, terminal);
+        }
+        assert!(
+          std::time::Instant::now() < deadline,
+          "the pausing consumer must finish its body"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+      }
+    }
+  }
+
+  impl PacketConsumer for PausingConsumer {
+    fn accept<'a>(&'a self, mut packet: IncomingStream) -> BoxFuture<'a, crate::Result<()>> {
+      let pause = self.pause;
+      let bodies = Arc::clone(&self.bodies);
+      let terminals = Arc::clone(&self.terminals);
+      Box::pin(async move {
+        let trace = packet.trace_id().clone();
+        let mut bytes = Vec::new();
+        let mut body = packet.body();
+        let terminal = loop {
+          tokio::time::sleep(pause).await;
+          match body.next().await {
+            Some(Ok(chunk)) => bytes.extend_from_slice(&chunk),
+            Some(Err(error)) => break Some(error.kind()),
+            None => break None,
+          }
+        };
+        bodies.lock().unwrap().push((trace.clone(), bytes));
+        terminals.lock().unwrap().push((trace, terminal));
+        Ok(())
+      })
+    }
   }
 }
 
