@@ -768,10 +768,16 @@ pub struct PageSpec {
 }
 
 impl PageSpec {
+  /// The first page of a paged view, holding at most `limit` items. A
+  /// zero `limit` is refused as [`crate::ErrorKind::InvalidInput`]; a
+  /// `limit` above the shared page maximum (64) is clamped to it, and the
+  /// returned page carries a continuation cursor when more items follow.
   pub fn first(limit: usize) -> Result<Self> {
     Self::build(None, limit)
   }
 
+  /// The page after `cursor`, with the same `limit` contract as
+  /// [`Self::first`].
   pub fn after(cursor: PageCursor, limit: usize) -> Result<Self> {
     Self::build(Some(cursor), limit)
   }

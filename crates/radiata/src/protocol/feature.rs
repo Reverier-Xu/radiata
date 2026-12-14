@@ -89,7 +89,7 @@ impl FeatureDefinition {
       return Err(Error::invalid_input("feature dependency self"));
     }
     if self.dependencies.contains(&tag) {
-      return Err(Error::invalid_input("feature dependency duplicate"));
+      return Err(Error::conflict("feature dependency duplicate"));
     }
     self.dependencies.push(tag);
     Ok(self)
@@ -101,7 +101,7 @@ impl FeatureDefinition {
       return Err(Error::invalid_input("feature conflict self"));
     }
     if self.conflicts.contains(&tag) {
-      return Err(Error::invalid_input("feature conflict duplicate"));
+      return Err(Error::conflict("feature conflict duplicate"));
     }
     self.conflicts.push(tag);
     Ok(self)
@@ -110,7 +110,7 @@ impl FeatureDefinition {
   /// Claims ownership of a domain-qualified protocol handler tag.
   pub fn protocol(mut self, tag: ProtocolTag) -> Result<Self> {
     if self.protocols.contains(&tag) {
-      return Err(Error::invalid_input("feature protocol duplicate"));
+      return Err(Error::conflict("feature protocol duplicate"));
     }
     self.protocols.push(tag);
     Ok(self)

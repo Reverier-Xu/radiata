@@ -150,7 +150,9 @@ impl Resources {
   /// Admission-time failures are the pure shape checks (a stopped node,
   /// a malformed write, a resource hook's rejection); the CAS outcome is
   /// effect-time and surfaces on the returned task's [`Task::wait`] (a
-  /// lost race as [`crate::ErrorKind::Conflict`]).
+  /// lost race as [`crate::ErrorKind::Conflict`]; an absent register —
+  /// never written, or removal evidence already swept — as
+  /// [`crate::ErrorKind::NotFound`], never `Conflict`).
   pub async fn put_expected(
     self, write: ResourceWrite, expected: ResourceVersion,
   ) -> Result<Task<ResourceMutationView>> {
@@ -172,7 +174,8 @@ impl Resources {
   ///
   /// Admission-time failures are the pure shape checks only (a stopped
   /// node); the stale-observation conflict and every commit failure are
-  /// effect-time and surface on the returned task's [`Task::wait`].
+  /// effect-time and surface on the returned task's [`Task::wait`] (an
+  /// absent register as [`crate::ErrorKind::NotFound`], never `Conflict`).
   pub async fn delete(
     self, name: ResourceName, expected: ResourceVersion,
   ) -> Result<Task<ResourceMutationView>> {
