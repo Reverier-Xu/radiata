@@ -52,6 +52,9 @@ jobs:
         with:
           components: rustfmt
 
+      - name: cache cargo
+        uses: Swatinem/rust-cache@v2
+
       - name: install taplo
         uses: taiki-e/install-action@v2
         with:
@@ -78,6 +81,9 @@ jobs:
         uses: dtolnay/rust-toolchain@nightly
         with:
           components: rustfmt, clippy
+
+      - name: cache cargo
+        uses: Swatinem/rust-cache@v2
 
       # The examples live outside the workspace on purpose (customer-style
       # consumers), so the workspace gates never see them: lint, format, and
@@ -111,6 +117,9 @@ jobs:
         uses: dtolnay/rust-toolchain@1.99.0
         with:
           components: clippy
+
+      - name: cache cargo
+        uses: Swatinem/rust-cache@v2
 
       - name: verify MSRV
         run: test "$(rustc +1.99.0 --version --verbose | awk '$1 == "release:" { print $2 }')" = "1.99.0"
@@ -187,6 +196,9 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+
+      - name: cache cargo
+        uses: Swatinem/rust-cache@v2
 
       - name: report stable toolchain
         run: rustc +stable --version --verbose
@@ -268,6 +280,9 @@ jobs:
 
       - name: install MSRV toolchain
         uses: dtolnay/rust-toolchain@1.99.0
+
+      - name: cache cargo
+        uses: Swatinem/rust-cache@v2
 
       # The starvation gate replays the transport-chaos incidents on a
       # single core: the lanes compile unpinned, then execute under
@@ -357,6 +372,9 @@ jobs:
         uses: dtolnay/rust-toolchain@1.99.0
         with:
           components: clippy
+
+      - name: cache cargo
+        uses: Swatinem/rust-cache@v2
 
       - name: record start
         id: start
@@ -452,6 +470,9 @@ jobs:
         uses: dtolnay/rust-toolchain@1.99.0
         with:
           components: clippy
+
+      - name: cache cargo
+        uses: Swatinem/rust-cache@v2
 
       - name: record start
         id: start
@@ -566,6 +587,9 @@ jobs:
       - name: install MSRV toolchain
         uses: dtolnay/rust-toolchain@1.99.0
 
+      - name: cache cargo
+        uses: Swatinem/rust-cache@v2
+
       - name: record start
         id: start
         shell: bash
@@ -624,6 +648,9 @@ jobs:
       - name: install MSRV toolchain
         uses: dtolnay/rust-toolchain@1.99.0
 
+      - name: cache cargo
+        uses: Swatinem/rust-cache@v2
+
       - name: install cargo-hack
         uses: taiki-e/install-action@v2
         with:
@@ -660,6 +687,9 @@ jobs:
 
       - name: install MSRV toolchain
         uses: dtolnay/rust-toolchain@1.99.0
+
+      - name: cache cargo
+        uses: Swatinem/rust-cache@v2
 
       - name: cargo test
         run: cargo +1.99.0 test --locked ${{ matrix.flags }}
@@ -770,6 +800,9 @@ jobs:
       - name: install nightly rust toolchain
         uses: dtolnay/rust-toolchain@nightly
 
+      - name: cache cargo
+        uses: Swatinem/rust-cache@v2
+
       - name: install cargo-public-api
         uses: taiki-e/install-action@v2
         with:
@@ -800,6 +833,9 @@ jobs:
 
       - name: install stable rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: cache cargo
+        uses: Swatinem/rust-cache@v2
 
       - name: install cargo-deny
         uses: taiki-e/install-action@v2
