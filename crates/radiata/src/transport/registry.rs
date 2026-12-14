@@ -83,6 +83,7 @@ use crate::{
 /// when the address is missing, while an addressless medium shares one
 /// bucket per transport class. Official and caller-defined transports
 /// declare the same value, so neither class carries a hidden privilege.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TransportAdmission {
   /// The medium reports every accepted peer's address; a missing address

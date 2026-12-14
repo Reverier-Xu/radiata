@@ -49,6 +49,7 @@ use crate::{Endpoint, Error, NodeId, QualifiedTag, Result, TransportName};
 /// time) or it failed (refused, timed out, reset). Strictly observational
 /// input — the policies below reorder candidates from these marks and
 /// never invent quality for a scheme they have not observed.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug)]
 pub enum DialObservation {
   /// The dial completed and the session was established.
