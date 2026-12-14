@@ -6,7 +6,9 @@
 
 use std::sync::Arc;
 
-use crate::{QualifiedTag, StoreKey, StoreNamespace, StoreRequirements, StoreValue, TransactionId};
+#[cfg(all(test, unix, feature = "redb"))]
+use crate::StoreRequirements;
+use crate::{QualifiedTag, StoreKey, StoreNamespace, StoreValue, TransactionId};
 
 pub(crate) fn namespace(name: &str) -> StoreNamespace {
   StoreNamespace::new(QualifiedTag::parse(&format!("radiata.woooo.tech/metadata/{name}")).unwrap())
@@ -25,20 +27,11 @@ pub(crate) fn transaction_id(index: u64) -> TransactionId {
 }
 
 /// The store requirements of the subprocess durability lanes (single
-/// source): unix directory barriers make the plain metadata profile
-/// sufficient; other platforms must require process-crash atomicity
-/// explicitly.
-#[cfg_attr(not(feature = "redb"), allow(dead_code))]
+/// source): the crash matrices are unix-only, where directory barriers
+/// make the plain metadata profile sufficient.
+#[cfg(all(test, unix, feature = "redb"))]
 pub(crate) fn crash_requirements() -> StoreRequirements {
-  #[cfg(unix)]
-  {
-    StoreRequirements::metadata()
-  }
-  #[cfg(not(unix))]
-  {
-    StoreRequirements::metadata()
-      .with_required_durability(crate::DurabilityLevel::ProcessCrashAtomic)
-  }
+  StoreRequirements::metadata()
 }
 
 #[cfg(all(test, feature = "redb"))]

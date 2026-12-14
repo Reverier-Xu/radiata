@@ -221,12 +221,6 @@ impl StoreRequirements {
   pub fn requires_exclusive_lifetime_lock(&self) -> bool {
     self.exclusive_lifetime_lock
   }
-
-  #[cfg(all(test, not(unix)))]
-  pub(crate) const fn with_required_durability(mut self, level: DurabilityLevel) -> Self {
-    self.required_durability = level;
-    self
-  }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
