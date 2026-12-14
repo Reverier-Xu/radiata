@@ -215,9 +215,20 @@ async fn an_event_trigger_matches_the_stream_and_skips_overlapping_fires() {
       .wait()
       .await
       .unwrap();
-    // The engine dispatches events sequentially: give it a beat so the
-    // first fire's admission is bookkept before the second event lands.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    if index == 0 {
+      // The engine dispatches events sequentially: the second event must
+      // land only once the first fire's admission is bookkept (the parked
+      // target has entered), so wait for that observable state instead of
+      // guessing a beat.
+      let started = Instant::now();
+      while runs.load(Ordering::SeqCst) < 1 {
+        assert!(
+          started.elapsed() < Duration::from_secs(30),
+          "the first fire never reached its target"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+      }
+    }
   }
   tokio::time::sleep(Duration::from_millis(500)).await;
   assert_eq!(
