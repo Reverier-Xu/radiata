@@ -926,10 +926,7 @@ mod learned_topology_tests {
       "an unacknowledged open ends as a typed interruption"
     );
     assert!(
-      matches!(
-        ack_rx.try_recv(),
-        Ok(Err(ErrorKind::StreamInterrupted))
-      ),
+      matches!(ack_rx.try_recv(), Ok(Err(ErrorKind::StreamInterrupted))),
       "the caller receives the typed interruption, never an admission"
     );
     assert!(

@@ -280,7 +280,11 @@ pub(crate) async fn announce_leave(
   let (resolved_tx, resolved_rx) = tokio::sync::oneshot::channel();
   let applied_signal = leave_applied.clone();
   let acked_waiter = acked.clone();
-  tokio::spawn(async move {
+  // The waiter is aborted below when neither outcome lands inside the
+  // budget: `applied_signal.wait()` has no further bump guaranteed once
+  // the leave times out, so a detached waiter would park for the
+  // incarnation's lifetime — one leaked task per timed-out leave.
+  let waiter = tokio::spawn(async move {
     // The receipt is the durable outcome; an admission acknowledgement is
     // the pre-receipt-peer outcome. Notify permits make the arming race
     // against a fast receipt harmless.
@@ -340,6 +344,7 @@ pub(crate) async fn announce_leave(
     .ok()
     .and_then(|resolved| resolved.ok())
     .unwrap_or(false);
+  waiter.abort();
   tracing::debug!(
     applied = applied_in_time,
     "leave announcement wait completed"

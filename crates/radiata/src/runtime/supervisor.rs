@@ -881,12 +881,30 @@ fn admit_packet(
     let _permit = permit;
     match admission.admit(&context, &packet, request).await {
       // The recorded route returns to the loop, which owns the pump
-      // `JoinSet` and spawns `run_outbound`.
+      // `JoinSet` and spawns `run_outbound`. The handoff wait is bounded:
+      // the loop can be busy serving a control command inline for longer
+      // than a scheduling window, and this task holds its admission
+      // permit across the send, so an unbounded wait would wedge the
+      // whole admission pool behind one stalled loop. Reserving a permit
+      // first keeps the handoff owned here until it is actually sent, so
+      // a timeout can still reject the request typed.
       Ok(Some(handoff)) => {
-        if let Err(mpsc::error::SendError(handoff)) = pump.send(handoff).await {
-          // The loop is gone: the request must observe a typed shutdown
-          // terminal, never a dangling admission decision.
-          admission.reject_shutdown(handoff);
+        let patience = packet.stream_drain_patience();
+        let permit = match pump.try_reserve() {
+          Ok(permit) => Some(permit),
+          Err(mpsc::error::TrySendError::Closed(_)) => None,
+          Err(mpsc::error::TrySendError::Full(_)) => tokio::time::timeout(patience, pump.reserve())
+            .await
+            .ok()
+            .and_then(|r| r.ok()),
+        };
+        match permit {
+          Some(permit) => permit.send(handoff),
+          None if pump.is_closed() => admission.reject_shutdown(handoff),
+          None => {
+            tracing::warn!("packet admission handoff timed out; rejecting overloaded");
+            admission.reject_overloaded(handoff);
+          }
         }
       }
       Ok(None) => {}

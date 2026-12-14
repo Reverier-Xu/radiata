@@ -166,6 +166,10 @@ impl Drop for ConsumerDrainGuard {
     let drain = tokio::spawn(async move { while consumers.join_next().await.is_some() {} });
     if let Ok(mut tasks) = self.drains.lock() {
       tasks.push(drain);
+    } else {
+      // A poisoned registry cannot track the drain, and a dropped handle
+      // only detaches: abort it so no task outlives the node untracked.
+      drain.abort();
     }
   }
 }
@@ -713,7 +717,9 @@ impl LocalLeg {
   /// bounded body channel. This pump feeds one stream, so the consumer's
   /// window is plain backpressure — the session reader's bounded overload
   /// policy exists to keep a shared connection responsive, which does not
-  /// apply here. A closed channel means the consumer is gone.
+  /// apply here. A closed channel means the consumer is gone. The wait is
+  /// still bounded by the drain patience: a consumer that never drains
+  /// its window must not park the pump forever.
   async fn deliver_chunk(&self, chunk: ChunkFrame) -> Result<(), ErrorKind> {
     let stream = {
       let incoming = self
@@ -726,10 +732,17 @@ impl LocalLeg {
         .map(|admitted| admitted.stream.clone())
         .ok_or(ErrorKind::StreamInterrupted)?
     };
-    stream
-      .send(StreamItem::Chunk(Arc::from(chunk.bytes.as_slice())))
-      .await
-      .map_err(|_| ErrorKind::StreamInterrupted)
+    let patience = self.packet.policy.stream_drain_patience;
+    match tokio::time::timeout(
+      patience,
+      stream.send(StreamItem::Chunk(Arc::from(chunk.bytes.as_slice()))),
+    )
+    .await
+    {
+      Ok(Ok(())) => Ok(()),
+      Ok(Err(_)) => Err(ErrorKind::StreamInterrupted),
+      Err(_elapsed) => Err(ErrorKind::Overloaded),
+    }
   }
 
   /// The local leg's typed terminal: awaits the consumer's window like a
@@ -741,7 +754,7 @@ impl LocalLeg {
   /// read loop keeps: the session reader bounds its own chunk sends to
   /// the window, while this pump's chunk sends only respect the channel's
   /// full capacity, so every slot can be holding a chunk when the end
-  /// arrives.
+  /// arrives. The wait is bounded by the drain patience like a chunk.
   async fn deliver_end(&self, reason: EndReason) -> bool {
     let terminal = terminal_item(reason);
     let admitted = self
@@ -751,7 +764,13 @@ impl LocalLeg {
       .ok()
       .and_then(|mut incoming| incoming.remove(&self.trace_id));
     match admitted {
-      Some(admitted) => admitted.stream.send(terminal).await.is_ok(),
+      Some(admitted) => {
+        let patience = self.packet.policy.stream_drain_patience;
+        matches!(
+          tokio::time::timeout(patience, admitted.stream.send(terminal)).await,
+          Ok(Ok(()))
+        )
+      }
       None => false,
     }
   }

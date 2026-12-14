@@ -327,6 +327,15 @@ impl PacketAdmission {
     request.reject(ErrorKind::ShuttingDown);
   }
 
+  /// The loop is alive but too busy to take the handoff inside the
+  /// bounded wait: the request observes typed backpressure instead of
+  /// parking its admission slot behind a stalled loop.
+  pub(super) fn reject_overloaded(&self, handoff: PumpHandoff) {
+    let request = handoff.request;
+    self.record_route_failure(&request.trace_id, ErrorKind::Overloaded);
+    request.reject(ErrorKind::Overloaded);
+  }
+
   /// Records one bounded terminal route failure for an outbound trace so
   /// asynchronous senders can observe it through `GetRoute`: identity and
   /// typed failure only, never a body or a fabricated selected node. An

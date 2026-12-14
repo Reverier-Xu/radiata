@@ -453,6 +453,10 @@ pub(super) fn track_connection_task(
   let handle = tokio::spawn(task);
   if let Ok(mut tasks) = tasks.lock() {
     tasks.push(handle);
+  } else {
+    // A poisoned registry cannot track the task, and a dropped handle
+    // only detaches: abort it so no connection task outlives the node.
+    handle.abort();
   }
 }
 

@@ -413,6 +413,13 @@ impl SessionPacketContext {
     self.parser_limits
   }
 
+  /// How long a bounded internal wait on a stalled consumer or queue
+  /// tolerates before it fails typed (see
+  /// `NodeConfig::with_session_stream_drain_patience`).
+  pub(crate) const fn stream_drain_patience(&self) -> Duration {
+    self.policy.stream_drain_patience
+  }
+
   /// The node's durable trace sink (see [`RoutingPlaneContext::trace_sink`]).
   pub(crate) fn trace_sink(&self) -> Option<&crate::routing::trace::TraceSink> {
     self.routing.trace_sink()
