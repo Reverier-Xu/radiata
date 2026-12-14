@@ -651,8 +651,6 @@ jobs:
         include:
           - name: no-default
             flags: --no-default-features
-          - name: json
-            flags: --no-default-features --features json
           - name: redb
             flags: --no-default-features --features redb
 

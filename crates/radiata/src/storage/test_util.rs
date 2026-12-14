@@ -1,8 +1,8 @@
 //! Shared value-construction helpers for storage test lanes.
 //!
-//! The JSON adapter lane (`json/helpers.rs`) and the backend-neutral
-//! contract suite (`contract_suite.rs`) share these constructors; a single
-//! definition prevents them from drifting.
+//! The backend-neutral contract suite (`contract_suite.rs`) and the
+//! crash matrices share these constructors; a single definition prevents
+//! them from drifting.
 
 use std::sync::Arc;
 
@@ -28,7 +28,7 @@ pub(crate) fn transaction_id(index: u64) -> TransactionId {
 /// source): unix directory barriers make the plain metadata profile
 /// sufficient; other platforms must require process-crash atomicity
 /// explicitly.
-#[cfg_attr(not(feature = "json"), allow(dead_code))]
+#[cfg_attr(not(feature = "redb"), allow(dead_code))]
 pub(crate) fn crash_requirements() -> StoreRequirements {
   #[cfg(unix)]
   {
@@ -41,7 +41,7 @@ pub(crate) fn crash_requirements() -> StoreRequirements {
   }
 }
 
-#[cfg(all(test, any(feature = "json", feature = "redb")))]
+#[cfg(all(test, feature = "redb"))]
 use std::{
   env, fs, io,
   path::{Path, PathBuf},
@@ -52,20 +52,20 @@ use std::{
 /// The crash-matrix child wait bound shared by every subprocess lane.
 /// The crash-matrix child timeout; crash-matrix lanes are test-only and
 /// never compile into fuzz builds.
-#[cfg(all(test, any(feature = "json", feature = "redb")))]
+#[cfg(all(test, feature = "redb"))]
 pub(crate) const CRASH_CHILD_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The environment variable through which a crash-matrix parent hands its
 /// child the path of the crash-point record. The path is the parent's
 /// choice alone: children never derive it, so no lane carries its own
 /// filename convention.
-#[cfg(all(test, any(feature = "json", feature = "redb")))]
+#[cfg(all(test, feature = "redb"))]
 pub(crate) const CRASH_RECORD_ENV: &str = "RADIATA_CRASH_POINT_RECORD";
 
 /// How much of each captured child stream a missing-record failure
 /// reports: enough for the child's own panic and the head of its
 /// backtrace.
-#[cfg(all(test, any(feature = "json", feature = "redb")))]
+#[cfg(all(test, feature = "redb"))]
 const CHILD_OUTPUT_TAIL_CHARS: usize = 2_000;
 
 /// Records that the scripted crash point was reached, then aborts the
@@ -85,7 +85,7 @@ const CHILD_OUTPUT_TAIL_CHARS: usize = 2_000;
 /// that cannot be recorded panics instead of aborting, so the parent
 /// reports that cause from the captured stderr tail rather than an
 /// unexplained missing record.
-#[cfg(all(test, any(feature = "json", feature = "redb")))]
+#[cfg(all(test, feature = "redb"))]
 pub(crate) fn abort_at_crash_point(point: u8) -> ! {
   let path = match env::var_os(CRASH_RECORD_ENV) {
     Some(path) => PathBuf::from(path),
@@ -118,7 +118,7 @@ pub(crate) fn abort_at_crash_point(point: u8) -> ! {
 /// them only after the child is reaped, so no read can deadlock against a
 /// still-writing child, and their tails explain a missing record without
 /// a re-run.
-#[cfg(all(test, any(feature = "json", feature = "redb")))]
+#[cfg(all(test, feature = "redb"))]
 pub(crate) fn run_crash_child(
   test_name: &str, dir_env: &str, point_env: &str, dir: &Path, point: u8, label: &str,
   extra_env: &[(&'static str, String)],
@@ -201,7 +201,7 @@ pub(crate) fn run_crash_child(
 /// The last [`CHILD_OUTPUT_TAIL_CHARS`] characters of one captured child
 /// stream: the child's own panic is the real cause of a missing
 /// crash-point record, and reporting it here saves a re-run.
-#[cfg(all(test, any(feature = "json", feature = "redb")))]
+#[cfg(all(test, feature = "redb"))]
 fn captured_tail(path: &Path) -> String {
   let bytes = fs::read(path).unwrap_or_default();
   let text = String::from_utf8_lossy(&bytes);
@@ -214,12 +214,12 @@ fn captured_tail(path: &Path) -> String {
 }
 
 /// The crash matrices' lock-window reopen helpers, compiled only where
-/// their caller matrices exist (test builds with the json or redb
+/// their caller matrices exist (test builds with the redb
 /// backend): a SIGKILLed crash child releases its lock when the process
 /// dies, but a loaded runner may schedule the parent's reopen before
 /// the release lands. Crash-matrix parents reopen through these, never
 /// through a bare open.
-#[cfg(all(test, any(feature = "json", feature = "redb")))]
+#[cfg(all(test, feature = "redb"))]
 pub(crate) mod crash_reopen {
   use std::{
     sync::Arc,

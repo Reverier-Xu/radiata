@@ -90,20 +90,11 @@ mod tests {
   use std::sync::Arc;
 
   use super::*;
-  #[cfg(any(all(feature = "json", unix), feature = "redb"))]
+  #[cfg(feature = "redb")]
   use crate::{
     StoreExpectation, StoreOperation, StoreTransaction, provider::StorageFactory,
     storage::test_util as util,
   };
-
-  #[cfg(all(feature = "json", unix))]
-  fn json_factory() -> (Option<tempfile::TempDir>, Arc<dyn StorageFactory>) {
-    let dir = tempfile::tempdir().unwrap();
-    (
-      None,
-      Arc::new(crate::storage::json::JsonStoreFactory::new(dir.keep())),
-    )
-  }
 
   #[cfg(feature = "redb")]
   fn redb_factory() -> (Option<tempfile::TempDir>, Arc<dyn StorageFactory>) {
@@ -119,19 +110,14 @@ mod tests {
   /// this table alone, so a new backend is one row here rather than a new
   /// copy of every gate test; the label names the backend in every
   /// assertion message and the factory opens a fresh store for it.
-  #[cfg(any(all(feature = "json", unix), feature = "redb"))]
+  #[cfg(feature = "redb")]
   struct BackendCase {
     label: &'static str,
     factory: fn() -> (Option<tempfile::TempDir>, Arc<dyn StorageFactory>),
   }
 
-  #[cfg(any(all(feature = "json", unix), feature = "redb"))]
+  #[cfg(feature = "redb")]
   const BACKEND_CASES: &[BackendCase] = &[
-    #[cfg(all(feature = "json", unix))]
-    BackendCase {
-      label: "json",
-      factory: json_factory,
-    },
     #[cfg(feature = "redb")]
     BackendCase {
       label: "redb",
@@ -139,7 +125,7 @@ mod tests {
     },
   ];
 
-  #[cfg(all(feature = "json", unix))]
+  #[cfg(feature = "redb")]
   async fn read_schema(storage: &dyn Storage) -> Option<String> {
     let snapshot = storage.snapshot().await.unwrap();
     let namespace = schema_namespace().unwrap();
@@ -150,10 +136,10 @@ mod tests {
   /// The open-time gate: a fresh store opens without any schema write
   /// (the absent record is the implicit baseline) and a reopen is
   /// equally quiet.
-  #[cfg(all(feature = "json", unix))]
-  #[tokio::test]
-  async fn metadata_open_gate_accepts_fresh_and_reopened_stores_without_writes() {
-    let (_dir, factory) = json_factory();
+  #[cfg(feature = "redb")]
+  async fn open_gate_accepts_fresh_and_reopened_stores_without_writes(case: &BackendCase) {
+    let backend = case.label;
+    let (_dir, factory) = (case.factory)();
     crate::storage::MetadataStore::open(&factory, std::time::Duration::from_secs(30))
       .await
       .unwrap();
@@ -163,20 +149,32 @@ mod tests {
       .await
       .unwrap();
     ensure_open_schema(raw.as_ref()).await.unwrap();
-    assert_eq!(read_schema(raw.as_ref()).await, None);
+    assert_eq!(
+      read_schema(raw.as_ref()).await,
+      None,
+      "{backend}: the open gate must not write a schema record"
+    );
     drop(raw);
     crate::storage::MetadataStore::open(&factory, std::time::Duration::from_secs(30))
       .await
       .unwrap();
   }
 
+  #[cfg(feature = "redb")]
+  #[tokio::test]
+  async fn metadata_open_gate_accepts_fresh_and_reopened_stores_without_writes_per_backend() {
+    for case in BACKEND_CASES {
+      open_gate_accepts_fresh_and_reopened_stores_without_writes(case).await;
+    }
+  }
+
   /// A store whose schema record names a version this build does not
   /// know fails closed on open without mutating anything.
-  #[cfg(all(feature = "json", unix))]
-  #[tokio::test]
-  async fn metadata_open_rejects_a_schema_version_outside_the_chain() {
+  #[cfg(feature = "redb")]
+  async fn open_rejects_a_schema_version_outside_the_chain(case: &BackendCase) {
     use crate::StoreOperation;
-    let (_dir, factory) = json_factory();
+    let backend = case.label;
+    let (_dir, factory) = (case.factory)();
     // Commit a foreign schema record through the raw storage before the
     // metadata store ever opens.
     let raw = factory
@@ -207,13 +205,25 @@ mod tests {
     let error = crate::storage::MetadataStore::open(&factory, std::time::Duration::from_secs(30))
       .await
       .unwrap_err();
-    assert_eq!(error.kind(), crate::ErrorKind::UnsupportedSchema);
+    assert_eq!(
+      error.kind(),
+      crate::ErrorKind::UnsupportedSchema,
+      "{backend}: open must reject a schema version outside the chain"
+    );
+  }
+
+  #[cfg(feature = "redb")]
+  #[tokio::test]
+  async fn metadata_open_rejects_a_schema_version_outside_the_chain_per_backend() {
+    for case in BACKEND_CASES {
+      open_rejects_a_schema_version_outside_the_chain(case).await;
+    }
   }
 
   /// The pending recovery path opens through the same gate: a store whose
   /// schema record names a version this build does not know fails closed
   /// there too, before any pending record is discovered.
-  #[cfg(any(all(feature = "json", unix), feature = "redb"))]
+  #[cfg(feature = "redb")]
   async fn pending_recovery_rejects_a_schema_version_outside_the_chain(case: &BackendCase) {
     let backend = case.label;
     let (_dir, factory) = (case.factory)();
@@ -261,7 +271,7 @@ mod tests {
     );
   }
 
-  #[cfg(any(all(feature = "json", unix), feature = "redb"))]
+  #[cfg(feature = "redb")]
   #[tokio::test]
   async fn pending_recovery_rejects_a_schema_version_outside_the_chain_per_backend() {
     for case in BACKEND_CASES {

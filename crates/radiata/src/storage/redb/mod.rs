@@ -8,8 +8,6 @@
 
 mod store;
 
-#[cfg(all(test, unix, feature = "json"))]
-pub(crate) use store::FIRST_COMMITTED_POINT;
 pub(crate) use store::RedbStoreFactory;
 // The crash-point hooks are test-only; the re-exports follow their
 // cross-module consumers: the identity crash matrices (either backend),

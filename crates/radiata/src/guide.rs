@@ -1023,9 +1023,9 @@
 //!
 //! # Storage
 //!
-//! Storage selection is explicit: `adapters::json_store` (test-only,
-//! built with the `json` feature), `adapters::redb_store` (production,
-//! built with the `redb` feature), or your own
+//! Storage selection is explicit: `adapters::redb_store` (production,
+//! built with the `redb` feature), `adapters::memory_store` (ephemeral,
+//! in-process), or your own
 //! [`StorageFactory`](crate::extension::StorageFactory) for other
 //! backends. Custom adapters that scan the store directly bridge
 //! through [`store_scan_stream`](crate::store_scan_stream).

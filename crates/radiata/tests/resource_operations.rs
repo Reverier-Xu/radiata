@@ -7,7 +7,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-#[cfg(any(feature = "json", feature = "redb"))]
+#[cfg(feature = "redb")]
 use radiata::extension::StorageFactory;
 use radiata::{
   Endpoint, EventOptions, EventReceive, NodeBuilder, NodeConfig, NodeHandle, PageSpec,
@@ -359,18 +359,8 @@ async fn maintenance_preserves_labels_and_emits_only_the_remote_commit() {
 }
 
 /// Restart lanes: a committed candidate survives a clean restart
-/// byte-exact on the real backends, and the restart emits no replayed
+/// byte-exact on the real backend, and the restart emits no replayed
 /// event.
-#[cfg(all(feature = "json", unix))]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn json_restart_preserves_labels_without_event_replay() {
-  let directory = tempfile::tempdir().unwrap();
-  restart_preserves_labels_without_event_replay(radiata::adapters::json_store(
-    directory.path().to_path_buf(),
-  ))
-  .await;
-}
-
 #[cfg(feature = "redb")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn redb_restart_preserves_labels_without_event_replay() {
@@ -381,7 +371,7 @@ async fn redb_restart_preserves_labels_without_event_replay() {
   .await;
 }
 
-#[cfg(any(feature = "json", feature = "redb"))]
+#[cfg(feature = "redb")]
 async fn restart_preserves_labels_without_event_replay(storage: Arc<dyn StorageFactory>) {
   let name = resource_name(9);
   // The same key provider instance serves both lifetimes: the persisted

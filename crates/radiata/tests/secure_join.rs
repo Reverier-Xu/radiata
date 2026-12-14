@@ -8,8 +8,6 @@
 use std::{sync::Arc, time::Duration};
 
 use radiata::{Endpoint, ErrorKind, MergeCredential, NodeBuilder, NodeHandle, PageSpec};
-#[cfg(all(unix, feature = "json"))]
-use tempfile::TempDir;
 
 mod common;
 
@@ -146,36 +144,6 @@ async fn start(storage: Arc<MemoryStorageFactory>, keys: Arc<ScriptedKeys>) -> N
   }
 }
 
-#[cfg(all(unix, feature = "json"))]
-async fn start_json(dir: &TempDir, keys: Arc<ScriptedKeys>) -> Node {
-  // A restart races the previous runtime's file-lock release: the store
-  // unlocks when the old runtime's task drops it, which can land a tick
-  // after the shutdown observation on a contended runner. The open
-  // retries briefly and bounded; every other failure stays fatal.
-  let deadline = std::time::Instant::now() + Duration::from_secs(15);
-  loop {
-    match NodeBuilder::new(radiata::adapters::json_store(dir.path().to_path_buf()))
-      .keys(keys.clone())
-      .start()
-      .await
-    {
-      Ok(handle) => {
-        return Node {
-          handle,
-          _keys: Arc::new(ScriptedKeys::full()),
-        };
-      }
-      Err(error)
-        if error.kind() == radiata::ErrorKind::StorageLocked
-          && std::time::Instant::now() < deadline =>
-      {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-      }
-      Err(error) => panic!("json node start: {error:?}"),
-    }
-  }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn secure_join_completes_exporter_bound_merge_and_persists_binding() {
   let receiver = start(
@@ -301,54 +269,6 @@ async fn born_with_cluster_serves_immediately_without_ceremony() {
 
   node.handle.shutdown().await.unwrap();
   merger.handle.shutdown().await.unwrap();
-}
-
-// The json backend provides OsCrashDurable only where the directory
-// barrier is available (unix); elsewhere the runtime requirement is
-// refused with a typed error, matching json_runtime's non-unix lane.
-#[cfg(all(unix, feature = "json"))]
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn secure_join_json_backend_round_trips_the_same_merge() {
-  let receiver_dir = tempfile::tempdir().unwrap();
-  let joiner_dir = tempfile::tempdir().unwrap();
-  let receiver_keys = Arc::new(ScriptedKeys::full_at(30_000));
-  let joiner_keys = Arc::new(ScriptedKeys::full_at(40_000));
-  let receiver = start_json(&receiver_dir, receiver_keys.clone()).await;
-  let joiner = start_json(&joiner_dir, joiner_keys.clone()).await;
-
-  let issued = receiver
-    .handle
-    .credentials()
-    .rotate()
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
-  let listener = receiver
-    .handle
-    .listeners()
-    .create(Endpoint::parse("wss://127.0.0.1:0").unwrap())
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
-
-  // The json restart lane contends with the parallel powerset suite, so
-  // the merge uses the same bounded-retry helper as the memory lanes.
-  let secret = issued.credential().expose_secret().to_owned();
-  let merge = merge_with_retry(&joiner.handle, listener.endpoint(), &secret).await;
-
-  // Both sides persist through reopen: shutdown and restart the merging
-  // node on the same directory proves the adopted binding survived.
-  joiner.handle.shutdown().await.unwrap();
-  let restarted = start_json(&joiner_dir, joiner_keys.clone()).await;
-  let local = restarted.handle.local_node().await.unwrap();
-  assert_eq!(local.node_id(), merge.node());
-
-  receiver.handle.shutdown().await.unwrap();
-  restarted.handle.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

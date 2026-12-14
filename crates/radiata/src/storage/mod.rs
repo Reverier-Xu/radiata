@@ -1025,13 +1025,9 @@ pub(crate) mod test_util;
 pub(crate) use row::{RegisterTuple, RowEnvelope, RowVersion};
 pub(crate) mod contract_suite;
 pub(crate) mod incumbent;
-#[cfg(feature = "json")]
-pub(crate) mod json;
 pub(crate) mod memory;
 pub(crate) mod migration;
 
-#[cfg(all(test, unix, feature = "json", feature = "redb"))]
-pub(crate) mod mixed_e2e;
 pub(crate) mod pending;
 pub(crate) mod receipt;
 #[cfg(feature = "redb")]

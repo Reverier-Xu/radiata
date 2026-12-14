@@ -159,16 +159,6 @@ pub mod adapters {
 
   use crate::extension::{KeyProvider, StorageFactory};
 
-  /// Creates a test-only immutable JSON generation store factory rooted at
-  /// `path`.
-  ///
-  /// The directory must exist. The factory holds one alias-safe exclusive
-  /// lifetime lock per open store and never overwrites a final generation.
-  #[cfg(feature = "json")]
-  pub fn json_store(path: PathBuf) -> Arc<dyn StorageFactory> {
-    Arc::new(crate::storage::json::JsonStoreFactory::new(path))
-  }
-
   /// Creates a production redb store factory rooted at the database file
   /// `path`.
   ///
@@ -192,7 +182,7 @@ pub mod adapters {
   ///
   /// This constructor exists for tests, examples, and nodes whose
   /// metadata is deliberately ephemeral; a production node needs a
-  /// durable backend ([`json_store`], [`redb_store`]). The same
+  /// durable backend ([`redb_store`]). The same
   /// implementation is the storage contract suite's oracle, so a backend
   /// author can compare their own adapter against it by running
   /// [`crate::contract::run_storage_contract`] over both.

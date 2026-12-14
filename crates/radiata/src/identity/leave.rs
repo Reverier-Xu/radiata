@@ -1455,7 +1455,7 @@ mod tests {
   }
 }
 
-#[cfg(all(test, unix, any(feature = "json", feature = "redb")))]
+#[cfg(all(test, unix, feature = "redb"))]
 mod crash {
   //! Subprocess durability matrix for the leave transition.
   //!
@@ -1465,8 +1465,7 @@ mod crash {
   //! leave resume — and proves the outcome equals exactly the untouched
   //! control (the intent never committed) or the completed control
   //! (replacement identity, wiped metadata, former-key tombstone, no
-  //! intent), never a mixed or partial phase. The matrix runs against
-  //! every compiled backend (JSON and redb).
+  //! intent), never a mixed or partial phase.
 
   use std::{sync::Arc, time::Duration};
 
@@ -1490,36 +1489,20 @@ mod crash {
   const CRASH_POINT_ENV: &str = "RADIATA_LEAVE_CRASH_POINT";
   const CRASH_PHASE_ENV: &str = "RADIATA_LEAVE_CRASH_PHASE";
   const CRASH_BACKEND_ENV: &str = "RADIATA_LEAVE_CRASH_BACKEND";
-  #[cfg(feature = "json")]
-  use crate::storage::json::LAST_POINT as JSON_LAST_POINT;
   #[cfg(feature = "redb")]
   use crate::storage::redb::LAST_POINT as REDB_LAST_POINT;
 
   /// The crash backends compiled into this test binary, with each commit
   /// path's boundary count.
-  // The cfg-gated pushes defeat vec! construction; the allow documents
-  // that the list is compile-time constant, not dynamically extended.
-  #[allow(clippy::vec_init_then_push)]
   fn backends() -> Vec<(&'static str, u8)> {
-    let mut backends = Vec::with_capacity(2);
-    #[cfg(feature = "json")]
-    backends.push(("json", JSON_LAST_POINT));
-    #[cfg(feature = "redb")]
-    backends.push(("redb", REDB_LAST_POINT));
-    backends
+    vec![("redb", REDB_LAST_POINT)]
   }
 
   fn factory(backend: &str, directory: &std::path::Path) -> Arc<dyn StorageFactory> {
     match backend {
-      #[cfg(feature = "json")]
-      "json" => Arc::new(crate::storage::json::JsonStoreFactory::new(
-        directory.to_path_buf(),
-      )),
-      #[cfg(feature = "redb")]
       "redb" => Arc::new(crate::storage::redb::RedbStoreFactory::new(
         directory.join("store.redb"),
       )),
-      #[allow(unreachable_patterns)]
       _ => panic!("backend {backend} not compiled into this test binary"),
     }
   }
@@ -1527,11 +1510,7 @@ mod crash {
   /// Arms the selected backend's compiled-in commit-path hook.
   fn select_point(backend: &str, point: u8) {
     match backend {
-      #[cfg(feature = "json")]
-      "json" => crate::storage::json::select_crash_point(point),
-      #[cfg(feature = "redb")]
       "redb" => crate::storage::redb::select_crash_point(point),
-      #[allow(unreachable_patterns)]
       _ => panic!("backend {backend} not compiled into this test binary"),
     }
   }
@@ -1540,7 +1519,7 @@ mod crash {
   /// create from 5000 and parents from 6000, and every provider
   /// pre-registers 5000..6008, so a reopen resolves any persisted handle
   /// without ever reusing one.
-  #[cfg(all(test, unix, any(feature = "json", feature = "redb")))]
+  #[cfg(all(test, unix, feature = "redb"))]
   fn keyed_providers() -> (Arc<ScriptedKeys>, Arc<ScriptedKeys>) {
     let child_keys = ScriptedKeys::full_at(5_000);
     let parent_keys = ScriptedKeys::full_at(6_000);
@@ -1551,7 +1530,7 @@ mod crash {
     (child_keys, parent_keys)
   }
 
-  #[cfg(all(test, unix, any(feature = "json", feature = "redb")))]
+  #[cfg(all(test, unix, feature = "redb"))]
   async fn open(
     factory: &Arc<dyn StorageFactory>,
   ) -> (
@@ -1565,7 +1544,7 @@ mod crash {
   /// Opens with the entropy sequence started far past every child draw:
   /// a resume must never regenerate a transaction id the crashed child
   /// already used (the store's used-id markers would fail it closed).
-  #[cfg(all(test, unix, any(feature = "json", feature = "redb")))]
+  #[cfg(all(test, unix, feature = "redb"))]
   async fn open_with_entropy_offset(
     factory: &Arc<dyn StorageFactory>, entropy_offset: u128,
   ) -> (

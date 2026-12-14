@@ -10,7 +10,7 @@
 //! non-secret identifiers — are allowed in logs by decision; only secret
 //! bytes are forbidden.
 
-#[cfg(all(test, feature = "json", unix))]
+#[cfg(all(test, unix))]
 use std::sync::Mutex;
 use std::{sync::Arc, time::Duration};
 
@@ -19,7 +19,7 @@ use radiata::{
   ProtocolTag, QualifiedTag, RoutingPolicy, StreamMetadata, StreamPolicy, StreamTarget,
   extension::KeyProvider,
 };
-#[cfg(all(test, feature = "json", unix))]
+#[cfg(all(test, unix))]
 use radiata::{ResourceLabels, ResourceName, ResourceUri, ResourceWrite};
 
 mod common;
@@ -27,13 +27,13 @@ mod common;
 use common::{MemoryStorageFactory, ScriptedKeys};
 
 /// Captures every emitted log line for the log-capture scan.
-#[cfg(all(test, feature = "json", unix))]
+#[cfg(all(test, unix))]
 #[derive(Clone, Default)]
 struct LogCapture {
   buffer: Arc<Mutex<Vec<u8>>>,
 }
 
-#[cfg(all(test, feature = "json", unix))]
+#[cfg(all(test, unix))]
 impl std::io::Write for LogCapture {
   fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
     self.buffer.lock().unwrap().extend_from_slice(bytes);
@@ -45,7 +45,7 @@ impl std::io::Write for LogCapture {
   }
 }
 
-#[cfg(all(test, feature = "json", unix))]
+#[cfg(all(test, unix))]
 impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
   type Writer = LogCapture;
 
@@ -232,10 +232,9 @@ async fn observability_snapshot_covers_bounded_responsibilities() {
 /// Contextual values (paths, addresses, bodies, labels, selectors) may
 /// appear by decision; only secret bytes are forbidden.
 ///
-/// The lane mounts a real filesystem path through the JSON adapter, so
-/// it requires the `json` feature and the unix directory barrier the
-/// full-node open demands.
-#[cfg(all(test, feature = "json", unix))]
+/// The lane runs the full node workflow on the in-memory adapter; the
+/// unix gate is the full-node open's platform requirement.
+#[cfg(all(test, unix))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn credential_secrets_never_enter_the_emitted_log_stream() {
   let capture = LogCapture::default();
@@ -245,29 +244,7 @@ async fn credential_secrets_never_enter_the_emitted_log_stream() {
     .try_init()
     .unwrap();
 
-  // A distinctive storage path through the JSON adapter.
-  let directory = tempfile::tempdir().unwrap();
-  let storage_marker = directory.path().join("log-lane-directory-7x2q");
-  std::fs::create_dir(&storage_marker).unwrap();
-
-  let keys: Arc<dyn KeyProvider> = Arc::new(ScriptedKeys::full_at(3_710_000));
-  let factory = radiata::adapters::json_store(storage_marker.clone());
-  let mut issuer = {
-    let config = NodeConfig::new()
-      .with_anti_entropy_schedule("{*}-{*}-{*}T{*}:{*}:{*}Z")
-      .unwrap();
-    let handle = NodeBuilder::new(factory)
-      .keys(keys)
-      .config(config)
-      .start()
-      .await
-      .unwrap();
-    Node {
-      handle,
-      endpoint: Endpoint::parse("wss://127.0.0.1:0").unwrap(),
-      id: None,
-    }
-  };
+  let mut issuer = start_node(1).await;
   let mut member = start_node(3).await;
 
   issuer.id = Some(issuer.handle.local_node().await.unwrap().node_id().clone());
@@ -381,7 +358,7 @@ async fn credential_secrets_never_enter_the_emitted_log_stream() {
   );
 }
 
-#[cfg(all(test, feature = "json", unix))]
+#[cfg(all(test, unix))]
 fn marker_body(
   marker: Arc<[u8]>,
 ) -> impl futures_core::Stream<Item = radiata::Result<Arc<[u8]>>> + Send {

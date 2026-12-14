@@ -854,7 +854,7 @@ fn digest_store_value(value: &[u8]) -> Digest {
 /// `ForgetReceipt` holds only over a stored receipt carrying the exact
 /// operation digest. The result is a pure predicate: it mutates nothing
 /// and never observes anything outside the closures.
-#[cfg_attr(not(any(feature = "json", feature = "redb")), allow(dead_code))]
+#[cfg_attr(not(feature = "redb"), allow(dead_code))]
 pub fn condition_matches(
   mut entry: impl FnMut(&StoreNamespace, &StoreKey) -> Result<Option<Digest>>,
   mut receipt: impl FnMut(&TransactionId) -> Result<Option<Digest>>, operation: &StoreOperation,
@@ -916,7 +916,7 @@ fn expectation_matches(digest: Option<Digest>, expected: &StoreExpectation) -> b
 /// be returned to the caller without applying anything. The function is
 /// a pure decision over the closures: it mutates nothing and the apply
 /// phase after a `None` remains the backend's own atomic obligation.
-#[cfg_attr(not(any(feature = "json", feature = "redb")), allow(dead_code))]
+#[cfg_attr(not(feature = "redb"), allow(dead_code))]
 pub fn commit_precheck(
   transaction: &StoreTransaction,
   mut receipt: impl FnMut(&TransactionId) -> Result<Option<CommitReceipt>>,
@@ -961,7 +961,7 @@ pub fn commit_precheck(
 /// and no receipt is [`ReconcileOutcome::Aborted`]. The lookup itself
 /// stays at each call site so every adapter keeps its exact read order
 /// and error contexts.
-#[cfg_attr(not(any(feature = "json", feature = "redb")), allow(dead_code))]
+#[cfg_attr(not(feature = "redb"), allow(dead_code))]
 pub(crate) fn classify_receipt(
   receipt: Option<CommitReceipt>, digest: &Digest,
 ) -> ReconcileOutcome {

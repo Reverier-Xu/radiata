@@ -833,12 +833,12 @@ mod tests {
 
   /// A stored revocation survives a reopen exactly (old-or-new storage
   /// semantics for the single conditional transaction).
-  #[cfg(all(unix, feature = "json"))]
+  #[cfg(all(unix, feature = "redb"))]
   #[tokio::test]
-  async fn revoked_binding_survives_reopen_on_json() {
+  async fn revoked_binding_survives_reopen_on_redb() {
     let directory = tempfile::tempdir().unwrap();
-    let factory: Arc<dyn StorageFactory> = Arc::new(crate::storage::json::JsonStoreFactory::new(
-      directory.path().to_path_buf(),
+    let factory: Arc<dyn StorageFactory> = Arc::new(crate::storage::redb::RedbStoreFactory::new(
+      directory.path().join("store.redb"),
     ));
     let store = MetadataStore::open(&factory, Duration::from_secs(10))
       .await
@@ -865,11 +865,11 @@ mod tests {
 ///
 /// Mirrors the resource crash lane: the parent seeds the trusted binding,
 /// the child revokes it under deterministic entropy while aborting inside
-/// the JSON commit path, and the parent proves the store reopens to
+/// the backend commit path, and the parent proves the store reopens to
 /// exactly the old (trusted, not revoked) or the new (trusted and revoked
 /// under the exact key) state — never a partial revocation or a damaged
 /// binding — and that the child's transaction reconciles consistently.
-#[cfg(all(test, unix, any(feature = "json", feature = "redb")))]
+#[cfg(all(test, unix, feature = "redb"))]
 mod crash {
   use std::sync::Arc;
 
@@ -917,23 +917,12 @@ mod crash {
   const CRASH_POINT_ENV: &str = "RADIATA_REVOKE_CRASH_POINT";
   const CRASH_BACKEND_ENV: &str = "RADIATA_REVOKE_CRASH_BACKEND";
   const CHILD_ENTROPY_SEED: u8 = 11;
-  #[cfg(feature = "json")]
-  use crate::storage::json::LAST_POINT as JSON_LAST_POINT;
-  #[cfg(feature = "redb")]
   use crate::storage::redb::LAST_POINT as REDB_LAST_POINT;
 
   /// The crash backends compiled into this test binary, with each commit
   /// path's boundary count.
-  // The cfg-gated pushes defeat vec! construction; the allow documents
-  // that the list is compile-time constant, not dynamically extended.
-  #[allow(clippy::vec_init_then_push)]
   fn backends() -> Vec<(&'static str, u8)> {
-    let mut backends = Vec::with_capacity(2);
-    #[cfg(feature = "json")]
-    backends.push(("json", JSON_LAST_POINT));
-    #[cfg(feature = "redb")]
-    backends.push(("redb", REDB_LAST_POINT));
-    backends
+    vec![("redb", REDB_LAST_POINT)]
   }
 
   fn subject() -> NodeId {
@@ -946,15 +935,9 @@ mod crash {
 
   fn factory(backend: &str, directory: &std::path::Path) -> Arc<dyn StorageFactory> {
     match backend {
-      #[cfg(feature = "json")]
-      "json" => Arc::new(crate::storage::json::JsonStoreFactory::new(
-        directory.to_path_buf(),
-      )),
-      #[cfg(feature = "redb")]
       "redb" => Arc::new(crate::storage::redb::RedbStoreFactory::new(
         directory.join("store.redb"),
       )),
-      #[allow(unreachable_patterns)]
       _ => panic!("backend {backend} not compiled into this test binary"),
     }
   }
@@ -962,11 +945,7 @@ mod crash {
   /// Arms the selected backend's compiled-in commit-path hook.
   fn select_point(backend: &str, point: u8) {
     match backend {
-      #[cfg(feature = "json")]
-      "json" => crate::storage::json::select_crash_point(point),
-      #[cfg(feature = "redb")]
       "redb" => crate::storage::redb::select_crash_point(point),
-      #[allow(unreachable_patterns)]
       _ => panic!("backend {backend} not compiled into this test binary"),
     }
   }

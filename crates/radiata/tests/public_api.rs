@@ -5,19 +5,14 @@
 //! or implemented from outside the crate, solely through `radiata::*`. A
 //! signature that disappears, renames, or changes shape breaks this build.
 //!
-//! The cluster-driving test mounts the test-only JSON adapter, so the
-//! file requires the `json` feature and the unix directory barrier (the
-//! json_runtime precedent).
-
-#![cfg(all(feature = "json", unix))]
+//! The cluster-driving test mounts the in-memory adapter, so the
+//! file needs no storage feature.
 
 use std::{
   sync::{Arc, Mutex},
   time::Duration,
 };
 
-#[cfg(all(feature = "json", unix))]
-use radiata::adapters::json_store;
 use radiata::{
   BoxFuture, CommitOutcome, CommitReceipt, ConnectivityStatus, CreatedKey,
   DeclareInterruptedTransactionUncommitted, DeliveryAck, Digest, Endpoint, EventOptions,
@@ -642,14 +637,11 @@ fn config_and_registry_are_externally_constructible() {
 /// The full verb surface drives one real two-node cluster from outside
 /// the crate: every public resource accessor verb, node operation verb,
 /// and event subscription is dispatched.
-#[cfg(all(feature = "json", unix))]
-#[cfg(all(feature = "json", unix))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_typed_facade_signature_drives_a_real_cluster() {
   use futures_core::Stream as _;
   init_tracing();
-  let directory = tempfile::tempdir().unwrap();
-  let factory = json_store(directory.path().to_path_buf());
+  let factory = radiata::adapters::memory_store();
   let keys: Arc<dyn KeyProvider> = PubKeys::new();
 
   let issuer = start(factory.clone(), keys.clone()).await;
@@ -1262,7 +1254,7 @@ async fn every_typed_facade_signature_drives_a_real_cluster() {
 /// adapter constructor hands back the open `KeyProvider` trait object,
 /// and a real directory backs create/replay/reconcile/delete plus the
 /// strict Ed25519 verification the runtime performs.
-#[cfg(all(feature = "json", unix))]
+#[cfg(unix)]
 #[tokio::test]
 async fn file_key_store_is_externally_drivable() {
   let dir = tempfile::tempdir().unwrap();

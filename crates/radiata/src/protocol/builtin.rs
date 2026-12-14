@@ -71,8 +71,6 @@ use super::tag::{
   CATEGORY_PROTOCOLS, CATEGORY_RESOURCES, CATEGORY_ROUTE_POLICIES, CATEGORY_SCHEMAS,
   CATEGORY_STATUS, CATEGORY_TASKS, CATEGORY_TRANSPORTS,
 };
-#[cfg(feature = "json")]
-use crate::storage::json::{GENERATION_SCHEMA, LOCK_SCHEMA, STORE_SCHEMA};
 use crate::{
   identity::{
     cleanup::{CHECKPOINT_SCHEMA, CLEANUP_RECORD_SCHEMA},
@@ -160,12 +158,6 @@ pub(crate) const BUILTIN_TAGS: &[&str] = &[
   // crate, which cannot be referenced from the library.
   "radiata.woooo.tech/schemas/v1/failure-replay",
   IDENTITY_BINDING_SCHEMA,
-  #[cfg(feature = "json")]
-  GENERATION_SCHEMA,
-  #[cfg(feature = "json")]
-  STORE_SCHEMA,
-  #[cfg(feature = "json")]
-  LOCK_SCHEMA,
   KEY_CREATION_INTENT_SCHEMA,
   KEY_DELETED_SCHEMA,
   KEY_DELETION_INTENT_SCHEMA,
@@ -295,14 +287,9 @@ mod tests {
   };
 
   /// The pinned size of each category. A new built-in tag (or a removal)
-  /// must update the table and this count together. The three json-backed
-  /// schema tags are inventory entries only when the json feature is
-  /// compiled in.
+  /// must update the table and this count together.
   const EXPECTED_COUNTS: &[(&str, usize)] = &[
-    (
-      CATEGORY_SCHEMAS,
-      if cfg!(feature = "json") { 26 } else { 23 },
-    ),
+    (CATEGORY_SCHEMAS, 23),
     (CATEGORY_CRYPTO, 8),
     (CATEGORY_METADATA, 20),
     (CATEGORY_PROTOCOLS, 3),
@@ -340,11 +327,6 @@ mod tests {
     "src/routing.rs",
     "src/routing/trace.rs",
     "src/storage/families.rs",
-    // The json document source joins the build only with its feature;
-    // scanning it in a json-less build would flag its schema literals
-    // against an inventory that excludes them.
-    #[cfg(feature = "json")]
-    "src/storage/json/document.rs",
     "src/storage/migration.rs",
     "src/storage/pending.rs",
     "src/task/mod.rs",

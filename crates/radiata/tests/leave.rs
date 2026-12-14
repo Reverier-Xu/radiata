@@ -19,7 +19,7 @@ use radiata::{
   ResourceName, ResourceUri, ResourceWrite, Result, ShutdownReason, Signature,
   extension::KeyProvider,
 };
-#[cfg(any(feature = "json", feature = "redb"))]
+#[cfg(feature = "redb")]
 use radiata::{Selector, extension::StorageFactory};
 
 mod common;
@@ -72,7 +72,7 @@ impl LeaveKeys {
     KeyCreateState::Present(created)
   }
 
-  #[cfg(any(feature = "json", feature = "redb"))]
+  #[cfg(feature = "redb")]
   fn deleted_count(&self) -> usize {
     self.deleted.lock().unwrap().len()
   }
@@ -617,16 +617,6 @@ async fn leave_without_peers_completes_without_waiting() {
 /// After the leave and a restart, the store shows no old
 /// identity metadata — no cluster, members, trust, or resources — while
 /// the replacement identity runs and the old key is provider-deleted.
-#[cfg(all(feature = "json", unix))]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn json_leave_restart_shows_only_the_replacement() {
-  let directory = tempfile::tempdir().unwrap();
-  leave_restart_shows_only_the_replacement(radiata::adapters::json_store(
-    directory.path().to_path_buf(),
-  ))
-  .await;
-}
-
 #[cfg(feature = "redb")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn redb_leave_restart_shows_only_the_replacement() {
@@ -649,32 +639,6 @@ async fn redb_leave_restart_shows_only_the_replacement() {
 /// back to reciprocal trust, one descriptor digest per member, and the
 /// restarted member observed as `Active` and `Connected`, never a
 /// leave.
-/// The json adapter refuses os-crash-durable requirements on non-unix
-/// platforms by design (no directory-barrier evidence), so the json
-/// variant of the restart probe is unix-only; windows is covered by the
-/// redb variant below.
-#[cfg(all(feature = "json", unix))]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn json_restarted_node_passively_reconnects() {
-  {
-    use std::sync::Once;
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
-      let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new("radiata=debug"))
-        .with_test_writer()
-        .try_init();
-    });
-  }
-  let peer_directory = tempfile::tempdir().unwrap();
-  let directory = tempfile::tempdir().unwrap();
-  restarted_node_passively_reconnects(
-    radiata::adapters::json_store(peer_directory.path().to_path_buf()),
-    radiata::adapters::json_store(directory.path().to_path_buf()),
-  )
-  .await;
-}
-
 #[cfg(feature = "redb")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn redb_restarted_node_passively_reconnects() {
@@ -687,7 +651,7 @@ async fn redb_restarted_node_passively_reconnects() {
   .await;
 }
 
-#[cfg(any(feature = "json", feature = "redb"))]
+#[cfg(feature = "redb")]
 async fn restarted_node_passively_reconnects(
   peer_storage: Arc<dyn StorageFactory>, storage: Arc<dyn StorageFactory>,
 ) {
@@ -812,7 +776,7 @@ async fn restarted_node_passively_reconnects(
 /// member as `Active` (an unannounced outage is not a leave) and
 /// `Connected` (the recovery-seeded session is live in its metadata
 /// plane).
-#[cfg(any(feature = "json", feature = "redb"))]
+#[cfg(feature = "redb")]
 async fn restart_views_agree(
   restarted: &NodeHandle, peer: &NodeHandle, restarted_id: &radiata::NodeId,
   peer_id: &radiata::NodeId,
@@ -847,7 +811,7 @@ async fn restart_views_agree(
 }
 
 /// One end's trust binding for `target`, if its trust page holds it.
-#[cfg(any(feature = "json", feature = "redb"))]
+#[cfg(feature = "redb")]
 async fn trust_view_of(
   handle: &NodeHandle, target: &radiata::NodeId,
 ) -> Option<radiata::TrustedIdentityView> {
@@ -863,14 +827,14 @@ async fn trust_view_of(
 }
 
 /// One end's member view of `target`, if its reopened store holds it.
-#[cfg(any(feature = "json", feature = "redb"))]
+#[cfg(feature = "redb")]
 async fn member_view_of(
   handle: &NodeHandle, target: &radiata::NodeId,
 ) -> Option<radiata::MemberView> {
   handle.members().get(target.clone()).await.unwrap()
 }
 
-#[cfg(any(feature = "json", feature = "redb"))]
+#[cfg(feature = "redb")]
 async fn leave_restart_shows_only_the_replacement(storage: Arc<dyn StorageFactory>) {
   let keys = Arc::new(LeaveKeys::default());
   let provider: Arc<dyn KeyProvider> = keys.clone();
