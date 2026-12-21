@@ -5,6 +5,8 @@ use std::{
   time::Duration,
 };
 
+use sha2::{Digest as ShaDigest, Sha256};
+
 use crate::{
   Digest,
   simulation::{
@@ -448,25 +450,20 @@ fn bounded_word(word: u64, maximum: u64) -> u64 {
   ((u128::from(word) * u128::from(maximum + 1)) >> 64) as u64
 }
 
-const DECISION_DOMAIN: u64 = 0x5349_4D4E_4554_0002;
-const FRAME_DOMAIN: u64 = 0x4652_414D_455F_4944;
-const FROM_DOMAIN: u64 = 0x4652_4F4D_5F4E_4F44;
-const TO_DOMAIN: u64 = 0x544F_5F4E_4F44_455F;
-const COPY_LANE_DOMAIN: u64 = 0x434F_5059_4C41_4E45;
+const DECISION_DOMAIN: &str = "radiata.woooo.tech/simulation/decision/v1";
 
 fn decision_word(seed: u64, frame: FrameId, link: LinkKey, copy: u8, lane: u8) -> u64 {
-  let mut value = mix64(seed ^ DECISION_DOMAIN);
-  value = mix64(value ^ frame.value() ^ FRAME_DOMAIN);
-  value = mix64(value ^ link.from().value() ^ FROM_DOMAIN);
-  value = mix64(value ^ link.to().value() ^ TO_DOMAIN);
-  mix64(value ^ (u64::from(copy) << 8) ^ u64::from(lane) ^ COPY_LANE_DOMAIN)
-}
-
-fn mix64(mut value: u64) -> u64 {
-  value = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
-  value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-  value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-  value ^ (value >> 31)
+  let mut hasher = Sha256::new();
+  hasher.update(DECISION_DOMAIN.as_bytes());
+  hasher.update(seed.to_be_bytes());
+  hasher.update(frame.value().to_be_bytes());
+  hasher.update(link.from().value().to_be_bytes());
+  hasher.update(link.to().value().to_be_bytes());
+  hasher.update([copy, lane]);
+  let digest = hasher.finalize();
+  u64::from_be_bytes([
+    digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+  ])
 }
 
 fn reorder_deadline(deadline: u64, window: u64) -> SimResult<u64> {

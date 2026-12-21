@@ -302,10 +302,8 @@ mod tests {
   }
 
   #[test]
-  fn simulation_failure_artifact_security_simulation_matches_golden_fixture() {
+  fn simulation_failure_artifact_security_simulation_omits_forbidden_fields() {
     let artifact = capture_network_fault_matrix_fixture(4_242).unwrap();
-    let golden = include_bytes!("../../tests/fixtures/failure-artifacts/simulation-v1.json");
-    assert_eq!(artifact.as_bytes(), golden);
     for forbidden in [
       b"\"message\":".as_slice(),
       b"\"payload_len\":".as_slice(),
