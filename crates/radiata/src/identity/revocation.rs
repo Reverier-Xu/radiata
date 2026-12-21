@@ -44,7 +44,7 @@ pub(crate) const REVOCATION_RECORD_SCHEMA: &str = "radiata.woooo.tech/schemas/v1
 pub(crate) const REVOCATION_RECORD_DOMAIN: &str = "radiata.woooo.tech/crypto/v1/revocation-record";
 
 canonical_record! {
-  wire RevocationRecordWire for RevocationRecordV1 vis [pub(crate)] {
+  wire RevocationRecordWire for RevocationRecord vis [pub(crate)] {
     schema REVOCATION_RECORD_SCHEMA,
     version u16 1,
     limits FLAT_RECORD_LIMITS,
@@ -65,14 +65,14 @@ canonical_record! {
 
 /// One issuer-signed convergent revocation tombstone.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct RevocationRecordV1 {
+pub(crate) struct RevocationRecord {
   subject: NodeId,
   subject_key: PublicKey,
   issuer: NodeId,
   signature: Signature,
 }
 
-impl RevocationRecordV1 {
+impl RevocationRecord {
   pub(crate) const fn new(
     subject: NodeId, subject_key: PublicKey, issuer: NodeId, signature: Signature,
   ) -> Self {
@@ -112,7 +112,7 @@ impl RevocationRecordV1 {
 /// The retained-binding admission view the shared issuer/subject check
 /// (`records::verify_retained_bindings`) runs over for
 /// this family.
-impl records::IssuerSignedTombstone for RevocationRecordV1 {
+impl records::IssuerSignedTombstone for RevocationRecord {
   fn issuer_node(&self) -> &NodeId {
     self.issuer()
   }
@@ -138,7 +138,7 @@ impl records::IssuerSignedTombstone for RevocationRecordV1 {
 pub(crate) async fn sign_revocation_record(
   context: &super::lifecycle::LocalIdentityContext, keys: &Arc<dyn KeyProvider>, subject: &NodeId,
   expected_key: &PublicKey,
-) -> Result<RevocationRecordV1> {
+) -> Result<RevocationRecord> {
   let bindings = trusted_bindings(context.store()).await?;
   match bindings.get(subject) {
     Some(bound) if bound == expected_key => {}
@@ -147,10 +147,10 @@ pub(crate) async fn sign_revocation_record(
   }
   let identity = context.identity();
   let signature = records::sign_tombstone(context, keys, REVOCATION_RECORD_DOMAIN, |identity| {
-    RevocationRecordV1::encode_signed_body(subject, expected_key, identity.node())
+    RevocationRecord::encode_signed_body(subject, expected_key, identity.node())
   })
   .await?;
-  Ok(RevocationRecordV1::new(
+  Ok(RevocationRecord::new(
     subject.clone(),
     expected_key.clone(),
     identity.node().clone(),
@@ -179,8 +179,8 @@ pub(crate) fn revocation_key(subject: &NodeId) -> StoreKey {
 /// issuer-signature verification against retained bindings before they
 /// reached the merge.
 fn revocation_merge(stored: &[u8], fresh: &[u8]) -> Result<TerminalWinner> {
-  let stored_record = RevocationRecordV1::decode(stored)?;
-  let fresh_record = RevocationRecordV1::decode(fresh)?;
+  let stored_record = RevocationRecord::decode(stored)?;
+  let fresh_record = RevocationRecord::decode(fresh)?;
   if stored_record.subject_key() != fresh_record.subject_key() {
     return Err(Error::conflict("revocation record"));
   }
@@ -257,7 +257,7 @@ impl RevokeStoreOutcome {
 /// closed instead of letting the revoke land against a stale key (the
 /// custody-lane precedent in `deletion.rs`).
 pub(crate) async fn revoke_binding_ctx(
-  store: &MetadataStore, entropy: &dyn Entropy, record: &RevocationRecordV1,
+  store: &MetadataStore, entropy: &dyn Entropy, record: &RevocationRecord,
 ) -> Result<RevokeStoreOutcome> {
   let _permit = store.write_permit().await;
   let (binding_namespace, binding_key) = records::identity_binding_key(record.subject())?;
@@ -269,7 +269,7 @@ pub(crate) async fn revoke_binding_ctx(
     .await?
     .ok_or_else(|| Error::not_found("revocation subject"))?;
   let binding_digest = binding_value.digest().clone();
-  let binding = records::IdentityBindingV1::decode(
+  let binding = records::IdentityBinding::decode(
     &RowEnvelope::open(binding_value.as_bytes())
       .map_err(|_| Error::invalid_input("identity binding"))?,
   )
@@ -283,7 +283,7 @@ pub(crate) async fn revoke_binding_ctx(
   let (expected, transition) = match snapshot.get(&namespace, &store_key).await? {
     Some(existing) => {
       let stored_payload = RowEnvelope::open(existing.as_bytes())?;
-      let existing_record = RevocationRecordV1::decode(&stored_payload)?;
+      let existing_record = RevocationRecord::decode(&stored_payload)?;
       if existing_record == *record {
         return Ok(RevokeStoreOutcome::AlreadyRevoked);
       }
@@ -360,7 +360,7 @@ pub(crate) async fn revoke_binding_ctx(
 /// The returned transition distinguishes a first revocation from an
 /// evidence-only replacement and an unchanged replay.
 pub(crate) async fn persist_revocation_ctx(
-  store: &MetadataStore, entropy: &dyn Entropy, record: &RevocationRecordV1,
+  store: &MetadataStore, entropy: &dyn Entropy, record: &RevocationRecord,
 ) -> Result<RevocationTransition> {
   let _permit = store.write_permit().await;
   records::verify_retained_bindings(
@@ -404,7 +404,7 @@ pub(crate) async fn revoked_key_ctx(
     return Ok(None);
   };
   Ok(Some(
-    RevocationRecordV1::decode(&RowEnvelope::open(value.as_bytes())?)?
+    RevocationRecord::decode(&RowEnvelope::open(value.as_bytes())?)?
       .subject_key()
       .clone(),
   ))
@@ -465,14 +465,14 @@ mod tests {
   use ed25519_dalek::Signer as _;
 
   use super::{
-    REVOCATION_RECORD_DOMAIN, RevocationRecordV1, RevocationTransition, RevokeStoreOutcome,
+    REVOCATION_RECORD_DOMAIN, RevocationRecord, RevocationTransition, RevokeStoreOutcome,
     is_revoked_ctx, persist_revocation_ctx, revoke_binding_ctx, revoked_key_ctx,
   };
   use crate::{
     ErrorKind, NodeId, PublicKey, Signature, StoreExpectation,
     api::SystemEntropy,
     identity::{
-      records::{self, IdentityBindingV1},
+      records::{self, IdentityBinding},
       signature::signature_message,
     },
     provider::StorageFactory,
@@ -500,10 +500,10 @@ mod tests {
   /// Builds the exact issuer-signed tombstone the store-level revoke
   /// commits (the signature is deterministic, so crash-matrix dry runs
   /// and child processes construct byte-identical records).
-  fn signed_record(subject: &NodeId, subject_key: &PublicKey) -> RevocationRecordV1 {
-    let body = RevocationRecordV1::encode_signed_body(subject, subject_key, &issuer()).unwrap();
+  fn signed_record(subject: &NodeId, subject_key: &PublicKey) -> RevocationRecord {
+    let body = RevocationRecord::encode_signed_body(subject, subject_key, &issuer()).unwrap();
     let signature = issuer_signing().sign(&signature_message(REVOCATION_RECORD_DOMAIN, &body));
-    RevocationRecordV1::new(
+    RevocationRecord::new(
       subject.clone(),
       subject_key.clone(),
       issuer(),
@@ -539,7 +539,7 @@ mod tests {
             snapshot.revision(),
             &crate::LabelSet::new(),
             Arc::from(
-              IdentityBindingV1::new(node.clone(), key.clone())
+              IdentityBinding::new(node.clone(), key.clone())
                 .encode()
                 .unwrap(),
             ),
@@ -583,7 +583,7 @@ mod tests {
       super::namespace().unwrap(),
       64,
       records::skip_none,
-      RevocationRecordV1::decode,
+      RevocationRecord::decode,
     )
     .await
     .unwrap();
@@ -642,11 +642,11 @@ mod tests {
 
   fn foreign_signed_record(
     issuer: &NodeId, signing: &ed25519_dalek::SigningKey, subject_key: &PublicKey,
-  ) -> RevocationRecordV1 {
+  ) -> RevocationRecord {
     use ed25519_dalek::Signer as _;
-    let body = RevocationRecordV1::encode_signed_body(&subject(), subject_key, issuer).unwrap();
+    let body = RevocationRecord::encode_signed_body(&subject(), subject_key, issuer).unwrap();
     let signature = signing.sign(&signature_message(REVOCATION_RECORD_DOMAIN, &body));
-    RevocationRecordV1::new(
+    RevocationRecord::new(
       subject(),
       subject_key.clone(),
       issuer.clone(),
@@ -871,14 +871,14 @@ mod crash {
   use tempfile::TempDir;
 
   use super::{
-    REVOCATION_RECORD_DOMAIN, RevocationRecordV1, RevokeStoreOutcome, revoke_binding_ctx,
+    REVOCATION_RECORD_DOMAIN, RevocationRecord, RevokeStoreOutcome, revoke_binding_ctx,
     revoked_key_ctx,
   };
   use crate::{
     CommitReceipt, NodeId, PublicKey, ReconcileOutcome, Signature, StoreExpectation,
     api::SystemEntropy,
     identity::{
-      records::{self, IdentityBindingV1},
+      records::{self, IdentityBinding},
       signature::signature_message,
     },
     provider::StorageFactory,
@@ -896,11 +896,11 @@ mod crash {
     ed25519_dalek::SigningKey::from_bytes(&[0x2A; 32])
   }
 
-  fn signed_record(subject: &NodeId, subject_key: &PublicKey) -> RevocationRecordV1 {
+  fn signed_record(subject: &NodeId, subject_key: &PublicKey) -> RevocationRecord {
     use ed25519_dalek::Signer as _;
-    let body = RevocationRecordV1::encode_signed_body(subject, subject_key, &issuer()).unwrap();
+    let body = RevocationRecord::encode_signed_body(subject, subject_key, &issuer()).unwrap();
     let signature = issuer_signing().sign(&signature_message(REVOCATION_RECORD_DOMAIN, &body));
-    RevocationRecordV1::new(
+    RevocationRecord::new(
       subject.clone(),
       subject_key.clone(),
       issuer(),
@@ -969,7 +969,7 @@ mod crash {
             &store_key,
             snapshot.revision(),
             &crate::LabelSet::new(),
-            Arc::from(IdentityBindingV1::new(subject(), key()).encode().unwrap()),
+            Arc::from(IdentityBinding::new(subject(), key()).encode().unwrap()),
           )
           .unwrap(),
         }],
@@ -1072,10 +1072,9 @@ mod crash {
           .await
           .unwrap()
           .expect("the trusted binding survives every crash point");
-        let binding = IdentityBindingV1::decode(
-          &crate::storage::RowEnvelope::open(binding.as_bytes()).unwrap(),
-        )
-        .unwrap();
+        let binding =
+          IdentityBinding::decode(&crate::storage::RowEnvelope::open(binding.as_bytes()).unwrap())
+            .unwrap();
         assert_eq!(binding.public_key(), &key());
         drop(snapshot);
         drop(reopened);

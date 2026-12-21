@@ -87,7 +87,7 @@ impl StoreSnapshot for EmptySnapshot {
       if namespace == &schema && key == &migration::schema_key() {
         return Ok(Some(migration::encode_schema_record(
           migration::BASE_RECORD_KIND,
-          migration::METADATA_SCHEMA_V1,
+          migration::METADATA_SCHEMA,
         )));
       }
       Ok(None)

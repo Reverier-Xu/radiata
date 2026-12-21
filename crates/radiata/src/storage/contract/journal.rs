@@ -20,7 +20,7 @@ use crate::{
   provider::StorageFactory,
   storage::{
     MetadataStore,
-    pending::{PendingCleanupOutcome, PendingTransactionV1, pending_key, pending_namespace},
+    pending::{PendingCleanupOutcome, PendingTransaction, pending_key, pending_namespace},
     receipt::{
       ACTIVE_MARKER_VALUE, ReceiptCleanupOutcome, ReceiptReferenceChange, ReceiptReferenceOutcome,
       ReceiptReferenceToken, internal_namespace, reference_edge_key, reference_head_key,
@@ -77,7 +77,7 @@ async fn identity_records_journaled_prepare_writes_exact_plan_record_and_marker(
   };
   assert_eq!(record_namespace, &pending_namespace);
   assert_eq!(record_key, &pending_key);
-  let record = PendingTransactionV1::decode(record_value.as_bytes()).unwrap();
+  let record = PendingTransaction::decode(record_value.as_bytes()).unwrap();
   assert_eq!(record.purpose(), JOURNAL_PURPOSE);
   assert_eq!(record.transaction(), prepared.id());
   assert_eq!(record.base_revision(), &base_revision);
@@ -519,7 +519,7 @@ async fn identity_records_journaled_malformed_and_multiple_pending_fail_closed()
     expected: StoreExpectation::Absent,
     value: value(b"binding"),
   }];
-  let valid = PendingTransactionV1::encode_for_test(
+  let valid = PendingTransaction::encode_for_test(
     JOURNAL_PURPOSE,
     &contract_transaction_id(440),
     &reference_revision(1),
@@ -565,7 +565,7 @@ async fn identity_records_journaled_malformed_and_multiple_pending_fail_closed()
   );
   drop(store);
 
-  let mismatched = PendingTransactionV1::encode_for_test(
+  let mismatched = PendingTransaction::encode_for_test(
     "other-purpose",
     &contract_transaction_id(440),
     &reference_revision(1),
@@ -578,7 +578,7 @@ async fn identity_records_journaled_malformed_and_multiple_pending_fail_closed()
   );
   assert_eq!(open().await.unwrap_err().kind(), ErrorKind::StorageCorrupt);
 
-  let self_referencing = PendingTransactionV1::encode_for_test(
+  let self_referencing = PendingTransaction::encode_for_test(
     JOURNAL_PURPOSE,
     &contract_transaction_id(440),
     &reference_revision(1),

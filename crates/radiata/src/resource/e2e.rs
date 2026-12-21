@@ -24,11 +24,11 @@ use crate::{
   Endpoint, LabelKey, LabelSet, LabelValue, NodeId, PublicKey, ResourceUri,
   api::SystemEntropy,
   membership::{
-    NODE_DESCRIPTOR_NAMESPACE, NodeDescriptorV1, page as member_page, store as descriptor_store,
+    NODE_DESCRIPTOR_NAMESPACE, NodeDescriptor, page as member_page, store as descriptor_store,
   },
   paging::PAGE_MAX_ITEMS,
   provider::StorageFactory,
-  resource::{ResourceName, ResourceRecordV1, page as resource_page, store as resource_store},
+  resource::{ResourceName, ResourceRecord, page as resource_page, store as resource_store},
   storage::{
     MetadataStore,
     contract::{ReferenceFactory, required_capabilities},
@@ -65,8 +65,8 @@ fn labels() -> LabelSet {
 #[allow(clippy::too_many_arguments)]
 fn resource(
   name: &ResourceName, timestamp_millis: i64, writer: &NodeId, uri: &str,
-) -> ResourceRecordV1 {
-  ResourceRecordV1::new(
+) -> ResourceRecord {
+  ResourceRecord::new(
     name.clone(),
     LabelValue::parse("document").unwrap(),
     ResourceUri::parse(uri).unwrap(),
@@ -79,9 +79,9 @@ fn resource(
   .unwrap()
 }
 
-fn descriptor(node: &NodeId, revision: u64, seed: [u8; 32]) -> NodeDescriptorV1 {
+fn descriptor(node: &NodeId, revision: u64, seed: [u8; 32]) -> NodeDescriptor {
   let key = PublicKey::from_bytes(SigningKey::from_bytes(&seed).verifying_key().to_bytes());
-  NodeDescriptorV1::new(
+  NodeDescriptor::new(
     node.clone(),
     key,
     vec![Endpoint::parse(&format!("wss://127.0.0.1:{:04}", revision * 1000 % 64000)).unwrap()],
@@ -98,7 +98,7 @@ async fn open_store() -> (Arc<dyn StorageFactory>, MetadataStore) {
   (factory, store)
 }
 
-async fn put_resource(store: &MetadataStore, record: &ResourceRecordV1) {
+async fn put_resource(store: &MetadataStore, record: &ResourceRecord) {
   match resource_store::commit_record_ctx(store, &SystemEntropy, record)
     .await
     .unwrap()
@@ -108,7 +108,7 @@ async fn put_resource(store: &MetadataStore, record: &ResourceRecordV1) {
   }
 }
 
-async fn put_descriptor(store: &MetadataStore, descriptor: &NodeDescriptorV1) {
+async fn put_descriptor(store: &MetadataStore, descriptor: &NodeDescriptor) {
   descriptor_store::store_descriptor_ctx(store, &SystemEntropy, descriptor)
     .await
     .unwrap();

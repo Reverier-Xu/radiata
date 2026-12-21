@@ -990,13 +990,8 @@ mod tests {
     reference: &Arc<crate::storage::contract::ReferenceFactory>, seed: u64, endpoint: Endpoint,
   ) {
     let node = member_id(seed);
-    let descriptor = crate::membership::NodeDescriptorV1::new(
-      node.clone(),
-      member_key(seed),
-      vec![endpoint],
-      1,
-      1,
-    );
+    let descriptor =
+      crate::membership::NodeDescriptor::new(node.clone(), member_key(seed), vec![endpoint], 1, 1);
     let namespace =
       crate::storage::families::namespace(crate::storage::families::NODE_DESCRIPTOR_NAMESPACE)
         .unwrap();
@@ -1011,7 +1006,7 @@ mod tests {
     );
     let (binding_namespace, binding_key) =
       crate::identity::records::identity_binding_key(&node).unwrap();
-    let binding = crate::identity::records::IdentityBindingV1::new(node, member_key(seed));
+    let binding = crate::identity::records::IdentityBinding::new(node, member_key(seed));
     crate::identity::testing::inject_enveloped_entry(
       reference,
       &binding_namespace,
@@ -1444,7 +1439,7 @@ mod tests {
     // The member's published order: the refusing wss endpoint first, the
     // never-observed panicwire endpoint second.
     let (refused_port, refused_holder) = refusing_peer().await;
-    let descriptor = crate::membership::NodeDescriptorV1::new(
+    let descriptor = crate::membership::NodeDescriptor::new(
       member_id(101),
       member_key(101),
       vec![
@@ -1466,7 +1461,7 @@ mod tests {
     );
     let (binding_namespace, binding_key) =
       crate::identity::records::identity_binding_key(&member_id(101)).unwrap();
-    let binding = crate::identity::records::IdentityBindingV1::new(member_id(101), member_key(101));
+    let binding = crate::identity::records::IdentityBinding::new(member_id(101), member_key(101));
     crate::identity::testing::inject_enveloped_entry(
       &reference,
       &binding_namespace,

@@ -1673,11 +1673,11 @@ mod tests {
 
   fn descriptor_with_labels(
     node_index: u8, revision: u64, set: LabelSet,
-  ) -> crate::membership::NodeDescriptorV1 {
+  ) -> crate::membership::NodeDescriptor {
     use crate::identity::testing::scripted_signing;
     let signing = scripted_signing(u64::from(node_index));
     let public_key = crate::PublicKey::from_bytes(signing.verifying_key().to_bytes());
-    crate::membership::NodeDescriptorV1::new(
+    crate::membership::NodeDescriptor::new(
       node(node_index),
       public_key,
       vec![Endpoint::parse(&format!("wss://node-{node_index}:9000")).unwrap()],

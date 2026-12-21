@@ -13,7 +13,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use super::{ResourceName, ResourceRecordV1, ResourceVersion};
+use super::{ResourceName, ResourceRecord, ResourceVersion};
 /// The durable namespace holding one register per resource name.
 pub(crate) use crate::storage::families::RESOURCE_RECORD_NAMESPACE;
 use crate::{
@@ -36,13 +36,13 @@ fn record_key(name: &ResourceName) -> StoreKey {
 /// path, the corrupt-incumbent policy, the retention sweep, the public
 /// select page, and the reconcile lane's projection) opens the envelope
 /// the same one way.
-pub(crate) fn decode_stored_row(bytes: &[u8]) -> Result<ResourceRecordV1> {
-  ResourceRecordV1::decode(&RowEnvelope::open(bytes)?)
+pub(crate) fn decode_stored_row(bytes: &[u8]) -> Result<ResourceRecord> {
+  ResourceRecord::decode(&RowEnvelope::open(bytes)?)
 }
 
 /// The register row's content-derived envelope version: the record's own
 /// writer-timestamp tuple (see [`RowVersion`]).
-fn register_row_version(record: &ResourceRecordV1) -> RowVersion {
+fn register_row_version(record: &ResourceRecord) -> RowVersion {
   RowVersion::register_tuple(RegisterTuple {
     timestamp_millis: record.timestamp_millis(),
     writer: record.writer().clone(),
@@ -82,7 +82,7 @@ pub(crate) enum ResourceCommitOutcome {
   /// plain put loser stays an accepted write). The payload names
   /// the stored winner; production callers deliberately ignore it,
   /// tests read it.
-  Superseded(#[allow(dead_code)] ResourceRecordV1),
+  Superseded(#[allow(dead_code)] ResourceRecord),
   /// The commit ended indeterminate: the caller must reconcile the
   /// pending transaction identity before knowing whether old or new
   /// metadata won. The register reopens to exactly one of them.
@@ -105,7 +105,7 @@ pub(crate) enum ResourceCommitOutcome {
 /// again after its owner's next plain put.
 pub(crate) async fn read_record_ctx(
   store: &MetadataStore, name: &ResourceName,
-) -> Result<Option<ResourceRecordV1>> {
+) -> Result<Option<ResourceRecord>> {
   let namespace = namespace()?;
   let value = store
     .snapshot()
@@ -115,7 +115,7 @@ pub(crate) async fn read_record_ctx(
   let Some(value) = value else {
     return Ok(None);
   };
-  Ok(Some(ResourceRecordV1::decode(&RowEnvelope::open(
+  Ok(Some(ResourceRecord::decode(&RowEnvelope::open(
     value.as_bytes(),
   )?)?))
 }
@@ -129,7 +129,7 @@ pub(crate) async fn read_record_ctx(
 /// unconditional entry remains for the crate's test install helpers.
 #[cfg(test)]
 pub(crate) async fn commit_record_ctx(
-  store: &MetadataStore, entropy: &dyn Entropy, record: &ResourceRecordV1,
+  store: &MetadataStore, entropy: &dyn Entropy, record: &ResourceRecord,
 ) -> Result<ResourceCommitOutcome> {
   commit_expected_record_ctx(store, entropy, record, None).await
 }
@@ -158,7 +158,7 @@ pub(crate) async fn commit_record_ctx(
 /// reports the same not-found an empty register does — the caller's
 /// remedy is the plain put that repairs the row.
 pub(crate) async fn commit_expected_record_ctx(
-  store: &MetadataStore, entropy: &dyn Entropy, record: &ResourceRecordV1,
+  store: &MetadataStore, entropy: &dyn Entropy, record: &ResourceRecord,
   expected: Option<&ResourceVersion>,
 ) -> Result<ResourceCommitOutcome> {
   let _permit = store.write_permit().await;
@@ -223,8 +223,8 @@ pub(crate) async fn commit_expected_record_ctx(
 /// undecodable stored incumbent is non-evidence: the incoming record
 /// installs over it through the normal exact-CAS Put.
 pub(crate) async fn commit_page_batch_ctx(
-  store: &MetadataStore, entropy: &dyn Entropy, records: &[&ResourceRecordV1],
-) -> Result<Vec<ResourceRecordV1>> {
+  store: &MetadataStore, entropy: &dyn Entropy, records: &[&ResourceRecord],
+) -> Result<Vec<ResourceRecord>> {
   let _permit = store.write_permit().await;
   let namespace = namespace()?;
   // Same-key page-order contest: within one page, the last record that
@@ -232,7 +232,7 @@ pub(crate) async fn commit_page_batch_ctx(
   // never repeats a key; the dedup guards reassembly paths so a batched
   // put can never overwrite a winner with a loser.
   let mut order: Vec<StoreKey> = Vec::new();
-  let mut by_key: HashMap<StoreKey, &ResourceRecordV1> = HashMap::new();
+  let mut by_key: HashMap<StoreKey, &ResourceRecord> = HashMap::new();
   for record in records {
     let key = record_key(record.name());
     match by_key.get(&key) {
@@ -338,7 +338,7 @@ pub(crate) async fn commit_page_batch_ctx(
 /// expectation and the CAS revision.
 async fn commit_put_ctx(
   store: &MetadataStore, entropy: &dyn Entropy, snapshot: &dyn crate::provider::StoreSnapshot,
-  namespace: StoreNamespace, key: StoreKey, record: &ResourceRecordV1, conflict: &'static str,
+  namespace: StoreNamespace, key: StoreKey, record: &ResourceRecord, conflict: &'static str,
 ) -> Result<ResourceCommitOutcome> {
   let expected = crate::provider::snapshot_expectation(snapshot, &namespace, &key).await?;
   // The persisted body is the row envelope: the record bytes ride as the
@@ -407,8 +407,7 @@ async fn commit_put_ctx(
 /// own read of the register fails the same way first; the plain put that
 /// repairs the row is the caller's remedy.
 pub(crate) async fn commit_removal_ctx(
-  store: &MetadataStore, entropy: &dyn Entropy, record: &ResourceRecordV1,
-  expected: &ResourceRecordV1,
+  store: &MetadataStore, entropy: &dyn Entropy, record: &ResourceRecord, expected: &ResourceRecord,
 ) -> Result<ResourceCommitOutcome> {
   let _permit = store.write_permit().await;
   debug_assert!(record.removed(), "removal commits carry removal records");
@@ -447,7 +446,7 @@ mod tests {
   use std::{sync::Arc, time::Duration};
 
   use super::{
-    ResourceCommitOutcome, ResourceName, ResourceRecordV1, ResourceVersion,
+    ResourceCommitOutcome, ResourceName, ResourceRecord, ResourceVersion,
     commit_expected_record_ctx, commit_record_ctx, read_record_ctx,
   };
   use crate::{
@@ -469,10 +468,8 @@ mod tests {
   }
 
   #[allow(clippy::too_many_arguments)]
-  fn variant(
-    timestamp_millis: i64, removal_rank: u64, removed: bool, uri: &str,
-  ) -> ResourceRecordV1 {
-    ResourceRecordV1::new(
+  fn variant(timestamp_millis: i64, removal_rank: u64, removed: bool, uri: &str) -> ResourceRecord {
+    ResourceRecord::new(
       name(),
       LabelValue::parse("document").unwrap(),
       crate::ResourceUri::parse(uri).unwrap(),
@@ -485,7 +482,7 @@ mod tests {
     .unwrap()
   }
 
-  fn put(timestamp_millis: i64, uri: &str) -> ResourceRecordV1 {
+  fn put(timestamp_millis: i64, uri: &str) -> ResourceRecord {
     variant(timestamp_millis, 0, false, uri)
   }
 

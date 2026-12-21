@@ -17,7 +17,7 @@
 //!
 //! Coverage note: every identity record family uses the macro. The
 //! trust surface has no record of its own — a binding is an
-//! [`crate::identity::records::IdentityBindingV1`] in the
+//! [`crate::identity::records::IdentityBinding`] in the
 //! identity-binding family, encoded through this macro like every other
 //! identity record.
 
@@ -30,7 +30,7 @@
 ///
 /// ```ignore
 /// canonical_record! {
-///     wire CleanupRecordWire for CleanupRecordV1 vis [pub(crate)] {
+///     wire CleanupRecordWire for CleanupRecord vis [pub(crate)] {
 ///         schema CLEANUP_RECORD_SCHEMA,
 ///         version u16 1,
 ///         algorithm #[n(4)] (String) ED25519_ALGORITHM, algorithm_err "identity record algorithm",

@@ -208,7 +208,7 @@ impl ResourceLabels {
   }
 
   /// Reassembles the public label view of one stored record.
-  pub(crate) fn from_record(record: &ResourceRecordV1) -> Self {
+  pub(crate) fn from_record(record: &ResourceRecord) -> Self {
     Self {
       resource_type: record.resource_type.clone(),
       uri: record.resource_uri.clone(),
@@ -280,7 +280,7 @@ impl ResourceVersion {
 
   /// Whether this observed version names exactly `record`'s tuple:
   /// timestamp, writer, removal flag, and digest all equal.
-  pub(crate) fn matches_record(&self, record: &ResourceRecordV1) -> bool {
+  pub(crate) fn matches_record(&self, record: &ResourceRecord) -> bool {
     self.timestamp == record.timestamp()
       && self.writer == *record.writer()
       && self.removal == record.removed()
@@ -288,7 +288,7 @@ impl ResourceVersion {
   }
 
   /// Extracts the public version view of one stored record.
-  pub(crate) fn from_record(record: &ResourceRecordV1) -> Self {
+  pub(crate) fn from_record(record: &ResourceRecord) -> Self {
     Self {
       timestamp: record.timestamp(),
       writer: record.writer().clone(),
@@ -379,7 +379,7 @@ struct ResourceRecordWire {
 
 /// One multiwriter resource-metadata record.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ResourceRecordV1 {
+pub(crate) struct ResourceRecord {
   name: ResourceName,
   resource_type: LabelValue,
   resource_uri: ResourceUri,
@@ -391,7 +391,7 @@ pub(crate) struct ResourceRecordV1 {
   digest: Digest,
 }
 
-impl ResourceRecordV1 {
+impl ResourceRecord {
   /// Encodes the canonical body the record digest covers.
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn encode_body(
@@ -605,7 +605,7 @@ impl ResourceRecordV1 {
 /// stamps it.
 pub(crate) fn check_write_shape(name: &ResourceName, labels: &ResourceLabels) -> Result<()> {
   let writer = NodeId::parse("node-000000000000000000001")?;
-  let probe = ResourceRecordV1::new(
+  let probe = ResourceRecord::new(
     name.clone(),
     labels.resource_type().clone(),
     labels.uri().clone(),
@@ -634,7 +634,7 @@ mod tests {
   use std::cmp::Ordering;
 
   use super::{
-    RESERVED_TYPE_LABEL_KEY, RESERVED_URI_LABEL_KEY, ResourceName, ResourceRecordV1, ResourceUri,
+    RESERVED_TYPE_LABEL_KEY, RESERVED_URI_LABEL_KEY, ResourceName, ResourceRecord, ResourceUri,
   };
   use crate::{LabelKey, LabelSet, LabelValue, NodeId};
 
@@ -664,8 +664,8 @@ mod tests {
   fn record(
     name: &ResourceName, timestamp_millis: i64, writer: &NodeId, removal_rank: u64,
     labels: &LabelSet, resource_type: &str, uri: &str,
-  ) -> ResourceRecordV1 {
-    ResourceRecordV1::new(
+  ) -> ResourceRecord {
+    ResourceRecord::new(
       name.clone(),
       LabelValue::parse(resource_type).unwrap(),
       ResourceUri::parse(uri).unwrap(),
@@ -678,7 +678,7 @@ mod tests {
     .unwrap()
   }
 
-  fn base_record() -> ResourceRecordV1 {
+  fn base_record() -> ResourceRecord {
     record(
       &name(),
       1_000,
@@ -697,7 +697,7 @@ mod tests {
   #[test]
   fn well_formed_record_round_trips() {
     let record = base_record();
-    let decoded = ResourceRecordV1::decode(&record.encode().unwrap()).unwrap();
+    let decoded = ResourceRecord::decode(&record.encode().unwrap()).unwrap();
     assert_eq!(decoded, record);
     assert_eq!(decoded.timestamp_millis(), 1_000);
     assert_eq!(decoded.name(), record.name());
@@ -719,7 +719,7 @@ mod tests {
   /// check at canonical decode, before comparison or persistence.
   #[test]
   fn every_field_mutation_fails_closed() {
-    type Mutator = dyn Fn(&mut ResourceRecordV1);
+    type Mutator = dyn Fn(&mut ResourceRecord);
     let record = base_record();
 
     let mutated = |mutate: &Mutator| {
@@ -731,17 +731,17 @@ mod tests {
     // Field mutations keep the stale digest, so the re-encoded bytes
     // fail the decode-time digest check.
     let cases: Vec<(&str, &Mutator)> = vec![
-      ("timestamp", &|r: &mut ResourceRecordV1| {
+      ("timestamp", &|r: &mut ResourceRecord| {
         r.timestamp_millis += 1
       }),
-      ("removal_rank", &|r: &mut ResourceRecordV1| {
+      ("removal_rank", &|r: &mut ResourceRecord| {
         r.removal_rank += 1
       }),
     ];
     for (label, mutate) in &cases {
       let copy = mutated(mutate);
       assert!(
-        ResourceRecordV1::decode(&copy.encode().unwrap()).is_err(),
+        ResourceRecord::decode(&copy.encode().unwrap()).is_err(),
         "mutation of {label} must fail closed"
       );
     }
@@ -751,7 +751,7 @@ mod tests {
     let mut wire = record.encode().unwrap();
     let last = wire.len() - 1;
     wire[last] ^= 0xFF;
-    assert!(ResourceRecordV1::decode(&wire).is_err());
+    assert!(ResourceRecord::decode(&wire).is_err());
   }
 
   // ---- Timestamp-maximum tuple algebra ----
@@ -795,7 +795,7 @@ mod tests {
     }
   }
 
-  fn max<'a>(a: &'a ResourceRecordV1, b: &'a ResourceRecordV1) -> &'a ResourceRecordV1 {
+  fn max<'a>(a: &'a ResourceRecord, b: &'a ResourceRecord) -> &'a ResourceRecord {
     if a.wins_over(b) { a } else { b }
   }
 
@@ -829,7 +829,7 @@ mod tests {
   #[test]
   fn equivocation_converges_and_replay_is_idempotent() {
     let equivocate_a = record(&name(), 5_000, &writer(), 0, &labels(), "a", "u://one");
-    let equivocate_b = ResourceRecordV1::new(
+    let equivocate_b = ResourceRecord::new(
       name(),
       LabelValue::parse("a").unwrap(),
       ResourceUri::parse("u://two").unwrap(),
@@ -846,7 +846,7 @@ mod tests {
     let winner = max(&equivocate_a, &equivocate_b);
     assert_eq!(winner, max(&equivocate_b, &equivocate_a));
     // Byte-identical replay is idempotent.
-    let decoded = ResourceRecordV1::decode(&equivocate_a.encode().unwrap()).unwrap();
+    let decoded = ResourceRecord::decode(&equivocate_a.encode().unwrap()).unwrap();
     assert_eq!(&decoded, &equivocate_a);
   }
 
@@ -963,7 +963,7 @@ mod tests {
       .unwrap();
     let mut forged_schema = bytes.clone();
     forged_schema[position + schema.len() - 1] ^= 0x01;
-    assert!(ResourceRecordV1::decode(&forged_schema).is_err());
+    assert!(ResourceRecord::decode(&forged_schema).is_err());
 
     // Unknown record versions (older, newer, maximum) are rejected.
     for version in [0_u16, 2, u16::MAX] {
@@ -971,7 +971,7 @@ mod tests {
       wire.record_version = version;
       let reencoded = crate::protocol::encode_canonical(&wire, super::RECORD_LIMITS).unwrap();
       assert!(
-        ResourceRecordV1::decode(&reencoded).is_err(),
+        ResourceRecord::decode(&reencoded).is_err(),
         "record version {version} must fail closed"
       );
     }
@@ -1012,7 +1012,7 @@ mod tests {
 
   /// Builds the live fixture record pinned by
   /// `GOLDEN_RESOURCE_LIVE_G9`.
-  fn live_record() -> ResourceRecordV1 {
+  fn live_record() -> ResourceRecord {
     let labels = LabelSet::new()
       .insert(
         LabelKey::parse("example.org/labels/owner").unwrap(),
@@ -1024,7 +1024,7 @@ mod tests {
         LabelValue::parse("eu").unwrap(),
       )
       .unwrap();
-    ResourceRecordV1::new(
+    ResourceRecord::new(
       ResourceName::parse("radiata.woooo.tech/resources/g9-live").unwrap(),
       LabelValue::parse("document").unwrap(),
       ResourceUri::parse("file:///tmp/g9").unwrap(),
@@ -1037,8 +1037,8 @@ mod tests {
     .unwrap()
   }
 
-  fn removal_record() -> ResourceRecordV1 {
-    ResourceRecordV1::new(
+  fn removal_record() -> ResourceRecord {
+    ResourceRecord::new(
       ResourceName::parse("radiata.woooo.tech/resources/g9-removed").unwrap(),
       LabelValue::parse("document").unwrap(),
       ResourceUri::parse("file:///tmp/g9-removed").unwrap(),
@@ -1060,7 +1060,7 @@ mod tests {
     // Previous fixture: the record round-trips to the identical logical
     // record.
     let previous = base_record();
-    let previous_decoded = ResourceRecordV1::decode(&previous.encode().unwrap()).unwrap();
+    let previous_decoded = ResourceRecord::decode(&previous.encode().unwrap()).unwrap();
     assert_eq!(previous_decoded, previous);
     let previous_version = super::ResourceVersion::from_record(&previous);
     assert_eq!(
@@ -1078,7 +1078,7 @@ mod tests {
     // exact logical versions.
     let live = live_record();
     assert_eq!(live.encode().unwrap(), GOLDEN_RESOURCE_LIVE_G9);
-    let live_decoded = ResourceRecordV1::decode(GOLDEN_RESOURCE_LIVE_G9).unwrap();
+    let live_decoded = ResourceRecord::decode(GOLDEN_RESOURCE_LIVE_G9).unwrap();
     assert_eq!(live_decoded, live);
     let live_version = super::ResourceVersion::from_record(&live_decoded);
     assert_eq!(live_version.timestamp(), crate::time::from_millis(4_000));
@@ -1087,7 +1087,7 @@ mod tests {
 
     let removal = removal_record();
     assert_eq!(removal.encode().unwrap(), GOLDEN_RESOURCE_REMOVAL_G9);
-    let removal_decoded = ResourceRecordV1::decode(GOLDEN_RESOURCE_REMOVAL_G9).unwrap();
+    let removal_decoded = ResourceRecord::decode(GOLDEN_RESOURCE_REMOVAL_G9).unwrap();
     assert_eq!(removal_decoded, removal);
     let removal_version = super::ResourceVersion::from_record(&removal_decoded);
     assert!(removal_version.is_removal());

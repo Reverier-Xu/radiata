@@ -214,7 +214,7 @@ pub(crate) fn key_handle_fresh_checks(handle: &KeyHandle) -> Result<[StoreOperat
 
 /// The shared idempotent install for one terminal tombstone record whose
 /// family holds exactly one legitimate record per subject
-/// (`LeaveRecordV1`): a snapshot-identical record is a no-op, any
+/// (`LeaveRecord`): a snapshot-identical record is a no-op, any
 /// divergence conflicts, and a fresh record installs through one
 /// conditional Absent put. The caller holds the store's writer permit and
 /// has already verified the record against the retained bindings; `label`
@@ -278,8 +278,8 @@ pub(crate) enum TerminalInstall {
 }
 
 /// The convergent install shared by the terminal tombstone families that
-/// admit divergent-but-valid evidence for one subject (`CleanupRecordV1`,
-/// `RevocationRecordV1`): a snapshot-identical record is a no-op, a fresh
+/// admit divergent-but-valid evidence for one subject (`CleanupRecord`,
+/// `RevocationRecord`): a snapshot-identical record is a no-op, a fresh
 /// record installs through one conditional Absent put, and a divergent
 /// record competes through `decides` — the family's binding check plus
 /// canonical total order — so two partitioned members that legitimately
@@ -419,7 +419,7 @@ where
 /// (end-to-end tests catch a broken one), never re-verified here.
 pub(crate) async fn sign_tombstone(
   context: &LocalIdentityContext, keys: &Arc<dyn KeyProvider>, domain: &str,
-  body: impl FnOnce(&LocalIdentityV1) -> Result<Vec<u8>>,
+  body: impl FnOnce(&LocalIdentity) -> Result<Vec<u8>>,
 ) -> Result<Signature> {
   let identity = context.identity();
   let body = body(identity)?;
@@ -543,7 +543,7 @@ impl std::fmt::Debug for MergeId {
 }
 
 canonical_record! {
-  wire LocalIdentityWire for LocalIdentityV1 vis [pub(crate)] {
+  wire LocalIdentityWire for LocalIdentity vis [pub(crate)] {
     schema LOCAL_IDENTITY_SCHEMA,
     version u64 RECORD_VERSION,
     algorithm #[n(4)] (String) ED25519_ALGORITHM, algorithm_err "identity record algorithm",
@@ -559,14 +559,14 @@ canonical_record! {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct LocalIdentityV1 {
+pub(crate) struct LocalIdentity {
   node: NodeId,
   public_key: PublicKey,
   operation: KeyOperationId,
   handle: KeyHandle,
 }
 
-impl LocalIdentityV1 {
+impl LocalIdentity {
   pub(crate) const fn new(
     node: NodeId, public_key: PublicKey, operation: KeyOperationId, handle: KeyHandle,
   ) -> Self {
@@ -616,7 +616,7 @@ fn validate_purpose(purpose: &str, context: &'static str) -> Result<()> {
 }
 
 canonical_record! {
-  wire KeyCreationIntentWire for KeyCreationIntentV1 vis [pub(crate)] {
+  wire KeyCreationIntentWire for KeyCreationIntent vis [pub(crate)] {
     schema KEY_CREATION_INTENT_SCHEMA,
     version u64 RECORD_VERSION,
     algorithm #[n(5)] (String) ED25519_ALGORITHM, algorithm_err "identity record algorithm",
@@ -634,7 +634,7 @@ canonical_record! {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct KeyCreationIntentV1 {
+pub(crate) struct KeyCreationIntent {
   operation: KeyOperationId,
   intended_node: NodeId,
   purpose: String,
@@ -642,7 +642,7 @@ pub(crate) struct KeyCreationIntentV1 {
   base_revision: StoreRevision,
 }
 
-impl KeyCreationIntentV1 {
+impl KeyCreationIntent {
   pub(crate) fn new(
     operation: KeyOperationId, intended_node: NodeId, purpose: String, transaction: TransactionId,
     base_revision: StoreRevision,
@@ -704,7 +704,7 @@ impl KeyCreationIntentV1 {
 }
 
 canonical_record! {
-  wire KeyDeletionIntentWire for KeyDeletionIntentV1 vis [pub(crate)] {
+  wire KeyDeletionIntentWire for KeyDeletionIntent vis [pub(crate)] {
     schema KEY_DELETION_INTENT_SCHEMA,
     version u64 RECORD_VERSION,
     limits RECORD_LIMITS,
@@ -721,7 +721,7 @@ canonical_record! {
 }
 
 #[derive(Clone, Eq, PartialEq)]
-pub(crate) struct KeyDeletionIntentV1 {
+pub(crate) struct KeyDeletionIntent {
   operation: KeyOperationId,
   handle: KeyHandle,
   purpose: String,
@@ -729,7 +729,7 @@ pub(crate) struct KeyDeletionIntentV1 {
   base_revision: StoreRevision,
 }
 
-impl KeyDeletionIntentV1 {
+impl KeyDeletionIntent {
   pub(crate) fn new(
     operation: KeyOperationId, handle: KeyHandle, purpose: String, transaction: TransactionId,
     base_revision: StoreRevision,
@@ -813,10 +813,10 @@ impl KeyDeletionIntentV1 {
   }
 }
 
-impl std::fmt::Debug for KeyDeletionIntentV1 {
+impl std::fmt::Debug for KeyDeletionIntent {
   fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     formatter
-      .debug_struct("KeyDeletionIntentV1")
+      .debug_struct("KeyDeletionIntent")
       .field("operation", &self.operation)
       .field("purpose", &self.purpose)
       .field("transaction", &self.transaction)
@@ -825,7 +825,7 @@ impl std::fmt::Debug for KeyDeletionIntentV1 {
 }
 
 canonical_record! {
-  wire KeyDeletedWire for KeyDeletedV1 vis [pub(crate)] {
+  wire KeyDeletedWire for KeyDeleted vis [pub(crate)] {
     schema KEY_DELETED_SCHEMA,
     version u64 RECORD_VERSION,
     limits RECORD_LIMITS,
@@ -838,12 +838,12 @@ canonical_record! {
 }
 
 #[derive(Clone, Eq, PartialEq)]
-pub(crate) struct KeyDeletedV1 {
+pub(crate) struct KeyDeleted {
   operation: KeyOperationId,
   handle: KeyHandle,
 }
 
-impl KeyDeletedV1 {
+impl KeyDeleted {
   pub(crate) const fn new(operation: KeyOperationId, handle: KeyHandle) -> Self {
     Self { operation, handle }
   }
@@ -853,17 +853,17 @@ impl KeyDeletedV1 {
   }
 }
 
-impl std::fmt::Debug for KeyDeletedV1 {
+impl std::fmt::Debug for KeyDeleted {
   fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     formatter
-      .debug_struct("KeyDeletedV1")
+      .debug_struct("KeyDeleted")
       .field("operation", &self.operation)
       .finish_non_exhaustive()
   }
 }
 
 canonical_record! {
-  wire IdentityBindingWire for IdentityBindingV1 vis [pub(crate)] {
+  wire IdentityBindingWire for IdentityBinding vis [pub(crate)] {
     schema IDENTITY_BINDING_SCHEMA,
     version u64 RECORD_VERSION,
     algorithm #[n(4)] (String) ED25519_ALGORITHM, algorithm_err "identity record algorithm",
@@ -877,12 +877,12 @@ canonical_record! {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct IdentityBindingV1 {
+pub(crate) struct IdentityBinding {
   node: NodeId,
   public_key: PublicKey,
 }
 
-impl IdentityBindingV1 {
+impl IdentityBinding {
   pub(crate) const fn new(node: NodeId, public_key: PublicKey) -> Self {
     Self { node, public_key }
   }
@@ -897,7 +897,7 @@ impl IdentityBindingV1 {
 }
 
 canonical_record! {
-  wire CredentialUseWire for CredentialUseV1 vis [pub(crate)] {
+  wire CredentialUseWire for CredentialUse vis [pub(crate)] {
     schema CREDENTIAL_USE_SCHEMA,
     version u64 RECORD_VERSION,
     limits RECORD_LIMITS,
@@ -913,7 +913,7 @@ canonical_record! {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct CredentialUseV1 {
+pub(crate) struct CredentialUse {
   issuer: NodeId,
   generation: GenerationId,
   merge: MergeId,
@@ -921,7 +921,7 @@ pub(crate) struct CredentialUseV1 {
   subject_key: PublicKey,
 }
 
-impl CredentialUseV1 {
+impl CredentialUse {
   pub(crate) const fn new(
     issuer: NodeId, generation: GenerationId, merge: MergeId, subject: NodeId,
     subject_key: PublicKey,
@@ -957,7 +957,7 @@ impl CredentialUseV1 {
 }
 
 canonical_record! {
-  wire MergeGrantWire for MergeGrantV1 vis [pub(crate)] {
+  wire MergeGrantWire for MergeGrant vis [pub(crate)] {
     schema MERGE_GRANT_SCHEMA,
     version u64 RECORD_VERSION,
     limits RECORD_LIMITS,
@@ -981,7 +981,7 @@ canonical_record! {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct MergeGrantV1 {
+pub(crate) struct MergeGrant {
   merge: MergeId,
   subject: NodeId,
   subject_key: PublicKey,
@@ -990,7 +990,7 @@ pub(crate) struct MergeGrantV1 {
   signature: Signature,
 }
 
-impl MergeGrantV1 {
+impl MergeGrant {
   pub(crate) const fn new(
     merge: MergeId, subject: NodeId, subject_key: PublicKey, issuer: NodeId,
     generation: GenerationId, signature: Signature,
@@ -1122,8 +1122,8 @@ mod tests {
     PublicKey::from_bytes(issuer_signing_key().verifying_key().to_bytes())
   }
 
-  fn local_identity() -> LocalIdentityV1 {
-    LocalIdentityV1::new(
+  fn local_identity() -> LocalIdentity {
+    LocalIdentity::new(
       node(SUBJECT_NODE),
       PublicKey::from_bytes(SUBJECT_KEY),
       operation(),
@@ -1131,8 +1131,8 @@ mod tests {
     )
   }
 
-  fn key_creation_intent() -> KeyCreationIntentV1 {
-    KeyCreationIntentV1::new(
+  fn key_creation_intent() -> KeyCreationIntent {
+    KeyCreationIntent::new(
       operation(),
       node(SUBJECT_NODE),
       PURPOSE.to_owned(),
@@ -1142,12 +1142,12 @@ mod tests {
     .unwrap()
   }
 
-  fn identity_binding() -> IdentityBindingV1 {
-    IdentityBindingV1::new(node(SUBJECT_NODE), PublicKey::from_bytes(SUBJECT_KEY))
+  fn identity_binding() -> IdentityBinding {
+    IdentityBinding::new(node(SUBJECT_NODE), PublicKey::from_bytes(SUBJECT_KEY))
   }
 
-  fn credential_use() -> CredentialUseV1 {
-    CredentialUseV1::new(
+  fn credential_use() -> CredentialUse {
+    CredentialUse::new(
       node(ISSUER_NODE),
       generation(),
       merge(),
@@ -1156,8 +1156,8 @@ mod tests {
     )
   }
 
-  fn merge_grant() -> MergeGrantV1 {
-    let body_bytes = MergeGrantV1::encode_signed_body(
+  fn merge_grant() -> MergeGrant {
+    let body_bytes = MergeGrant::encode_signed_body(
       &merge(),
       &node(SUBJECT_NODE),
       &PublicKey::from_bytes(SUBJECT_KEY),
@@ -1169,7 +1169,7 @@ mod tests {
       MERGE_GRANT_DOMAIN,
       &body_bytes,
     ));
-    MergeGrantV1::new(
+    MergeGrant::new(
       merge(),
       node(SUBJECT_NODE),
       PublicKey::from_bytes(SUBJECT_KEY),
@@ -1216,30 +1216,30 @@ mod tests {
   #[test]
   fn identity_records_golden_vectors_decode_to_exact_records() {
     assert_eq!(
-      LocalIdentityV1::decode(&golden(LOCAL_IDENTITY_GOLDEN)).unwrap(),
+      LocalIdentity::decode(&golden(LOCAL_IDENTITY_GOLDEN)).unwrap(),
       local_identity()
     );
     assert_eq!(
-      KeyCreationIntentV1::decode(&golden(KEY_CREATION_INTENT_GOLDEN)).unwrap(),
+      KeyCreationIntent::decode(&golden(KEY_CREATION_INTENT_GOLDEN)).unwrap(),
       key_creation_intent()
     );
     assert_eq!(
-      IdentityBindingV1::decode(&golden(IDENTITY_BINDING_GOLDEN)).unwrap(),
+      IdentityBinding::decode(&golden(IDENTITY_BINDING_GOLDEN)).unwrap(),
       identity_binding()
     );
     assert_eq!(
-      CredentialUseV1::decode(&golden(CREDENTIAL_USE_GOLDEN)).unwrap(),
+      CredentialUse::decode(&golden(CREDENTIAL_USE_GOLDEN)).unwrap(),
       credential_use()
     );
     assert_eq!(
-      MergeGrantV1::decode(&golden(MERGE_GRANT_GOLDEN)).unwrap(),
+      MergeGrant::decode(&golden(MERGE_GRANT_GOLDEN)).unwrap(),
       merge_grant()
     );
   }
 
   #[test]
   fn identity_records_signed_records_verify_against_golden_bytes() {
-    MergeGrantV1::decode(&golden(MERGE_GRANT_GOLDEN))
+    MergeGrant::decode(&golden(MERGE_GRANT_GOLDEN))
       .unwrap()
       .verify(&issuer_key())
       .unwrap();
@@ -1260,7 +1260,7 @@ mod tests {
       LOCAL_IDENTITY_SCHEMA,
       &wrong_schema(LOCAL_IDENTITY_SCHEMA),
     );
-    assert!(LocalIdentityV1::decode(&identity).is_err());
+    assert!(LocalIdentity::decode(&identity).is_err());
 
     let mut intent = key_creation_intent().encode().unwrap();
     replace_text(
@@ -1268,7 +1268,7 @@ mod tests {
       KEY_CREATION_INTENT_SCHEMA,
       &wrong_schema(KEY_CREATION_INTENT_SCHEMA),
     );
-    assert!(KeyCreationIntentV1::decode(&intent).is_err());
+    assert!(KeyCreationIntent::decode(&intent).is_err());
 
     let mut binding = identity_binding().encode().unwrap();
     replace_text(
@@ -1276,7 +1276,7 @@ mod tests {
       IDENTITY_BINDING_SCHEMA,
       &wrong_schema(IDENTITY_BINDING_SCHEMA),
     );
-    assert!(IdentityBindingV1::decode(&binding).is_err());
+    assert!(IdentityBinding::decode(&binding).is_err());
 
     let mut credential = credential_use().encode().unwrap();
     replace_text(
@@ -1284,7 +1284,7 @@ mod tests {
       CREDENTIAL_USE_SCHEMA,
       &wrong_schema(CREDENTIAL_USE_SCHEMA),
     );
-    assert!(CredentialUseV1::decode(&credential).is_err());
+    assert!(CredentialUse::decode(&credential).is_err());
 
     let mut grant = merge_grant().encode().unwrap();
     replace_text(
@@ -1292,7 +1292,7 @@ mod tests {
       MERGE_GRANT_SCHEMA,
       &wrong_schema(MERGE_GRANT_SCHEMA),
     );
-    assert!(MergeGrantV1::decode(&grant).is_err());
+    assert!(MergeGrant::decode(&grant).is_err());
   }
 
   #[test]
@@ -1312,11 +1312,11 @@ mod tests {
   }
 
   fn decode_any(bytes: &[u8]) -> bool {
-    LocalIdentityV1::decode(bytes).is_err()
-      && KeyCreationIntentV1::decode(bytes).is_err()
-      && IdentityBindingV1::decode(bytes).is_err()
-      && CredentialUseV1::decode(bytes).is_err()
-      && MergeGrantV1::decode(bytes).is_err()
+    LocalIdentity::decode(bytes).is_err()
+      && KeyCreationIntent::decode(bytes).is_err()
+      && IdentityBinding::decode(bytes).is_err()
+      && CredentialUse::decode(bytes).is_err()
+      && MergeGrant::decode(bytes).is_err()
   }
 
   fn replace_text(bytes: &mut [u8], from: &str, to: &str) {
@@ -1395,7 +1395,7 @@ mod tests {
       replace_text(&mut bytes, SUBJECT_NODE, "node-!00000000000000000000");
       bytes
     };
-    assert!(IdentityBindingV1::decode(&malformed_node).is_err());
+    assert!(IdentityBinding::decode(&malformed_node).is_err());
 
     let short_key = {
       let wire_bytes = identity_binding().encode().unwrap();
@@ -1407,7 +1407,7 @@ mod tests {
       mutated[key_start] ^= 0xFF;
       mutated
     };
-    let decoded = IdentityBindingV1::decode(&short_key).unwrap();
+    let decoded = IdentityBinding::decode(&short_key).unwrap();
     assert_ne!(decoded, identity_binding());
 
     let short_public_key = encode_canonical(
@@ -1421,7 +1421,7 @@ mod tests {
       RECORD_LIMITS,
     )
     .unwrap();
-    assert!(IdentityBindingV1::decode(&short_public_key).is_err());
+    assert!(IdentityBinding::decode(&short_public_key).is_err());
 
     let empty_handle = encode_canonical(
       &LocalIdentityWire {
@@ -1436,7 +1436,7 @@ mod tests {
       RECORD_LIMITS,
     )
     .unwrap();
-    assert!(LocalIdentityV1::decode(&empty_handle).is_err());
+    assert!(LocalIdentity::decode(&empty_handle).is_err());
 
     let wrong_algorithm = encode_canonical(
       &IdentityBindingWire {
@@ -1449,7 +1449,7 @@ mod tests {
       RECORD_LIMITS,
     )
     .unwrap();
-    assert!(IdentityBindingV1::decode(&wrong_algorithm).is_err());
+    assert!(IdentityBinding::decode(&wrong_algorithm).is_err());
 
     let short_generation = encode_canonical(
       &CredentialUseWire {
@@ -1464,7 +1464,7 @@ mod tests {
       RECORD_LIMITS,
     )
     .unwrap();
-    assert!(CredentialUseV1::decode(&short_generation).is_err());
+    assert!(CredentialUse::decode(&short_generation).is_err());
   }
 
   #[test]
@@ -1479,7 +1479,7 @@ mod tests {
     let other_key = PublicKey::from_bytes([0xB2; 32]);
 
     for mutated in [
-      MergeGrantV1::new(
+      MergeGrant::new(
         other_merge,
         node(SUBJECT_NODE),
         PublicKey::from_bytes(SUBJECT_KEY),
@@ -1487,7 +1487,7 @@ mod tests {
         generation(),
         signature.clone(),
       ),
-      MergeGrantV1::new(
+      MergeGrant::new(
         merge(),
         other_node.clone(),
         PublicKey::from_bytes(SUBJECT_KEY),
@@ -1495,7 +1495,7 @@ mod tests {
         generation(),
         signature.clone(),
       ),
-      MergeGrantV1::new(
+      MergeGrant::new(
         merge(),
         node(SUBJECT_NODE),
         other_key,
@@ -1503,7 +1503,7 @@ mod tests {
         generation(),
         signature.clone(),
       ),
-      MergeGrantV1::new(
+      MergeGrant::new(
         merge(),
         node(SUBJECT_NODE),
         PublicKey::from_bytes(SUBJECT_KEY),
@@ -1511,7 +1511,7 @@ mod tests {
         generation(),
         signature.clone(),
       ),
-      MergeGrantV1::new(
+      MergeGrant::new(
         merge(),
         node(SUBJECT_NODE),
         PublicKey::from_bytes(SUBJECT_KEY),
@@ -1535,7 +1535,7 @@ mod tests {
     );
   }
 
-  fn grant_signature(grant: &MergeGrantV1) -> Signature {
+  fn grant_signature(grant: &MergeGrant) -> Signature {
     grant.signature.clone()
   }
 
@@ -1633,7 +1633,7 @@ mod tests {
   #[test]
   fn identity_records_key_creation_intent_purpose_is_bounded_printable_ascii() {
     let valid = || {
-      KeyCreationIntentV1::new(
+      KeyCreationIntent::new(
         operation(),
         node(SUBJECT_NODE),
         PURPOSE.to_owned(),
@@ -1643,7 +1643,7 @@ mod tests {
     };
     assert!(valid().is_ok());
     let with_purpose = |purpose: String| {
-      KeyCreationIntentV1::new(
+      KeyCreationIntent::new(
         operation(),
         node(SUBJECT_NODE),
         purpose,
@@ -1659,7 +1659,7 @@ mod tests {
 
     let long_purpose = with_purpose("p".repeat(128)).unwrap();
     assert_eq!(
-      KeyCreationIntentV1::decode(&long_purpose.encode().unwrap()).unwrap(),
+      KeyCreationIntent::decode(&long_purpose.encode().unwrap()).unwrap(),
       long_purpose
     );
   }
@@ -1719,7 +1719,7 @@ mod tests {
 
     // Mutating any single intent field changes the recovered identity.
     for mutated in [
-      KeyCreationIntentV1::new(
+      KeyCreationIntent::new(
         KeyOperationId::parse("keyop-600000000000000000000").unwrap(),
         node(SUBJECT_NODE),
         PURPOSE.to_owned(),
@@ -1727,7 +1727,7 @@ mod tests {
         base_revision(),
       )
       .unwrap(),
-      KeyCreationIntentV1::new(
+      KeyCreationIntent::new(
         operation(),
         node(ISSUER_NODE),
         PURPOSE.to_owned(),
@@ -1735,7 +1735,7 @@ mod tests {
         base_revision(),
       )
       .unwrap(),
-      KeyCreationIntentV1::new(
+      KeyCreationIntent::new(
         operation(),
         node(SUBJECT_NODE),
         "cluster-identity".to_owned(),
@@ -1743,7 +1743,7 @@ mod tests {
         base_revision(),
       )
       .unwrap(),
-      KeyCreationIntentV1::new(
+      KeyCreationIntent::new(
         operation(),
         node(SUBJECT_NODE),
         PURPOSE.to_owned(),
@@ -1751,7 +1751,7 @@ mod tests {
         base_revision(),
       )
       .unwrap(),
-      KeyCreationIntentV1::new(
+      KeyCreationIntent::new(
         operation(),
         node(SUBJECT_NODE),
         PURPOSE.to_owned(),

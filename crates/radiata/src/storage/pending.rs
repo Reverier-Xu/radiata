@@ -331,14 +331,14 @@ fn validate_purpose(purpose: &str, context: &'static str) -> Result<()> {
 /// The planned operations are the exact caller and receipt-change operations
 /// of the target transaction; the pending-record put and the permanent
 /// used-ID marker are appended during recovery, never stored.
-pub(crate) struct PendingTransactionV1 {
+pub(crate) struct PendingTransaction {
   purpose: String,
   transaction: TransactionId,
   base_revision: StoreRevision,
   planned_operations: Vec<StoreOperation>,
 }
 
-impl PendingTransactionV1 {
+impl PendingTransaction {
   pub(super) fn new(
     purpose: &str, transaction: &TransactionId, base_revision: &StoreRevision,
     planned_operations: &[StoreOperation],
@@ -473,10 +473,10 @@ impl PendingTransactionV1 {
   }
 }
 
-impl fmt::Debug for PendingTransactionV1 {
+impl fmt::Debug for PendingTransaction {
   fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     formatter
-      .debug_struct("PendingTransactionV1")
+      .debug_struct("PendingTransaction")
       .field("purpose", &self.purpose)
       .field("transaction", &self.transaction)
       .field("base_revision", &self.base_revision)
@@ -531,7 +531,7 @@ impl MetadataStore {
     let mut operations = caller_operations;
     extend_with_receipt_change_operations(snapshot, &internal, &id, changes, &mut operations)
       .await?;
-    let record = PendingTransactionV1::new(purpose, &id, snapshot.revision(), &operations)?;
+    let record = PendingTransaction::new(purpose, &id, snapshot.revision(), &operations)?;
     let value = StoreValue::new(Arc::from(record.encode()?));
     operations
       .try_reserve_exact(1)
@@ -695,7 +695,7 @@ pub(crate) async fn discover_frozen_journal_purpose(
         ProviderErrorContext::StorageSnapshot,
       ));
     }
-    let record = PendingTransactionV1::decode(entry.value().as_bytes())
+    let record = PendingTransaction::decode(entry.value().as_bytes())
       .map_err(|_| super::storage_corrupt(ProviderErrorContext::StorageSnapshot))?;
     let identity = record.recover_identity(entry.value())?;
     if identity.transaction() == transaction && identity.operation_digest() == digest {
@@ -716,7 +716,7 @@ pub(crate) async fn discover_frozen_journal_purpose(
 /// mismatch fails closed as storage corruption.
 pub(crate) async fn discover_pending(
   snapshot: &dyn StoreSnapshot, purpose: &str,
-) -> Result<Option<(StoreValue, PendingTransactionV1)>> {
+) -> Result<Option<(StoreValue, PendingTransaction)>> {
   validate_purpose(purpose, "pending transaction purpose")?;
   let namespace = pending_namespace()?;
   let key = pending_key(purpose);
@@ -733,7 +733,7 @@ pub(crate) async fn discover_pending(
         ProviderErrorContext::StorageSnapshot,
       ));
     }
-    let record = PendingTransactionV1::decode(entry.value().as_bytes())
+    let record = PendingTransaction::decode(entry.value().as_bytes())
       .map_err(|_| super::storage_corrupt(ProviderErrorContext::StorageSnapshot))?;
     if record.purpose != purpose {
       return Err(super::storage_corrupt(
@@ -879,8 +879,8 @@ mod tests {
     ]
   }
 
-  fn record() -> PendingTransactionV1 {
-    PendingTransactionV1::new(PURPOSE, &transaction(), &revision(), &planned_operations()).unwrap()
+  fn record() -> PendingTransaction {
+    PendingTransaction::new(PURPOSE, &transaction(), &revision(), &planned_operations()).unwrap()
   }
 
   fn golden(hex: &str) -> Vec<u8> {
@@ -900,7 +900,7 @@ mod tests {
 
   #[test]
   fn identity_records_pending_record_decodes_golden_to_exact_record() {
-    let decoded = PendingTransactionV1::decode(&golden(PENDING_RECORD_GOLDEN)).unwrap();
+    let decoded = PendingTransaction::decode(&golden(PENDING_RECORD_GOLDEN)).unwrap();
     assert_eq!(decoded.purpose, PURPOSE);
     assert_eq!(decoded.transaction, transaction());
     assert_eq!(decoded.base_revision, revision());
@@ -920,36 +920,36 @@ mod tests {
 
     let mut trailed = encoded.clone();
     trailed.push(0x00);
-    assert!(PendingTransactionV1::decode(&trailed).is_err());
+    assert!(PendingTransaction::decode(&trailed).is_err());
 
     let mut extra_field = encoded.clone();
     extra_field[0] = 0x87;
     extra_field.push(0x00);
-    assert!(PendingTransactionV1::decode(&extra_field).is_err());
+    assert!(PendingTransaction::decode(&extra_field).is_err());
 
     let mut missing_field = encoded.clone();
     missing_field[0] = 0x85;
-    assert!(PendingTransactionV1::decode(&missing_field).is_err());
+    assert!(PendingTransaction::decode(&missing_field).is_err());
 
     let mut map_header = encoded.clone();
     map_header[0] = 0xA6;
-    assert!(PendingTransactionV1::decode(&map_header).is_err());
+    assert!(PendingTransaction::decode(&map_header).is_err());
 
     let mut indefinite = encoded.clone();
     indefinite[0] = 0x9F;
     indefinite.push(0xFF);
-    assert!(PendingTransactionV1::decode(&indefinite).is_err());
+    assert!(PendingTransaction::decode(&indefinite).is_err());
 
     let version = version_position(&encoded);
     assert_eq!(encoded[version], 0x01);
     let mut widened = encoded[..version].to_vec();
     widened.extend_from_slice(&[0x18, encoded[version]]);
     widened.extend_from_slice(&encoded[version + 1..]);
-    assert!(PendingTransactionV1::decode(&widened).is_err());
+    assert!(PendingTransaction::decode(&widened).is_err());
 
     let mut wrong_version = encoded.clone();
     wrong_version[version] = 0x02;
-    assert!(PendingTransactionV1::decode(&wrong_version).is_err());
+    assert!(PendingTransaction::decode(&wrong_version).is_err());
 
     let mut wrong_schema = encoded.clone();
     // Flip the version segment digit: a foreign schema of identical
@@ -960,7 +960,7 @@ mod tests {
       .position(|window| window == needle)
       .unwrap();
     wrong_schema[start + b"schemas/v".len()] = b'0';
-    assert!(PendingTransactionV1::decode(&wrong_schema).is_err());
+    assert!(PendingTransaction::decode(&wrong_schema).is_err());
   }
 
   fn wire_bytes(
@@ -999,13 +999,13 @@ mod tests {
       wire_bytes(PURPOSE, TRANSACTION, vec![], operations()),
     ] {
       assert!(
-        PendingTransactionV1::decode(&bytes).is_err(),
+        PendingTransaction::decode(&bytes).is_err(),
         "{}",
         hex(&bytes)
       );
     }
     let longest = wire_bytes(&"p".repeat(128), TRANSACTION, vec![1], operations());
-    assert!(PendingTransactionV1::decode(&longest).is_ok());
+    assert!(PendingTransaction::decode(&longest).is_ok());
   }
 
   #[test]
@@ -1020,7 +1020,7 @@ mod tests {
         expectation: ExpectationWire::Exact(vec![0x0B; 31]),
       }],
     );
-    assert!(PendingTransactionV1::decode(&short_exact).is_err());
+    assert!(PendingTransaction::decode(&short_exact).is_err());
 
     let long_exact = wire_bytes(
       PURPOSE,
@@ -1032,7 +1032,7 @@ mod tests {
         expectation: ExpectationWire::Exact(vec![0x0B; 33]),
       }],
     );
-    assert!(PendingTransactionV1::decode(&long_exact).is_err());
+    assert!(PendingTransaction::decode(&long_exact).is_err());
 
     let short_delete = wire_bytes(
       PURPOSE,
@@ -1044,7 +1044,7 @@ mod tests {
         expected: vec![0x0C; 31],
       }],
     );
-    assert!(PendingTransactionV1::decode(&short_delete).is_err());
+    assert!(PendingTransaction::decode(&short_delete).is_err());
 
     let long_forget = wire_bytes(
       PURPOSE,
@@ -1055,7 +1055,7 @@ mod tests {
         expected_operation_digest: vec![0x0D; 33],
       }],
     );
-    assert!(PendingTransactionV1::decode(&long_forget).is_err());
+    assert!(PendingTransaction::decode(&long_forget).is_err());
 
     let malformed_namespace = wire_bytes(
       PURPOSE,
@@ -1067,7 +1067,7 @@ mod tests {
         expected: vec![0x0C; 32],
       }],
     );
-    assert!(PendingTransactionV1::decode(&malformed_namespace).is_err());
+    assert!(PendingTransaction::decode(&malformed_namespace).is_err());
 
     let malformed_forget_transaction = wire_bytes(
       PURPOSE,
@@ -1078,7 +1078,7 @@ mod tests {
         expected_operation_digest: vec![0x0D; 32],
       }],
     );
-    assert!(PendingTransactionV1::decode(&malformed_forget_transaction).is_err());
+    assert!(PendingTransaction::decode(&malformed_forget_transaction).is_err());
 
     let unknown_operation = encode_canonical(
       &(
@@ -1092,7 +1092,7 @@ mod tests {
       PENDING_LIMITS,
     )
     .unwrap();
-    assert!(PendingTransactionV1::decode(&unknown_operation).is_err());
+    assert!(PendingTransaction::decode(&unknown_operation).is_err());
 
     let short_operation = encode_canonical(
       &(
@@ -1110,7 +1110,7 @@ mod tests {
       PENDING_LIMITS,
     )
     .unwrap();
-    assert!(PendingTransactionV1::decode(&short_operation).is_err());
+    assert!(PendingTransaction::decode(&short_operation).is_err());
 
     let unknown_expectation = encode_canonical(
       &(
@@ -1129,9 +1129,9 @@ mod tests {
       PENDING_LIMITS,
     )
     .unwrap();
-    assert!(PendingTransactionV1::decode(&unknown_expectation).is_err());
+    assert!(PendingTransaction::decode(&unknown_expectation).is_err());
 
-    let self_referencing_plan = PendingTransactionV1::encode_for_test(
+    let self_referencing_plan = PendingTransaction::encode_for_test(
       PURPOSE,
       &transaction(),
       &revision(),
@@ -1143,9 +1143,9 @@ mod tests {
       }],
     )
     .unwrap();
-    assert!(PendingTransactionV1::decode(&self_referencing_plan).is_err());
+    assert!(PendingTransaction::decode(&self_referencing_plan).is_err());
     assert!(
-      PendingTransactionV1::new(
+      PendingTransaction::new(
         PURPOSE,
         &transaction(),
         &revision(),
@@ -1184,7 +1184,7 @@ mod tests {
   #[test]
   fn identity_records_pending_record_debug_is_redacted() {
     let debug = format!("{:?}", record());
-    assert!(debug.contains("PendingTransactionV1"));
+    assert!(debug.contains("PendingTransaction"));
     assert!(debug.contains(PURPOSE));
     assert!(!debug.contains("record-bytes"));
     assert!(!debug.contains("binding"));

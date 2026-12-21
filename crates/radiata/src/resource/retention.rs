@@ -55,7 +55,7 @@ pub(crate) const RESOURCE_REGISTER_CAP: usize = 262_144;
 /// future (clock skew, or a fixture) is not elapsed: the window runs from
 /// the record's own timestamp, conservatively.
 pub(crate) fn removal_retention_elapsed(
-  record: &super::ResourceRecordV1, now: SystemTime, retention: Duration,
+  record: &super::ResourceRecord, now: SystemTime, retention: Duration,
 ) -> bool {
   now
     .duration_since(record.timestamp())
@@ -66,7 +66,7 @@ pub(crate) fn removal_retention_elapsed(
 /// `now`, independent of the local store's key: the sweep's per-record
 /// half of the reclaim predicate.
 pub(crate) fn removal_expired(content: &[u8], now: SystemTime, retention: Duration) -> bool {
-  super::ResourceRecordV1::decode(content)
+  super::ResourceRecord::decode(content)
     .ok()
     .is_some_and(|record| record.removed() && removal_retention_elapsed(&record, now, retention))
 }
@@ -273,7 +273,7 @@ mod tests {
     LabelKey, LabelSet, LabelValue, NodeId,
     api::SystemEntropy,
     provider::StorageFactory,
-    resource::{ResourceName, ResourceRecordV1},
+    resource::{ResourceName, ResourceRecord},
     storage::{MetadataStore, contract::helpers::ManualClock},
   };
 
@@ -292,8 +292,8 @@ mod tests {
 
   fn record(
     name: &ResourceName, timestamp_millis: i64, removed: bool, uri: &str,
-  ) -> ResourceRecordV1 {
-    ResourceRecordV1::new(
+  ) -> ResourceRecord {
+    ResourceRecord::new(
       name.clone(),
       LabelValue::parse("document").unwrap(),
       crate::ResourceUri::parse(uri).unwrap(),
@@ -318,7 +318,7 @@ mod tests {
     (factory, store, clock)
   }
 
-  async fn install(store: &MetadataStore, record: &ResourceRecordV1) {
+  async fn install(store: &MetadataStore, record: &ResourceRecord) {
     match crate::resource::store::commit_record_ctx(store, &SystemEntropy, record)
       .await
       .unwrap()

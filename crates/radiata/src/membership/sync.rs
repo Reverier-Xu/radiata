@@ -23,7 +23,7 @@ use crate::{
   api::{BoxFuture, Entropy},
   audit::{leave_announcement_skipped, leave_announcement_started},
   extension_registry::{PacketConsumer, ProtocolDefinition},
-  identity::{leave::LeaveRecordV1, lifecycle::LocalIdentityContext},
+  identity::{leave::LeaveRecord, lifecycle::LocalIdentityContext},
   membership::{store, tombstone},
   node::{EventHub, MemberRevisionSignal},
   protocol::feature::DATA_MESSAGES,
@@ -55,7 +55,7 @@ pub(crate) const SYNC_PAYLOAD_SCHEMA: &str =
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SyncKind {
   /// An encoded owner-signed leave announcement
-  /// ([`LeaveRecordV1`]).
+  /// ([`LeaveRecord`]).
   Leave,
   /// A leave-applied receipt: the applying peer confirms one leave
   /// record persisted. Additive (post-0.1 peers only): peers that never
@@ -88,7 +88,7 @@ impl SyncKind {
 /// leave-applied receipt.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum SyncPayload {
-  /// An encoded [`LeaveRecordV1`].
+  /// An encoded [`LeaveRecord`].
   Leave(ByteVec),
   /// The applying peer's receipt for one leave record, addressed to the
   /// leaver. A hint only: never re-forwarded, never stored, and absent
@@ -258,7 +258,7 @@ const LEAVE_FLUSH_WAIT: Duration = Duration::from_secs(5);
 /// peers already hold. A timeout degrades to the documented silent
 /// leave, which the cleanup path covers.
 pub(crate) async fn announce_leave(
-  context: &LocalIdentityContext, entropy: &Arc<dyn Entropy>, record: &LeaveRecordV1,
+  context: &LocalIdentityContext, entropy: &Arc<dyn Entropy>, record: &LeaveRecord,
   sessions: &SessionTable, routes: &RouteTable, events: &Arc<EventHub>,
   leave_applied: &LeaveAppliedSignal,
 ) -> Result<()> {
@@ -368,7 +368,7 @@ async fn accept_payload(
   let store = context.store();
   match payload {
     SyncPayload::Leave(encoded) => {
-      let record = LeaveRecordV1::decode(encoded.as_ref())?;
+      let record = LeaveRecord::decode(encoded.as_ref())?;
       let evidence = tombstone::tombstone_evidence(store).await?;
       tombstone::apply_leave_record(
         store,
@@ -684,7 +684,7 @@ mod tests {
     // The concurrent winner: revision 2 carrying a label set over the
     // unchanged endpoint set (the owner patch path), landing between this
     // call's read and its commit.
-    let concurrent = crate::membership::NodeDescriptorV1::new(
+    let concurrent = crate::membership::NodeDescriptor::new(
       context.identity().node().clone(),
       context.identity().public_key().clone(),
       vec![one.clone()],
@@ -763,8 +763,8 @@ mod tests {
   #[tokio::test]
   async fn leave_persist_failure_is_logged_and_propagated_at_the_apply_site() {
     use crate::identity::{
-      leave::{LeaveRecordV1, sign_leave_record},
-      records::{IdentityBindingV1, identity_binding_key},
+      leave::{LeaveRecord, sign_leave_record},
+      records::{IdentityBinding, identity_binding_key},
       testing::{ScriptedKeys, SequenceEntropy, fresh_reference, inject_entry, open_context},
     };
 
@@ -794,7 +794,7 @@ mod tests {
     // trusted binding, so the record passes verification gating and the
     // failure must come from the persist site, not earlier.
     let (namespace, key) = identity_binding_key(record.node()).unwrap();
-    let binding = IdentityBindingV1::new(record.node().clone(), record.public_key().clone());
+    let binding = IdentityBinding::new(record.node().clone(), record.public_key().clone());
     inject_entry(
       &_receiver_reference,
       (namespace, key),
@@ -804,7 +804,7 @@ mod tests {
     // A divergent body (garbage signature over the recorded node and
     // key) passes the binding gate and fails inside the persist call:
     // exactly the failure the apply site must make attributable.
-    let divergent = LeaveRecordV1::new(
+    let divergent = LeaveRecord::new(
       record.node().clone(),
       record.public_key().clone(),
       record.timestamp_millis(),
@@ -893,7 +893,7 @@ mod tests {
         StoreKey,
         identity::{
           lifecycle,
-          records::{IdentityBindingV1, identity_binding_key},
+          records::{IdentityBinding, identity_binding_key},
           testing::{ScriptedKeys, SequenceEntropy},
         },
         storage::contract::{ReferenceFactory, required_capabilities},
@@ -917,7 +917,7 @@ mod tests {
       for index in 101..=102_u64 {
         let bound = node_at(index);
         let (namespace, key) = identity_binding_key(&bound).unwrap();
-        let binding = IdentityBindingV1::new(bound, shared_key.clone());
+        let binding = IdentityBinding::new(bound, shared_key.clone());
         crate::identity::testing::inject_enveloped_entry(
           &reference,
           &namespace,
@@ -1229,7 +1229,7 @@ mod tests {
     // through the register epoch and pushes exactly one diff row on
     // the next tick, alone.
     let joined = node_at(600);
-    let descriptor = crate::membership::NodeDescriptorV1::new(
+    let descriptor = crate::membership::NodeDescriptor::new(
       joined,
       key_at(1),
       vec![crate::Endpoint::parse("wss://127.0.0.1:0").unwrap()],

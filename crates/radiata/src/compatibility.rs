@@ -16,20 +16,20 @@ use crate::{
   ResourceName, ResourceUri, StreamMetadata, TraceId,
   hex::decode as hex_decode,
   identity::records,
-  membership::{NODE_DESCRIPTOR_SCHEMA, NodeDescriptorV1, page::decode_descriptor},
+  membership::{NODE_DESCRIPTOR_SCHEMA, NodeDescriptor, page::decode_descriptor},
   packet::{RouteState, wire},
   protocol::{CONTROL_CBOR_LIMITS, wire as protocol_wire},
   provider::{KeyHandle, KeyOperationId},
-  resource::{RESOURCE_RECORD_SCHEMA, ResourceRecordV1},
+  resource::{RESOURCE_RECORD_SCHEMA, ResourceRecord},
   routing::trace::{TRACE_SCHEMA, TraceRecord, decode_trace_record},
-  storage::migration::{METADATA_SCHEMA_V1, decode_schema_record, encode_schema_record},
+  storage::migration::{METADATA_SCHEMA, decode_schema_record, encode_schema_record},
   time::from_millis,
 };
 
 /// The frozen previous-shape node descriptor (record version 1, no
 /// capability labels): these bytes were written by an older reader
 /// shape, and the current reader must keep accepting them.
-const NODE_DESCRIPTOR_V1_HEX: &str = "87782d726164696174612e776f6f6f6f2e746563682f736368656d61732f76312f6e6f64652d64657363726970746f7201781a6e6f64652d3030303030303030303030303030303030303030315820d54207da194977dcf46adbfec2bc2e75b52d5a8a42184fedfdc00024f0e3e8da81781b7773733a2f2f6e6f6465312e6578616d706c652e6e65743a3434330701";
+const NODE_DESCRIPTOR_PREVIOUS_HEX: &str = "87782d726164696174612e776f6f6f6f2e746563682f736368656d61732f76312f6e6f64652d64657363726970746f7201781a6e6f64652d3030303030303030303030303030303030303030315820d54207da194977dcf46adbfec2bc2e75b52d5a8a42184fedfdc00024f0e3e8da81781b7773733a2f2f6e6f6465312e6578616d706c652e6e65743a3434330701";
 
 fn node(value: u8) -> NodeId {
   NodeId::parse(&format!("node-{value:021}")).unwrap()
@@ -57,7 +57,7 @@ fn descriptor_key() -> PublicKey {
 /// endpoint.
 #[test]
 fn previous_descriptor_shape_still_decodes() {
-  let bytes = hex_decode(NODE_DESCRIPTOR_V1_HEX, "previous descriptor golden").unwrap();
+  let bytes = hex_decode(NODE_DESCRIPTOR_PREVIOUS_HEX, "previous descriptor golden").unwrap();
   let decoded = decode_descriptor(&bytes).unwrap();
   assert_eq!(decoded.labels().entries().count(), 0);
   assert_eq!(decoded.endpoints().len(), 1);
@@ -95,7 +95,7 @@ fn unsupported_format_versions_fail_closed() {
   let cases: Vec<FailClosedCase<'_>> = vec![
     (
       NODE_DESCRIPTOR_SCHEMA,
-      NodeDescriptorV1::new(node(1), descriptor_key(), vec![endpoint()], 7, 1)
+      NodeDescriptor::new(node(1), descriptor_key(), vec![endpoint()], 7, 1)
         .with_labels(labels.clone())
         .encode()
         .unwrap(),
@@ -103,7 +103,7 @@ fn unsupported_format_versions_fail_closed() {
     ),
     (
       RESOURCE_RECORD_SCHEMA,
-      ResourceRecordV1::new(
+      ResourceRecord::new(
         ResourceName::parse("radiata.woooo.tech/resources/fail-closed").unwrap(),
         LabelValue::parse("document").unwrap(),
         ResourceUri::parse("file:///tmp/fail-closed").unwrap(),
@@ -116,7 +116,7 @@ fn unsupported_format_versions_fail_closed() {
       .unwrap()
       .encode()
       .unwrap(),
-      |bytes| ResourceRecordV1::decode(bytes).is_err(),
+      |bytes| ResourceRecord::decode(bytes).is_err(),
     ),
     (
       TRACE_SCHEMA,
@@ -127,13 +127,13 @@ fn unsupported_format_versions_fail_closed() {
     ),
     (
       records::KEY_DELETED_SCHEMA,
-      records::KeyDeletedV1::new(
+      records::KeyDeleted::new(
         KeyOperationId::parse("keyop-aaaaaaaaaaaaaaaaaaaaa").unwrap(),
         KeyHandle::from_provider_bytes(Arc::from(b"provider-handle-01".as_slice())).unwrap(),
       )
       .encode()
       .unwrap(),
-      |bytes| records::KeyDeletedV1::decode(bytes).is_err(),
+      |bytes| records::KeyDeleted::decode(bytes).is_err(),
     ),
   ];
   for (tag, raw, decode_fails) in cases {
@@ -157,7 +157,7 @@ fn unsupported_format_versions_fail_closed() {
   // Migration schema records: any kind other than the baseline fails
   // closed.
   for kind in [0x00_u8, 0x02, 0x03] {
-    let mutated = encode_schema_record(kind, METADATA_SCHEMA_V1);
+    let mutated = encode_schema_record(kind, METADATA_SCHEMA);
     assert!(decode_schema_record(&mutated).is_err());
   }
 }

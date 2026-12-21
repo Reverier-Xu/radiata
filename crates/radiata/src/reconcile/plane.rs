@@ -1572,8 +1572,8 @@ mod tests {
     identity::{
       leave::{is_left_ctx, sign_leave_record},
       lifecycle::LocalIdentityContext,
-      records::{IdentityBindingV1, identity_binding_key},
-      revocation::RevocationRecordV1,
+      records::{IdentityBinding, identity_binding_key},
+      revocation::RevocationRecord,
       testing::{
         ScriptedKeys, SequenceEntropy, fresh_reference, inject_enveloped_entry, open_context,
         scripted_signing,
@@ -1581,7 +1581,7 @@ mod tests {
       trust::store::{adopt_binding_ctx, trusted_bindings},
     },
     membership::{
-      NodeDescriptorV1,
+      NodeDescriptor,
       store::{read_descriptor_ctx, store_descriptor_ctx},
       tombstone::collected_row,
     },
@@ -1589,7 +1589,7 @@ mod tests {
     packet::RoutedAck,
     reconcile::wire::{self, Message},
     resource::{
-      ResourceRecordV1,
+      ResourceRecord,
       retention::{RESOURCE_REMOVAL_RETENTION, reclaimed, sweep_removed_ctx},
       store::{commit_record_ctx, read_record_ctx},
     },
@@ -1641,7 +1641,7 @@ mod tests {
     let context = Arc::new(open_context(&factory, &keys, &entropy).await.unwrap());
     for value in bindings {
       let (namespace, store_key) = identity_binding_key(&node(*value)).unwrap();
-      let binding = IdentityBindingV1::new(node(*value), key(*value));
+      let binding = IdentityBinding::new(node(*value), key(*value));
       adopt_binding_ctx(
         context.store(),
         entropy.as_ref(),
@@ -1681,14 +1681,14 @@ mod tests {
   /// every row whose tuple wins.
   #[tokio::test]
   async fn the_resources_lane_applies_rows_without_a_writer_descriptor() {
-    use crate::resource::ResourceRecordV1;
+    use crate::resource::ResourceRecord;
 
     let context = context_with_bindings(&[]).await;
     let writer = node(7);
     let mut rows = Vec::new();
     for index in 0..4_u64 {
       let name = ResourceName::parse(&format!("example.org/resources/unknown-{index}")).unwrap();
-      let record = ResourceRecordV1::new(
+      let record = ResourceRecord::new(
         name.clone(),
         LabelValue::parse("document").unwrap(),
         ResourceUri::parse("u://unknown").unwrap(),
@@ -1738,7 +1738,7 @@ mod tests {
     let shared = plane_shared(&context).await;
 
     // Descriptors: one good row, one undecodable, one misattributed key.
-    let good = NodeDescriptorV1::new(
+    let good = NodeDescriptor::new(
       node(51),
       key(51),
       vec![Endpoint::parse("wss://good:9000").unwrap()],
@@ -1781,7 +1781,7 @@ mod tests {
     .unwrap();
 
     // Trust: one good binding, one undecodable, one misattributed key.
-    let binding = IdentityBindingV1::new(node(54), key(54));
+    let binding = IdentityBinding::new(node(54), key(54));
     let binding_rows = vec![
       (
         node(54).as_str().as_bytes().to_vec(),
@@ -1816,13 +1816,13 @@ mod tests {
   /// lands, poison rows skip, and the repair shape does not wedge.
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn poison_rows_skip_and_good_resource_rows_apply() {
-    use crate::resource::ResourceRecordV1;
+    use crate::resource::ResourceRecord;
 
     let context = context_with_bindings(&[]).await;
     let shared = plane_shared(&context).await;
     // The writer is trusted: its descriptor is in the local store.
     let writer = node(57);
-    let descriptor = NodeDescriptorV1::new(
+    let descriptor = NodeDescriptor::new(
       writer.clone(),
       key(57),
       vec![Endpoint::parse("wss://writer:9000").unwrap()],
@@ -1833,7 +1833,7 @@ mod tests {
       .await
       .unwrap();
     let name = ResourceName::parse("example.org/resources/good").unwrap();
-    let record = ResourceRecordV1::new(
+    let record = ResourceRecord::new(
       name.clone(),
       LabelValue::parse("document").unwrap(),
       ResourceUri::parse("u://good").unwrap(),
@@ -1946,7 +1946,7 @@ mod tests {
     // The revocation tombstone for node(61) arrives first: a stored
     // revocation record outranks any later binding row.
     let revoked = node(61);
-    let revocation = RevocationRecordV1::new(
+    let revocation = RevocationRecord::new(
       revoked.clone(),
       key(61),
       context.identity().node().clone(),
@@ -1963,8 +1963,8 @@ mod tests {
       revocation.encode().unwrap(),
     );
     // The batch: the revoked subject's binding row, then a good row.
-    let revoked_binding = IdentityBindingV1::new(revoked.clone(), key(61));
-    let good_binding = IdentityBindingV1::new(node(62), key(62));
+    let revoked_binding = IdentityBinding::new(revoked.clone(), key(61));
+    let good_binding = IdentityBinding::new(node(62), key(62));
     let rows = vec![
       (
         revoked.as_str().as_bytes().to_vec(),
@@ -2402,7 +2402,7 @@ mod tests {
   /// collected-mode mirror for resources).
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn a_swept_removal_row_never_resurrects() {
-    use crate::resource::{ResourceName, ResourceRecordV1};
+    use crate::resource::{ResourceName, ResourceRecord};
 
     let context = context_with_bindings(&[101, 102]).await;
     let shared = plane_shared(&context).await;
@@ -2412,7 +2412,7 @@ mod tests {
     };
     // A removal record committed directly into the store.
     let writer = node(701);
-    let descriptor = NodeDescriptorV1::new(
+    let descriptor = NodeDescriptor::new(
       writer.clone(),
       key(701),
       vec![Endpoint::parse("wss://127.0.0.1:3").unwrap()],
@@ -2423,7 +2423,7 @@ mod tests {
       .await
       .unwrap();
     let name = ResourceName::parse("radiata.woooo.tech/resources/swept").unwrap();
-    let removal = ResourceRecordV1::new(
+    let removal = ResourceRecord::new(
       name.clone(),
       LabelValue::parse("document").unwrap(),
       ResourceUri::parse("file:///swept").unwrap(),
@@ -2516,7 +2516,7 @@ mod tests {
   /// Stores one writer's descriptor so the resources lane sees the
   /// writer as a known member of the mesh.
   async fn trusted_resource_writer(context: &Arc<LocalIdentityContext>, value: u64) {
-    let descriptor = NodeDescriptorV1::new(
+    let descriptor = NodeDescriptor::new(
       node(value),
       key(value),
       vec![Endpoint::parse("wss://127.0.0.1:3").unwrap()],
@@ -2533,7 +2533,7 @@ mod tests {
   fn resource_row(
     name: &ResourceName, writer_value: u64, stamp: i64, removed: bool,
   ) -> (Vec<u8>, Vec<u8>) {
-    let record = ResourceRecordV1::new(
+    let record = ResourceRecord::new(
       name.clone(),
       LabelValue::parse("document").unwrap(),
       ResourceUri::parse("file:///record").unwrap(),
@@ -2908,7 +2908,7 @@ mod tests {
     let plane = super::ReconcilePlane {
       shared: Arc::clone(&shared),
     };
-    let descriptor = NodeDescriptorV1::new(
+    let descriptor = NodeDescriptor::new(
       node(700),
       key(700),
       vec![Endpoint::parse("wss://127.0.0.1:1").unwrap()],
@@ -2925,7 +2925,7 @@ mod tests {
 
     // The revision bump: the same key under new content supersedes the
     // primed identity.
-    let bumped = NodeDescriptorV1::new(
+    let bumped = NodeDescriptor::new(
       node(700),
       key(700),
       vec![Endpoint::parse("wss://127.0.0.1:2").unwrap()],
@@ -2987,14 +2987,14 @@ mod tests {
     };
     // The store holds node(700) at revision 2 (its binding is adopted,
     // so the first install at revision 1 was healable and applied).
-    let stale = NodeDescriptorV1::new(
+    let stale = NodeDescriptor::new(
       node(700),
       key(700),
       vec![Endpoint::parse("wss://127.0.0.1:1").unwrap()],
       1,
       1,
     );
-    let current = NodeDescriptorV1::new(
+    let current = NodeDescriptor::new(
       node(700),
       key(700),
       vec![Endpoint::parse("wss://127.0.0.1:2").unwrap()],
@@ -3040,7 +3040,7 @@ mod tests {
         .await
         .unwrap()
         .as_ref()
-        .map(NodeDescriptorV1::revision),
+        .map(NodeDescriptor::revision),
       Some(2),
       "the store kept the newer revision"
     );
@@ -3070,7 +3070,7 @@ mod tests {
     plane.tick(&runtime).await.unwrap();
     // node(700) has no binding here and no stored descriptor: revision 3
     // is an unhealable first install.
-    let orphan = NodeDescriptorV1::new(
+    let orphan = NodeDescriptor::new(
       node(700),
       key(700),
       vec![Endpoint::parse("wss://127.0.0.1:1").unwrap()],
@@ -3127,7 +3127,7 @@ mod tests {
       shared: Arc::clone(&shared),
     };
     let revoked = node(61);
-    let revocation = RevocationRecordV1::new(
+    let revocation = RevocationRecord::new(
       revoked.clone(),
       key(61),
       context.identity().node().clone(),
@@ -3144,7 +3144,7 @@ mod tests {
       revocation.encode().unwrap(),
     );
     plane.tick(&runtime).await.unwrap();
-    let binding = IdentityBindingV1::new(revoked.clone(), key(61));
+    let binding = IdentityBinding::new(revoked.clone(), key(61));
     plane
       .deliver(
         &runtime,

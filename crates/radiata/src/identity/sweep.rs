@@ -39,8 +39,8 @@
 //! (the node id revives only through a fresh merge under a new key).
 
 use super::{
-  cleanup::CleanupRecordV1,
-  leave::{LeaveRecordV1, intent_key_skip, leave_record_key},
+  cleanup::CleanupRecord,
+  leave::{LeaveRecord, intent_key_skip, leave_record_key},
   records,
   revocation::revocation_key,
 };
@@ -109,7 +109,7 @@ struct PinProbe {
 
 /// The leave family's collectible projection.
 fn leave_entry(payload: &[u8]) -> Result<CollectibleRow> {
-  let record = LeaveRecordV1::decode(payload)?;
+  let record = LeaveRecord::decode(payload)?;
   Ok(CollectibleRow {
     key: leave_record_key(record.node()),
     stamp_millis: record.timestamp_millis(),
@@ -120,7 +120,7 @@ fn leave_entry(payload: &[u8]) -> Result<CollectibleRow> {
 
 /// The cleanup family's collectible projection.
 fn cleanup_entry(payload: &[u8]) -> Result<CollectibleRow> {
-  let record = CleanupRecordV1::decode(payload)?;
+  let record = CleanupRecord::decode(payload)?;
   Ok(CollectibleRow {
     key: super::cleanup::cleanup_key(record.subject()),
     stamp_millis: record.timestamp_millis(),
@@ -374,7 +374,7 @@ async fn pinned_binding_retirement(
   let Some(binding) = snapshot.get(&namespace, &key).await? else {
     return Ok(None);
   };
-  let decoded = match records::IdentityBindingV1::decode(&RowEnvelope::open(binding.as_bytes())?) {
+  let decoded = match records::IdentityBinding::decode(&RowEnvelope::open(binding.as_bytes())?) {
     Ok(decoded) => decoded,
     Err(_) => {
       tracing::debug!(
@@ -435,7 +435,7 @@ mod tests {
     StoreValue,
     identity::{
       cleanup::{
-        CLEANUP_RECORD_DOMAIN, CleanupRecordV1, is_cleaned_ctx, issue_checkpoint_ctx,
+        CLEANUP_RECORD_DOMAIN, CleanupRecord, is_cleaned_ctx, issue_checkpoint_ctx,
         persist_cleanup_record_ctx,
       },
       leave::wipe_namespaces,
@@ -459,10 +459,10 @@ mod tests {
   async fn stamped_tombstone(
     context: &LocalIdentityContext, keys: &Arc<ScriptedKeys>, subject: &NodeId,
     subject_key: &PublicKey, stamp: i64,
-  ) -> CleanupRecordV1 {
+  ) -> CleanupRecord {
     let identity = context.identity();
     let body =
-      CleanupRecordV1::encode_signed_body(subject, subject_key, identity.node(), stamp).unwrap();
+      CleanupRecord::encode_signed_body(subject, subject_key, identity.node(), stamp).unwrap();
     let signature = keys
       .as_provider()
       .sign(
@@ -471,7 +471,7 @@ mod tests {
       )
       .await
       .unwrap();
-    CleanupRecordV1::new(
+    CleanupRecord::new(
       subject.clone(),
       subject_key.clone(),
       identity.node().clone(),
@@ -510,7 +510,7 @@ mod tests {
   /// transaction (the write path a future encapsulated policy mutation
   /// uses) with the given policy label value.
   async fn relabel_tombstone_row(
-    store: &MetadataStore, entropy: &dyn Entropy, record: &CleanupRecordV1, policy: &str,
+    store: &MetadataStore, entropy: &dyn Entropy, record: &CleanupRecord, policy: &str,
   ) {
     let namespace = records::metadata_namespace(families::CLEANUP_NAMESPACE).unwrap();
     let key = crate::identity::cleanup::cleanup_key(record.subject());
@@ -573,7 +573,7 @@ mod tests {
   #[tokio::test]
   async fn a_revoked_subjects_binding_is_retained_by_declared_policy() {
     use crate::identity::revocation::{
-      REVOCATION_RECORD_DOMAIN, RevocationRecordV1, persist_revocation_ctx,
+      REVOCATION_RECORD_DOMAIN, RevocationRecord, persist_revocation_ctx,
     };
 
     let factory = reference_factory();
@@ -606,7 +606,7 @@ mod tests {
         .unwrap();
     }
     let body =
-      RevocationRecordV1::encode_signed_body(&revoked, &revoked_key, context.identity().node())
+      RevocationRecord::encode_signed_body(&revoked, &revoked_key, context.identity().node())
         .unwrap();
     let signature = keys
       .as_provider()
@@ -619,7 +619,7 @@ mod tests {
     persist_revocation_ctx(
       store,
       entropy.as_ref(),
-      &RevocationRecordV1::new(
+      &RevocationRecord::new(
         revoked.clone(),
         revoked_key.clone(),
         context.identity().node().clone(),

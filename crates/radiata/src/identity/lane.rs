@@ -47,7 +47,7 @@ impl Lane for TrustLane {
         // envelope's payload element, the canonical binding record bytes.
         RowEnvelope::open(value)
           .ok()
-          .filter(|payload| records::IdentityBindingV1::decode(payload).is_ok())
+          .filter(|payload| records::IdentityBinding::decode(payload).is_ok())
       })
       .await
     })
@@ -68,7 +68,7 @@ impl Lane for TrustLane {
       let (decoded, mut refused) = decode_identified(
         rows,
         "binding",
-        records::IdentityBindingV1::decode,
+        records::IdentityBinding::decode,
         |binding| binding.node().as_str().as_bytes(),
       );
       for (binding_row, binding) in &decoded {

@@ -2466,7 +2466,7 @@ pub(crate) mod test_support {
       .map(|port| crate::Endpoint::parse(&format!("wss://127.0.0.1:{port}")).unwrap())
       .collect();
     let descriptor =
-      crate::membership::NodeDescriptorV1::new(node.clone(), member_key(seed), endpoints, 1, 1);
+      crate::membership::NodeDescriptor::new(node.clone(), member_key(seed), endpoints, 1, 1);
     crate::membership::store::store_descriptor_ctx(
       supervisor.context().unwrap().store(),
       supervisor.dependencies.entropy.as_ref(),
@@ -2475,7 +2475,7 @@ pub(crate) mod test_support {
     .await
     .unwrap();
     let (namespace, key) = crate::identity::records::identity_binding_key(&node).unwrap();
-    let binding = crate::identity::records::IdentityBindingV1::new(node, member_key(seed));
+    let binding = crate::identity::records::IdentityBinding::new(node, member_key(seed));
     crate::identity::testing::inject_enveloped_entry(
       reference,
       &namespace,

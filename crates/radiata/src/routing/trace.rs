@@ -1154,7 +1154,7 @@ mod tests {
         if namespace == &schema && key == &crate::storage::migration::schema_key() {
           return Ok(Some(crate::storage::migration::encode_schema_record(
             crate::storage::migration::BASE_RECORD_KIND,
-            crate::storage::migration::METADATA_SCHEMA_V1,
+            crate::storage::migration::METADATA_SCHEMA,
           )));
         }
         Ok(None)

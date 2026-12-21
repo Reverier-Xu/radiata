@@ -22,7 +22,7 @@ use std::{any::Any, collections::BTreeSet};
 use crate::{
   Error, Event, ResourceChanged, Result, Selector,
   protocol::tag::{fold_tag_domain, valid_dns_hostname},
-  resource::{ResourceLabels, ResourceName, ResourceRecordV1, select},
+  resource::{ResourceLabels, ResourceName, ResourceRecord, select},
 };
 
 /// The declarative subscription filter over resource-change events: an
@@ -95,7 +95,7 @@ impl SubscriptionPredicate {
   /// Whether one committed record passes: the domain set membership first
   /// (cheap), the selector only when the domain matched. The replay
   /// push-down evaluates exactly this, against the feed entry's record.
-  pub(crate) fn admits_record(&self, record: &ResourceRecordV1) -> bool {
+  pub(crate) fn admits_record(&self, record: &ResourceRecord) -> bool {
     self.admits_domain(record.name().domain())
       && self
         .selector
@@ -137,7 +137,7 @@ impl SubscriptionPredicate {
 mod tests {
   use super::SubscriptionPredicate;
   use crate::{
-    LabelKey, LabelValue, ResourceLabels, ResourceName, ResourceUri, resource::ResourceRecordV1,
+    LabelKey, LabelValue, ResourceLabels, ResourceName, ResourceUri, resource::ResourceRecord,
   };
 
   fn name(domain: &str, leaf: &str) -> ResourceName {
@@ -156,8 +156,8 @@ mod tests {
     .unwrap()
   }
 
-  fn record(name: &ResourceName, labels: &ResourceLabels) -> ResourceRecordV1 {
-    ResourceRecordV1::new(
+  fn record(name: &ResourceName, labels: &ResourceLabels) -> ResourceRecord {
+    ResourceRecord::new(
       name.clone(),
       labels.resource_type().clone(),
       labels.uri().clone(),

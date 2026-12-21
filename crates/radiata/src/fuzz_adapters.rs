@@ -13,17 +13,17 @@ use crate::{
   identity::{
     lifecycle::ensure_self_binding,
     records::{
-      CredentialUseV1, IdentityBindingV1, KeyCreationIntentV1, KeyDeletedV1, KeyDeletionIntentV1,
-      LocalIdentityV1, MergeGrantV1,
+      CredentialUse, IdentityBinding, KeyCreationIntent, KeyDeleted, KeyDeletionIntent,
+      LocalIdentity, MergeGrant,
     },
   },
   membership::page::decode_descriptor,
   packet::wire,
   protocol::{CONTROL_CBOR_LIMITS, envelope, wire as protocol_wire},
   reconcile::wire as reconcile_wire,
-  resource::ResourceRecordV1,
+  resource::ResourceRecord,
   routing::{SELECTOR_INPUT_MAX_BYTES, trace::decode_trace_record},
-  storage::{RowEnvelope, migration::decode_schema_record, pending::PendingTransactionV1},
+  storage::{RowEnvelope, migration::decode_schema_record, pending::PendingTransaction},
 };
 
 /// One packet frame decoded by the wire target.
@@ -76,17 +76,17 @@ pub fn wire_decode(input: &[u8]) -> Vec<WireFrame> {
 /// fail-closed production path; any outcome other than a clean
 /// `Ok`/typed-`Err` is a fuzz finding.
 pub fn persisted_decode(input: &[u8]) {
-  let _ = LocalIdentityV1::decode(input);
-  let _ = KeyCreationIntentV1::decode(input);
-  let _ = KeyDeletionIntentV1::decode(input);
-  let _ = KeyDeletedV1::decode(input);
-  let _ = IdentityBindingV1::decode(input);
-  let _ = CredentialUseV1::decode(input);
-  let _ = MergeGrantV1::decode(input);
+  let _ = LocalIdentity::decode(input);
+  let _ = KeyCreationIntent::decode(input);
+  let _ = KeyDeletionIntent::decode(input);
+  let _ = KeyDeleted::decode(input);
+  let _ = IdentityBinding::decode(input);
+  let _ = CredentialUse::decode(input);
+  let _ = MergeGrant::decode(input);
   let _ = decode_descriptor(input);
-  let _ = ResourceRecordV1::decode(input);
+  let _ = ResourceRecord::decode(input);
   let _ = decode_trace_record(input);
-  let _ = PendingTransactionV1::decode(input);
+  let _ = PendingTransaction::decode(input);
   // The row envelope wraps every migrated metadata family's persisted
   // row; its decoder is on the same frozen fail-closed contract.
   let _ = RowEnvelope::decode(input);
@@ -320,7 +320,7 @@ pub fn admission(input: &[u8]) {
       {
         return Ok(());
       }
-      let mut last: Option<(MergeProposal, MergeGrantV1)> = None;
+      let mut last: Option<(MergeProposal, MergeGrant)> = None;
       for pair in input.chunks(2) {
         let op = admission_op(pair[0]);
         let subject_index = u64::from(pair.get(1).copied().unwrap_or(0)) % 4;

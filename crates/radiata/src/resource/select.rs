@@ -8,7 +8,7 @@
 //! whose current winner is a removal reads as absent: removal evidence
 //! stays internal.
 
-use super::{RESERVED_TYPE_LABEL_KEY, RESERVED_URI_LABEL_KEY, ResourceRecordV1};
+use super::{RESERVED_TYPE_LABEL_KEY, RESERVED_URI_LABEL_KEY, ResourceRecord};
 use crate::{
   LabelKey, PageCursor, QualifiedTag, ResourceLabels, ResourcePage, ResourceVersion, ResourceView,
   Result, Selector,
@@ -17,7 +17,7 @@ use crate::{
 };
 
 /// The accessor resolving one reserved label to its record field.
-type ReservedLabelAccessor = fn(&ResourceRecordV1) -> &str;
+type ReservedLabelAccessor = fn(&ResourceRecord) -> &str;
 
 /// The reserved labels and the record field each resolves to. A reserved
 /// label is data here, so adding one never touches the lookup.
@@ -26,19 +26,19 @@ const RESERVED_LABELS: [(&str, ReservedLabelAccessor); 2] = [
   (RESERVED_URI_LABEL_KEY, resource_uri_label),
 ];
 
-fn resource_type_label(record: &ResourceRecordV1) -> &str {
+fn resource_type_label(record: &ResourceRecord) -> &str {
   record.resource_type().as_str()
 }
 
-fn resource_uri_label(record: &ResourceRecordV1) -> &str {
+fn resource_uri_label(record: &ResourceRecord) -> &str {
   record.resource_uri().as_str()
 }
 
 /// Whether `record`'s full label space satisfies `selector`: the reserved
 /// type/URI labels resolve to the record's reserved fields and every other
 /// key resolves against the custom labels.
-pub(crate) fn record_matches(record: &ResourceRecordV1, selector: &Selector) -> bool {
-  fn lookup<'a>(record: &'a ResourceRecordV1) -> impl Fn(&QualifiedTag) -> Option<&'a str> {
+pub(crate) fn record_matches(record: &ResourceRecord, selector: &Selector) -> bool {
+  fn lookup<'a>(record: &'a ResourceRecord) -> impl Fn(&QualifiedTag) -> Option<&'a str> {
     move |tag| {
       RESERVED_LABELS
         .iter()
@@ -77,7 +77,7 @@ pub(crate) fn labels_match(labels: &ResourceLabels, selector: &Selector) -> bool
 }
 
 /// The public view of one live winner record.
-pub(crate) fn resource_view(record: &ResourceRecordV1) -> ResourceView {
+pub(crate) fn resource_view(record: &ResourceRecord) -> ResourceView {
   ResourceView::new(
     record.name().clone(),
     ResourceLabels::from_record(record),
@@ -141,7 +141,7 @@ mod tests {
   #[allow(clippy::too_many_arguments)]
   fn record(
     seed: u8, timestamp_millis: i64, writer: &NodeId, removal_rank: u64, removed: bool,
-  ) -> super::ResourceRecordV1 {
+  ) -> super::ResourceRecord {
     let labels = LabelSet::new()
       .insert(
         LabelKey::parse("example.org/labels/lane").unwrap(),
@@ -153,7 +153,7 @@ mod tests {
         .unwrap(),
       )
       .unwrap();
-    super::ResourceRecordV1::new(
+    super::ResourceRecord::new(
       name(seed),
       LabelValue::parse(if seed.is_multiple_of(2) {
         "document"
@@ -181,7 +181,7 @@ mod tests {
       .unwrap()
   }
 
-  async fn install(store: &MetadataStore, record: &super::ResourceRecordV1) {
+  async fn install(store: &MetadataStore, record: &super::ResourceRecord) {
     match store::commit_record_ctx(store, &SystemEntropy, record)
       .await
       .unwrap()

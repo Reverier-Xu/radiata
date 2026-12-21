@@ -139,7 +139,7 @@ pub(crate) mod store {
       .get(&namespace, &key)
       .await?
       .ok_or_else(|| crate::Error::not_found("session binding"))?;
-    let binding = crate::identity::records::IdentityBindingV1::decode(
+    let binding = crate::identity::records::IdentityBinding::decode(
       &RowEnvelope::open(value.as_bytes())
         .map_err(|_| crate::Error::authentication_failed("session binding"))?,
     )
@@ -170,7 +170,7 @@ pub(crate) mod store {
       cursor,
       limit,
       |_key, bytes| {
-        let binding = crate::identity::records::IdentityBindingV1::decode(
+        let binding = crate::identity::records::IdentityBinding::decode(
           &RowEnvelope::open(bytes)
             .map_err(|_| crate::Error::invalid_input("trust binding decode"))?,
         )
@@ -198,7 +198,7 @@ pub(crate) mod store {
     let mut scan = snapshot.scan(&namespace, &[]).await?;
     let mut bindings = BTreeMap::new();
     while let Some(entry) = scan.next().await? {
-      let binding = crate::identity::records::IdentityBindingV1::decode(
+      let binding = crate::identity::records::IdentityBinding::decode(
         &RowEnvelope::open(entry.value().as_bytes())
           .map_err(|_| crate::Error::invalid_input("trust binding decode"))?,
       )
@@ -217,7 +217,7 @@ pub(crate) mod store {
     let mut scan = snapshot.scan(&namespace, &[]).await?;
     let mut seen = 0_usize;
     while let Some(entry) = scan.next().await? {
-      crate::identity::records::IdentityBindingV1::decode(
+      crate::identity::records::IdentityBinding::decode(
         &RowEnvelope::open(entry.value().as_bytes())
           .map_err(|_| crate::Error::invalid_input("trust binding decode"))?,
       )
@@ -246,7 +246,7 @@ pub(crate) mod store {
     let (namespace, store_key) = crate::identity::records::identity_binding_key(node)?;
     let snapshot = store.snapshot().await?;
     if let Some(existing) = snapshot.get(&namespace, &store_key).await? {
-      let existing = crate::identity::records::IdentityBindingV1::decode(
+      let existing = crate::identity::records::IdentityBinding::decode(
         &RowEnvelope::open(existing.as_bytes())
           .map_err(|_| crate::Error::invalid_input("identity binding decode"))?,
       )
@@ -262,7 +262,7 @@ pub(crate) mod store {
     {
       return Err(crate::Error::revoked("trust binding adoption"));
     }
-    let binding = crate::identity::records::IdentityBindingV1::new(node.clone(), key.clone());
+    let binding = crate::identity::records::IdentityBinding::new(node.clone(), key.clone());
     let transaction = store.prepare_core_verb_transaction(
       TransactionId::generate(entropy)?,
       snapshot.revision().clone(),

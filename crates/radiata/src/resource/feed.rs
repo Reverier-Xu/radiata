@@ -40,7 +40,7 @@ use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use minicbor::{Decode, Encode, bytes::ByteVec};
 
-use super::{ResourceName, ResourceRecordV1};
+use super::{ResourceName, ResourceRecord};
 /// The durable namespace holding the feed head and its entries.
 pub(crate) use crate::storage::families::RESOURCE_CHANGE_FEED_NAMESPACE;
 use crate::{
@@ -111,7 +111,7 @@ pub(crate) async fn read_head(snapshot: &dyn StoreSnapshot) -> Result<u64> {
 /// entry share one atomic commit and the counter's exact-version
 /// expectation cannot race the writer exclusion.
 pub(crate) async fn append_operations(
-  snapshot: &dyn StoreSnapshot, records: &[ResourceRecordV1],
+  snapshot: &dyn StoreSnapshot, records: &[ResourceRecord],
 ) -> Result<Vec<StoreOperation>> {
   if records.is_empty() {
     return Ok(Vec::new());
@@ -129,7 +129,7 @@ pub(crate) async fn append_operations(
       key: entry_key(version),
       expected: StoreExpectation::Absent,
       value: StoreValue::new(Arc::from(
-        ResourceChangeV1::new(version, record.clone()).encode()?,
+        ResourceFeedEntry::new(version, record.clone()).encode()?,
       )),
     });
   }
@@ -165,13 +165,13 @@ struct ResourceChangeWire {
 /// One stored feed entry: the assigned `resourceVersion` and the exact
 /// record the register committed under it.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ResourceChangeV1 {
+pub(crate) struct ResourceFeedEntry {
   version: u64,
-  record: ResourceRecordV1,
+  record: ResourceRecord,
 }
 
-impl ResourceChangeV1 {
-  pub(crate) const fn new(version: u64, record: ResourceRecordV1) -> Self {
+impl ResourceFeedEntry {
+  pub(crate) const fn new(version: u64, record: ResourceRecord) -> Self {
     Self { version, record }
   }
 
@@ -181,7 +181,7 @@ impl ResourceChangeV1 {
 
   /// The committed record this entry carries: the replay push-down's
   /// filtering input.
-  pub(crate) const fn record(&self) -> &ResourceRecordV1 {
+  pub(crate) const fn record(&self) -> &ResourceRecord {
     &self.record
   }
 
@@ -212,7 +212,7 @@ impl ResourceChangeV1 {
     if wire.version == 0 {
       return Err(Error::invalid_input("resource change version"));
     }
-    let record = ResourceRecordV1::decode(&wire.record)?;
+    let record = ResourceRecord::decode(&wire.record)?;
     if wire.name != record.name().as_str() {
       return Err(Error::invalid_input("resource change name"));
     }
@@ -460,7 +460,7 @@ impl ResourceWatch {
       .scan_from(&namespace, &[ENTRY_KEY_PREFIX], Some(from.as_bytes()))
       .await?;
     while let Some(entry) = scan.next().await? {
-      let change = ResourceChangeV1::decode(entry.value().as_bytes())?;
+      let change = ResourceFeedEntry::decode(entry.value().as_bytes())?;
       // The key is the entry's own version key: a row stored under any
       // other key would break the version order the scan promises.
       if entry.key().as_bytes() != entry_key(change.version()).as_bytes()
@@ -501,7 +501,7 @@ mod tests {
   use std::{sync::Arc, time::Duration};
 
   use super::{
-    ResourceChangeKind, ResourceChangeV1, ResourceFeedError, ResourceWatch, ResourceWatchOptions,
+    ResourceChangeKind, ResourceFeedEntry, ResourceFeedError, ResourceWatch, ResourceWatchOptions,
     append_operations, entry_key, namespace, read_head,
   };
   use crate::{
@@ -509,7 +509,7 @@ mod tests {
     api::SystemEntropy,
     provider::StorageFactory,
     resource::{
-      ResourceName, ResourceRecordV1,
+      ResourceName, ResourceRecord,
       store::{ResourceCommitOutcome, commit_expected_record_ctx},
     },
     storage::MetadataStore,
@@ -532,8 +532,8 @@ mod tests {
       .unwrap()
   }
 
-  fn record(name: &ResourceName, timestamp_millis: i64, removed: bool) -> ResourceRecordV1 {
-    ResourceRecordV1::new(
+  fn record(name: &ResourceName, timestamp_millis: i64, removed: bool) -> ResourceRecord {
+    ResourceRecord::new(
       name.clone(),
       LabelValue::parse("document").unwrap(),
       crate::ResourceUri::parse("file:///feed").unwrap(),
@@ -563,7 +563,7 @@ mod tests {
   }
 
   async fn install(
-    store: &crate::storage::MetadataStore, record: &ResourceRecordV1,
+    store: &crate::storage::MetadataStore, record: &ResourceRecord,
   ) -> ResourceCommitOutcome {
     commit_expected_record_ctx(store, &SystemEntropy, record, None)
       .await
@@ -597,7 +597,7 @@ mod tests {
 
   /// Installs `records` in order and returns the versions they got.
   async fn install_all(
-    store: &crate::storage::MetadataStore, records: &[ResourceRecordV1],
+    store: &crate::storage::MetadataStore, records: &[ResourceRecord],
   ) -> Vec<u64> {
     let mut versions = Vec::with_capacity(records.len());
     for record in records {
@@ -873,7 +873,7 @@ mod tests {
 
     // Repair the stored bytes: the scan resumes at the damaged entry and
     // delivers it, so the parked consumer misses nothing.
-    let good = ResourceChangeV1::new(3, record(&name(3), 3_000, false));
+    let good = ResourceFeedEntry::new(3, record(&name(3), 3_000, false));
     overwrite_entry(&store, &namespace, &key, good.encode().unwrap()).await;
     assert_eq!(next(&mut watch).await.unwrap().version(), 3);
 
@@ -1029,9 +1029,9 @@ mod tests {
       "an empty batch carries no feed operations"
     );
 
-    let entry = ResourceChangeV1::new(7, record(&name(1), 1_000, false));
+    let entry = ResourceFeedEntry::new(7, record(&name(1), 1_000, false));
     let bytes = entry.encode().unwrap();
-    let decoded = ResourceChangeV1::decode(&bytes).unwrap();
+    let decoded = ResourceFeedEntry::decode(&bytes).unwrap();
     assert_eq!(decoded, entry);
     assert_eq!(decoded.version(), 7);
 
@@ -1040,14 +1040,14 @@ mod tests {
     wire.name = name(2).as_str().to_owned();
     let forged = crate::protocol::encode_canonical(&wire, super::FEED_LIMITS).unwrap();
     assert_eq!(
-      ResourceChangeV1::decode(&forged).unwrap_err().kind(),
+      ResourceFeedEntry::decode(&forged).unwrap_err().kind(),
       crate::ErrorKind::InvalidInput
     );
     // A zero version is never assigned and never decodes.
     let mut wire: super::ResourceChangeWire = minicbor::decode(&bytes).unwrap();
     wire.version = 0;
     let forged = crate::protocol::encode_canonical(&wire, super::FEED_LIMITS).unwrap();
-    assert!(ResourceChangeV1::decode(&forged).is_err());
+    assert!(ResourceFeedEntry::decode(&forged).is_err());
   }
 
   // ---- Subscription-predicate push-down ----
@@ -1134,7 +1134,7 @@ mod tests {
     let factory = factory();
     let store = open(&factory).await;
     let z1 = record(&name(1), 1_000, false);
-    let z2 = ResourceRecordV1::new(
+    let z2 = ResourceRecord::new(
       name(2),
       LabelValue::parse("document").unwrap(),
       crate::ResourceUri::parse("file:///feed").unwrap(),

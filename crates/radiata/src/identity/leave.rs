@@ -35,7 +35,7 @@ use super::{
     reconcile_unknown, verify_provider_key,
   },
   records,
-  records::{FLAT_RECORD_LIMITS, LocalIdentityV1, local_identity_key},
+  records::{FLAT_RECORD_LIMITS, LocalIdentity, local_identity_key},
   signature::verify_strict,
 };
 use crate::{
@@ -69,7 +69,7 @@ const INTENT_KEY: &str = "leave";
 /// must drive the provider delete under that exact operation — the
 /// pairing the built-in key stores validate.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct LeaveIntentV1 {
+pub(crate) struct LeaveIntent {
   former_node: NodeId,
   former_key: PublicKey,
   former_operation: KeyOperationId,
@@ -79,7 +79,7 @@ pub(crate) struct LeaveIntentV1 {
 }
 
 canonical_record! {
-  wire LeaveIntentWire for LeaveIntentV1 {
+  wire LeaveIntentWire for LeaveIntent {
     schema LEAVE_INTENT_SCHEMA,
     version u16 INTENT_VERSION,
     limits INTENT_LIMITS,
@@ -95,7 +95,7 @@ canonical_record! {
   }
 }
 
-impl LeaveIntentV1 {
+impl LeaveIntent {
   fn former_handle(&self) -> &KeyHandle {
     &self.former_handle
   }
@@ -132,7 +132,7 @@ pub(crate) const LEAVE_RECORD_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/leav
 pub(crate) const LEAVE_RECORD_DOMAIN: &str = "radiata.woooo.tech/crypto/v1/leave-record";
 
 canonical_record! {
-  wire LeaveRecordWire for LeaveRecordV1 vis [pub(crate)] {
+  wire LeaveRecordWire for LeaveRecord vis [pub(crate)] {
     schema LEAVE_RECORD_SCHEMA,
     version u16 1,
     limits FLAT_RECORD_LIMITS,
@@ -161,14 +161,14 @@ canonical_record! {
 /// pinned binding with it, so a collected leaver's node id revives only
 /// through a fresh merge under a new key.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct LeaveRecordV1 {
+pub(crate) struct LeaveRecord {
   node: NodeId,
   public_key: PublicKey,
   timestamp_millis: i64,
   signature: Signature,
 }
 
-impl LeaveRecordV1 {
+impl LeaveRecord {
   pub(crate) const fn new(
     node: NodeId, public_key: PublicKey, timestamp_millis: i64, signature: Signature,
   ) -> Self {
@@ -208,14 +208,14 @@ impl LeaveRecordV1 {
 /// host wall-clock removal timestamp the checkpoint GC compares against.
 pub(crate) async fn sign_leave_record(
   context: &LocalIdentityContext, keys: &Arc<dyn KeyProvider>,
-) -> Result<LeaveRecordV1> {
+) -> Result<LeaveRecord> {
   let identity = context.identity();
   let timestamp_millis = now_millis();
   let signature = records::sign_tombstone(context, keys, LEAVE_RECORD_DOMAIN, |identity| {
-    LeaveRecordV1::encode_signed_body(identity.node(), identity.public_key(), timestamp_millis)
+    LeaveRecord::encode_signed_body(identity.node(), identity.public_key(), timestamp_millis)
   })
   .await?;
-  Ok(LeaveRecordV1::new(
+  Ok(LeaveRecord::new(
     identity.node().clone(),
     identity.public_key().clone(),
     timestamp_millis,
@@ -239,14 +239,14 @@ pub(crate) fn leave_record_key(node: &NodeId) -> StoreKey {
 /// a retained binding still persists (the evidence converges ahead of
 /// the binding lanes), exactly like a cleanup tombstone does.
 pub(crate) async fn persist_leave_record_ctx(
-  store: &MetadataStore, entropy: &dyn Entropy, record: &LeaveRecordV1,
+  store: &MetadataStore, entropy: &dyn Entropy, record: &LeaveRecord,
 ) -> Result<()> {
   let _permit = store.write_permit().await;
   record.verify()?;
   let (binding_namespace, binding_key) = records::identity_binding_key(record.node())?;
   let snapshot = store.snapshot().await?;
   if let Some(existing) = snapshot.get(&binding_namespace, &binding_key).await? {
-    let binding = records::IdentityBindingV1::decode(
+    let binding = records::IdentityBinding::decode(
       &RowEnvelope::open(existing.as_bytes())
         .map_err(|_| Error::invalid_input("leave record binding"))?,
     )
@@ -276,7 +276,7 @@ pub(crate) async fn is_left_ctx(store: &MetadataStore, node: &NodeId) -> Result<
 pub(crate) async fn left_nodes_ctx(store: &MetadataStore) -> Result<BTreeSet<NodeId>> {
   Ok(records::collect_subjects(
     &known_leave_records_ctx(store, usize::MAX).await?,
-    LeaveRecordV1::node,
+    LeaveRecord::node,
   ))
 }
 
@@ -284,13 +284,13 @@ pub(crate) async fn left_nodes_ctx(store: &MetadataStore) -> Result<BTreeSet<Nod
 /// singleton key never decodes as a record and is skipped.
 pub(crate) async fn known_leave_records_ctx(
   store: &MetadataStore, cap: usize,
-) -> Result<Vec<LeaveRecordV1>> {
+) -> Result<Vec<LeaveRecord>> {
   records::scan_decoded_records(
     store,
     leave_namespace()?,
     cap,
     intent_key_skip,
-    LeaveRecordV1::decode,
+    LeaveRecord::decode,
   )
   .await
 }
@@ -314,9 +314,9 @@ pub(crate) fn is_intent_key(key: &[u8]) -> bool {
 /// re-drives and startup resume, so a re-announcement can never diverge
 /// from a record a peer already holds (divergent records fail closed).
 pub(crate) struct JournaledLeave {
-  pub(crate) record: LeaveRecordV1,
+  pub(crate) record: LeaveRecord,
   pub(crate) stored: StoreValue,
-  pub(crate) intent: LeaveIntentV1,
+  pub(crate) intent: LeaveIntent,
 }
 
 /// Phase J of the leave pipeline, before any network effect: journal the
@@ -362,18 +362,18 @@ pub(crate) async fn journal_leave(
 
 /// The leaver's own journaled terminal record, when present (phase J or
 /// later). Snapshot reads only.
-async fn self_leave_record(store: &MetadataStore, node: &NodeId) -> Result<Option<LeaveRecordV1>> {
+async fn self_leave_record(store: &MetadataStore, node: &NodeId) -> Result<Option<LeaveRecord>> {
   let namespace = leave_namespace()?;
   let snapshot = store.snapshot().await?;
   let Some(value) = snapshot.get(&namespace, &leave_record_key(node)).await? else {
     return Ok(None);
   };
-  Ok(Some(LeaveRecordV1::decode(&RowEnvelope::open(
+  Ok(Some(LeaveRecord::decode(&RowEnvelope::open(
     value.as_bytes(),
   )?)?))
 }
 
-impl LeaveIntentV1 {
+impl LeaveIntent {
   pub(crate) fn former_node(&self) -> &NodeId {
     &self.former_node
   }
@@ -386,7 +386,7 @@ impl LeaveIntentV1 {
 /// Discovers the pending leave-intent, if any.
 pub(crate) async fn discover_leave_intent(
   store: &MetadataStore,
-) -> Result<Option<(StoreValue, LeaveIntentV1)>> {
+) -> Result<Option<(StoreValue, LeaveIntent)>> {
   let namespace = leave_namespace()?;
   let snapshot = store.snapshot().await?;
   let Some(value) = snapshot.get(&namespace, &leave_key()).await? else {
@@ -394,7 +394,7 @@ pub(crate) async fn discover_leave_intent(
   };
   Ok(Some((
     value.clone(),
-    LeaveIntentV1::decode(&RowEnvelope::open(value.as_bytes())?)?,
+    LeaveIntent::decode(&RowEnvelope::open(value.as_bytes())?)?,
   )))
 }
 
@@ -491,9 +491,7 @@ async fn wipe_old_metadata(
 /// Creates or reconciles the replacement key under the intent's operation
 /// id; an indeterminate provider outcome blocks pending reconciliation and
 /// never duplicates the key.
-async fn replacement_key(
-  keys: &Arc<dyn KeyProvider>, intent: &LeaveIntentV1,
-) -> Result<CreatedKey> {
+async fn replacement_key(keys: &Arc<dyn KeyProvider>, intent: &LeaveIntent) -> Result<CreatedKey> {
   let created = match keys.reconcile_create(&intent.replacement_operation).await? {
     KeyCreateState::Present(created) => created,
     KeyCreateState::Absent => match keys.create_ed25519(&intent.replacement_operation).await? {
@@ -517,10 +515,10 @@ async fn replacement_key(
 /// to the replacement (exact digest on the former record, deletion-intent
 /// guards on the replacement handle).
 async fn swap_identity(
-  permit: &WriterPermit<'_>, store: &MetadataStore, entropy: &dyn Entropy, intent: &LeaveIntentV1,
+  permit: &WriterPermit<'_>, store: &MetadataStore, entropy: &dyn Entropy, intent: &LeaveIntent,
   created: &CreatedKey,
 ) -> Result<()> {
-  let replacement = LocalIdentityV1::new(
+  let replacement = LocalIdentity::new(
     intent.replacement_node.clone(),
     created.public_key().clone(),
     intent.replacement_operation.clone(),
@@ -531,7 +529,7 @@ async fn swap_identity(
   let Some(former_value) = snapshot.get(&local_namespace, &local_key).await? else {
     return Err(Error::conflict("leave identity swap"));
   };
-  let former = LocalIdentityV1::decode(
+  let former = LocalIdentity::decode(
     &RowEnvelope::open(former_value.as_bytes())
       .map_err(|_| Error::invalid_input("local identity"))?,
   )
@@ -603,7 +601,7 @@ async fn complete_leave(
 /// again.
 pub(crate) async fn run_leave(
   store: &MetadataStore, keys: &Arc<dyn KeyProvider>, entropy: &dyn Entropy, stored: &StoreValue,
-  intent: &LeaveIntentV1,
+  intent: &LeaveIntent,
 ) -> Result<()> {
   let permit = store.write_permit().await;
   let identity = discover_local_identity(store.snapshot().await?.as_ref())
@@ -659,7 +657,7 @@ pub(crate) async fn execute(
 /// and replacement coordinates to resume from.
 async fn begin_intent(
   context: &LocalIdentityContext, entropy: &dyn Entropy,
-) -> Result<(StoreValue, LeaveIntentV1)> {
+) -> Result<(StoreValue, LeaveIntent)> {
   let store = context.store();
   // The intent install is one read-decide-commit section: the Absent
   // expectation is atomic against internal writers (anti-entropy,
@@ -668,7 +666,7 @@ async fn begin_intent(
   // that residual window.
   let permit = store.write_permit().await;
   let former = context.identity().clone();
-  let intent = LeaveIntentV1 {
+  let intent = LeaveIntent {
     former_node: former.node().clone(),
     former_key: former.public_key().clone(),
     former_operation: former.operation().clone(),
@@ -718,7 +716,7 @@ async fn begin_intent(
 /// replacement identity when the swap happened during this resume.
 pub(crate) async fn resume_if_pending(
   context: &LocalIdentityContext, keys: &Arc<dyn KeyProvider>, entropy: &dyn Entropy,
-) -> Result<Option<LocalIdentityV1>> {
+) -> Result<Option<LocalIdentity>> {
   let store = context.store();
   let Some((stored, intent)) = discover_leave_intent(store).await? else {
     return Ok(None);
@@ -741,7 +739,7 @@ pub(crate) async fn resume_if_pending(
 /// the journaled flow and fails closed as corrupt.
 async fn ensure_journaled_record(
   context: &LocalIdentityContext, keys: &Arc<dyn KeyProvider>, store: &MetadataStore,
-  entropy: &dyn Entropy, intent: &LeaveIntentV1,
+  entropy: &dyn Entropy, intent: &LeaveIntent,
 ) -> Result<()> {
   if self_leave_record(store, &intent.former_node)
     .await?
@@ -761,9 +759,9 @@ mod tests {
   use std::{sync::Arc, time::Duration};
 
   use super::{
-    LeaveIntentV1, LeaveRecordV1, discover_leave_intent, execute, is_left_ctx,
-    known_leave_records_ctx, left_nodes_ctx, persist_leave_record_ctx, resume_if_pending,
-    sign_leave_record, wipe_namespaces,
+    LeaveIntent, LeaveRecord, discover_leave_intent, execute, is_left_ctx, known_leave_records_ctx,
+    left_nodes_ctx, persist_leave_record_ctx, resume_if_pending, sign_leave_record,
+    wipe_namespaces,
   };
   use crate::{
     ErrorKind, Result, StoreExpectation, StoreOperation, StoreValue, TransactionId,
@@ -856,12 +854,12 @@ mod tests {
     record.verify().unwrap();
 
     let bytes = record.encode().unwrap();
-    let decoded = LeaveRecordV1::decode(&bytes).unwrap();
+    let decoded = LeaveRecord::decode(&bytes).unwrap();
     assert_eq!(decoded, record);
     decoded.verify().unwrap();
 
     // A record for another node with this signature never verifies.
-    let other = LeaveRecordV1::new(
+    let other = LeaveRecord::new(
       crate::NodeId::parse("node-000000000000000000099").unwrap(),
       record.public_key().clone(),
       record.timestamp_millis(),
@@ -905,7 +903,7 @@ mod tests {
     );
 
     // A divergent record for the same node conflicts without mutation.
-    let divergent = LeaveRecordV1::new(
+    let divergent = LeaveRecord::new(
       node.clone(),
       record.public_key().clone(),
       record.timestamp_millis(),
@@ -931,9 +929,9 @@ mod tests {
   async fn stamped_leave_record(
     context: &lifecycle::LocalIdentityContext, keys: &Arc<ScriptedKeys>, subject: &crate::NodeId,
     stamp: i64,
-  ) -> LeaveRecordV1 {
+  ) -> LeaveRecord {
     let identity = context.identity();
-    let body = LeaveRecordV1::encode_signed_body(subject, identity.public_key(), stamp).unwrap();
+    let body = LeaveRecord::encode_signed_body(subject, identity.public_key(), stamp).unwrap();
     let signature = keys
       .as_provider()
       .sign(
@@ -942,7 +940,7 @@ mod tests {
       )
       .await
       .unwrap();
-    LeaveRecordV1::new(
+    LeaveRecord::new(
       subject.clone(),
       identity.public_key().clone(),
       stamp,
@@ -1032,12 +1030,12 @@ mod tests {
     // The owner-signed leave record pins the leaver's exact key.
     let record = {
       use ed25519_dalek::Signer as _;
-      let body = LeaveRecordV1::encode_signed_body(&subject, &old_key, 1_000).unwrap();
+      let body = LeaveRecord::encode_signed_body(&subject, &old_key, 1_000).unwrap();
       let signature = old_signing.sign(&crate::identity::signature::signature_message(
         super::LEAVE_RECORD_DOMAIN,
         &body,
       ));
-      LeaveRecordV1::new(
+      LeaveRecord::new(
         subject.clone(),
         old_key.clone(),
         1_000,
@@ -1151,15 +1149,15 @@ mod tests {
   /// integrity comes from the store's digest-checked transactions).
   #[test]
   fn leave_intent_round_trips_and_rejects_mutation() {
-    let intent = LeaveIntentV1::new_for_test();
+    let intent = LeaveIntent::new_for_test();
     let bytes = intent.encode().unwrap();
-    assert_eq!(LeaveIntentV1::decode(&bytes).unwrap(), intent);
+    assert_eq!(LeaveIntent::decode(&bytes).unwrap(), intent);
     // Schema/version rejection: flip the trailing key-generation byte of
     // the version field and the last schema character.
     let mut forged = bytes.clone();
     let last = forged.len() - 1;
     forged[last] ^= 0xFF;
-    assert!(LeaveIntentV1::decode(&forged).is_err());
+    assert!(LeaveIntent::decode(&forged).is_err());
   }
 
   /// The wipe scope covers every live trust family and partitions the
@@ -1466,7 +1464,7 @@ mod crash {
   use tempfile::TempDir;
 
   use super::{
-    LeaveIntentV1, begin_intent, discover_leave_intent, execute, run_leave, wipe_namespaces,
+    LeaveIntent, begin_intent, discover_leave_intent, execute, run_leave, wipe_namespaces,
   };
   use crate::{
     NodeId, StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreValue, TransactionId,
@@ -1610,7 +1608,7 @@ mod crash {
   struct Phase {
     identity: NodeId,
     noise: Vec<bool>,
-    intent: Option<LeaveIntentV1>,
+    intent: Option<LeaveIntent>,
     leave_record: Option<NodeId>,
   }
 
@@ -1635,7 +1633,7 @@ mod crash {
     let mut scan = snapshot.scan(&namespace, &[]).await.unwrap();
     let mut leave_record = None;
     while let Some(entry) = scan.next().await.unwrap() {
-      if let Ok(record) = super::LeaveRecordV1::decode(
+      if let Ok(record) = super::LeaveRecord::decode(
         &crate::storage::RowEnvelope::open(entry.value().as_bytes()).unwrap(),
       ) {
         leave_record = Some(record.node().clone());

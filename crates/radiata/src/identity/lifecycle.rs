@@ -20,7 +20,7 @@
 //!    unknown outcome always resumes through `reconcile_create` with the same
 //!    operation; and
 //! 6. finalize through one journaled transaction that deletes the intent, puts
-//!    the exact `LocalIdentityV1` singleton, and moves the receipt references,
+//!    the exact `LocalIdentity` singleton, and moves the receipt references,
 //!    reconciling unknown outcomes exactly and accepting only the exact final
 //!    state after a proven abort.
 //!
@@ -31,7 +31,7 @@ use std::{sync::Arc, time::Duration};
 use super::{
   records,
   records::{
-    IdentityBindingV1, KeyCreationIntentV1, LocalIdentityV1, identity_binding_key,
+    IdentityBinding, KeyCreationIntent, LocalIdentity, identity_binding_key,
     key_creation_intent_key, key_creation_intent_namespace, local_identity_key,
   },
 };
@@ -60,7 +60,7 @@ pub(crate) struct LocalIdentityContext {
   /// The metadata store, shared so an outliving reader (the resource feed
   /// watch) can hold the same store handle the runtime commits through.
   store: Arc<MetadataStore>,
-  identity: LocalIdentityV1,
+  identity: LocalIdentity,
   /// The custody provider this identity was opened against: the caller
   /// injection, or the default store-backed provider assembled over the
   /// store's own storage handle. Every signature and key operation on
@@ -79,7 +79,7 @@ impl LocalIdentityContext {
     Arc::clone(&self.store)
   }
 
-  pub(crate) const fn identity(&self) -> &LocalIdentityV1 {
+  pub(crate) const fn identity(&self) -> &LocalIdentity {
     &self.identity
   }
 
@@ -89,7 +89,7 @@ impl LocalIdentityContext {
 
   /// Replaces the in-memory identity after a startup leave resume swapped
   /// the durable singleton: the context never observes a mixed identity.
-  pub(crate) fn replace_identity(&mut self, identity: LocalIdentityV1) {
+  pub(crate) fn replace_identity(&mut self, identity: LocalIdentity) {
     self.identity = identity;
   }
 
@@ -108,7 +108,7 @@ impl LocalIdentityContext {
 }
 
 /// Ensures the born-with-cluster self binding exists:
-/// every started node holds its own immutable `IdentityBindingV1`, so a fresh
+/// every started node holds its own immutable `IdentityBinding`, so a fresh
 /// node is a singleton cluster of one and merge needs no genesis ceremony.
 ///
 /// Idempotent get-or-create through one conditional transaction: an existing
@@ -122,7 +122,7 @@ pub(crate) async fn ensure_self_binding(
   let _permit = store.write_permit().await;
   let identity = context.identity();
   let (namespace, key) = identity_binding_key(identity.node())?;
-  let expected = IdentityBindingV1::new(identity.node().clone(), identity.public_key().clone());
+  let expected = IdentityBinding::new(identity.node().clone(), identity.public_key().clone());
   let snapshot = store.snapshot().await?;
   if let Some(existing) = snapshot.get(&namespace, &key).await? {
     return expect_exact_self_binding(&RowEnvelope::open(existing.as_bytes())?, identity);
@@ -163,8 +163,8 @@ pub(crate) async fn ensure_self_binding(
   }
 }
 
-fn expect_exact_self_binding(bytes: &[u8], identity: &LocalIdentityV1) -> Result<()> {
-  let binding = IdentityBindingV1::decode(bytes).map_err(|_| discovery_corrupt())?;
+fn expect_exact_self_binding(bytes: &[u8], identity: &LocalIdentity) -> Result<()> {
+  let binding = IdentityBinding::decode(bytes).map_err(|_| discovery_corrupt())?;
   if binding.node() != identity.node() || binding.public_key() != identity.public_key() {
     return Err(discovery_corrupt());
   }
@@ -314,7 +314,7 @@ fn require_key_capabilities(keys: &Arc<dyn KeyProvider>) -> Result<()> {
 /// as storage corruption.
 pub(crate) async fn discover_local_identity(
   snapshot: &dyn StoreSnapshot,
-) -> Result<Option<(StoreValue, LocalIdentityV1)>> {
+) -> Result<Option<(StoreValue, LocalIdentity)>> {
   let (namespace, key) = local_identity_key()?;
   let mut scan = snapshot.scan(&namespace, key.as_bytes()).await?;
   let mut found = None;
@@ -325,7 +325,7 @@ pub(crate) async fn discover_local_identity(
     if found.is_some() {
       return Err(discovery_corrupt());
     }
-    let record = LocalIdentityV1::decode(
+    let record = LocalIdentity::decode(
       &RowEnvelope::open(entry.value().as_bytes()).map_err(|_| discovery_corrupt())?,
     )
     .map_err(|_| discovery_corrupt())?;
@@ -341,7 +341,7 @@ pub(crate) async fn discover_local_identity(
 /// storage corruption.
 async fn discover_key_creation_intent(
   snapshot: &dyn StoreSnapshot,
-) -> Result<Option<(StoreValue, KeyCreationIntentV1)>> {
+) -> Result<Option<(StoreValue, KeyCreationIntent)>> {
   let namespace = key_creation_intent_namespace()?;
   let mut scan = snapshot.scan(&namespace, &[]).await?;
   let mut found = None;
@@ -352,7 +352,7 @@ async fn discover_key_creation_intent(
     if found.is_some() {
       return Err(discovery_corrupt());
     }
-    let record = KeyCreationIntentV1::decode(
+    let record = KeyCreationIntent::decode(
       &RowEnvelope::open(entry.value().as_bytes()).map_err(|_| discovery_corrupt())?,
     )
     .map_err(|_| discovery_corrupt())?;
@@ -368,7 +368,7 @@ async fn discover_key_creation_intent(
 /// Loads a persisted identity only when the provider returns the exact
 /// persisted public key for the persisted handle.
 async fn load_existing_identity(
-  store: Arc<MetadataStore>, keys: &Arc<dyn KeyProvider>, identity: LocalIdentityV1,
+  store: Arc<MetadataStore>, keys: &Arc<dyn KeyProvider>, identity: LocalIdentity,
 ) -> Result<LocalIdentityContext> {
   verify_provider_key(keys, identity.handle(), identity.public_key()).await?;
   Ok(LocalIdentityContext {
@@ -388,7 +388,7 @@ async fn create_identity(
   let node = NodeId::generate(entropy)?;
   let operation = KeyOperationId::generate(entropy)?;
   let transaction = TransactionId::generate(entropy)?;
-  let intent = KeyCreationIntentV1::new(
+  let intent = KeyCreationIntent::new(
     operation,
     node,
     LOCAL_IDENTITY_PURPOSE.to_owned(),
@@ -434,7 +434,7 @@ async fn create_identity(
 /// operation first, creating only when the provider proves the key absent.
 async fn resume_identity_creation(
   store: Arc<MetadataStore>, keys: &Arc<dyn KeyProvider>, entropy: &dyn Entropy,
-  stored: StoreValue, intent: KeyCreationIntentV1,
+  stored: StoreValue, intent: KeyCreationIntent,
 ) -> Result<LocalIdentityContext> {
   let created = match keys.reconcile_create(intent.operation()).await? {
     KeyCreateState::Present(created) => {
@@ -495,9 +495,9 @@ pub(crate) async fn verify_provider_key(
 /// state.
 async fn finalize_identity(
   store: Arc<MetadataStore>, keys: Arc<dyn KeyProvider>, entropy: &dyn Entropy,
-  intent: KeyCreationIntentV1, stored_intent: StoreValue, created: CreatedKey,
+  intent: KeyCreationIntent, stored_intent: StoreValue, created: CreatedKey,
 ) -> Result<LocalIdentityContext> {
-  let identity = LocalIdentityV1::new(
+  let identity = LocalIdentity::new(
     intent.intended_node().clone(),
     created.public_key().clone(),
     intent.operation().clone(),
@@ -580,7 +580,7 @@ async fn finalize_identity(
 
 /// Accepts a proven-abort finalize only when a fresh snapshot shows the
 /// exact expected identity and no remaining intent.
-async fn accept_exact_final_state(store: &MetadataStore, expected: &LocalIdentityV1) -> Result<()> {
+async fn accept_exact_final_state(store: &MetadataStore, expected: &LocalIdentity) -> Result<()> {
   let snapshot = store.snapshot().await?;
   let local = discover_local_identity(snapshot.as_ref()).await?;
   let intent = discover_key_creation_intent(snapshot.as_ref()).await?;
@@ -789,7 +789,7 @@ mod tests {
     open_local_identity(&factory, Some(&keys), entropy.as_ref(), RETENTION).await
   }
 
-  fn stored_local(reference: &Arc<ReferenceFactory>) -> Option<LocalIdentityV1> {
+  fn stored_local(reference: &Arc<ReferenceFactory>) -> Option<LocalIdentity> {
     let (namespace, key) = local_identity_key().unwrap();
     reference
       .state
@@ -798,7 +798,7 @@ mod tests {
       .entries
       .get(&(namespace, key))
       .map(|value| {
-        LocalIdentityV1::decode(&crate::storage::RowEnvelope::open(value.as_bytes()).unwrap())
+        LocalIdentity::decode(&crate::storage::RowEnvelope::open(value.as_bytes()).unwrap())
           .unwrap()
       })
   }
@@ -817,7 +817,7 @@ mod tests {
       .contains_key(&(namespace, key))
   }
 
-  fn stored_intents(reference: &Arc<ReferenceFactory>) -> Vec<KeyCreationIntentV1> {
+  fn stored_intents(reference: &Arc<ReferenceFactory>) -> Vec<KeyCreationIntent> {
     let namespace = key_creation_intent_namespace().unwrap();
     reference
       .state
@@ -827,7 +827,7 @@ mod tests {
       .iter()
       .filter(|((entry_namespace, _), _)| entry_namespace == &namespace)
       .map(|(_, value)| {
-        KeyCreationIntentV1::decode(&crate::storage::RowEnvelope::open(value.as_bytes()).unwrap())
+        KeyCreationIntent::decode(&crate::storage::RowEnvelope::open(value.as_bytes()).unwrap())
           .unwrap()
       })
       .collect()
@@ -873,7 +873,7 @@ mod tests {
     }
   }
 
-  fn assert_final_state(reference: &Arc<ReferenceFactory>, expected: &LocalIdentityV1) {
+  fn assert_final_state(reference: &Arc<ReferenceFactory>, expected: &LocalIdentity) {
     assert_eq!(stored_local(reference).as_ref(), Some(expected));
     assert!(stored_intents(reference).is_empty());
     assert!(!pending_present(reference));
@@ -1534,7 +1534,7 @@ mod tests {
       &StoreRevision::new(Arc::from([1_u8])).unwrap(),
       &crate::LabelSet::new(),
       Arc::from(
-        LocalIdentityV1::new(node(1), public_key, operation(2), handle)
+        LocalIdentity::new(node(1), public_key, operation(2), handle)
           .encode()
           .unwrap(),
       ),
@@ -1552,7 +1552,7 @@ mod tests {
       &StoreRevision::new(Arc::from([1_u8])).unwrap(),
       &crate::LabelSet::new(),
       Arc::from(
-        KeyCreationIntentV1::new(
+        KeyCreationIntent::new(
           op,
           node(1),
           purpose.to_owned(),

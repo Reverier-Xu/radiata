@@ -359,7 +359,7 @@ mod tests {
       removal_retention: retention,
     };
     let name = crate::ResourceName::parse("radiata.woooo.tech/resources/lane").unwrap();
-    let expired = crate::resource::ResourceRecordV1::new(
+    let expired = crate::resource::ResourceRecord::new(
       name,
       crate::LabelValue::parse("document").unwrap(),
       crate::ResourceUri::parse("u://lane").unwrap(),

@@ -24,7 +24,7 @@ use crate::{
     },
     wire::LaneId,
   },
-  resource::{ResourceRecordV1, page, retention::reclaimed, store},
+  resource::{ResourceRecord, page, retention::reclaimed, store},
   runtime::RuntimeClient,
   session::stream::{AuthorizationBoundary, SessionTable},
   storage::{RowEnvelope, families::RESOURCE_RECORD_NAMESPACE},
@@ -56,7 +56,7 @@ impl Lane for ResourcesLane {
         // the envelope's payload element, the canonical record bytes.
         RowEnvelope::open(value)
           .ok()
-          .filter(|payload| ResourceRecordV1::decode(payload).is_ok())
+          .filter(|payload| ResourceRecord::decode(payload).is_ok())
       })
       .await
     })
@@ -126,10 +126,10 @@ impl Lane for ResourcesLane {
       // misattributed record row skips, and the page apply's store
       // faults propagate.
       let (decoded, refused) =
-        decode_identified(rows, "resource", ResourceRecordV1::decode, |record| {
+        decode_identified(rows, "resource", ResourceRecord::decode, |record| {
           record.name().as_str().as_bytes()
         });
-      let staged: Vec<ResourceRecordV1> = decoded.into_iter().map(|(_, record)| record).collect();
+      let staged: Vec<ResourceRecord> = decoded.into_iter().map(|(_, record)| record).collect();
       for chunk in staged.chunks(PAGE_MAX_ITEMS) {
         let page = page::ResourcePage::new(chunk.to_vec(), None)?;
         let outcome =

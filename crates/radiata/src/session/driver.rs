@@ -39,7 +39,7 @@ use crate::{
     lifecycle::LocalIdentityContext,
     merge::{MergeProposal, adopt_merge, commit_merge},
     merge_rate::{AdmissionPool, MergeLimiter, MergeSource},
-    records::{GenerationId, LocalIdentityV1, MergeGrantV1, MergeId},
+    records::{GenerationId, LocalIdentity, MergeGrant, MergeId},
     revocation,
     trust::store as trust_store,
   },
@@ -514,7 +514,7 @@ impl SessionDriver {
   /// confirmation. The merge flow continues with grant delivery
   /// afterwards; the member flow ends here.
   async fn initiate(
-    &self, connection: &mut Connection, handshake: &mut Handshake, identity: &LocalIdentityV1,
+    &self, connection: &mut Connection, handshake: &mut Handshake, identity: &LocalIdentity,
   ) -> Result<()> {
     send(
       connection,
@@ -591,9 +591,9 @@ async fn receive_kind(connection: &mut Connection, expected: HandshakeKind) -> R
 fn decode_grant_payload(
   payload: &[u8], subject: &NodeId, subject_key: &PublicKey, issuer: &NodeId,
   issuer_key: &PublicKey,
-) -> Result<MergeGrantV1> {
+) -> Result<MergeGrant> {
   let grant =
-    MergeGrantV1::decode(payload).map_err(|_| Error::authentication_failed("merge grant"))?;
+    MergeGrant::decode(payload).map_err(|_| Error::authentication_failed("merge grant"))?;
   if grant.subject() != subject
     || grant.subject_key() != subject_key
     || grant.issuer() != issuer

@@ -61,7 +61,7 @@ pub(crate) const CLEANUP_RECORD_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/cl
 pub(crate) const CLEANUP_RECORD_DOMAIN: &str = "radiata.woooo.tech/crypto/v1/cleanup-record";
 
 canonical_record! {
-  wire CleanupRecordWire for CleanupRecordV1 vis [pub(crate)] {
+  wire CleanupRecordWire for CleanupRecord vis [pub(crate)] {
     schema CLEANUP_RECORD_SCHEMA,
     version u16 1,
     limits FLAT_RECORD_LIMITS,
@@ -84,7 +84,7 @@ canonical_record! {
 
 /// One issuer-signed cleanup tombstone.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct CleanupRecordV1 {
+pub(crate) struct CleanupRecord {
   subject: NodeId,
   subject_key: PublicKey,
   issuer: NodeId,
@@ -92,7 +92,7 @@ pub(crate) struct CleanupRecordV1 {
   signature: Signature,
 }
 
-impl CleanupRecordV1 {
+impl CleanupRecord {
   pub(crate) const fn new(
     subject: NodeId, subject_key: PublicKey, issuer: NodeId, timestamp_millis: i64,
     signature: Signature,
@@ -142,7 +142,7 @@ impl CleanupRecordV1 {
 
 /// The retained-binding admission view the shared issuer/subject check
 /// (`records::verify_retained_bindings`) runs over for this family.
-impl records::IssuerSignedTombstone for CleanupRecordV1 {
+impl records::IssuerSignedTombstone for CleanupRecord {
   fn issuer_node(&self) -> &NodeId {
     self.issuer()
   }
@@ -176,8 +176,8 @@ pub(crate) fn cleanup_key(subject: &NodeId) -> StoreKey {
 /// construction: both records passed strict issuer-signature
 /// verification against retained bindings before they reached the merge.
 fn cleanup_merge(stored: &[u8], fresh: &[u8]) -> Result<records::TerminalWinner> {
-  let stored_record = CleanupRecordV1::decode(stored)?;
-  let fresh_record = CleanupRecordV1::decode(fresh)?;
+  let stored_record = CleanupRecord::decode(stored)?;
+  let fresh_record = CleanupRecord::decode(fresh)?;
   if stored_record.subject_key() != fresh_record.subject_key() {
     return Err(Error::conflict("cleanup record"));
   }
@@ -199,7 +199,7 @@ fn cleanup_merge(stored: &[u8], fresh: &[u8]) -> Result<records::TerminalWinner>
 /// exact key so a later divergent binding can never validate against it.
 pub(crate) async fn sign_cleanup_record(
   context: &LocalIdentityContext, keys: &Arc<dyn KeyProvider>, subject: &NodeId,
-) -> Result<CleanupRecordV1> {
+) -> Result<CleanupRecord> {
   let bindings = trusted_bindings(context.store()).await?;
   let subject_key = bindings
     .get(subject)
@@ -208,10 +208,10 @@ pub(crate) async fn sign_cleanup_record(
   let identity = context.identity();
   let timestamp_millis = now_millis();
   let signature = records::sign_tombstone(context, keys, CLEANUP_RECORD_DOMAIN, |identity| {
-    CleanupRecordV1::encode_signed_body(subject, &subject_key, identity.node(), timestamp_millis)
+    CleanupRecord::encode_signed_body(subject, &subject_key, identity.node(), timestamp_millis)
   })
   .await?;
-  Ok(CleanupRecordV1::new(
+  Ok(CleanupRecord::new(
     subject.clone(),
     subject_key,
     identity.node().clone(),
@@ -228,7 +228,7 @@ pub(crate) async fn sign_cleanup_record(
 /// The returned verdict says whether the call changed the family's slot;
 /// notification callers act only on [`TerminalInstall::Installed`].
 pub(crate) async fn persist_cleanup_record_ctx(
-  store: &MetadataStore, entropy: &dyn Entropy, record: &CleanupRecordV1,
+  store: &MetadataStore, entropy: &dyn Entropy, record: &CleanupRecord,
 ) -> Result<records::TerminalInstall> {
   let _permit = store.write_permit().await;
   records::verify_retained_bindings(store, record, "cleanup issuer", "cleanup subject binding")
@@ -258,13 +258,13 @@ pub(crate) async fn is_cleaned_ctx(store: &MetadataStore, node: &NodeId) -> Resu
 /// Every known cleanup tombstone, bounded by `cap`, for sync forwarding.
 pub(crate) async fn known_cleanup_records_ctx(
   store: &MetadataStore, cap: usize,
-) -> Result<Vec<CleanupRecordV1>> {
+) -> Result<Vec<CleanupRecord>> {
   scan_decoded_records(
     store,
     metadata_namespace(CLEANUP_NAMESPACE)?,
     cap,
     skip_none,
-    CleanupRecordV1::decode,
+    CleanupRecord::decode,
   )
   .await
 }
@@ -273,7 +273,7 @@ pub(crate) async fn known_cleanup_records_ctx(
 pub(crate) async fn cleaned_nodes_ctx(store: &MetadataStore) -> Result<BTreeSet<NodeId>> {
   Ok(records::collect_subjects(
     &known_cleanup_records_ctx(store, usize::MAX).await?,
-    CleanupRecordV1::subject,
+    CleanupRecord::subject,
   ))
 }
 
@@ -284,7 +284,7 @@ pub(crate) const CHECKPOINT_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/cleanu
 pub(crate) use crate::storage::families::CHECKPOINT_NAMESPACE;
 
 canonical_record! {
-  wire CheckpointWire for CleanupCheckpointV1 vis [pub(crate)] {
+  wire CheckpointWire for CleanupCheckpoint vis [pub(crate)] {
     schema CHECKPOINT_SCHEMA,
     version u16 1,
     limits FLAT_RECORD_LIMITS,
@@ -308,12 +308,12 @@ canonical_record! {
 /// the one place a watermark removes trust evidence — collecting a
 /// leave/cleanup tombstone retires the binding it pins with it.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct CleanupCheckpointV1 {
+pub(crate) struct CleanupCheckpoint {
   watermark_millis: i64,
   issuer: NodeId,
 }
 
-impl CleanupCheckpointV1 {
+impl CleanupCheckpoint {
   pub(crate) const fn new(watermark_millis: i64, issuer: NodeId) -> Self {
     Self {
       watermark_millis,
@@ -354,12 +354,12 @@ pub(crate) async fn issue_checkpoint_ctx(
   // are one linear section: no retry is needed.
   let identity = context.identity();
   let requested = now_millis();
-  let checkpoint = CleanupCheckpointV1::new(requested, identity.node().clone());
+  let checkpoint = CleanupCheckpoint::new(requested, identity.node().clone());
   let namespace = checkpoint_namespace()?;
   let key = checkpoint_key();
   let snapshot = context.store().snapshot().await?;
   if let Some(existing) = snapshot.get(&namespace, &key).await? {
-    let stored = CleanupCheckpointV1::decode(&RowEnvelope::open(existing.as_bytes())?)?;
+    let stored = CleanupCheckpoint::decode(&RowEnvelope::open(existing.as_bytes())?)?;
     if stored.watermark_millis >= requested {
       return Ok(stored.watermark_millis);
     }
@@ -419,7 +419,7 @@ pub(crate) async fn latest_checkpoint_millis(
     return Ok(None);
   };
   Ok(Some(
-    CleanupCheckpointV1::decode(&RowEnvelope::open(value.as_bytes())?)?.watermark_millis,
+    CleanupCheckpoint::decode(&RowEnvelope::open(value.as_bytes())?)?.watermark_millis,
   ))
 }
 
@@ -431,14 +431,14 @@ pub(crate) async fn latest_checkpoint_millis_ctx(store: &MetadataStore) -> Resul
 /// Persists one checkpoint received over sync: max-wins by watermark, so
 /// stale epochs from stragglers never roll the local watermark back.
 pub(crate) async fn persist_checkpoint_ctx(
-  store: &MetadataStore, entropy: &dyn Entropy, checkpoint: &CleanupCheckpointV1,
+  store: &MetadataStore, entropy: &dyn Entropy, checkpoint: &CleanupCheckpoint,
 ) -> Result<()> {
   let _permit = store.write_permit().await;
   let namespace = checkpoint_namespace()?;
   let key = checkpoint_key();
   let snapshot = store.snapshot().await?;
   if let Some(existing) = snapshot.get(&namespace, &key).await? {
-    let stored = CleanupCheckpointV1::decode(&RowEnvelope::open(existing.as_bytes())?)?;
+    let stored = CleanupCheckpoint::decode(&RowEnvelope::open(existing.as_bytes())?)?;
     if stored.watermark_millis >= checkpoint.watermark_millis {
       return Ok(());
     }
@@ -477,10 +477,10 @@ mod tests {
   use std::sync::Arc;
 
   use super::{
-    CHECKPOINT_NAMESPACE, CLEANUP_RECORD_DOMAIN, CleanupCheckpointV1, CleanupRecordV1,
-    checkpoint_key, cleaned_nodes_ctx, is_cleaned_ctx, issue_checkpoint_ctx,
-    known_cleanup_records_ctx, latest_checkpoint_millis_ctx, metadata_namespace,
-    persist_cleanup_record_ctx, sign_cleanup_record,
+    CHECKPOINT_NAMESPACE, CLEANUP_RECORD_DOMAIN, CleanupCheckpoint, CleanupRecord, checkpoint_key,
+    cleaned_nodes_ctx, is_cleaned_ctx, issue_checkpoint_ctx, known_cleanup_records_ctx,
+    latest_checkpoint_millis_ctx, metadata_namespace, persist_cleanup_record_ctx,
+    sign_cleanup_record,
   };
   use crate::{
     ErrorKind, NodeId, PublicKey, Signature,
@@ -517,7 +517,7 @@ mod tests {
     context: &lifecycle::LocalIdentityContext, entropy: &dyn crate::api::Entropy, watermark: i64,
   ) {
     use crate::{StoreExpectation, StoreOperation, storage::RowEnvelope};
-    let checkpoint = CleanupCheckpointV1::new(watermark, context.identity().node().clone());
+    let checkpoint = CleanupCheckpoint::new(watermark, context.identity().node().clone());
     let snapshot = context.store().snapshot().await.unwrap();
     let (namespace, key) = (
       metadata_namespace(CHECKPOINT_NAMESPACE).unwrap(),
@@ -557,10 +557,10 @@ mod tests {
   async fn stamped_tombstone(
     context: &lifecycle::LocalIdentityContext, keys: &Arc<ScriptedKeys>, subject: &NodeId,
     subject_key: &PublicKey, stamp: i64,
-  ) -> CleanupRecordV1 {
+  ) -> CleanupRecord {
     let identity = context.identity();
     let body =
-      CleanupRecordV1::encode_signed_body(subject, subject_key, identity.node(), stamp).unwrap();
+      CleanupRecord::encode_signed_body(subject, subject_key, identity.node(), stamp).unwrap();
     let signature = keys
       .as_provider()
       .sign(
@@ -569,7 +569,7 @@ mod tests {
       )
       .await
       .unwrap();
-    CleanupRecordV1::new(
+    CleanupRecord::new(
       subject.clone(),
       subject_key.clone(),
       identity.node().clone(),
@@ -608,11 +608,11 @@ mod tests {
     assert_eq!(record.subject(), &subject);
     assert_eq!(record.issuer(), context.identity().node());
     record.verify(context.identity().public_key()).unwrap();
-    let decoded = CleanupRecordV1::decode(&record.encode().unwrap()).unwrap();
+    let decoded = CleanupRecord::decode(&record.encode().unwrap()).unwrap();
     assert_eq!(decoded, record);
     decoded.verify(context.identity().public_key()).unwrap();
 
-    let forged = CleanupRecordV1::new(
+    let forged = CleanupRecord::new(
       subject.clone(),
       subject_key.clone(),
       record.issuer().clone(),
@@ -673,7 +673,7 @@ mod tests {
     );
 
     // A divergent record for the same subject fails closed.
-    let divergent = CleanupRecordV1::new(
+    let divergent = CleanupRecord::new(
       subject.clone(),
       subject_key.clone(),
       record.issuer().clone(),
@@ -693,11 +693,11 @@ mod tests {
   fn foreign_tombstone(
     issuer: &NodeId, signing: &ed25519_dalek::SigningKey, subject: &NodeId,
     subject_key: &PublicKey, stamp: i64,
-  ) -> CleanupRecordV1 {
+  ) -> CleanupRecord {
     use ed25519_dalek::Signer as _;
-    let body = CleanupRecordV1::encode_signed_body(subject, subject_key, issuer, stamp).unwrap();
+    let body = CleanupRecord::encode_signed_body(subject, subject_key, issuer, stamp).unwrap();
     let signature = signing.sign(&signature_message(CLEANUP_RECORD_DOMAIN, &body));
-    CleanupRecordV1::new(
+    CleanupRecord::new(
       subject.clone(),
       subject_key.clone(),
       issuer.clone(),
@@ -947,7 +947,7 @@ mod tests {
   /// max-wins by watermark.
   #[tokio::test]
   async fn checkpoint_gc_collects_only_up_to_the_watermark() {
-    use crate::identity::revocation::{RevocationRecordV1, is_revoked_ctx};
+    use crate::identity::revocation::{RevocationRecord, is_revoked_ctx};
 
     let factory = reference_factory();
     let keys = ScriptedKeys::full();
@@ -1007,7 +1007,7 @@ mod tests {
       .await
       .unwrap();
     let revocation_body =
-      RevocationRecordV1::encode_signed_body(&expelled, &expelled_key, context.identity().node())
+      RevocationRecord::encode_signed_body(&expelled, &expelled_key, context.identity().node())
         .unwrap();
     let revocation_signature = keys
       .as_provider()
@@ -1020,7 +1020,7 @@ mod tests {
       )
       .await
       .unwrap();
-    let revocation = RevocationRecordV1::new(
+    let revocation = RevocationRecord::new(
       expelled.clone(),
       expelled_key.clone(),
       context.identity().node().clone(),
@@ -1331,13 +1331,13 @@ mod tests {
     let leave_record = {
       use ed25519_dalek::Signer as _;
       let body =
-        crate::identity::leave::LeaveRecordV1::encode_signed_body(&leaver, &leaver_key, 1_000)
+        crate::identity::leave::LeaveRecord::encode_signed_body(&leaver, &leaver_key, 1_000)
           .unwrap();
       let signature = leaver_signing.sign(&signature_message(
         crate::identity::leave::LEAVE_RECORD_DOMAIN,
         &body,
       ));
-      crate::identity::leave::LeaveRecordV1::new(
+      crate::identity::leave::LeaveRecord::new(
         leaver.clone(),
         leaver_key.clone(),
         1_000,

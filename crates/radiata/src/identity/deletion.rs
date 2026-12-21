@@ -17,7 +17,7 @@ use super::{
     discovery_corrupt, recover_journal_prologue,
   },
   records::{
-    JournalPurpose, KeyDeletedV1, KeyDeletionIntentV1, key_deleted_key, key_deletion_intent_key,
+    JournalPurpose, KeyDeleted, KeyDeletionIntent, key_deleted_key, key_deletion_intent_key,
   },
 };
 use crate::{
@@ -86,7 +86,7 @@ pub(crate) async fn delete_unreferenced_key(
     let existing = snapshot.get(&intent_namespace, &intent_key).await?;
     let (stored_intent, intent, resumed) = match existing {
       Some(stored) => {
-        let intent = KeyDeletionIntentV1::decode(&RowEnvelope::open(stored.as_bytes())?)
+        let intent = KeyDeletionIntent::decode(&RowEnvelope::open(stored.as_bytes())?)
           .map_err(|_| discovery_corrupt())?;
         if intent.handle() != handle || intent.purpose() != purpose {
           return Err(discovery_corrupt());
@@ -94,7 +94,7 @@ pub(crate) async fn delete_unreferenced_key(
         (stored, intent, true)
       }
       None => {
-        let intent = KeyDeletionIntentV1::new(
+        let intent = KeyDeletionIntent::new(
           operation.clone(),
           handle.clone(),
           purpose.clone(),
@@ -113,7 +113,7 @@ pub(crate) async fn delete_unreferenced_key(
         // snapshot proved unreferenced, so a concurrent finalization that
         // changes it aborts the intent install. The shared construction
         // keeps the receipt identity exactly recoverable (see
-        // `KeyDeletionIntentV1::recovery_identity`).
+        // `KeyDeletionIntent::recovery_identity`).
         let caller_operations = intent.install_caller_operations(
           local_identity
             .as_ref()
@@ -164,7 +164,7 @@ pub(crate) async fn delete_unreferenced_key(
 /// section.
 async fn delete_provider_step(
   permit: &WriterPermit<'_>, store: &MetadataStore, keys: &Arc<dyn KeyProvider>,
-  entropy: &dyn Entropy, stored_intent: &StoreValue, intent: &KeyDeletionIntentV1, resumed: bool,
+  entropy: &dyn Entropy, stored_intent: &StoreValue, intent: &KeyDeletionIntent, resumed: bool,
 ) -> Result<()> {
   let purpose = deletion_purpose(intent.handle());
   let outcome = if resumed {
@@ -209,7 +209,7 @@ async fn delete_provider_step(
   if current.digest() != stored_intent.digest() {
     return Err(discovery_corrupt());
   }
-  let tombstone = KeyDeletedV1::new(intent.operation().clone(), intent.handle().clone());
+  let tombstone = KeyDeleted::new(intent.operation().clone(), intent.handle().clone());
   let (deleted_namespace, deleted_key) = key_deleted_key(intent.handle())?;
   let intent_token = ReceiptReferenceToken::for_record(&intent_namespace, &intent_key);
   let tombstone_token = ReceiptReferenceToken::for_record(&deleted_namespace, &deleted_key);
@@ -276,7 +276,7 @@ async fn delete_provider_step(
 
 /// Accepts a proven non-commit only when a fresh snapshot shows the exact
 /// final tombstone state.
-async fn accept_exact_tombstone(store: &MetadataStore, tombstone: &KeyDeletedV1) -> Result<()> {
+async fn accept_exact_tombstone(store: &MetadataStore, tombstone: &KeyDeleted) -> Result<()> {
   let snapshot = store.snapshot().await?;
   let (intent_namespace, intent_key) = key_deletion_intent_key(tombstone.handle())?;
   let (deleted_namespace, deleted_key) = key_deleted_key(tombstone.handle())?;
@@ -288,10 +288,9 @@ async fn accept_exact_tombstone(store: &MetadataStore, tombstone: &KeyDeletedV1)
   drop(snapshot);
   match tombstone_value {
     Some(value) if intent_gone => {
-      let stored = KeyDeletedV1::decode(
-        &RowEnvelope::open(value.as_bytes()).map_err(|_| discovery_corrupt())?,
-      )
-      .map_err(|_| discovery_corrupt())?;
+      let stored =
+        KeyDeleted::decode(&RowEnvelope::open(value.as_bytes()).map_err(|_| discovery_corrupt())?)
+          .map_err(|_| discovery_corrupt())?;
       if &stored == tombstone {
         return Ok(());
       }
@@ -328,8 +327,7 @@ mod tests {
     identity::{
       lifecycle::LocalIdentityContext,
       records::{
-        KeyDeletedV1, KeyDeletionIntentV1, key_deleted_key, key_deletion_intent_key,
-        local_identity_key,
+        KeyDeleted, KeyDeletionIntent, key_deleted_key, key_deletion_intent_key, local_identity_key,
       },
       testing::{
         CommitFault, DeleteScript, FaultingFactory, RETENTION, ScriptedKeys, SequenceEntropy,
@@ -604,7 +602,7 @@ mod tests {
       };
       if inject_tombstone {
         let (namespace, key) = key_deleted_key(&expected_handle).unwrap();
-        let tombstone = KeyDeletedV1::new(
+        let tombstone = KeyDeleted::new(
           KeyOperationId::parse("keyop-000000000000000000002").unwrap(),
           expected_handle.clone(),
         );
@@ -627,7 +625,7 @@ mod tests {
       } else {
         let (namespace, key) = key_deletion_intent_key(&expected_handle).unwrap();
         let revision = crate::StoreRevision::new(Arc::from(0_u64.to_be_bytes())).unwrap();
-        let intent = KeyDeletionIntentV1::new(
+        let intent = KeyDeletionIntent::new(
           KeyOperationId::parse("keyop-000000000000000000002").unwrap(),
           expected_handle.clone(),
           "key-delete-test".to_owned(),

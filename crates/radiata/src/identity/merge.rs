@@ -22,7 +22,7 @@ use super::{
     discover_local_identity, discovery_corrupt, recover_journal_prologue,
   },
   records::{
-    CredentialUseV1, GenerationId, IdentityBindingV1, JournalPurpose, MergeGrantV1, MergeId,
+    CredentialUse, GenerationId, IdentityBinding, JournalPurpose, MergeGrant, MergeId,
     credential_use_key, identity_binding_key, local_identity_key, merge_grant_key,
   },
   signature::{MERGE_GRANT_DOMAIN, signature_message},
@@ -96,7 +96,7 @@ impl MergeProposal {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum MergeState {
   /// The exact complete binding/use/grant triple exists.
-  Consumed(CredentialUseV1, Box<MergeGrantV1>),
+  Consumed(CredentialUse, Box<MergeGrant>),
   /// The attempt left no record of its own: this generation's credential
   /// use and this merge id's grant are authoritatively absent. The
   /// subject binding may be absent, or present as the exact prior union
@@ -119,7 +119,7 @@ pub(crate) enum MergeState {
 pub(crate) async fn commit_merge(
   context: &LocalIdentityContext, keys: &Arc<dyn KeyProvider>, entropy: &dyn Entropy,
   proposal: &MergeProposal,
-) -> Result<MergeGrantV1> {
+) -> Result<MergeGrant> {
   let store = context.store();
   // The whole journaled section — recovery prologue, commit, cleanup —
   // holds one writer permit: concurrent same-generation merges share one
@@ -149,7 +149,7 @@ pub(crate) async fn commit_merge(
     .get(&issuer_namespace, &issuer_key)
     .await?
     .ok_or_else(|| Error::not_trusted("merge issuer"))?;
-  let issuer_binding = IdentityBindingV1::decode(&open_row(issuer_binding_value.as_bytes())?)
+  let issuer_binding = IdentityBinding::decode(&open_row(issuer_binding_value.as_bytes())?)
     .map_err(|_| discovery_corrupt())?;
   if issuer_binding.node() != identity.node()
     || issuer_binding.public_key() != identity.public_key()
@@ -186,7 +186,7 @@ pub(crate) async fn commit_merge(
   let binding_present = match &existing_binding {
     Some(value) => {
       let record =
-        IdentityBindingV1::decode(&open_row(value.as_bytes())?).map_err(|_| discovery_corrupt())?;
+        IdentityBinding::decode(&open_row(value.as_bytes())?).map_err(|_| discovery_corrupt())?;
       if record.node() != &proposal.subject || record.public_key() != &proposal.subject_key {
         return Err(Error::conflict("merge binding"));
       }
@@ -195,7 +195,7 @@ pub(crate) async fn commit_merge(
     None => false,
   };
 
-  let body = MergeGrantV1::encode_signed_body(
+  let body = MergeGrant::encode_signed_body(
     &proposal.merge,
     &proposal.subject,
     &proposal.subject_key,
@@ -208,7 +208,7 @@ pub(crate) async fn commit_merge(
       &signature_message(MERGE_GRANT_DOMAIN, &body),
     )
     .await?;
-  let grant = MergeGrantV1::new(
+  let grant = MergeGrant::new(
     proposal.merge.clone(),
     proposal.subject.clone(),
     proposal.subject_key.clone(),
@@ -216,14 +216,14 @@ pub(crate) async fn commit_merge(
     proposal.generation.clone(),
     signature,
   );
-  let credential_use = CredentialUseV1::new(
+  let credential_use = CredentialUse::new(
     identity.node().clone(),
     proposal.generation.clone(),
     proposal.merge.clone(),
     proposal.subject.clone(),
     proposal.subject_key.clone(),
   );
-  let binding = IdentityBindingV1::new(proposal.subject.clone(), proposal.subject_key.clone());
+  let binding = IdentityBinding::new(proposal.subject.clone(), proposal.subject_key.clone());
 
   let (local_namespace, local_key) = local_identity_key()?;
   let mut caller_operations = vec![
@@ -330,8 +330,7 @@ pub(crate) async fn commit_merge(
 /// unknown commit outcome). A recovered pending journal reconciles to the
 /// exact committed state before classification.
 pub(crate) async fn adopt_merge(
-  context: &LocalIdentityContext, entropy: &dyn Entropy, grant: &MergeGrantV1,
-  issuer_key: &PublicKey,
+  context: &LocalIdentityContext, entropy: &dyn Entropy, grant: &MergeGrant, issuer_key: &PublicKey,
 ) -> Result<()> {
   let store = context.store();
   // Same-purpose serialization: see the note on `commit_merge`.
@@ -369,7 +368,7 @@ pub(crate) async fn adopt_merge(
     return Err(discovery_corrupt());
   }
 
-  let binding = IdentityBindingV1::new(grant.issuer().clone(), issuer_key.clone());
+  let binding = IdentityBinding::new(grant.issuer().clone(), issuer_key.clone());
   let (local_namespace, local_key) = local_identity_key()?;
   let (binding_namespace, binding_key) = identity_binding_key(grant.issuer())?;
   let (grant_namespace, grant_key) = merge_grant_key(grant.merge())?;
@@ -377,7 +376,7 @@ pub(crate) async fn adopt_merge(
   let binding_present = match snapshot.get(&binding_namespace, &binding_key).await? {
     Some(value) => {
       let record =
-        IdentityBindingV1::decode(&open_row(value.as_bytes())?).map_err(|_| discovery_corrupt())?;
+        IdentityBinding::decode(&open_row(value.as_bytes())?).map_err(|_| discovery_corrupt())?;
       if record.node() != grant.issuer() || record.public_key() != issuer_key {
         return Err(Error::conflict("adoption binding"));
       }
@@ -388,7 +387,7 @@ pub(crate) async fn adopt_merge(
   let grant_present = match snapshot.get(&grant_namespace, &grant_key).await? {
     Some(value) => {
       let record =
-        MergeGrantV1::decode(&open_row(value.as_bytes())?).map_err(|_| discovery_corrupt())?;
+        MergeGrant::decode(&open_row(value.as_bytes())?).map_err(|_| discovery_corrupt())?;
       if &record != grant {
         return Err(Error::conflict("adoption grant"));
       }
@@ -495,7 +494,7 @@ enum MergeAdoptionState {
 }
 
 async fn merge_adoption_state(
-  context: &LocalIdentityContext, grant: &MergeGrantV1, issuer_key: &PublicKey,
+  context: &LocalIdentityContext, grant: &MergeGrant, issuer_key: &PublicKey,
 ) -> Result<MergeAdoptionState> {
   let snapshot = context.store().snapshot().await?;
   let (binding_namespace, binding_key) = identity_binding_key(grant.issuer())?;
@@ -506,7 +505,7 @@ async fn merge_adoption_state(
   let binding = binding
     .map(|value| {
       let record =
-        IdentityBindingV1::decode(&open_row(value.as_bytes())?).map_err(|_| discovery_corrupt())?;
+        IdentityBinding::decode(&open_row(value.as_bytes())?).map_err(|_| discovery_corrupt())?;
       if record.node() != grant.issuer() || record.public_key() != issuer_key {
         return Err(Error::conflict("adoption record"));
       }
@@ -516,7 +515,7 @@ async fn merge_adoption_state(
   let stored_grant = stored_grant
     .map(|value| {
       let record =
-        MergeGrantV1::decode(&open_row(value.as_bytes())?).map_err(|_| discovery_corrupt())?;
+        MergeGrant::decode(&open_row(value.as_bytes())?).map_err(|_| discovery_corrupt())?;
       if &record != grant {
         return Err(Error::conflict("adoption grant"));
       }
@@ -550,7 +549,7 @@ fn merge_adoption_purpose(merge: &MergeId) -> String {
 /// or missing record fails closed.
 async fn re_admission(
   context: &LocalIdentityContext, proposal: &MergeProposal,
-) -> Result<MergeGrantV1> {
+) -> Result<MergeGrant> {
   let identity = context.identity();
   let snapshot = context.store().snapshot().await?;
   let (use_namespace, use_key) =
@@ -560,7 +559,7 @@ async fn re_admission(
     .await?
     .ok_or_else(|| Error::conflict("merge record"))?;
   let record =
-    CredentialUseV1::decode(&open_row(use_value.as_bytes())?).map_err(|_| discovery_corrupt())?;
+    CredentialUse::decode(&open_row(use_value.as_bytes())?).map_err(|_| discovery_corrupt())?;
   if record.issuer() != identity.node()
     || record.generation() != &proposal.generation
     || record.subject() != &proposal.subject
@@ -574,7 +573,7 @@ async fn re_admission(
     .await?
     .ok_or_else(discovery_corrupt)?;
   let grant =
-    MergeGrantV1::decode(&open_row(grant_value.as_bytes())?).map_err(|_| discovery_corrupt())?;
+    MergeGrant::decode(&open_row(grant_value.as_bytes())?).map_err(|_| discovery_corrupt())?;
   if grant.merge() != record.merge()
     || grant.subject() != &proposal.subject
     || grant.subject_key() != &proposal.subject_key
@@ -591,7 +590,7 @@ async fn re_admission(
     .get(&binding_namespace, &binding_key)
     .await?
     .ok_or_else(discovery_corrupt)?;
-  let binding = IdentityBindingV1::decode(&open_row(binding_value.as_bytes())?)
+  let binding = IdentityBinding::decode(&open_row(binding_value.as_bytes())?)
     .map_err(|_| discovery_corrupt())?;
   if binding.node() != &proposal.subject || binding.public_key() != &proposal.subject_key {
     return Err(Error::conflict("merge binding"));
@@ -623,7 +622,7 @@ pub(crate) async fn merge_state(
   let credential_use = credential_use
     .map(|value| {
       let record =
-        CredentialUseV1::decode(&open_row(value.as_bytes())?).map_err(|_| discovery_corrupt())?;
+        CredentialUse::decode(&open_row(value.as_bytes())?).map_err(|_| discovery_corrupt())?;
       if record.issuer() != identity.node()
         || record.generation() != &proposal.generation
         || record.merge() != &proposal.merge
@@ -638,7 +637,7 @@ pub(crate) async fn merge_state(
   let grant = grant
     .map(|value| {
       let record =
-        MergeGrantV1::decode(&open_row(value.as_bytes())?).map_err(|_| discovery_corrupt())?;
+        MergeGrant::decode(&open_row(value.as_bytes())?).map_err(|_| discovery_corrupt())?;
       if record.merge() != &proposal.merge
         || record.subject() != &proposal.subject
         || record.subject_key() != &proposal.subject_key
@@ -656,7 +655,7 @@ pub(crate) async fn merge_state(
   let binding = binding
     .map(|value| {
       let record =
-        IdentityBindingV1::decode(&open_row(value.as_bytes())?).map_err(|_| discovery_corrupt())?;
+        IdentityBinding::decode(&open_row(value.as_bytes())?).map_err(|_| discovery_corrupt())?;
       if record.node() != &proposal.subject || record.public_key() != &proposal.subject_key {
         return Err(Error::conflict("merge record"));
       }
@@ -696,8 +695,8 @@ mod tests {
     identity::{
       lifecycle::{LocalIdentityContext, ensure_self_binding},
       records::{
-        CredentialUseV1, GenerationId, MergeGrantV1, MergeId, credential_use_key,
-        identity_binding_key, merge_grant_key,
+        CredentialUse, GenerationId, MergeGrant, MergeId, credential_use_key, identity_binding_key,
+        merge_grant_key,
       },
       signature::MERGE_GRANT_DOMAIN,
       testing::{
@@ -775,7 +774,7 @@ mod tests {
       proposal.subject(),
     )
     .unwrap();
-    let usage = CredentialUseV1::decode(
+    let usage = CredentialUse::decode(
       &crate::storage::RowEnvelope::open(
         entry(&fixture.reference, &use_namespace, &use_key)
           .unwrap()
@@ -786,7 +785,7 @@ mod tests {
     .unwrap();
     assert_eq!(usage.subject(), proposal_subject(&proposal));
     let (grant_namespace, grant_key) = merge_grant_key(proposal_merge(&proposal)).unwrap();
-    let stored = MergeGrantV1::decode(
+    let stored = MergeGrant::decode(
       &crate::storage::RowEnvelope::open(
         entry(&fixture.reference, &grant_namespace, &grant_key)
           .unwrap()
@@ -1512,7 +1511,7 @@ mod tests {
 
     // A grant for another subject is never adopted locally.
     let foreign_signing = scripted_signing(78);
-    let foreign_identity = crate::identity::records::LocalIdentityV1::new(
+    let foreign_identity = crate::identity::records::LocalIdentity::new(
       node(78_000),
       PublicKey::from_bytes(foreign_signing.verifying_key().to_bytes()),
       crate::KeyOperationId::parse("keyop-500000000000000000000").unwrap(),
@@ -1563,12 +1562,12 @@ mod tests {
   /// A grant signed by the issuer over (subject = local identity).
   fn signed_grant(
     issuer_signing: &ed25519_dalek::SigningKey, issuer: crate::NodeId,
-    identity: &crate::identity::records::LocalIdentityV1, entropy: &SequenceEntropy,
-  ) -> MergeGrantV1 {
+    identity: &crate::identity::records::LocalIdentity, entropy: &SequenceEntropy,
+  ) -> MergeGrant {
     use ed25519_dalek::Signer as _;
     let merge = MergeId::generate(entropy).unwrap();
     let generation = GenerationId::generate(entropy).unwrap();
-    let body = MergeGrantV1::encode_signed_body(
+    let body = MergeGrant::encode_signed_body(
       &merge,
       identity.node(),
       identity.public_key(),
@@ -1580,7 +1579,7 @@ mod tests {
       MERGE_GRANT_DOMAIN,
       &body,
     ));
-    MergeGrantV1::new(
+    MergeGrant::new(
       merge,
       identity.node().clone(),
       identity.public_key().clone(),

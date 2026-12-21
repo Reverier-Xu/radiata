@@ -11,7 +11,7 @@ use crate::{
   NodeId, Result,
   api::BoxFuture,
   audit::{descriptor_installed, membership_page_emitted},
-  membership::{NODE_DESCRIPTOR_NAMESPACE, NodeDescriptorV1, page, store, sync},
+  membership::{NODE_DESCRIPTOR_NAMESPACE, NodeDescriptor, page, store, sync},
   paging::PAGE_MAX_ITEMS,
   provider::StoreSnapshot,
   reconcile::{
@@ -82,7 +82,7 @@ impl Lane for DescriptorsLane {
       // contest losers — stale-or-equal by construction, the same
       // refusal the store would make — join the refused list in their
       // original wire shape, and the winners apply in first-seen order.
-      let records: Vec<&NodeDescriptorV1> =
+      let records: Vec<&NodeDescriptor> =
         decoded.iter().map(|(_, descriptor)| descriptor).collect();
       let (winner_rows, loser_rows) = store::contest_descriptors(&records);
       for index in loser_rows {

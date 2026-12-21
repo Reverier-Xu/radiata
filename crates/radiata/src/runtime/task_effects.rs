@@ -61,7 +61,7 @@ use crate::{
   },
   node::{EventHub, MemberRevisionSignal},
   protocol::credential::CredentialSecret,
-  resource::{self, ResourceRecordV1, store as resource_store},
+  resource::{self, ResourceRecord, store as resource_store},
   routing::RouteTable,
   session::{
     SessionDriver,
@@ -1099,7 +1099,7 @@ async fn reconcile_put_resource(
         }
       }
       let timestamp_millis = super::resources::issue_write_stamp(&planes.resource_write_clock);
-      let record = ResourceRecordV1::new(
+      let record = ResourceRecord::new(
         write.name().clone(),
         labels.resource_type().clone(),
         labels.uri().clone(),
@@ -1222,7 +1222,7 @@ async fn reconcile_delete_resource(
         .ok_or_else(|| Error::conflict("resource removal rank"))?;
       // The removal record is built exactly like a put's (`removed =
       // true`): one canonical encode, one digest.
-      let removal = ResourceRecordV1::new(
+      let removal = ResourceRecord::new(
         name.clone(),
         stored.resource_type().clone(),
         stored.resource_uri().clone(),

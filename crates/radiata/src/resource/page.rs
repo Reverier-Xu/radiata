@@ -11,7 +11,7 @@
 //! duplicate, reordered, truncated, and changing pages all converge to one
 //! stable winner set.
 
-use super::ResourceRecordV1;
+use super::ResourceRecord;
 #[cfg(test)]
 use crate::Error;
 use crate::Result;
@@ -28,17 +28,17 @@ pub(crate) use crate::paging::PAGE_MAX_ITEMS as MAX_PAGE_RECORDS;
 /// One bounded page of resource records plus a continuation cursor.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ResourcePage {
-  records: Vec<ResourceRecordV1>,
+  records: Vec<ResourceRecord>,
   cursor: Option<Vec<u8>>,
 }
 
 impl ResourcePage {
-  pub(crate) fn new(records: Vec<ResourceRecordV1>, cursor: Option<Vec<u8>>) -> Result<Self> {
+  pub(crate) fn new(records: Vec<ResourceRecord>, cursor: Option<Vec<u8>>) -> Result<Self> {
     crate::paging::check_page_shape(records.len(), MAX_PAGE_RECORDS, &cursor, "resource page")?;
     Ok(Self { records, cursor })
   }
 
-  pub(crate) fn records(&self) -> &[ResourceRecordV1] {
+  pub(crate) fn records(&self) -> &[ResourceRecord] {
     &self.records
   }
 
@@ -70,7 +70,7 @@ impl ResourcePage {
     )?;
     let mut records = Vec::with_capacity(items.len());
     for encoded in &items {
-      let record = ResourceRecordV1::decode(encoded)
+      let record = ResourceRecord::decode(encoded)
         .map_err(|_| Error::invalid_input("resource page record"))?;
       records.push(record);
     }
@@ -81,7 +81,7 @@ impl ResourcePage {
 /// The anti-entropy driver for resource pages: pages the local register
 /// from a cursor and applies received pages under strict validation.
 pub(crate) mod sync {
-  use super::{ResourcePage, ResourceRecordV1};
+  use super::{ResourcePage, ResourceRecord};
   use crate::{Result, api::Entropy, storage::MetadataStore};
 
   /// The unfiltered page emit for the page round-trip tests: one page
@@ -118,7 +118,7 @@ pub(crate) mod sync {
   /// resource change.
   pub(crate) struct PageApply {
     /// The committed records, in commit order.
-    pub(crate) installed: Vec<ResourceRecordV1>,
+    pub(crate) installed: Vec<ResourceRecord>,
   }
 
   /// Applies one received page over the running node's metadata store
@@ -152,7 +152,7 @@ pub(crate) mod sync {
     // single durable transaction instead of one per record (the
     // per-record commit queue at join fan-out was the minutes-long
     // roster-convergence tail).
-    let records: Vec<&ResourceRecordV1> = page.records().iter().collect();
+    let records: Vec<&ResourceRecord> = page.records().iter().collect();
     let installed = super::super::store::commit_page_batch_ctx(store, entropy, &records).await?;
     Ok(PageApply { installed })
   }
@@ -162,7 +162,7 @@ pub(crate) mod sync {
 mod tests {
   use std::sync::Arc;
 
-  use super::{ResourcePage, ResourceRecordV1, sync};
+  use super::{ResourcePage, ResourceRecord, sync};
   use crate::{
     LabelKey, LabelSet, LabelValue, NodeId, api::SystemEntropy, provider::StorageFactory,
     resource::ResourceName, storage::MetadataStore,
@@ -191,8 +191,8 @@ mod tests {
 
   fn record(
     name: &ResourceName, timestamp_millis: i64, writer: &NodeId, uri: &str,
-  ) -> ResourceRecordV1 {
-    ResourceRecordV1::new(
+  ) -> ResourceRecord {
+    ResourceRecord::new(
       name.clone(),
       LabelValue::parse("document").unwrap(),
       crate::ResourceUri::parse(uri).unwrap(),
@@ -221,7 +221,7 @@ mod tests {
   /// closed at decode.
   #[test]
   fn page_decode_enforces_capacity_and_canonical_rules() {
-    let records: Vec<ResourceRecordV1> = (1..=65)
+    let records: Vec<ResourceRecord> = (1..=65)
       .map(|seed| {
         record(
           &name(u8::try_from(seed).unwrap()),
@@ -356,7 +356,7 @@ mod tests {
     );
   }
 
-  async fn read_current(store: &MetadataStore, name: &ResourceName) -> Option<ResourceRecordV1> {
+  async fn read_current(store: &MetadataStore, name: &ResourceName) -> Option<ResourceRecord> {
     super::super::store::read_record_ctx(store, name)
       .await
       .unwrap()

@@ -21,14 +21,13 @@ use crate::{
   audit::leave_record_persisted,
   identity::{
     cleanup::{
-      CHECKPOINT_KEY, CleanupCheckpointV1, CleanupRecordV1, checkpoint_key,
-      latest_checkpoint_millis, latest_checkpoint_millis_ctx, persist_checkpoint_ctx,
-      persist_cleanup_record_ctx,
+      CHECKPOINT_KEY, CleanupCheckpoint, CleanupRecord, checkpoint_key, latest_checkpoint_millis,
+      latest_checkpoint_millis_ctx, persist_checkpoint_ctx, persist_cleanup_record_ctx,
     },
-    leave::{LeaveRecordV1, persist_leave_record_ctx},
+    leave::{LeaveRecord, persist_leave_record_ctx},
     lifecycle::LocalIdentityContext,
     records::TerminalInstall,
-    revocation::{RevocationRecordV1, persist_revocation_ctx},
+    revocation::{RevocationRecord, persist_revocation_ctx},
     trust::store as trust_store,
   },
   node::{EventHub, MemberRevisionSignal},
@@ -83,12 +82,12 @@ pub(crate) fn collected_row(checkpoint: Option<i64>, key: &[u8], content: &[u8])
   };
   match key.first().copied().and_then(TombstoneKind::from_prefix) {
     Some(TombstoneKind::Leave) => collected_record(
-      LeaveRecordV1::decode(content)
+      LeaveRecord::decode(content)
         .ok()
         .map(|record| record.timestamp_millis()),
     ),
     Some(TombstoneKind::Cleanup) => collected_record(
-      CleanupRecordV1::decode(content)
+      CleanupRecord::decode(content)
         .ok()
         .map(|record| record.timestamp_millis()),
     ),
@@ -106,7 +105,7 @@ pub(crate) fn collected_row(checkpoint: Option<i64>, key: &[u8], content: &[u8])
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn apply_leave_record(
   store: &MetadataStore, entropy: &Arc<dyn Entropy>, events: &Arc<EventHub>,
-  revision: &MemberRevisionSignal, evidence: &TombstoneEvidence, record: &LeaveRecordV1,
+  revision: &MemberRevisionSignal, evidence: &TombstoneEvidence, record: &LeaveRecord,
   source: Option<&NodeId>, runtime: Option<&RuntimeClient>,
 ) -> Result<()> {
   if collected(evidence.checkpoint, record.timestamp_millis()) {
@@ -173,7 +172,7 @@ pub(super) async fn apply_leave_record(
 #[allow(clippy::too_many_arguments)]
 async fn apply_cleanup_record(
   store: &MetadataStore, entropy: &Arc<dyn Entropy>, events: &Arc<EventHub>,
-  revision: &MemberRevisionSignal, evidence: &TombstoneEvidence, record: &CleanupRecordV1,
+  revision: &MemberRevisionSignal, evidence: &TombstoneEvidence, record: &CleanupRecord,
 ) -> Result<()> {
   if collected(evidence.checkpoint, record.timestamp_millis()) {
     tracing::debug!(subject = %record.subject(), "cleanup record skipped: already collected");
@@ -212,7 +211,7 @@ async fn apply_cleanup_record(
 #[allow(clippy::too_many_arguments)]
 async fn apply_revocation_record(
   store: &MetadataStore, entropy: &Arc<dyn Entropy>, events: &Arc<EventHub>,
-  evidence: &TombstoneEvidence, record: &RevocationRecordV1, sessions: &SessionTable,
+  evidence: &TombstoneEvidence, record: &RevocationRecord, sessions: &SessionTable,
   authorization: &AuthorizationBoundary,
 ) -> Result<()> {
   if !evidence.bindings.contains_key(record.issuer())
@@ -249,7 +248,7 @@ async fn apply_revocation_record(
 /// Applies one encoded cleanup checkpoint: unsigned hygiene knowledge,
 /// max-wins by watermark, never gating live entries or revocations.
 async fn apply_checkpoint_record(
-  store: &MetadataStore, entropy: &Arc<dyn Entropy>, checkpoint: &CleanupCheckpointV1,
+  store: &MetadataStore, entropy: &Arc<dyn Entropy>, checkpoint: &CleanupCheckpoint,
 ) -> Result<()> {
   persist_checkpoint_ctx(store, entropy.as_ref(), checkpoint).await?;
   Ok(())
@@ -261,10 +260,10 @@ async fn apply_checkpoint_record(
 /// record's signature verifies), so the apply phase dispatches on the
 /// kind alone and never re-derives the attribution.
 enum TombstoneRow {
-  Leave(LeaveRecordV1),
-  Cleanup(CleanupRecordV1),
-  Revocation(RevocationRecordV1),
-  Checkpoint(CleanupCheckpointV1),
+  Leave(LeaveRecord),
+  Cleanup(CleanupRecord),
+  Revocation(RevocationRecord),
+  Checkpoint(CleanupCheckpoint),
 }
 
 /// Decodes one reconciliation row into the evidence of its kind: the key
@@ -295,7 +294,7 @@ fn decode_tombstone_row(key: &[u8], content: &[u8]) -> Option<TombstoneRow> {
   };
   match kind {
     TombstoneKind::Leave => {
-      let record = match LeaveRecordV1::decode(content) {
+      let record = match LeaveRecord::decode(content) {
         Ok(record) if record.node().as_str().as_bytes() == subject => record,
         Ok(record) => {
           tracing::debug!(
@@ -328,7 +327,7 @@ fn decode_tombstone_row(key: &[u8], content: &[u8]) -> Option<TombstoneRow> {
       Some(TombstoneRow::Leave(record))
     }
     TombstoneKind::Cleanup => {
-      let record = match CleanupRecordV1::decode(content) {
+      let record = match CleanupRecord::decode(content) {
         Ok(record) if record.subject().as_str().as_bytes() == subject => record,
         Ok(record) => {
           tracing::debug!(
@@ -345,7 +344,7 @@ fn decode_tombstone_row(key: &[u8], content: &[u8]) -> Option<TombstoneRow> {
       Some(TombstoneRow::Cleanup(record))
     }
     TombstoneKind::Revocation => {
-      let record = match RevocationRecordV1::decode(content) {
+      let record = match RevocationRecord::decode(content) {
         Ok(record) if record.subject().as_str().as_bytes() == subject => record,
         Ok(record) => {
           tracing::debug!(
@@ -365,7 +364,7 @@ fn decode_tombstone_row(key: &[u8], content: &[u8]) -> Option<TombstoneRow> {
       Some(TombstoneRow::Revocation(record))
     }
     TombstoneKind::Checkpoint => {
-      let checkpoint = match CleanupCheckpointV1::decode(content) {
+      let checkpoint = match CleanupCheckpoint::decode(content) {
         Ok(checkpoint) if subject == CHECKPOINT_KEY.as_bytes() => checkpoint,
         Ok(_) => {
           tracing::debug!("reconcile checkpoint row skipped: subject mismatch");
@@ -392,7 +391,7 @@ fn decode_tombstone_row(key: &[u8], content: &[u8]) -> Option<TombstoneRow> {
 /// that reaches it, present together or not at all.
 async fn apply_leave_row(
   store: &MetadataStore, entropy: &Arc<dyn Entropy>, events: &Arc<EventHub>,
-  revision: &MemberRevisionSignal, evidence: &TombstoneEvidence, record: &LeaveRecordV1,
+  revision: &MemberRevisionSignal, evidence: &TombstoneEvidence, record: &LeaveRecord,
   receipt: Option<(&NodeId, &RuntimeClient)>,
 ) -> Result<()> {
   let (source, runtime) = receipt.unzip();
@@ -420,7 +419,7 @@ async fn apply_leave_row(
 /// Real store faults still propagate.
 async fn apply_cleanup_row(
   store: &MetadataStore, entropy: &Arc<dyn Entropy>, events: &Arc<EventHub>,
-  revision: &MemberRevisionSignal, evidence: &TombstoneEvidence, record: &CleanupRecordV1,
+  revision: &MemberRevisionSignal, evidence: &TombstoneEvidence, record: &CleanupRecord,
 ) -> Result<()> {
   match apply_cleanup_record(store, entropy, events, revision, evidence, record).await {
     Err(error)
@@ -446,7 +445,7 @@ async fn apply_cleanup_row(
 /// store faults propagate.
 async fn apply_revocation_row(
   store: &MetadataStore, entropy: &Arc<dyn Entropy>, events: &Arc<EventHub>,
-  evidence: &TombstoneEvidence, record: &RevocationRecordV1, sessions: &SessionTable,
+  evidence: &TombstoneEvidence, record: &RevocationRecord, sessions: &SessionTable,
   authorization: &AuthorizationBoundary,
 ) -> Result<()> {
   match apply_revocation_record(
@@ -757,8 +756,8 @@ mod tests {
     use ed25519_dalek::Signer as _;
 
     use crate::identity::{
-      cleanup::CleanupRecordV1,
-      revocation::{REVOCATION_RECORD_DOMAIN, RevocationRecordV1, revoked_key_ctx},
+      cleanup::CleanupRecord,
+      revocation::{REVOCATION_RECORD_DOMAIN, RevocationRecord, revoked_key_ctx},
       signature::signature_message,
       testing::{ScriptedKeys, SequenceEntropy, fresh_reference, open_context},
     };
@@ -791,9 +790,9 @@ mod tests {
     }
 
     let revocation = |issuer: &NodeId, signing: &ed25519_dalek::SigningKey| {
-      let body = RevocationRecordV1::encode_signed_body(&subject, &subject_key, issuer).unwrap();
+      let body = RevocationRecord::encode_signed_body(&subject, &subject_key, issuer).unwrap();
       let signature = signing.sign(&signature_message(REVOCATION_RECORD_DOMAIN, &body));
-      RevocationRecordV1::new(
+      RevocationRecord::new(
         subject.clone(),
         subject_key.clone(),
         issuer.clone(),
@@ -801,13 +800,12 @@ mod tests {
       )
     };
     let cleanup = |stamp: i64| {
-      let body =
-        CleanupRecordV1::encode_signed_body(&subject, &subject_key, &issuer, stamp).unwrap();
+      let body = CleanupRecord::encode_signed_body(&subject, &subject_key, &issuer, stamp).unwrap();
       let signature = issuer_signing.sign(&signature_message(
         crate::identity::cleanup::CLEANUP_RECORD_DOMAIN,
         &body,
       ));
-      CleanupRecordV1::new(
+      CleanupRecord::new(
         subject.clone(),
         subject_key.clone(),
         issuer.clone(),
@@ -989,9 +987,9 @@ mod tests {
     use ed25519_dalek::Signer as _;
 
     use crate::identity::{
-      cleanup::{CleanupRecordV1, known_cleanup_records_ctx, persist_cleanup_record_ctx},
-      leave::{LeaveRecordV1, is_left_ctx},
-      revocation::{RevocationRecordV1, persist_revocation_ctx, revoked_key_ctx},
+      cleanup::{CleanupRecord, known_cleanup_records_ctx, persist_cleanup_record_ctx},
+      leave::{LeaveRecord, is_left_ctx},
+      revocation::{RevocationRecord, persist_revocation_ctx, revoked_key_ctx},
       signature::signature_message,
       testing::{ScriptedKeys, SequenceEntropy, fresh_reference, open_context},
     };
@@ -1032,12 +1030,12 @@ mod tests {
     }
 
     let revocation_of = |subject_key: &crate::PublicKey| {
-      let body = RevocationRecordV1::encode_signed_body(&revoked, subject_key, &issuer).unwrap();
+      let body = RevocationRecord::encode_signed_body(&revoked, subject_key, &issuer).unwrap();
       let signature = issuer_signing.sign(&signature_message(
         crate::identity::revocation::REVOCATION_RECORD_DOMAIN,
         &body,
       ));
-      RevocationRecordV1::new(
+      RevocationRecord::new(
         revoked.clone(),
         subject_key.clone(),
         issuer.clone(),
@@ -1045,13 +1043,12 @@ mod tests {
       )
     };
     let cleanup_of = |subject_key: &crate::PublicKey, stamp: i64| {
-      let body =
-        CleanupRecordV1::encode_signed_body(&cleaned, subject_key, &issuer, stamp).unwrap();
+      let body = CleanupRecord::encode_signed_body(&cleaned, subject_key, &issuer, stamp).unwrap();
       let signature = issuer_signing.sign(&signature_message(
         crate::identity::cleanup::CLEANUP_RECORD_DOMAIN,
         &body,
       ));
-      CleanupRecordV1::new(
+      CleanupRecord::new(
         cleaned.clone(),
         subject_key.clone(),
         issuer.clone(),
@@ -1070,11 +1067,11 @@ mod tests {
 
     // The leaver's own signed record: its row must apply in the same
     // pass as the refused rows ahead of it.
-    let leave_body = LeaveRecordV1::encode_signed_body(&leaver, &leaver_key, 1_000).unwrap();
+    let leave_body = LeaveRecord::encode_signed_body(&leaver, &leaver_key, 1_000).unwrap();
     let leave_signature = crate::identity::testing::scripted_signing(9_741).sign(
       &signature_message(crate::identity::leave::LEAVE_RECORD_DOMAIN, &leave_body),
     );
-    let leave = LeaveRecordV1::new(
+    let leave = LeaveRecord::new(
       leaver.clone(),
       leaver_key.clone(),
       1_000,
@@ -1172,8 +1169,8 @@ mod tests {
 
     use crate::{
       identity::{
-        cleanup::{CleanupRecordV1, known_cleanup_records_ctx},
-        leave::LeaveRecordV1,
+        cleanup::{CleanupRecord, known_cleanup_records_ctx},
+        leave::LeaveRecord,
         signature::signature_message,
         testing::{ScriptedKeys, SequenceEntropy, fresh_reference, open_context},
       },
@@ -1205,13 +1202,12 @@ mod tests {
     }
 
     let cleanup = |recorded: &NodeId, recorded_key: &crate::PublicKey, stamp: i64| {
-      let body =
-        CleanupRecordV1::encode_signed_body(recorded, recorded_key, &issuer, stamp).unwrap();
+      let body = CleanupRecord::encode_signed_body(recorded, recorded_key, &issuer, stamp).unwrap();
       let signature = issuer_signing.sign(&signature_message(
         crate::identity::cleanup::CLEANUP_RECORD_DOMAIN,
         &body,
       ));
-      CleanupRecordV1::new(
+      CleanupRecord::new(
         recorded.clone(),
         recorded_key.clone(),
         issuer.clone(),
@@ -1245,7 +1241,7 @@ mod tests {
       // A leave row whose signature does not verify.
       (
         row_key(1, &subject),
-        LeaveRecordV1::new(
+        LeaveRecord::new(
           subject.clone(),
           subject_key.clone(),
           1_000,
@@ -1300,7 +1296,7 @@ mod tests {
     use ed25519_dalek::Signer as _;
 
     use crate::identity::{
-      revocation::{REVOCATION_RECORD_DOMAIN, RevocationRecordV1, revoked_key_ctx},
+      revocation::{REVOCATION_RECORD_DOMAIN, RevocationRecord, revoked_key_ctx},
       signature::signature_message,
       testing::{ScriptedKeys, SequenceEntropy, fresh_reference, open_context},
     };
@@ -1329,9 +1325,9 @@ mod tests {
         .unwrap();
     }
 
-    let body = RevocationRecordV1::encode_signed_body(&subject, &subject_key, &issuer).unwrap();
+    let body = RevocationRecord::encode_signed_body(&subject, &subject_key, &issuer).unwrap();
     let signature = issuer_signing.sign(&signature_message(REVOCATION_RECORD_DOMAIN, &body));
-    let revocation = RevocationRecordV1::new(
+    let revocation = RevocationRecord::new(
       subject.clone(),
       subject_key.clone(),
       issuer.clone(),
@@ -1416,7 +1412,7 @@ mod tests {
     use ed25519_dalek::Signer as _;
 
     use crate::identity::{
-      revocation::{REVOCATION_RECORD_DOMAIN, RevocationRecordV1},
+      revocation::{REVOCATION_RECORD_DOMAIN, RevocationRecord},
       signature::signature_message,
       testing::{ScriptedKeys, SequenceEntropy, fresh_reference, open_context},
     };
@@ -1450,9 +1446,9 @@ mod tests {
     // the ledger.
 
     let revocation = |subject: &NodeId, key: &crate::PublicKey| {
-      let body = RevocationRecordV1::encode_signed_body(subject, key, &issuer).unwrap();
+      let body = RevocationRecord::encode_signed_body(subject, key, &issuer).unwrap();
       let signature = issuer_signing.sign(&signature_message(REVOCATION_RECORD_DOMAIN, &body));
-      RevocationRecordV1::new(
+      RevocationRecord::new(
         subject.clone(),
         key.clone(),
         issuer.clone(),

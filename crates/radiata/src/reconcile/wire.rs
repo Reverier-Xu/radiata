@@ -89,16 +89,16 @@ pub(crate) enum LaneId {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TombstoneKind {
   /// An issuer-signed leave record ([
-  /// leave::LeaveRecordV1]).
+  /// leave::LeaveRecord]).
   Leave,
   /// An issuer-signed cleanup record ([
-  /// cleanup::CleanupRecordV1]).
+  /// cleanup::CleanupRecord]).
   Cleanup,
   /// An issuer-signed revocation record ([
-  /// revocation::RevocationRecordV1]).
+  /// revocation::RevocationRecord]).
   Revocation,
   /// The cleanup checkpoint singleton ([
-  /// cleanup::CleanupCheckpointV1]).
+  /// cleanup::CleanupCheckpoint]).
   Checkpoint,
 }
 
@@ -161,10 +161,10 @@ impl TombstoneKind {
   pub(crate) fn content(self, key: &[u8], value: &[u8]) -> Option<Vec<u8>> {
     let payload = RowEnvelope::open(value).ok()?;
     let decodes = match self {
-      Self::Leave => !leave::is_intent_key(key) && leave::LeaveRecordV1::decode(&payload).is_ok(),
-      Self::Cleanup => cleanup::CleanupRecordV1::decode(&payload).is_ok(),
-      Self::Revocation => revocation::RevocationRecordV1::decode(&payload).is_ok(),
-      Self::Checkpoint => cleanup::CleanupCheckpointV1::decode(&payload).is_ok(),
+      Self::Leave => !leave::is_intent_key(key) && leave::LeaveRecord::decode(&payload).is_ok(),
+      Self::Cleanup => cleanup::CleanupRecord::decode(&payload).is_ok(),
+      Self::Revocation => revocation::RevocationRecord::decode(&payload).is_ok(),
+      Self::Checkpoint => cleanup::CleanupCheckpoint::decode(&payload).is_ok(),
     };
     decodes.then_some(payload)
   }

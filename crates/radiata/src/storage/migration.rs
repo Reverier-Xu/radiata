@@ -66,7 +66,7 @@ fn corrupt() -> Error {
 /// The production metadata schema version: the record format every store
 /// carries. A store whose schema record names any other version fails
 /// closed on open.
-pub(crate) const METADATA_SCHEMA_V1: &str = "radiata.woooo.tech/schemas/v1/metadata";
+pub(crate) const METADATA_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/metadata";
 
 /// The open-time schema gate: accept a store at the current version —
 /// including the implicit baseline of an absent record — and fail closed
@@ -82,7 +82,7 @@ pub(crate) async fn ensure_open_schema(storage: &dyn Storage) -> Result<()> {
   match existing {
     // No record: the implicit baseline is current.
     None => Ok(()),
-    Some(tag) if tag == METADATA_SCHEMA_V1 => Ok(()),
+    Some(tag) if tag == METADATA_SCHEMA => Ok(()),
     Some(_) => Err(Error::unsupported_schema("metadata schema version")),
   }
 }
@@ -285,7 +285,7 @@ mod tests {
   /// bytes, truncated tags, and non-UTF-8 tag text.
   #[test]
   fn schema_record_decode_fails_closed_on_malformed_frames() {
-    let tag = METADATA_SCHEMA_V1;
+    let tag = METADATA_SCHEMA;
     assert_eq!(
       decode_schema_record(&encode_schema_record(BASE_RECORD_KIND, tag)).unwrap(),
       tag

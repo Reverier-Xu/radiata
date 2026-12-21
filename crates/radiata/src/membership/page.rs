@@ -1,7 +1,7 @@
 //! Bounded membership anti-entropy pages.
 //!
 //! A normal anti-entropy tick emits [`MembershipPage`]s: a bounded list of
-//! [`NodeDescriptorV1`] records plus an opaque cursor, never a
+//! [`NodeDescriptor`] records plus an opaque cursor, never a
 //! whole-population allocation. Entries are trusted through the
 //! authenticated session that delivered them; the receiver
 //! repairs missing owner revisions, converges stale peers to the highest
@@ -11,7 +11,7 @@
 #[cfg(test)]
 pub(crate) const MEMBERSHIP_PAGE_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/membership-page";
 
-use super::NodeDescriptorV1;
+use super::NodeDescriptor;
 #[cfg(test)]
 use super::store;
 /// The maximum page size a receiver accepts, bounding one page's bytes.
@@ -24,12 +24,12 @@ use crate::{
 /// One bounded page of node descriptors plus a continuation cursor.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct MembershipPage {
-  descriptors: Vec<NodeDescriptorV1>,
+  descriptors: Vec<NodeDescriptor>,
   cursor: Option<Vec<u8>>,
 }
 
 impl MembershipPage {
-  pub(crate) fn new(descriptors: Vec<NodeDescriptorV1>, cursor: Option<Vec<u8>>) -> Result<Self> {
+  pub(crate) fn new(descriptors: Vec<NodeDescriptor>, cursor: Option<Vec<u8>>) -> Result<Self> {
     crate::paging::check_page_shape(
       descriptors.len(),
       MAX_PAGE_DESCRIPTORS,
@@ -54,7 +54,7 @@ impl MembershipPage {
     })
   }
 
-  pub(crate) fn descriptors(&self) -> &[NodeDescriptorV1] {
+  pub(crate) fn descriptors(&self) -> &[NodeDescriptor] {
     &self.descriptors
   }
 
@@ -110,7 +110,7 @@ impl MembershipPage {
 /// path, the corrupt-incumbent policy, the derived-view and recovery
 /// scans, and the reconcile lane's projection) opens the envelope the
 /// same one way.
-pub(crate) fn decode_stored_row(bytes: &[u8]) -> Result<NodeDescriptorV1> {
+pub(crate) fn decode_stored_row(bytes: &[u8]) -> Result<NodeDescriptor> {
   crate::storage::RowEnvelope::open(bytes).and_then(|payload| decode_descriptor(&payload))
 }
 
@@ -146,7 +146,7 @@ pub(crate) async fn apply_page(
 /// canonical wire rules. Both record shapes are accepted: the
 /// current version 2 (capability labels) and the previous version 1
 /// fixture shape (no labels, empty label set).
-pub(crate) fn decode_descriptor(bytes: &[u8]) -> Result<NodeDescriptorV1> {
+pub(crate) fn decode_descriptor(bytes: &[u8]) -> Result<NodeDescriptor> {
   // The current record shape (version 2) carries capability labels.
   if let Ok(wire) =
     decode_canonical::<super::DescriptorWire>(bytes, crate::protocol::CONTROL_CBOR_LIMITS)
@@ -169,8 +169,9 @@ pub(crate) fn decode_descriptor(bytes: &[u8]) -> Result<NodeDescriptorV1> {
   // The previous fixture shape (record version 1) ends at the `version`
   // element; a strict version 2 decode fails on the missing labels and
   // the record falls back to this shape.
-  let wire: super::DescriptorWireV1 = decode_canonical(bytes, crate::protocol::CONTROL_CBOR_LIMITS)
-    .map_err(|_| Error::invalid_input("node descriptor decode"))?;
+  let wire: super::PreviousDescriptorWire =
+    decode_canonical(bytes, crate::protocol::CONTROL_CBOR_LIMITS)
+      .map_err(|_| Error::invalid_input("node descriptor decode"))?;
   if !encode_canonical(&wire, crate::protocol::CONTROL_CBOR_LIMITS)
     .is_ok_and(|encoded| encoded == bytes)
   {
@@ -202,7 +203,7 @@ struct DescriptorFields<'a> {
 
 fn decode_wire(
   schema: String, record_version: u16, version: u16, fields: DescriptorFields<'_>,
-) -> Result<NodeDescriptorV1> {
+) -> Result<NodeDescriptor> {
   if schema != super::NODE_DESCRIPTOR_SCHEMA || !(record_version == 1 || record_version == 2) {
     return Err(Error::invalid_input("node descriptor schema"));
   }
@@ -241,10 +242,7 @@ fn decode_wire(
         .map_err(|_| Error::invalid_input("node descriptor label value"))?,
     )?;
   }
-  Ok(
-    NodeDescriptorV1::new(node, public_key, endpoints, fields.revision, version)
-      .with_labels(labels),
-  )
+  Ok(NodeDescriptor::new(node, public_key, endpoints, fields.revision, version).with_labels(labels))
 }
 
 #[cfg(test)]
@@ -263,8 +261,8 @@ mod tests {
     crate::PublicKey::from_bytes(signing.verifying_key().to_bytes())
   }
 
-  fn descriptor(node_index: u8, revision: u64, host: &str) -> crate::membership::NodeDescriptorV1 {
-    crate::membership::NodeDescriptorV1::new(
+  fn descriptor(node_index: u8, revision: u64, host: &str) -> crate::membership::NodeDescriptor {
+    crate::membership::NodeDescriptor::new(
       node(node_index),
       key(node_index),
       vec![Endpoint::parse(&format!("wss://{host}:9000")).unwrap()],
@@ -288,7 +286,7 @@ mod tests {
     crate::membership::store::store_descriptor(&receiver, &descriptor(1, 1, "one"))
       .await
       .unwrap();
-    let fresh = crate::membership::NodeDescriptorV1::new(
+    let fresh = crate::membership::NodeDescriptor::new(
       node(1),
       key(1),
       vec![Endpoint::parse("wss://one-updated:9000").unwrap()],
@@ -349,7 +347,7 @@ mod tests {
 #[cfg(test)]
 mod label_fixture_tests {
   use super::{
-    super::{NODE_DESCRIPTOR_SCHEMA, NodeDescriptorV1},
+    super::{NODE_DESCRIPTOR_SCHEMA, NodeDescriptor},
     decode_descriptor,
   };
   use crate::{
@@ -366,10 +364,10 @@ mod label_fixture_tests {
     LabelKey::parse(&format!("radiata.woooo.tech/labels/{name}")).unwrap()
   }
 
-  fn base(node_index: u8) -> NodeDescriptorV1 {
+  fn base(node_index: u8) -> NodeDescriptor {
     use crate::identity::testing::scripted_signing;
     let signing = scripted_signing(u64::from(node_index));
-    NodeDescriptorV1::new(
+    NodeDescriptor::new(
       node(node_index),
       crate::PublicKey::from_bytes(signing.verifying_key().to_bytes()),
       vec![Endpoint::parse("wss://edge:9000").unwrap()],
@@ -403,7 +401,7 @@ mod label_fixture_tests {
   fn version_one_descriptor_decodes_with_empty_labels() {
     let previous = base(2);
     // Hand-encode the previous wire shape (record_version 1).
-    let wire = super::super::DescriptorWireV1 {
+    let wire = super::super::PreviousDescriptorWire {
       schema: NODE_DESCRIPTOR_SCHEMA.to_owned(),
       record_version: 1,
       node: previous.node().to_string(),

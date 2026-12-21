@@ -1,6 +1,6 @@
 //! Owner-marked node descriptors (session-trust boundary).
 //!
-//! A [`NodeDescriptorV1`] is the node-owned revision record: it carries the
+//! A [`NodeDescriptor`] is the node-owned revision record: it carries the
 //! owning node's `NodeId` marking, its endpoint candidates, a strictly
 //! increasing revision, and its capability labels. Entries are trusted
 //! through the authenticated session that delivered them, so they carry
@@ -46,7 +46,7 @@ pub(crate) fn descriptor_namespace() -> Result<StoreNamespace> {
 /// version 2); version 1 records without labels remain decodable
 /// as the previous fixture shape and always decode to an empty label set.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct NodeDescriptorV1 {
+pub(crate) struct NodeDescriptor {
   node: NodeId,
   public_key: PublicKey,
   endpoints: Vec<Endpoint>,
@@ -79,7 +79,7 @@ struct DescriptorWire {
   labels: Vec<(String, String)>,
 }
 
-impl NodeDescriptorV1 {
+impl NodeDescriptor {
   pub(crate) fn new(
     node: NodeId, public_key: PublicKey, endpoints: Vec<Endpoint>, revision: u64, version: u16,
   ) -> Self {
@@ -152,7 +152,7 @@ impl NodeDescriptorV1 {
 /// current shape minus the capability-label map.
 #[derive(Encode, Decode)]
 #[cbor(array)]
-struct DescriptorWireV1 {
+struct PreviousDescriptorWire {
   #[n(0)]
   schema: String,
   #[n(1)]
@@ -170,7 +170,7 @@ struct DescriptorWireV1 {
 }
 
 /// The digest of one descriptor's canonical encoding, for public views.
-pub(crate) fn node_descriptor_digest(descriptor: &NodeDescriptorV1) -> Result<Digest> {
+pub(crate) fn node_descriptor_digest(descriptor: &NodeDescriptor) -> Result<Digest> {
   Ok(body_digest(&descriptor.encode()?))
 }
 
@@ -190,8 +190,8 @@ pub(crate) fn node_descriptor_digest(descriptor: &NodeDescriptorV1) -> Result<Di
 /// listener stays bound is restored. Labels have no such interplay —
 /// the rewrite always carries the labels this patch installed.
 pub(crate) fn apply_metadata_patch(
-  descriptor: &NodeDescriptorV1, patch: NodeMetadataPatch,
-) -> Result<NodeDescriptorV1> {
+  descriptor: &NodeDescriptor, patch: NodeMetadataPatch,
+) -> Result<NodeDescriptor> {
   let parts = patch.into_parts();
   let mut endpoints: Vec<Endpoint> = descriptor.endpoints().to_vec();
   for endpoint in parts.add_endpoints {
@@ -223,7 +223,7 @@ pub(crate) fn apply_metadata_patch(
     labels.remove(&key);
   }
   Ok(
-    NodeDescriptorV1::new(
+    NodeDescriptor::new(
       descriptor.node().clone(),
       descriptor.public_key().clone(),
       endpoints,
@@ -266,7 +266,7 @@ pub(crate) fn member_connectivity(connected: bool) -> ConnectivityStatus {
 /// routed candidate reads) flows through here so the view shape cannot
 /// drift between them.
 pub(crate) fn member_view(
-  descriptor: &NodeDescriptorV1, status: ConnectivityStatus,
+  descriptor: &NodeDescriptor, status: ConnectivityStatus,
 ) -> Result<MemberView> {
   Ok(MemberView::new(
     descriptor.node().clone(),
@@ -292,7 +292,7 @@ pub(crate) mod store {
   use std::time::Duration;
   use std::{collections::HashMap, sync::Arc};
 
-  use super::{NODE_DESCRIPTOR_NAMESPACE, NodeDescriptorV1, page};
+  use super::{NODE_DESCRIPTOR_NAMESPACE, NodeDescriptor, page};
   use crate::{
     CommitOutcome, Endpoint, Error, LabelSet, NodeId, PublicKey, Result, StoreKey, StoreOperation,
     StoreValue, TransactionId,
@@ -310,7 +310,7 @@ pub(crate) mod store {
   /// node's metadata store (the runtime path; never re-opens storage).
   pub(crate) async fn read_descriptor_ctx(
     store: &MetadataStore, node: &NodeId,
-  ) -> Result<Option<NodeDescriptorV1>> {
+  ) -> Result<Option<NodeDescriptor>> {
     let namespace = super::descriptor_namespace()?;
     let key = descriptor_key(node);
     let value = store.snapshot().await?.get(&namespace, &key).await?;
@@ -327,7 +327,7 @@ pub(crate) mod store {
   /// concurrent change conflicts and the retry re-decodes). Both write
   /// paths resolve their incumbent here, so they cannot disagree about a
   /// corrupt row, and the consequence warning lives here once.
-  fn decode_stored_descriptor(value: &StoreValue, node: &NodeId) -> Option<NodeDescriptorV1> {
+  fn decode_stored_descriptor(value: &StoreValue, node: &NodeId) -> Option<NodeDescriptor> {
     // `decode_stored_row` is total on success, so `None` means exactly
     // one thing: the stored row did not decode.
     let descriptor =
@@ -357,7 +357,7 @@ pub(crate) mod store {
   /// atomic — the CAS expectation is the raw stored value's digest, not
   /// the decoded record.
   pub(crate) async fn store_descriptor_ctx(
-    store: &MetadataStore, entropy: &dyn Entropy, descriptor: &NodeDescriptorV1,
+    store: &MetadataStore, entropy: &dyn Entropy, descriptor: &NodeDescriptor,
   ) -> Result<()> {
     let _permit = store.write_permit().await;
     let namespace = super::descriptor_namespace()?;
@@ -434,7 +434,7 @@ pub(crate) mod store {
   ///   authenticated session from a trusted member, so the skipped revisions
   ///   are lost deliveries, never fabrications.
   fn descriptor_skip_reason(
-    existing: Option<&NodeDescriptorV1>, descriptor: &NodeDescriptorV1, adopted_binding: bool,
+    existing: Option<&NodeDescriptor>, descriptor: &NodeDescriptor, adopted_binding: bool,
   ) -> Option<&'static str> {
     if let Some(existing) = existing {
       if descriptor.revision() <= existing.revision() {
@@ -509,7 +509,7 @@ pub(crate) mod store {
     let labels = existing
       .as_ref()
       .map_or_else(LabelSet::new, |current| current.labels().clone());
-    let descriptor = NodeDescriptorV1::new(
+    let descriptor = NodeDescriptor::new(
       node.clone(),
       public_key.clone(),
       endpoints,
@@ -555,7 +555,7 @@ pub(crate) mod store {
   /// the loser positions in decision order (an arriving stale-or-equal
   /// row refuses at arrival; a displaced incumbent refuses when
   /// displaced).
-  pub(crate) fn contest_descriptors(descriptors: &[&NodeDescriptorV1]) -> (Vec<usize>, Vec<usize>) {
+  pub(crate) fn contest_descriptors(descriptors: &[&NodeDescriptor]) -> (Vec<usize>, Vec<usize>) {
     let mut winners: Vec<usize> = Vec::with_capacity(descriptors.len());
     let mut losers = Vec::new();
     let mut index_by_node: HashMap<&str, usize> = HashMap::with_capacity(descriptors.len());
@@ -601,7 +601,7 @@ pub(crate) mod store {
     // Page-order contest for repeated nodes: the highest revision wins,
     // first among equals — exactly what the sequential single-record
     // apply committed — and the transaction's keys stay distinct.
-    let page_rows: Vec<&NodeDescriptorV1> = page.descriptors().iter().collect();
+    let page_rows: Vec<&NodeDescriptor> = page.descriptors().iter().collect();
     // The page invariant is one row per node (`MembershipPage::new`), so
     // the batch needs no page-order contest: the reconciliation plane
     // dedups wire rows with the shared contest before it builds a page.
@@ -699,7 +699,7 @@ pub(crate) mod store {
   #[cfg(test)]
   pub(crate) async fn read_descriptor(
     factory: &Arc<dyn crate::provider::StorageFactory>, node: &NodeId,
-  ) -> Result<Option<NodeDescriptorV1>> {
+  ) -> Result<Option<NodeDescriptor>> {
     let store = MetadataStore::open(factory, Duration::from_secs(10)).await?;
     read_descriptor_ctx(&store, node).await
   }
@@ -707,7 +707,7 @@ pub(crate) mod store {
   /// Stores one descriptor over a standalone factory handle.
   #[cfg(test)]
   pub(crate) async fn store_descriptor(
-    factory: &Arc<dyn crate::provider::StorageFactory>, descriptor: &NodeDescriptorV1,
+    factory: &Arc<dyn crate::provider::StorageFactory>, descriptor: &NodeDescriptor,
   ) -> Result<()> {
     let store = MetadataStore::open(factory, Duration::from_secs(10)).await?;
     store_descriptor_ctx(&store, &crate::api::SystemEntropy, descriptor).await
@@ -721,7 +721,7 @@ mod tests {
     sync::{Arc, Mutex},
   };
 
-  use super::{NodeDescriptorV1, store};
+  use super::{NodeDescriptor, store};
   use crate::{
     BoxFuture, CommitOutcome, Endpoint, ErrorKind, NodeId, ReconcileOutcome, StoreCapabilities,
     StoreRequirements, StoreTransaction,
@@ -741,8 +741,8 @@ mod tests {
     Endpoint::parse(&format!("wss://{host}:9000")).unwrap()
   }
 
-  fn descriptor(revision: u64, owner_index: u8, endpoints: Vec<&str>) -> NodeDescriptorV1 {
-    NodeDescriptorV1::new(
+  fn descriptor(revision: u64, owner_index: u8, endpoints: Vec<&str>) -> NodeDescriptor {
+    NodeDescriptor::new(
       node(owner_index),
       key(owner_index),
       endpoints.into_iter().map(endpoint).collect(),
@@ -883,7 +883,7 @@ mod tests {
       descriptor(5, 3, vec!["three.example"]),
       descriptor(5, 3, vec!["three-equal.example"]),
     ];
-    let refs: Vec<&NodeDescriptorV1> = rows.iter().collect();
+    let refs: Vec<&NodeDescriptor> = rows.iter().collect();
     let (winners, losers) = store::contest_descriptors(&refs);
     assert_eq!(winners, vec![4, 1, 5], "winners in first-seen node order");
     assert_eq!(losers, vec![0, 3, 2, 6], "losers in decision order");
