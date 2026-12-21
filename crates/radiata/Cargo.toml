@@ -17,7 +17,7 @@ redb    = ["dep:redb"]
 [dependencies]
 # Feature plumbing only: enables aws-lc-sys's prebuilt NASM objects so
 # Windows x86-64 source builds do not require an installed NASM assembler.
-aws-lc-rs = { version = "1.18", default-features = false, features = [
+aws-lc-rs = { version = "1.20", default-features = false, features = [
   "prebuilt-nasm",
 ] }
 base64 = { version = "0.23", default-features = false, features = ["std"] }
@@ -58,7 +58,7 @@ sha2    = "0.11"
 # IPV6_V6ONLY explicitly on the named-host wildcard listener.
 socket2 = "0.6"
 thiserror = { version = "2.0", default-features = false }
-tokio = { version = "1.54", features = [
+tokio = { version = "1.55", features = [
   "rt",
   "sync",
   "time",
