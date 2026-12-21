@@ -1,0 +1,17 @@
+[files]
+include = [
+  "Cargo.toml",
+  "deny.toml",
+  "crates/radiata/Cargo.toml",
+  "crates/test-support/Cargo.toml",
+  "tombi.toml",
+  "rustfmt.toml",
+]
+
+[format.rules]
+key-value-equals-sign-alignment = true
+line-ending                     = "lf"
+trailing-comment-alignment      = true
+
+[schema]
+enabled = false

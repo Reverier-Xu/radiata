@@ -15,7 +15,7 @@
   both the user time triggers and the runtime's internal cadences; the
   crate is not vendored in this workspace.
 - `rustfmt.toml`: nightly Rust formatting rules.
-- `taplo.toml`: TOML formatting rules.
+- `tombi.toml`: TOML formatting rules.
 - `.github/workflows/quality_check.yml`: required CI quality gates.
 
 Keep unit tests next to the code they validate in `#[cfg(test)]` modules. Add integration tests under `tests/` only when behavior must be exercised through the public API.
@@ -41,11 +41,11 @@ cargo +nightly fmt --all
 cargo +nightly fmt --all -- --check
 ```
 
-TOML formatting uses Taplo:
+TOML formatting uses Tombi:
 
 ```bash
-taplo fmt
-taplo fmt --check
+tombi format
+tombi format --check
 ```
 
 Do not hand-format around these tools. Run both checks after changing Rust or TOML files.
@@ -55,7 +55,7 @@ Do not hand-format around these tools. Run both checks after changing Rust or TO
 Every change must pass with zero warnings:
 
 ```bash
-taplo fmt --check
+tombi format --check
 cargo +nightly fmt --all -- --check
 cargo check --workspace --all-targets --all-features --locked
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
@@ -76,7 +76,7 @@ Example:
 ```text
 :wrench: initialize project quality gates
 
-- add taplo and nightly rustfmt configuration
+- add tombi and nightly rustfmt configuration
 - enforce formatting, linting, and tests in ci
 ```
 

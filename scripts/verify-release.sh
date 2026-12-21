@@ -7,7 +7,7 @@
 # usage: scripts/verify-release.sh
 #
 # Stages:
-#   1. quality gates       taplo, nightly rustfmt, check/clippy/test across
+#   1. quality gates       tombi, nightly rustfmt, check/clippy/test across
 #                          all targets and features, locked. This includes
 #                          tests/static_invariants.rs, which carries every
 #                          source-level invariant the per-family scripts
@@ -63,7 +63,7 @@ stage() {
 }
 
 stage "quality gates"
-taplo fmt --check
+tombi format --check
 cargo +nightly fmt --all -- --check
 RUSTFLAGS="-Dwarnings" RUSTDOCFLAGS="-Dwarnings" \
   cargo check --workspace --all-targets --all-features --locked

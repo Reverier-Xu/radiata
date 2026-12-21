@@ -8,7 +8,7 @@ unsound      = "all"
 yanked       = "deny"
 
 [licenses]
-allow = [
+allow                = [
   "Apache-2.0",
   "BSD-3-Clause",
   "BlueOak-1.0.0",
@@ -18,25 +18,25 @@ allow = [
   "Unicode-3.0",
 ]
 confidence-threshold = 0.8
-include-dev = true
+include-dev          = true
 
 [licenses.private]
 ignore = true
 
 [bans]
-allow-wildcard-paths = true
-deny = [
+allow-wildcard-paths          = true
+deny                          = [
   { crate = "native-tls", reason = "the TLS stack is rustls with the aws-lc-rs provider; platform TLS facades are outside the reviewed stack" },
   { crate = "openssl", reason = "the TLS stack is rustls with the aws-lc-rs provider; OpenSSL bindings are outside the reviewed stack" },
   { crate = "openssl-sys", reason = "the TLS stack is rustls with the aws-lc-rs provider; OpenSSL bindings are outside the reviewed stack" },
 ]
-highlight = "all"
-multiple-versions = "deny"
+highlight                     = "all"
+multiple-versions             = "deny"
 multiple-versions-include-dev = false
-skip = [
+skip                          = [
   { crate = "syn@2.0.119", reason = "minicbor-derive 0.19.5 (latest) uses syn 2 while tokio-macros uses syn 3; drop when minicbor-derive upgrades" },
 ]
-wildcards = "deny"
+wildcards                     = "deny"
 
 [sources]
 allow-git        = []

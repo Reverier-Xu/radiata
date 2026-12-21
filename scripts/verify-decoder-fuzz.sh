@@ -33,8 +33,8 @@ cargo test --locked --all-features --lib fuzz_adapters
 for target in "${TARGETS[@]}"; do
   manifest="fuzz/corpus/${target}/manifest.toml"
   [[ -f $manifest ]] || { printf 'missing manifest: %s\n' "$manifest" >&2; exit 1; }
-  entries=$(taplo get -o json -f "$manifest" | jq '.aggregate.entry_count')
-  bytes=$(taplo get -o json -f "$manifest" | jq '.aggregate.total_bytes')
+  entries=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["aggregate"]["entry_count"])' "$manifest")
+  bytes=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["aggregate"]["total_bytes"])' "$manifest")
   files=$(find "fuzz/corpus/${target}" -name '*.bin' | wc -l)
   (( entries == files )) || { printf '%s manifest/corpus count mismatch\n' "$target" >&2; exit 1; }
   (( entries <= 4096 )) || { printf '%s exceeds the entry ceiling\n' "$target" >&2; exit 1; }

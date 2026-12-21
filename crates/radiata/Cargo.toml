@@ -17,48 +17,48 @@ redb    = ["dep:redb"]
 [dependencies]
 # Feature plumbing only: enables aws-lc-sys's prebuilt NASM objects so
 # Windows x86-64 source builds do not require an installed NASM assembler.
-aws-lc-rs = { version = "1.20", default-features = false, features = [
+aws-lc-rs         = { version = "1.20", default-features = false, features = [
   "prebuilt-nasm",
 ] }
-base64 = { version = "0.23", default-features = false, features = ["std"] }
-ed25519-dalek = { version = "3.0", default-features = false, features = [
+base64            = { version = "0.23", default-features = false, features = ["std"] }
+ed25519-dalek     = { version = "3.0", default-features = false, features = [
   "fast",
   "rand_core",
   "zeroize",
 ] }
-futures-core = { version = "0.3", default-features = false, features = ["std"] }
-futures-util = { version = "0.3", default-features = false, features = [
+futures-core      = { version = "0.3", default-features = false, features = ["std"] }
+futures-util      = { version = "0.3", default-features = false, features = [
   "std",
   "async-await",
   "sink",
 ] }
-hkdf = "0.13"
-hmac = "0.13"
-minicbor = { version = "2.3", features = ["derive", "std"] }
-rand = { version = "0.10", default-features = false, features = [
+hkdf              = "0.13"
+hmac              = "0.13"
+minicbor          = { version = "2.3", features = ["derive", "std"] }
+rand              = { version = "0.10", default-features = false, features = [
   "std",
   "sys_rng",
 ] }
-rcgen = { version = "0.14", default-features = false, features = [
+rcgen             = { version = "0.14", default-features = false, features = [
   "crypto",
   "aws_lc_rs",
 ] }
-redb = { version = "5.0", optional = true }
-rustls = { version = "0.23", default-features = false, features = [
+redb              = { version = "5.0", optional = true }
+rustls            = { version = "0.23", default-features = false, features = [
   "std",
   "aws_lc_rs",
 ] }
 # The sched schedule expressions drive the time triggers: the parser,
 # the IANA/fixed-offset zone binding, and the runtime-agnostic trigger
 # table the dispatch engine drives.
-sched   = "0.1"
-secrecy = { version = "0.10", default-features = false }
-sha2    = "0.11"
+sched             = "0.1"
+secrecy           = { version = "0.10", default-features = false }
+sha2              = "0.11"
 # Already in the dependency graph through tokio; used to clear
 # IPV6_V6ONLY explicitly on the named-host wildcard listener.
-socket2 = "0.6"
-thiserror = { version = "2.0", default-features = false }
-tokio = { version = "1.55", features = [
+socket2           = "0.6"
+thiserror         = { version = "2.0", default-features = false }
+tokio             = { version = "1.55", features = [
   "rt",
   "sync",
   "time",
@@ -66,26 +66,26 @@ tokio = { version = "1.55", features = [
   "io-util",
   "macros",
 ] }
-tokio-rustls = { version = "0.26", default-features = false, features = [
+tokio-rustls      = { version = "0.26", default-features = false, features = [
   "aws_lc_rs",
 ] }
-tokio-stream = { version = "0.1", default-features = false, features = [
+tokio-stream      = { version = "0.1", default-features = false, features = [
   "sync",
 ] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = [
   "handshake",
 ] }
-tracing = { version = "0.1", default-features = false, features = [
+tracing           = { version = "0.1", default-features = false, features = [
   "std",
   "attributes",
 ] }
-zeroize = "1.9"
+zeroize           = "1.9"
 
 [dev-dependencies]
-proptest = "1.12"
+proptest             = "1.12"
 radiata-test-support = { workspace = true }
-tempfile = "3.27"
-tokio = { version = "1.54", features = [
+tempfile             = "3.27"
+tokio                = { version = "1.54", features = [
   "macros",
   "rt",
   "rt-multi-thread",
@@ -93,8 +93,8 @@ tokio = { version = "1.54", features = [
   "test-util",
   "time",
 ] }
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-wait-timeout = "0.2"
+tracing-subscriber   = { version = "0.3", features = ["env-filter"] }
+wait-timeout         = "0.2"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

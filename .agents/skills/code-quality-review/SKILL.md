@@ -63,7 +63,7 @@ Do not trust commit messages. Prove closure from evidence:
      bytes never enter storage", "interruption is explicit", "no downgrade");
    - note any claim with no visible test (gap).
 3. Run the repository quality suite `Q`:
-   - `taplo fmt --check`
+   - `tombi format --check`
    - `cargo +nightly fmt --all -- --check`
    - `cargo check --workspace --all-targets --all-features --locked`
    - `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`

@@ -15,7 +15,7 @@
 #     acceptable.
 #
 # Tool versions installed by `taiki-e/install-action` stay pinned to an
-# exact release (`taplo-cli@0.10.0`, `cargo-hack@0.6.45`,
+# exact release (`tombi@1.12.1`, `cargo-hack@0.6.45`,
 # `cargo-public-api@0.52.0`, `cargo-deny@0.20.2`) because the gates assert
 # against those exact versions.
 
@@ -55,13 +55,13 @@ jobs:
       - name: cache cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: install taplo
+      - name: install tombi
         uses: taiki-e/install-action@v2
         with:
-          tool: taplo-cli@0.10.0
+          tool: tombi@1.12.1
 
-      - name: taplo fmt
-        run: taplo fmt --check
+      - name: tombi format
+        run: tombi format --check
 
       - name: cargo fmt
         run: cargo +nightly fmt --all -- --check

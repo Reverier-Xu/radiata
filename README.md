@@ -175,7 +175,7 @@ cd examples/chat
 The workspace gates every change on zero warnings:
 
 ```bash
-taplo fmt --check
+tombi format --check
 cargo +nightly fmt --all -- --check   # rustfmt.toml uses unstable options
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-features --locked
