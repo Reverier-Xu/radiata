@@ -207,15 +207,9 @@ pub(crate) async fn sign_cleanup_record(
     .ok_or_else(|| Error::not_found("cleanup subject"))?;
   let identity = context.identity();
   let timestamp_millis = now_millis();
-  let signature = records::sign_tombstone(
-    context,
-    keys,
-    CLEANUP_RECORD_DOMAIN,
-    "cleanup record signature",
-    |identity| {
-      CleanupRecordV1::encode_signed_body(subject, &subject_key, identity.node(), timestamp_millis)
-    },
-  )
+  let signature = records::sign_tombstone(context, keys, CLEANUP_RECORD_DOMAIN, |identity| {
+    CleanupRecordV1::encode_signed_body(subject, &subject_key, identity.node(), timestamp_millis)
+  })
   .await?;
   Ok(CleanupRecordV1::new(
     subject.clone(),

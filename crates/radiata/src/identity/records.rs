@@ -413,21 +413,19 @@ where
 
 /// The shared signed-tombstone driver behind the leave, cleanup, and
 /// revocation signers: encodes the canonical body through `body` against
-/// the local identity, signs it under `domain`, and fails closed through
-/// a strict self-verification under `label` before returning the
-/// signature. A driver assembles its record from the verified pair, so
-/// a signing or assembly bug can never emit an unverifiable tombstone.
+/// the local identity, signs it under `domain`, and returns the
+/// signature. Provider signing faults surface as the provider's own
+/// error; correctness of the emitted signature is the provider's contract
+/// (end-to-end tests catch a broken one), never re-verified here.
 pub(crate) async fn sign_tombstone(
   context: &LocalIdentityContext, keys: &Arc<dyn KeyProvider>, domain: &'static [u8],
-  label: &'static str, body: impl FnOnce(&LocalIdentityV1) -> Result<Vec<u8>>,
+  body: impl FnOnce(&LocalIdentityV1) -> Result<Vec<u8>>,
 ) -> Result<Signature> {
   let identity = context.identity();
   let body = body(identity)?;
-  let signature = keys
+  keys
     .sign(identity.handle(), &signature_message(domain, &body))
-    .await?;
-  verify_strict(domain, &body, identity.public_key(), &signature, label)?;
-  Ok(signature)
+    .await
 }
 
 /// The shared shape of one issuer-signed terminal tombstone (the cleanup

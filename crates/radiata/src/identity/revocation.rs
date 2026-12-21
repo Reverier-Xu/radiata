@@ -147,13 +147,9 @@ pub(crate) async fn sign_revocation_record(
     None => return Err(Error::not_found("revocation subject")),
   }
   let identity = context.identity();
-  let signature = records::sign_tombstone(
-    context,
-    keys,
-    REVOCATION_RECORD_DOMAIN,
-    "revocation record signature",
-    |identity| RevocationRecordV1::encode_signed_body(subject, expected_key, identity.node()),
-  )
+  let signature = records::sign_tombstone(context, keys, REVOCATION_RECORD_DOMAIN, |identity| {
+    RevocationRecordV1::encode_signed_body(subject, expected_key, identity.node())
+  })
   .await?;
   Ok(RevocationRecordV1::new(
     subject.clone(),

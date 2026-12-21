@@ -211,15 +211,9 @@ pub(crate) async fn sign_leave_record(
 ) -> Result<LeaveRecordV1> {
   let identity = context.identity();
   let timestamp_millis = now_millis();
-  let signature = records::sign_tombstone(
-    context,
-    keys,
-    LEAVE_RECORD_DOMAIN,
-    "leave record signature",
-    |identity| {
-      LeaveRecordV1::encode_signed_body(identity.node(), identity.public_key(), timestamp_millis)
-    },
-  )
+  let signature = records::sign_tombstone(context, keys, LEAVE_RECORD_DOMAIN, |identity| {
+    LeaveRecordV1::encode_signed_body(identity.node(), identity.public_key(), timestamp_millis)
+  })
   .await?;
   Ok(LeaveRecordV1::new(
     identity.node().clone(),

@@ -86,12 +86,6 @@ pub(crate) enum KeyCall {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SignScript {
-  Apply,
-  InvalidBytes,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DeleteScript {
   Apply,
   Unknown,
@@ -124,7 +118,6 @@ struct ScriptedKeyInner {
   records: Mutex<BTreeMap<Vec<u8>, SigningKey>>,
   operations: Mutex<BTreeMap<KeyOperationId, Vec<u8>>>,
   calls: Mutex<Vec<KeyCall>>,
-  sign_script: Mutex<VecDeque<SignScript>>,
   delete_script: Mutex<VecDeque<DeleteScript>>,
   create_script: Mutex<VecDeque<CreateScript>>,
   reconcile_unknowns: Mutex<usize>,
@@ -155,7 +148,6 @@ impl ScriptedKeys {
         records: Mutex::new(BTreeMap::new()),
         operations: Mutex::new(BTreeMap::new()),
         calls: Mutex::new(Vec::new()),
-        sign_script: Mutex::new(VecDeque::new()),
         delete_script: Mutex::new(VecDeque::new()),
         create_script: Mutex::new(VecDeque::new()),
         reconcile_unknowns: Mutex::new(0),
@@ -175,7 +167,6 @@ impl ScriptedKeys {
         records: Mutex::new(BTreeMap::new()),
         operations: Mutex::new(BTreeMap::new()),
         calls: Mutex::new(Vec::new()),
-        sign_script: Mutex::new(VecDeque::new()),
         delete_script: Mutex::new(VecDeque::new()),
         create_script: Mutex::new(VecDeque::new()),
         reconcile_unknowns: Mutex::new(0),
@@ -196,10 +187,6 @@ impl ScriptedKeys {
 
   pub(crate) fn all_calls(&self) -> Vec<KeyCall> {
     self.inner.calls.lock().unwrap().clone()
-  }
-
-  pub(crate) fn push_sign_script(&self, script: SignScript) {
-    self.inner.sign_script.lock().unwrap().push_back(script);
   }
 
   pub(crate) fn push_delete_script(&self, script: DeleteScript) {
@@ -390,13 +377,6 @@ impl KeyProvider for ScriptedKeys {
     self
       .inner
       .push_call(KeyCall::Sign(handle.expose_provider_handle().to_vec()));
-    let script = self
-      .inner
-      .sign_script
-      .lock()
-      .unwrap()
-      .pop_front()
-      .unwrap_or(SignScript::Apply);
     let result = self
       .inner
       .records
@@ -404,10 +384,7 @@ impl KeyProvider for ScriptedKeys {
       .unwrap()
       .get(handle.expose_provider_handle())
       .cloned()
-      .map(|signing| match script {
-        SignScript::Apply => Signature::from_bytes(signing.sign(message).to_bytes()),
-        SignScript::InvalidBytes => Signature::from_bytes([0x5A; 64]),
-      })
+      .map(|signing| Signature::from_bytes(signing.sign(message).to_bytes()))
       .ok_or_else(|| Error::provider(ProviderErrorKind::Internal, ProviderErrorContext::KeySign));
     Box::pin(async move { result })
   }

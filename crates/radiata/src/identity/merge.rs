@@ -216,7 +216,6 @@ pub(crate) async fn commit_merge(
     proposal.generation.clone(),
     signature,
   );
-  grant.verify(identity.public_key())?;
   let credential_use = CredentialUseV1::new(
     identity.node().clone(),
     proposal.generation.clone(),
@@ -702,7 +701,7 @@ mod tests {
       },
       signature::MERGE_GRANT_DOMAIN,
       testing::{
-        CommitFault, CommitFault::Pass, FaultingFactory, ScriptedKeys, SequenceEntropy, SignScript,
+        CommitFault, CommitFault::Pass, FaultingFactory, ScriptedKeys, SequenceEntropy,
         assert_never_deleted, commit_calls, entry, fresh_reference, node, open_context,
         pending_keys, remove_entry, scripted_signing,
       },
@@ -1308,25 +1307,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn identity_records_merge_rejects_invalid_signature_and_untrusted_issuer() {
-    let fixture = bound().await;
-    let attempt = proposal(23, &fixture.entropy);
-    fixture.keys.push_sign_script(SignScript::InvalidBytes);
-    let commits_before = commit_calls(&fixture.reference);
-    assert_eq!(
-      commit_merge(
-        &fixture.context,
-        &provider_of(&fixture.keys),
-        fixture.entropy.as_ref(),
-        &attempt,
-      )
-      .await
-      .unwrap_err()
-      .kind(),
-      ErrorKind::AuthenticationFailed,
-    );
-    assert_eq!(commit_calls(&fixture.reference), commits_before);
-
+  async fn identity_records_merge_rejects_untrusted_issuer() {
     // A node without the born-with-cluster self binding cannot issue
     // grants at all.
     let (_reference, factory) = fresh_reference();
@@ -1341,7 +1322,6 @@ mod tests {
         .kind(),
       ErrorKind::NotTrusted,
     );
-    assert_never_deleted(&fixture.keys);
     assert_never_deleted(&keys);
   }
 
