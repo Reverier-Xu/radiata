@@ -82,23 +82,8 @@ impl HandshakeKind {
   }
 }
 
-/// The fixed protocol magic text, single-sourced so the transcript text
-/// form and the prelude byte form cannot diverge.
+/// The fixed protocol magic text.
 pub(crate) const MAGIC: &str = "MRLY";
-/// The four prelude magic bytes, derived from the canonical [`MAGIC`] text.
-pub(crate) const MAGIC_BYTES: [u8; 4] = *b"MRLY";
-// The stated single-source invariant is enforced, not just claimed: both
-// forms describe the same four bytes or the crate does not compile.
-const _: () = {
-  let text = MAGIC.as_bytes();
-  assert!(text.len() == 4);
-  assert!(
-    text[0] == MAGIC_BYTES[0]
-      && text[1] == MAGIC_BYTES[1]
-      && text[2] == MAGIC_BYTES[2]
-      && text[3] == MAGIC_BYTES[3]
-  );
-};
 
 use crate::{Error, Result, protocol::CONTROL_CBOR_LIMITS};
 

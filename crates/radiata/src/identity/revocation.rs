@@ -41,8 +41,7 @@ use crate::{
 /// The durable schema of the issuer-signed revocation record.
 pub(crate) const REVOCATION_RECORD_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/revocation-record";
 /// The signature domain of the issuer-signed revocation record.
-pub(crate) const REVOCATION_RECORD_DOMAIN: &[u8] =
-  b"radiata.woooo.tech/crypto/v1/revocation-record";
+pub(crate) const REVOCATION_RECORD_DOMAIN: &str = "radiata.woooo.tech/crypto/v1/revocation-record";
 
 canonical_record! {
   wire RevocationRecordWire for RevocationRecordV1 vis [pub(crate)] {

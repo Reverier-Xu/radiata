@@ -39,7 +39,7 @@ const VALUE_DIGEST_BYTES: usize = 32;
 // malformed rows through the real tables instead of restating the
 // frozen names.
 pub(super) const META_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("relay-meta-v1");
-pub(super) const REVISION_META_KEY: &[u8] = b"revision";
+pub(super) const REVISION_META_KEY: &str = "revision";
 const RECEIPT_VALUE_BYTES: usize = 40;
 
 /// Test-only crash injection for the subprocess durability matrix.
@@ -931,7 +931,7 @@ fn current_generation(
   meta: &impl ReadableTable<&'static [u8], &'static [u8]>, context: ProviderErrorContext,
 ) -> Result<u64> {
   let stored = meta
-    .get(REVISION_META_KEY)
+    .get(REVISION_META_KEY.as_bytes())
     .map_err(|error| map_storage_error(error, context))?;
   Ok(match stored {
     Some(guard) => decode_revision(guard.value(), context)?,
@@ -1060,7 +1060,7 @@ fn open_write_steps(database: &Database) -> Result<Option<OpenWrite>> {
       .open_table(META_TABLE)
       .map_err(|error| map_table_error(error, ProviderErrorContext::StorageOpen))?;
     let revision = meta
-      .get(REVISION_META_KEY)
+      .get(REVISION_META_KEY.as_bytes())
       .map_err(|error| map_storage_error(error, ProviderErrorContext::StorageOpen))?;
     initialize = revision.is_none();
   }
@@ -1121,12 +1121,12 @@ fn initialize(database: &Database) -> Result<()> {
       .open_table(META_TABLE)
       .map_err(|error| map_table_error(error, ProviderErrorContext::StorageOpen))?;
     if meta
-      .get(REVISION_META_KEY)
+      .get(REVISION_META_KEY.as_bytes())
       .map_err(|error| map_storage_error(error, ProviderErrorContext::StorageOpen))?
       .is_none()
     {
       meta
-        .insert(REVISION_META_KEY, 0_u64.to_be_bytes().as_slice())
+        .insert(REVISION_META_KEY.as_bytes(), 0_u64.to_be_bytes().as_slice())
         .map_err(|error| map_storage_error(error, ProviderErrorContext::StorageOpen))?;
     }
     write
@@ -1332,7 +1332,10 @@ fn commit_blocking(database: &Database, transaction: StoreTransaction) -> Result
     }
     crash_hook(3);
     meta
-      .insert(REVISION_META_KEY, next_generation.to_be_bytes().as_slice())
+      .insert(
+        REVISION_META_KEY.as_bytes(),
+        next_generation.to_be_bytes().as_slice(),
+      )
       .map_err(|error| map_storage_error(error, ProviderErrorContext::StorageCommit))?;
     crash_hook(4);
     let receipt = CommitReceipt::new(

@@ -60,7 +60,7 @@ pub(crate) use crate::storage::families::LEAVE_NAMESPACE;
 const INTENT_LIMITS: CborLimits = CborLimits::new(4, 8, 1024);
 
 const INTENT_VERSION: u16 = 1;
-const INTENT_KEY: &[u8] = b"leave";
+const INTENT_KEY: &str = "leave";
 
 /// The durable leave-intent: the exact former identity and the
 /// replacement coordinates. One record per store; presence means a leave
@@ -123,13 +123,13 @@ fn leave_namespace() -> Result<StoreNamespace> {
 }
 
 fn leave_key() -> StoreKey {
-  StoreKey::new(Arc::from(INTENT_KEY.to_vec()))
+  StoreKey::new(Arc::from(INTENT_KEY.as_bytes()))
 }
 
 /// The durable schema of the owner-signed leave record.
 pub(crate) const LEAVE_RECORD_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/leave-record";
 /// The signature domain of the owner-signed leave record.
-pub(crate) const LEAVE_RECORD_DOMAIN: &[u8] = b"radiata.woooo.tech/crypto/v1/leave-record";
+pub(crate) const LEAVE_RECORD_DOMAIN: &str = "radiata.woooo.tech/crypto/v1/leave-record";
 
 canonical_record! {
   wire LeaveRecordWire for LeaveRecordV1 vis [pub(crate)] {
@@ -299,14 +299,14 @@ pub(crate) async fn known_leave_records_ctx(
 /// [`INTENT_KEY`]; the known-records scan and the sweep engine's
 /// checkpoint pass must not decode it as a record.
 pub(crate) fn intent_key_skip(key: &StoreKey) -> bool {
-  key.as_bytes() == INTENT_KEY
+  key.as_bytes() == INTENT_KEY.as_bytes()
 }
 
 /// Whether a leave-family store key is the intent singleton (not a
 /// record): the reconciliation lane's row scan skips it exactly like
 /// the known-records scan.
 pub(crate) fn is_intent_key(key: &[u8]) -> bool {
-  key == INTENT_KEY
+  key == INTENT_KEY.as_bytes()
 }
 
 /// One journaled leave drive: the signed terminal record plus the intent

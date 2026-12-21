@@ -1,4 +1,4 @@
-use super::wire::MAGIC_BYTES as MAGIC;
+use super::wire::MAGIC;
 use crate::{Error, Result};
 pub(crate) const PRELUDE_LEN: usize = 16;
 
@@ -33,15 +33,16 @@ impl Prelude {
   }
 
   pub(crate) fn encode(self) -> [u8; PRELUDE_LEN] {
+    let magic = MAGIC.as_bytes();
     let schema = self.schema_id.to_be_bytes();
     let kind = self.kind_id.to_be_bytes();
     let flags = self.flags.to_be_bytes();
     let body_len = self.body_len.to_be_bytes();
     [
-      MAGIC[0],
-      MAGIC[1],
-      MAGIC[2],
-      MAGIC[3],
+      magic[0],
+      magic[1],
+      magic[2],
+      magic[3],
       schema[0],
       schema[1],
       kind[0],
@@ -63,7 +64,7 @@ impl Prelude {
   }
 
   pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
-    if bytes.len() < PRELUDE_LEN || bytes[..4] != MAGIC {
+    if bytes.len() < PRELUDE_LEN || !bytes.starts_with(MAGIC.as_bytes()) {
       return Err(Error::invalid_input("wire prelude"));
     }
     if bytes[10] != 0 || bytes[11] != 0 {

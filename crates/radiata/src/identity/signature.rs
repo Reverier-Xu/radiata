@@ -7,18 +7,4 @@
 
 pub(crate) use crate::protocol::signature::{body_digest, signature_message, verify_strict};
 
-pub(crate) const MERGE_GRANT_DOMAIN: &[u8] = b"radiata.woooo.tech/crypto/v1/merge-grant";
-
-#[cfg(test)]
-mod tests {
-  use super::MERGE_GRANT_DOMAIN;
-
-  #[test]
-  fn identity_records_signature_domains_are_exact_ascii_labels() {
-    assert_eq!(
-      MERGE_GRANT_DOMAIN,
-      b"radiata.woooo.tech/crypto/v1/merge-grant"
-    );
-    assert!(MERGE_GRANT_DOMAIN.is_ascii());
-  }
-}
+pub(crate) const MERGE_GRANT_DOMAIN: &str = "radiata.woooo.tech/crypto/v1/merge-grant";

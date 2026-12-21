@@ -17,8 +17,10 @@ use crate::{
 
 pub(crate) const BASE_RECORD_KIND: u8 = 1;
 
+const SCHEMA_KEY: &str = "store";
+
 pub(crate) fn schema_key() -> StoreKey {
-  StoreKey::new(Arc::from(b"store".as_slice()))
+  StoreKey::new(Arc::from(SCHEMA_KEY.as_bytes()))
 }
 
 pub(crate) fn schema_namespace() -> Result<StoreNamespace> {

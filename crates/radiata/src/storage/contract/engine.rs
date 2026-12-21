@@ -756,7 +756,7 @@ async fn storage_contract_streamed_edge_audit_rejects_orphans_and_count_mismatch
   let malformed_marker_key = used_id_key(malformed_marker_target.transaction()).unwrap();
   factory.state.lock().unwrap().entries.insert(
     (namespace, malformed_marker_key),
-    StoreValue::new(Arc::from(b"\x01forgotten\0malformed".as_slice())),
+    StoreValue::new(Arc::from(b"\x01forgottenmalformed".as_slice())),
   );
   let malformed_state = factory.state.lock().unwrap().entries.clone();
   let before_malformed = factory.commit_calls.load(Ordering::SeqCst);

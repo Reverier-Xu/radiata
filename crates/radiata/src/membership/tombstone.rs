@@ -366,7 +366,7 @@ fn decode_tombstone_row(key: &[u8], content: &[u8]) -> Option<TombstoneRow> {
     }
     TombstoneKind::Checkpoint => {
       let checkpoint = match CleanupCheckpointV1::decode(content) {
-        Ok(checkpoint) if subject == CHECKPOINT_KEY => checkpoint,
+        Ok(checkpoint) if subject == CHECKPOINT_KEY.as_bytes() => checkpoint,
         Ok(_) => {
           tracing::debug!("reconcile checkpoint row skipped: subject mismatch");
           return None;

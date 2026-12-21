@@ -47,11 +47,10 @@
 //!
 //! - `radiata.woooo.tech/crypto/ed25519` (and the `ed25519ph` variant) names a
 //!   signature algorithm, not a versioned record contract. The algorithm
-//!   identity is part of every signed preimage and is frozen for wire
-//!   compatibility; a version segment would change the signature domain without
-//!   changing the algorithm.
+//!   identity is part of every signed preimage; a version segment would change
+//!   the signature domain without changing the algorithm.
 //! - Non-tag domain-separation strings keep their version in the name because
-//!   they are byte-frozen hashing domains, never parsed as qualified tags:
+//!   they are hashing domains, never parsed as qualified tags:
 //!   `simulation/event-stream/v2`, `failure-replay/event-stream/v2`,
 //!   `receipt-reference/metadata-record/v1`,
 //!   `receipt-retention/sweep-operation/v1`,
@@ -72,18 +71,36 @@ use super::tag::{
   CATEGORY_STATUS, CATEGORY_TASKS, CATEGORY_TRANSPORTS,
 };
 use crate::{
+  DefaultLoadBalancer, DefaultNextHop, ObservabilitySnapshot, TransportScheme,
   identity::{
-    cleanup::{CHECKPOINT_SCHEMA, CLEANUP_RECORD_SCHEMA},
-    leave::{LEAVE_INTENT_SCHEMA, LEAVE_RECORD_SCHEMA},
+    cleanup::{CHECKPOINT_SCHEMA, CLEANUP_RECORD_DOMAIN, CLEANUP_RECORD_SCHEMA},
+    leave::{LEAVE_INTENT_SCHEMA, LEAVE_RECORD_DOMAIN, LEAVE_RECORD_SCHEMA},
     records::{
       CREDENTIAL_USE_SCHEMA, IDENTITY_BINDING_SCHEMA, KEY_CREATION_INTENT_SCHEMA,
       KEY_DELETED_SCHEMA, KEY_DELETION_INTENT_SCHEMA, LOCAL_IDENTITY_SCHEMA, MERGE_GRANT_SCHEMA,
     },
-    revocation::REVOCATION_RECORD_SCHEMA,
+    revocation::{REVOCATION_RECORD_DOMAIN, REVOCATION_RECORD_SCHEMA},
+    signature::MERGE_GRANT_DOMAIN,
   },
-  membership::{NODE_DESCRIPTOR_SCHEMA, page::MEMBERSHIP_PAGE_SCHEMA, sync::SYNC_PAYLOAD_SCHEMA},
-  reconcile::plane::RECONCILE_SCHEMA,
-  resource::{RESOURCE_RECORD_SCHEMA, feed::FEED_SCHEMA, page::RESOURCE_PAGE_SCHEMA},
+  membership::{
+    NODE_DESCRIPTOR_SCHEMA,
+    page::MEMBERSHIP_PAGE_SCHEMA,
+    sync::{MEMBERSHIP_SYNC_PROTOCOL, SYNC_PAYLOAD_SCHEMA},
+  },
+  packet::DIRECT_POLICY_TAG,
+  protocol::{
+    credential::{INITIATOR_KEY_INFO, RESPONDER_KEY_INFO},
+    feature::{
+      AUTH_ED25519_SESSION, DATA_MESSAGES, DIRECT_REQUEST, DIRECT_REQUEST_PROTOCOL,
+      ROUTED_DELIVERY, SESSION_CORE,
+    },
+    handshake::{SESSION_INITIATOR_DOMAIN, SESSION_RESPONDER_DOMAIN},
+  },
+  reconcile::plane::{RECONCILE_PROTOCOL, RECONCILE_SCHEMA},
+  resource::{
+    RESERVED_TYPE_LABEL_KEY, RESERVED_URI_LABEL_KEY, RESOURCE_RECORD_SCHEMA, feed::FEED_SCHEMA,
+    page::RESOURCE_PAGE_SCHEMA,
+  },
   routing::trace::TRACE_SCHEMA,
   storage::{
     families::{
@@ -96,6 +113,14 @@ use crate::{
     },
     migration::METADATA_SCHEMA_V1,
     pending::PENDING_SCHEMA,
+  },
+  task::{
+    TASK_APPLY_RECEIPT_RETENTION_TAG, TASK_CLEANUP_TAG, TASK_CONNECT_TAG, TASK_DELETE_RESOURCE_TAG,
+    TASK_DISCONNECT_TAG, TASK_ISSUE_CLEANUP_CHECKPOINT_TAG, TASK_ISSUE_CREDENTIAL_TAG,
+    TASK_JOIN_TAG, TASK_LEAVE_TAG, TASK_LISTEN_TAG, TASK_PATCH_NODE_METADATA_TAG,
+    TASK_PURGE_REVOCATION_TAG, TASK_PUT_RESOURCE_TAG, TASK_RESOLVE_FROZEN_JOURNAL_TAG,
+    TASK_REVOKE_TAG, TASK_ROTATE_CREDENTIAL_TAG, TASK_START_RECOVERY_TAG, TASK_STOP_LISTENER_TAG,
+    TASK_SYNC_ROUND_TAG,
   },
 };
 
@@ -177,14 +202,14 @@ pub(crate) const BUILTIN_TAGS: &[&str] = &[
   REVOCATION_RECORD_SCHEMA,
   TRACE_SCHEMA,
   // crypto — signature and key-derivation domain separators.
-  "radiata.woooo.tech/crypto/v1/bootstrap-initiator",
-  "radiata.woooo.tech/crypto/v1/bootstrap-responder",
-  "radiata.woooo.tech/crypto/v1/cleanup-record",
-  "radiata.woooo.tech/crypto/v1/leave-record",
-  "radiata.woooo.tech/crypto/v1/merge-grant",
-  "radiata.woooo.tech/crypto/v1/revocation-record",
-  "radiata.woooo.tech/crypto/v1/session-initiator",
-  "radiata.woooo.tech/crypto/v1/session-responder",
+  INITIATOR_KEY_INFO,
+  RESPONDER_KEY_INFO,
+  CLEANUP_RECORD_DOMAIN,
+  LEAVE_RECORD_DOMAIN,
+  MERGE_GRANT_DOMAIN,
+  REVOCATION_RECORD_DOMAIN,
+  SESSION_INITIATOR_DOMAIN,
+  SESSION_RESPONDER_DOMAIN,
   // metadata — durable storage namespaces (single-sourced from the
   // families catalog, never repeated as literals here).
   CLEANUP_NAMESPACE,
@@ -208,57 +233,57 @@ pub(crate) const BUILTIN_TAGS: &[&str] = &[
   TRIGGER_NAMESPACE,
   SCHEMA_NAMESPACE,
   // protocols — authenticated stream wire contracts.
-  "radiata.woooo.tech/protocols/v1/direct-request",
-  "radiata.woooo.tech/protocols/v1/membership-sync",
-  "radiata.woooo.tech/protocols/v1/reconcile",
+  DIRECT_REQUEST_PROTOCOL,
+  MEMBERSHIP_SYNC_PROTOCOL,
+  RECONCILE_PROTOCOL,
   // features — negotiation labels (fingerprint-pinned).
-  "radiata.woooo.tech/features/auth-ed25519-session",
-  "radiata.woooo.tech/features/data-messages",
-  "radiata.woooo.tech/features/direct-request",
-  "radiata.woooo.tech/features/routed-delivery",
-  "radiata.woooo.tech/features/session-core",
+  AUTH_ED25519_SESSION,
+  DATA_MESSAGES,
+  DIRECT_REQUEST,
+  ROUTED_DELIVERY,
+  SESSION_CORE,
   // tasks — local admitted-verb names.
-  "radiata.woooo.tech/tasks/apply-receipt-retention",
-  "radiata.woooo.tech/tasks/cleanup",
-  "radiata.woooo.tech/tasks/connect",
-  "radiata.woooo.tech/tasks/delete-resource",
-  "radiata.woooo.tech/tasks/disconnect",
-  "radiata.woooo.tech/tasks/issue-cleanup-checkpoint",
-  "radiata.woooo.tech/tasks/issue-credential",
-  "radiata.woooo.tech/tasks/join",
-  "radiata.woooo.tech/tasks/leave",
-  "radiata.woooo.tech/tasks/listen",
-  "radiata.woooo.tech/tasks/patch-node-metadata",
-  "radiata.woooo.tech/tasks/purge-revocation",
-  "radiata.woooo.tech/tasks/put-resource",
-  "radiata.woooo.tech/tasks/resolve-frozen-journal",
-  "radiata.woooo.tech/tasks/revoke",
-  "radiata.woooo.tech/tasks/rotate-credential",
-  "radiata.woooo.tech/tasks/start-recovery",
-  "radiata.woooo.tech/tasks/stop-listener",
-  "radiata.woooo.tech/tasks/sync-round",
+  TASK_APPLY_RECEIPT_RETENTION_TAG,
+  TASK_CLEANUP_TAG,
+  TASK_CONNECT_TAG,
+  TASK_DELETE_RESOURCE_TAG,
+  TASK_DISCONNECT_TAG,
+  TASK_ISSUE_CLEANUP_CHECKPOINT_TAG,
+  TASK_ISSUE_CREDENTIAL_TAG,
+  TASK_JOIN_TAG,
+  TASK_LEAVE_TAG,
+  TASK_LISTEN_TAG,
+  TASK_PATCH_NODE_METADATA_TAG,
+  TASK_PURGE_REVOCATION_TAG,
+  TASK_PUT_RESOURCE_TAG,
+  TASK_RESOLVE_FROZEN_JOURNAL_TAG,
+  TASK_REVOKE_TAG,
+  TASK_ROTATE_CREDENTIAL_TAG,
+  TASK_START_RECOVERY_TAG,
+  TASK_STOP_LISTENER_TAG,
+  TASK_SYNC_ROUND_TAG,
   // route-policies — local algorithm-selection keys.
-  "radiata.woooo.tech/route-policies/default",
-  "radiata.woooo.tech/route-policies/direct",
-  "radiata.woooo.tech/route-policies/first-match",
+  DefaultNextHop::TAG,
+  DIRECT_POLICY_TAG,
+  DefaultLoadBalancer::TAG,
   // transports — scheme-like registry keys.
-  "radiata.woooo.tech/transports/tcp",
-  "radiata.woooo.tech/transports/tls",
-  "radiata.woooo.tech/transports/wss",
+  TransportScheme::Tcp.builtin_tag(),
+  TransportScheme::Tls.builtin_tag(),
+  TransportScheme::Wss.builtin_tag(),
   // status — observability counter names.
-  "radiata.woooo.tech/status/background-tasks",
-  "radiata.woooo.tech/status/listeners",
-  "radiata.woooo.tech/status/metadata-store-available",
-  "radiata.woooo.tech/status/open-routes",
-  "radiata.woooo.tech/status/pending-transactions",
-  "radiata.woooo.tech/status/queued-session-bytes",
-  "radiata.woooo.tech/status/queued-session-messages",
-  "radiata.woooo.tech/status/sessions",
-  "radiata.woooo.tech/status/trace-records",
-  "radiata.woooo.tech/status/trace-records-dropped",
+  ObservabilitySnapshot::BACKGROUND_TASKS,
+  ObservabilitySnapshot::LISTENERS,
+  ObservabilitySnapshot::METADATA_STORE_AVAILABLE,
+  ObservabilitySnapshot::OPEN_ROUTES,
+  ObservabilitySnapshot::PENDING_TRANSACTIONS,
+  ObservabilitySnapshot::QUEUED_SESSION_BYTES,
+  ObservabilitySnapshot::QUEUED_SESSION_MESSAGES,
+  ObservabilitySnapshot::SESSIONS,
+  ObservabilitySnapshot::TRACE_RECORDS,
+  ObservabilitySnapshot::TRACE_RECORDS_DROPPED,
   // resources — reserved resource label keys.
-  "radiata.woooo.tech/resources/type",
-  "radiata.woooo.tech/resources/uri",
+  RESERVED_TYPE_LABEL_KEY,
+  RESERVED_URI_LABEL_KEY,
   // labels — no built-in keys: the category is caller-owned.
 ];
 
@@ -340,11 +365,11 @@ mod tests {
   const UNVERSIONED_EXCEPTIONS: &[(&str, &str)] = &[
     (
       "radiata.woooo.tech/crypto/ed25519",
-      "signature algorithm identity, frozen for wire compatibility",
+      "signature algorithm identity",
     ),
     (
       "radiata.woooo.tech/crypto/ed25519ph",
-      "signature algorithm identity, frozen for wire compatibility",
+      "signature algorithm identity",
     ),
     (
       "radiata.woooo.tech/crypto/v1/feature-fingerprint",

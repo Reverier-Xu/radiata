@@ -55,9 +55,9 @@ const KEY_SUFFIX: &str = ".key";
 /// presence names one in-flight or interrupted operation.
 const INTENT_SUFFIX: &str = ".intent";
 /// The create marker, written durably before any key material exists.
-const INTENT_MINT: &[u8] = b"radiata/key-intent/v1 mint\n";
+const INTENT_MINT: &str = "radiata/key-intent/v1 mint\n";
 /// The delete marker, written durably before the key file is removed.
-const INTENT_DELETE: &[u8] = b"radiata/key-intent/v1 delete\n";
+const INTENT_DELETE: &str = "radiata/key-intent/v1 delete\n";
 /// How long a creator waits for an empty key artifact to grow before
 /// concluding its writer is dead and taking the operation over. Within
 /// one process the mint writes create and fill in one unawaited block,
@@ -213,7 +213,7 @@ impl FileKeyStore {
 
   /// Writes one intent marker durably: fsync of the marker, then the
   /// directory barrier, before the operation may advance.
-  fn write_intent(&self, path: &Path, marker: &[u8], context: ProviderErrorContext) -> Result<()> {
+  fn write_intent(&self, path: &Path, marker: &str, context: ProviderErrorContext) -> Result<()> {
     use std::io::Write as _;
     let mut file = fs::OpenOptions::new()
       .write(true)
@@ -222,7 +222,7 @@ impl FileKeyStore {
       .open(path)
       .map_err(|error| io_error(&error, context))?;
     file
-      .write_all(marker)
+      .write_all(marker.as_bytes())
       .and_then(|()| file.sync_all())
       .map_err(|error| io_error(&error, context))?;
     self.barrier(context)
@@ -346,7 +346,7 @@ enum IntentMarker {
 
 impl IntentMarker {
   fn from_bytes(bytes: &[u8]) -> Self {
-    if bytes == INTENT_DELETE {
+    if bytes == INTENT_DELETE.as_bytes() {
       Self::Delete
     } else {
       Self::Mint
@@ -820,11 +820,11 @@ mod tests {
       IntentMarker::Mint
     ));
     assert!(matches!(
-      IntentMarker::from_bytes(INTENT_MINT),
+      IntentMarker::from_bytes(INTENT_MINT.as_bytes()),
       IntentMarker::Mint
     ));
     assert!(matches!(
-      IntentMarker::from_bytes(INTENT_DELETE),
+      IntentMarker::from_bytes(INTENT_DELETE.as_bytes()),
       IntentMarker::Delete
     ));
   }

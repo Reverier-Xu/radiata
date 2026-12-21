@@ -14,16 +14,16 @@ pub(crate) fn body_digest(canonical_body: &[u8]) -> Digest {
   Digest::from_bytes(Sha256::digest(canonical_body).into())
 }
 
-pub(crate) fn signature_message(domain: &[u8], canonical_body: &[u8]) -> Vec<u8> {
+pub(crate) fn signature_message(domain: &str, canonical_body: &[u8]) -> Vec<u8> {
   let digest = body_digest(canonical_body);
   let mut message = Vec::with_capacity(domain.len() + digest.as_bytes().len());
-  message.extend_from_slice(domain);
+  message.extend_from_slice(domain.as_bytes());
   message.extend_from_slice(digest.as_bytes());
   message
 }
 
 pub(crate) fn verify_strict(
-  domain: &[u8], canonical_body: &[u8], public_key: &PublicKey, signature: &Signature,
+  domain: &str, canonical_body: &[u8], public_key: &PublicKey, signature: &Signature,
   context: &'static str,
 ) -> Result<()> {
   // The signature message is domain‖digest for callers that hold a digest
@@ -45,10 +45,10 @@ mod tests {
 
   const BODY: &[u8] = b"\x85\x01\x02\x03\x04\x05";
   const SIGNING_SEED: [u8; 32] = [7; 32];
-  const MERGE_DOMAIN: &[u8] = b"radiata.woooo.tech/crypto/v1/merge-grant";
-  const OTHER_DOMAIN: &[u8] = b"radiata.woooo.tech/crypto/v1/leave-record";
+  const MERGE_DOMAIN: &str = "radiata.woooo.tech/crypto/v1/merge-grant";
+  const OTHER_DOMAIN: &str = "radiata.woooo.tech/crypto/v1/leave-record";
 
-  fn signed(body: &[u8], domain: &[u8]) -> (PublicKey, Signature) {
+  fn signed(body: &[u8], domain: &str) -> (PublicKey, Signature) {
     let signing_key = SigningKey::from_bytes(&SIGNING_SEED);
     let signature = signing_key.sign(&signature_message(domain, body));
     (
@@ -61,7 +61,7 @@ mod tests {
   fn signature_message_is_domain_then_body_digest() {
     let message = signature_message(MERGE_DOMAIN, BODY);
 
-    assert_eq!(&message[..MERGE_DOMAIN.len()], MERGE_DOMAIN);
+    assert_eq!(&message[..MERGE_DOMAIN.len()], MERGE_DOMAIN.as_bytes());
     assert_eq!(&message[MERGE_DOMAIN.len()..], body_digest(BODY).as_bytes());
     assert_eq!(message.len(), MERGE_DOMAIN.len() + 32);
   }

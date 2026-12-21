@@ -137,7 +137,7 @@ use sha2::{Digest as ShaDigest, Sha256};
 
 pub const MAX_ARTIFACT_BYTES: usize = 1_048_576;
 pub const MAX_RETAINED_EVENTS: usize = 10_000;
-const EVENT_DIGEST_DOMAIN: &[u8] = b"radiata.woooo.tech/failure-replay/event-stream/v2";
+const EVENT_DIGEST_DOMAIN: &str = "radiata.woooo.tech/failure-replay/event-stream/v2";
 const FAILURE_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/failure-replay";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1015,7 +1015,7 @@ pub fn build_failure_artifact_with_limits(
 
   let mut hasher = Sha256::new();
   hasher.update(domain_len.to_be_bytes());
-  hasher.update(EVENT_DIGEST_DOMAIN);
+  hasher.update(EVENT_DIGEST_DOMAIN.as_bytes());
   hasher.update(total_u64.to_be_bytes());
 
   let mut windows = EventWindows::new(limits.event_ceiling);

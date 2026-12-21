@@ -45,6 +45,39 @@ pub(crate) mod output;
 /// domain — exactly the registration key of the caller's reconciler.
 /// The tag *is* the identity, so a caller-defined kind needs no crate
 /// change to exist.
+pub(crate) const TASK_APPLY_RECEIPT_RETENTION_TAG: &str =
+  "radiata.woooo.tech/tasks/apply-receipt-retention";
+pub(crate) const TASK_CLEANUP_TAG: &str = "radiata.woooo.tech/tasks/cleanup";
+pub(crate) const TASK_CONNECT_TAG: &str = "radiata.woooo.tech/tasks/connect";
+pub(crate) const TASK_DELETE_RESOURCE_TAG: &str = "radiata.woooo.tech/tasks/delete-resource";
+pub(crate) const TASK_DISCONNECT_TAG: &str = "radiata.woooo.tech/tasks/disconnect";
+pub(crate) const TASK_ISSUE_CLEANUP_CHECKPOINT_TAG: &str =
+  "radiata.woooo.tech/tasks/issue-cleanup-checkpoint";
+pub(crate) const TASK_ISSUE_CREDENTIAL_TAG: &str = "radiata.woooo.tech/tasks/issue-credential";
+pub(crate) const TASK_JOIN_TAG: &str = "radiata.woooo.tech/tasks/join";
+pub(crate) const TASK_LEAVE_TAG: &str = "radiata.woooo.tech/tasks/leave";
+pub(crate) const TASK_LISTEN_TAG: &str = "radiata.woooo.tech/tasks/listen";
+pub(crate) const TASK_PATCH_NODE_METADATA_TAG: &str =
+  "radiata.woooo.tech/tasks/patch-node-metadata";
+pub(crate) const TASK_PURGE_REVOCATION_TAG: &str = "radiata.woooo.tech/tasks/purge-revocation";
+pub(crate) const TASK_PUT_RESOURCE_TAG: &str = "radiata.woooo.tech/tasks/put-resource";
+pub(crate) const TASK_RESOLVE_FROZEN_JOURNAL_TAG: &str =
+  "radiata.woooo.tech/tasks/resolve-frozen-journal";
+pub(crate) const TASK_REVOKE_TAG: &str = "radiata.woooo.tech/tasks/revoke";
+pub(crate) const TASK_ROTATE_CREDENTIAL_TAG: &str = "radiata.woooo.tech/tasks/rotate-credential";
+pub(crate) const TASK_START_RECOVERY_TAG: &str = "radiata.woooo.tech/tasks/start-recovery";
+pub(crate) const TASK_STOP_LISTENER_TAG: &str = "radiata.woooo.tech/tasks/stop-listener";
+pub(crate) const TASK_SYNC_ROUND_TAG: &str = "radiata.woooo.tech/tasks/sync-round";
+pub(crate) const TASK_TRACE_RETENTION_TAG: &str = "radiata.woooo.tech/tasks/trace-retention";
+pub(crate) const TASK_RESOURCE_REMOVAL_RETENTION_TAG: &str =
+  "radiata.woooo.tech/tasks/resource-removal-retention";
+pub(crate) const TASK_RECEIPT_RETENTION_TAG: &str = "radiata.woooo.tech/tasks/receipt-retention";
+pub(crate) const TASK_TOMBSTONE_COLLECTION_TAG: &str =
+  "radiata.woooo.tech/tasks/tombstone-collection";
+pub(crate) const TASK_TRIGGER_EVALUATION_TAG: &str = "radiata.woooo.tech/tasks/trigger-evaluation";
+pub(crate) const TASK_REGISTER_TRIGGER_TAG: &str = "radiata.woooo.tech/tasks/register-trigger";
+pub(crate) const TASK_REMOVE_TRIGGER_TAG: &str = "radiata.woooo.tech/tasks/remove-trigger";
+
 #[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct TaskKind(QualifiedTag);
 
@@ -52,76 +85,39 @@ impl TaskKind {
   /// The core verbs, in canonical tag order. Each is the tag the task
   /// surface reports for that verb and the key of the crate's own
   /// policy dispatch (the private core-kind table).
-  pub const JOIN: Self = Self(QualifiedTag::from_static("radiata.woooo.tech/tasks/join"));
-  pub const LEAVE: Self = Self(QualifiedTag::from_static("radiata.woooo.tech/tasks/leave"));
-  pub const CONNECT: Self = Self(QualifiedTag::from_static(
-    "radiata.woooo.tech/tasks/connect",
-  ));
-  pub const DISCONNECT: Self = Self(QualifiedTag::from_static(
-    "radiata.woooo.tech/tasks/disconnect",
-  ));
-  pub const REVOKE: Self = Self(QualifiedTag::from_static("radiata.woooo.tech/tasks/revoke"));
-  pub const PURGE_REVOCATION: Self = Self(QualifiedTag::from_static(
-    "radiata.woooo.tech/tasks/purge-revocation",
-  ));
-  pub const CLEANUP: Self = Self(QualifiedTag::from_static(
-    "radiata.woooo.tech/tasks/cleanup",
-  ));
-  pub const ISSUE_CLEANUP_CHECKPOINT: Self = Self(QualifiedTag::from_static(
-    "radiata.woooo.tech/tasks/issue-cleanup-checkpoint",
-  ));
-  pub const RESOLVE_FROZEN_JOURNAL: Self = Self(QualifiedTag::from_static(
-    "radiata.woooo.tech/tasks/resolve-frozen-journal",
-  ));
-  pub const LISTEN: Self = Self(QualifiedTag::from_static("radiata.woooo.tech/tasks/listen"));
-  pub const STOP_LISTENER: Self = Self(QualifiedTag::from_static(
-    "radiata.woooo.tech/tasks/stop-listener",
-  ));
-  pub const PUT_RESOURCE: Self = Self(QualifiedTag::from_static(
-    "radiata.woooo.tech/tasks/put-resource",
-  ));
-  pub const DELETE_RESOURCE: Self = Self(QualifiedTag::from_static(
-    "radiata.woooo.tech/tasks/delete-resource",
-  ));
-  pub const PATCH_NODE_METADATA: Self = Self(QualifiedTag::from_static(
-    "radiata.woooo.tech/tasks/patch-node-metadata",
-  ));
-  pub const ISSUE_CREDENTIAL: Self = Self(QualifiedTag::from_static(
-    "radiata.woooo.tech/tasks/issue-credential",
-  ));
-  pub const ROTATE_CREDENTIAL: Self = Self(QualifiedTag::from_static(
-    "radiata.woooo.tech/tasks/rotate-credential",
-  ));
-  pub const START_RECOVERY: Self = Self(QualifiedTag::from_static(
-    "radiata.woooo.tech/tasks/start-recovery",
-  ));
-  pub const APPLY_RECEIPT_RETENTION: Self = Self(QualifiedTag::from_static(
-    "radiata.woooo.tech/tasks/apply-receipt-retention",
-  ));
-  pub const SYNC_ROUND: Self = Self(QualifiedTag::from_static(
-    "radiata.woooo.tech/tasks/sync-round",
-  ));
-  pub const TRACE_RETENTION: Self = Self(QualifiedTag::from_static(
-    "radiata.woooo.tech/tasks/trace-retention",
-  ));
+  pub const JOIN: Self = Self(QualifiedTag::from_static(TASK_JOIN_TAG));
+  pub const LEAVE: Self = Self(QualifiedTag::from_static(TASK_LEAVE_TAG));
+  pub const CONNECT: Self = Self(QualifiedTag::from_static(TASK_CONNECT_TAG));
+  pub const DISCONNECT: Self = Self(QualifiedTag::from_static(TASK_DISCONNECT_TAG));
+  pub const REVOKE: Self = Self(QualifiedTag::from_static(TASK_REVOKE_TAG));
+  pub const PURGE_REVOCATION: Self = Self(QualifiedTag::from_static(TASK_PURGE_REVOCATION_TAG));
+  pub const CLEANUP: Self = Self(QualifiedTag::from_static(TASK_CLEANUP_TAG));
+  pub const ISSUE_CLEANUP_CHECKPOINT: Self =
+    Self(QualifiedTag::from_static(TASK_ISSUE_CLEANUP_CHECKPOINT_TAG));
+  pub const RESOLVE_FROZEN_JOURNAL: Self =
+    Self(QualifiedTag::from_static(TASK_RESOLVE_FROZEN_JOURNAL_TAG));
+  pub const LISTEN: Self = Self(QualifiedTag::from_static(TASK_LISTEN_TAG));
+  pub const STOP_LISTENER: Self = Self(QualifiedTag::from_static(TASK_STOP_LISTENER_TAG));
+  pub const PUT_RESOURCE: Self = Self(QualifiedTag::from_static(TASK_PUT_RESOURCE_TAG));
+  pub const DELETE_RESOURCE: Self = Self(QualifiedTag::from_static(TASK_DELETE_RESOURCE_TAG));
+  pub const PATCH_NODE_METADATA: Self =
+    Self(QualifiedTag::from_static(TASK_PATCH_NODE_METADATA_TAG));
+  pub const ISSUE_CREDENTIAL: Self = Self(QualifiedTag::from_static(TASK_ISSUE_CREDENTIAL_TAG));
+  pub const ROTATE_CREDENTIAL: Self = Self(QualifiedTag::from_static(TASK_ROTATE_CREDENTIAL_TAG));
+  pub const START_RECOVERY: Self = Self(QualifiedTag::from_static(TASK_START_RECOVERY_TAG));
+  pub const APPLY_RECEIPT_RETENTION: Self =
+    Self(QualifiedTag::from_static(TASK_APPLY_RECEIPT_RETENTION_TAG));
+  pub const SYNC_ROUND: Self = Self(QualifiedTag::from_static(TASK_SYNC_ROUND_TAG));
+  pub const TRACE_RETENTION: Self = Self(QualifiedTag::from_static(TASK_TRACE_RETENTION_TAG));
   pub const RESOURCE_REMOVAL_RETENTION: Self = Self(QualifiedTag::from_static(
-    "radiata.woooo.tech/tasks/resource-removal-retention",
+    TASK_RESOURCE_REMOVAL_RETENTION_TAG,
   ));
-  pub const RECEIPT_RETENTION: Self = Self(QualifiedTag::from_static(
-    "radiata.woooo.tech/tasks/receipt-retention",
-  ));
-  pub const TOMBSTONE_COLLECTION: Self = Self(QualifiedTag::from_static(
-    "radiata.woooo.tech/tasks/tombstone-collection",
-  ));
-  pub const TRIGGER_EVALUATION: Self = Self(QualifiedTag::from_static(
-    "radiata.woooo.tech/tasks/trigger-evaluation",
-  ));
-  pub const REGISTER_TRIGGER: Self = Self(QualifiedTag::from_static(
-    "radiata.woooo.tech/tasks/register-trigger",
-  ));
-  pub const REMOVE_TRIGGER: Self = Self(QualifiedTag::from_static(
-    "radiata.woooo.tech/tasks/remove-trigger",
-  ));
+  pub const RECEIPT_RETENTION: Self = Self(QualifiedTag::from_static(TASK_RECEIPT_RETENTION_TAG));
+  pub const TOMBSTONE_COLLECTION: Self =
+    Self(QualifiedTag::from_static(TASK_TOMBSTONE_COLLECTION_TAG));
+  pub const TRIGGER_EVALUATION: Self = Self(QualifiedTag::from_static(TASK_TRIGGER_EVALUATION_TAG));
+  pub const REGISTER_TRIGGER: Self = Self(QualifiedTag::from_static(TASK_REGISTER_TRIGGER_TAG));
+  pub const REMOVE_TRIGGER: Self = Self(QualifiedTag::from_static(TASK_REMOVE_TRIGGER_TAG));
 
   /// Parses one kind tag: any canonical qualified tag. A tag outside the
   /// core set is a caller-defined kind and must live under a caller-owned

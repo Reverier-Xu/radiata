@@ -13,12 +13,12 @@ use crate::{
   StoreNamespace, StoreOperation, StoreRevision, StoreTransaction, StoreValue, TransactionId,
   provider::StoreSnapshot, view::ReceiptRetentionReport,
 };
-const USED_ID_TAG: &[u8] = b"\x01used-id\0";
+const USED_ID_TAG: &[u8] = b"\x01used-id";
 pub(crate) const ACTIVE_MARKER_VALUE: &[u8] = b"";
-pub(crate) const FORGOTTEN_MARKER_VALUE: &[u8] = b"\x01forgotten\0";
-const REFERENCE_HEAD_TAG: &[u8] = b"\x02reference-head\0";
-const REFERENCE_EDGE_TAG: &[u8] = b"\x03reference-edge\0";
-const ELIGIBILITY_ANCHOR_TAG: &[u8] = b"\x04eligibility-anchor\0";
+pub(crate) const FORGOTTEN_MARKER_VALUE: &[u8] = b"\x01forgotten";
+pub(crate) const REFERENCE_HEAD_TAG: &[u8] = b"\x02reference-head";
+const REFERENCE_EDGE_TAG: &[u8] = b"\x03reference-edge";
+const ELIGIBILITY_ANCHOR_TAG: &[u8] = b"\x04eligibility-anchor";
 /// The retention-candidate key family (v1 layout: the tag, then the
 /// target receipt's transaction id, exactly like the other internal
 /// transaction tags; the value is exactly the 32-byte operation digest).
@@ -27,14 +27,12 @@ const ELIGIBILITY_ANCHOR_TAG: &[u8] = b"\x04eligibility-anchor\0";
 /// eligibility sweep can rebuild the full `ReceiptIdentity` from durable
 /// state alone — the digest otherwise lives only inside the provider's
 /// private receipt table.
-const RETENTION_CANDIDATE_TAG: &[u8] = b"\x05retention-candidate\0";
-const EDGE_DELIMITER: u8 = 0;
-const RECORD_REFERENCE_DOMAIN: &[u8] = b"radiata.woooo.tech/receipt-reference/metadata-record/v1\0";
-const RETENTION_SWEEP_DOMAIN: &[u8] = b"radiata.woooo.tech/receipt-retention/sweep-operation/v1\0";
-const ELIGIBILITY_SWEEP_DOMAIN: &[u8] =
-  b"radiata.woooo.tech/receipt-eligibility/sweep-operation/v1\0";
-const ORPHANED_CANDIDATE_DOMAIN: &[u8] =
-  b"radiata.woooo.tech/receipt-eligibility/orphaned-candidate/v1\0";
+const RETENTION_CANDIDATE_TAG: &[u8] = b"\x05retention-candidate";
+const RECORD_REFERENCE_DOMAIN: &str = "radiata.woooo.tech/receipt-reference/metadata-record/v1";
+const RETENTION_SWEEP_DOMAIN: &str = "radiata.woooo.tech/receipt-retention/sweep-operation/v1";
+const ELIGIBILITY_SWEEP_DOMAIN: &str = "radiata.woooo.tech/receipt-eligibility/sweep-operation/v1";
+const ORPHANED_CANDIDATE_DOMAIN: &str =
+  "radiata.woooo.tech/receipt-eligibility/orphaned-candidate/v1";
 /// The upper bound on entries each of a retention sweep's two scans
 /// examines — due or not — so one host call stays latency-bounded no
 /// matter how large the anchored or candidate population grows; the
@@ -183,7 +181,7 @@ impl ReceiptReferenceToken {
     let namespace = namespace.as_str().as_bytes();
     let key = key.as_bytes();
     let mut hasher = Sha256::new();
-    hasher.update(RECORD_REFERENCE_DOMAIN);
+    hasher.update(RECORD_REFERENCE_DOMAIN.as_bytes());
     hasher.update((namespace.len() as u64).to_be_bytes());
     hasher.update(namespace);
     hasher.update((key.len() as u64).to_be_bytes());
@@ -1578,7 +1576,6 @@ fn reference_edge_prefix(transaction: &TransactionId) -> crate::Result<Vec<u8>> 
     .len()
     .checked_add(2)
     .and_then(|value| value.checked_add(transaction.len()))
-    .and_then(|value| value.checked_add(1))
     .ok_or_else(|| Error::resource_exhausted("receipt reference key"))?;
   let mut prefix = Vec::new();
   prefix
@@ -1587,7 +1584,6 @@ fn reference_edge_prefix(transaction: &TransactionId) -> crate::Result<Vec<u8>> 
   prefix.extend_from_slice(REFERENCE_EDGE_TAG);
   prefix.extend_from_slice(&transaction_length.to_be_bytes());
   prefix.extend_from_slice(transaction);
-  prefix.push(EDGE_DELIMITER);
   Ok(prefix)
 }
 

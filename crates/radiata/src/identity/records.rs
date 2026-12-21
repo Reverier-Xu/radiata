@@ -80,7 +80,7 @@ pub(crate) use crate::storage::families::{
   MERGE_GRANT_NAMESPACE,
 };
 
-const SINGLETON_KEY: &[u8] = b"self";
+const SINGLETON_KEY: &str = "self";
 const RECORD_LIMITS: CborLimits = CborLimits::new(1, 16, 1_024);
 
 /// Canonical-decoder bounds shared by every flat issuer-signed tombstone
@@ -99,7 +99,7 @@ fn store_key(bytes: &[u8]) -> StoreKey {
 pub(crate) fn local_identity_key() -> Result<(StoreNamespace, StoreKey)> {
   Ok((
     metadata_namespace(LOCAL_IDENTITY_NAMESPACE)?,
-    store_key(SINGLETON_KEY),
+    store_key(SINGLETON_KEY.as_bytes()),
   ))
 }
 
@@ -418,7 +418,7 @@ where
 /// error; correctness of the emitted signature is the provider's contract
 /// (end-to-end tests catch a broken one), never re-verified here.
 pub(crate) async fn sign_tombstone(
-  context: &LocalIdentityContext, keys: &Arc<dyn KeyProvider>, domain: &'static [u8],
+  context: &LocalIdentityContext, keys: &Arc<dyn KeyProvider>, domain: &str,
   body: impl FnOnce(&LocalIdentityV1) -> Result<Vec<u8>>,
 ) -> Result<Signature> {
   let identity = context.identity();

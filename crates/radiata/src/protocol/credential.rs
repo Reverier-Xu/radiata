@@ -25,9 +25,9 @@ use zeroize::Zeroizing;
 use crate::{Digest, Error, MergeCredential, Result};
 
 /// The exact responder bootstrap key info label.
-pub(crate) const RESPONDER_KEY_INFO: &[u8] = b"radiata.woooo.tech/crypto/v1/bootstrap-responder";
+pub(crate) const RESPONDER_KEY_INFO: &str = "radiata.woooo.tech/crypto/v1/bootstrap-responder";
 /// The exact initiator bootstrap key info label.
-pub(crate) const INITIATOR_KEY_INFO: &[u8] = b"radiata.woooo.tech/crypto/v1/bootstrap-initiator";
+pub(crate) const INITIATOR_KEY_INFO: &str = "radiata.woooo.tech/crypto/v1/bootstrap-initiator";
 
 const ROLE_KEY_LEN: usize = 32;
 pub(crate) const PROOF_LEN: usize = 32;
@@ -40,7 +40,7 @@ pub(crate) enum ProofRole {
 }
 
 impl ProofRole {
-  const fn info(self) -> &'static [u8] {
+  const fn info(self) -> &'static str {
     match self {
       Self::Responder => RESPONDER_KEY_INFO,
       Self::Initiator => INITIATOR_KEY_INFO,
@@ -120,7 +120,7 @@ pub(crate) fn derive_proof(
   role: ProofRole, channel_binding: &[u8; 32], secret: &CredentialSecret,
   transcript_digest: &Digest,
 ) -> Result<CredentialProof> {
-  let key = role_key(channel_binding, secret, role.info())?;
+  let key = role_key(channel_binding, secret, role.info().as_bytes())?;
   let mac = proof_mac(&key, transcript_digest)?;
   Ok(CredentialProof(mac.finalize().into_bytes().into()))
 }
@@ -130,7 +130,7 @@ pub(crate) fn verify_proof(
   role: ProofRole, channel_binding: &[u8; 32], secret: &CredentialSecret,
   transcript_digest: &Digest, expected: &CredentialProof,
 ) -> Result<bool> {
-  let key = role_key(channel_binding, secret, role.info())?;
+  let key = role_key(channel_binding, secret, role.info().as_bytes())?;
   let mac = proof_mac(&key, transcript_digest)?;
   Ok(mac.verify_slice(expected.as_bytes()).is_ok())
 }
@@ -175,11 +175,11 @@ mod tests {
   fn tls_transport_proof_vectors_are_exact() {
     assert_eq!(
       RESPONDER_KEY_INFO,
-      b"radiata.woooo.tech/crypto/v1/bootstrap-responder"
+      "radiata.woooo.tech/crypto/v1/bootstrap-responder"
     );
     assert_eq!(
       INITIATOR_KEY_INFO,
-      b"radiata.woooo.tech/crypto/v1/bootstrap-initiator"
+      "radiata.woooo.tech/crypto/v1/bootstrap-initiator"
     );
     assert!(RESPONDER_KEY_INFO.is_ascii());
     assert!(INITIATOR_KEY_INFO.is_ascii());
@@ -188,7 +188,7 @@ mod tests {
     assert_eq!(hex(prk.as_slice()), EXPECTED_PRK_HEX);
     assert_eq!(
       hex(
-        role_key(&CHANNEL_BINDING, &secret(), RESPONDER_KEY_INFO)
+        role_key(&CHANNEL_BINDING, &secret(), RESPONDER_KEY_INFO.as_bytes())
           .unwrap()
           .as_slice()
       ),
@@ -196,7 +196,7 @@ mod tests {
     );
     assert_eq!(
       hex(
-        role_key(&CHANNEL_BINDING, &secret(), INITIATOR_KEY_INFO)
+        role_key(&CHANNEL_BINDING, &secret(), INITIATOR_KEY_INFO.as_bytes())
           .unwrap()
           .as_slice()
       ),
@@ -335,7 +335,7 @@ mod tests {
     assert_ne!(proof, initiator_proof);
 
     // The MAC interface itself rejects truncated tags.
-    let key = role_key(&CHANNEL_BINDING, &secret(), RESPONDER_KEY_INFO).unwrap();
+    let key = role_key(&CHANNEL_BINDING, &secret(), RESPONDER_KEY_INFO.as_bytes()).unwrap();
     let mac = proof_mac(&key, &digest()).unwrap();
     assert!(mac.verify_slice(&proof.as_bytes()[..16]).is_err());
   }

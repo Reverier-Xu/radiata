@@ -7,7 +7,7 @@ const RANDOM_SUFFIX_LEN: usize = 21;
 /// The suffix alphabet: lowercase letters and digits only, so
 /// identifiers survive case-folding, URL, and human-transcription
 /// paths unchanged.
-const SUFFIX_ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+const SUFFIX_ALPHABET: &str = "0123456789abcdefghijklmnopqrstuvwxyz";
 /// The one separator between a family prefix and its suffix.
 const SEPARATOR: char = '-';
 /// The rejection-sampling draw width: 14 bytes (112 bits) cover the
@@ -27,12 +27,13 @@ const fn suffix_space() -> u128 {
 }
 
 pub(crate) fn encode_suffix(mut value: u128) -> Result<String> {
+  let alphabet = SUFFIX_ALPHABET.as_bytes();
   let mut suffix = [0_u8; RANDOM_SUFFIX_LEN];
   let mut index = RANDOM_SUFFIX_LEN;
   while index > 0 {
     index -= 1;
     let digit = usize::try_from(value % 36).map_err(|_| Error::internal("id suffix digit"))?;
-    suffix[index] = SUFFIX_ALPHABET[digit];
+    suffix[index] = alphabet[digit];
     value /= 36;
   }
   str::from_utf8(&suffix)

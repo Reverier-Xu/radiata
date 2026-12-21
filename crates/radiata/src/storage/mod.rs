@@ -1049,15 +1049,17 @@ pub(crate) fn storage_corrupt(context: ProviderErrorContext) -> Error {
 
 /// Derives a deterministic transaction-id value (single source for the
 /// storage domain): the domain-separated SHA-256 over the ordered parts,
-/// truncated to the first 16 bytes and read big-endian. Callers freeze
-/// their own domain constants (the migration chain, the receipt
-/// retention sweep), so a retried operation replays the same idempotent
-/// identity while no other transaction can collide with it.
-pub(crate) fn deterministic_transaction_value(domain: &[u8], parts: &[&[u8]]) -> Result<u128> {
+/// truncated to the first 16 bytes and read big-endian. Each domain and
+/// part is length-prefixed, so retried operations replay the same
+/// idempotent identity without boundary ambiguity.
+pub(crate) fn deterministic_transaction_value(domain: &str, parts: &[&[u8]]) -> Result<u128> {
   use sha2::{Digest as ShaDigest, Sha256};
   let mut hasher = Sha256::new();
+  let domain = domain.as_bytes();
+  hasher.update((domain.len() as u64).to_be_bytes());
   hasher.update(domain);
   for part in parts {
+    hasher.update((part.len() as u64).to_be_bytes());
     hasher.update(part);
   }
   let hashed = hasher.finalize();

@@ -58,7 +58,7 @@ use crate::{
 /// The durable schema of the issuer-signed cleanup tombstone.
 pub(crate) const CLEANUP_RECORD_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/cleanup-record";
 /// The signature domain of the issuer-signed cleanup tombstone.
-pub(crate) const CLEANUP_RECORD_DOMAIN: &[u8] = b"radiata.woooo.tech/crypto/v1/cleanup-record";
+pub(crate) const CLEANUP_RECORD_DOMAIN: &str = "radiata.woooo.tech/crypto/v1/cleanup-record";
 
 canonical_record! {
   wire CleanupRecordWire for CleanupRecordV1 vis [pub(crate)] {
@@ -326,10 +326,10 @@ impl CleanupCheckpointV1 {
 /// checkpoint namespace, addressed by exactly this string. The single
 /// source for the key, so the writer, the readers, and the reconcile
 /// lane all address the same row.
-pub(crate) const CHECKPOINT_KEY: &[u8] = b"checkpoint";
+pub(crate) const CHECKPOINT_KEY: &str = "checkpoint";
 
 pub(crate) fn checkpoint_key() -> StoreKey {
-  StoreKey::new(Arc::from(CHECKPOINT_KEY))
+  StoreKey::new(Arc::from(CHECKPOINT_KEY.as_bytes()))
 }
 
 fn checkpoint_namespace() -> Result<StoreNamespace> {

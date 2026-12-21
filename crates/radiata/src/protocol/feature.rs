@@ -56,7 +56,7 @@ pub(crate) const BUILTIN_FEATURE_LABELS: [&str; 5] = [
   DIRECT_REQUEST,
   ROUTED_DELIVERY,
 ];
-const DIRECT_REQUEST_PROTOCOL: &str = "radiata.woooo.tech/protocols/v1/direct-request";
+pub(crate) const DIRECT_REQUEST_PROTOCOL: &str = "radiata.woooo.tech/protocols/v1/direct-request";
 
 const DEFINITION_LIMITS: CborLimits = CborLimits::new(16, 1_024, MAX_BODY_BYTES);
 

@@ -38,7 +38,7 @@ pub(crate) const RESOURCE_REMOVAL_RETENTION: Duration = Duration::from_secs(30 *
 /// a retried pass on the same scan revision replays the same transaction
 /// id as an idempotent no-op, and no other transaction can collide with
 /// it (the receipt sweep's derivation contract).
-const REMOVAL_SWEEP_DOMAIN: &[u8] = b"radiata.woooo.tech/resource-removal/sweep/v1\0";
+const REMOVAL_SWEEP_DOMAIN: &str = "radiata.woooo.tech/resource-removal/sweep/v1";
 
 /// The shipped default cap on stored removal records: once the removal
 /// population exceeds this bound, the oldest evict first. Configurable

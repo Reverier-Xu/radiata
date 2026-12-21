@@ -70,7 +70,7 @@ const FEED_LIMITS: CborLimits = CborLimits::new(4, 256, 32 * 1024);
 const ENTRY_KEY_PREFIX: u8 = b'e';
 /// The head counter's key: outside the entry prefix, so the entry scan
 /// never sees it.
-const HEAD_KEY: &[u8] = b"head";
+const HEAD_KEY: &str = "head";
 
 /// The feed's provider namespace.
 pub(crate) fn namespace() -> Result<StoreNamespace> {
@@ -85,7 +85,7 @@ fn entry_key(version: u64) -> StoreKey {
 }
 
 fn head_key() -> StoreKey {
-  StoreKey::new(Arc::from(HEAD_KEY))
+  StoreKey::new(Arc::from(HEAD_KEY.as_bytes()))
 }
 
 /// Reads the feed head: the last assigned `resourceVersion`, 0 when no

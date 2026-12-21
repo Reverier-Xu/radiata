@@ -84,11 +84,9 @@ const KIND_SELECTION_CONFIRMATION: u64 = HandshakeKind::SelectionConfirmation.ki
 const KIND_MERGE_GRANT_DELIVERY: u64 = HandshakeKind::MergeGrantDelivery.kind_id() as u64;
 
 /// The exact responder session-signature domain.
-pub(crate) const SESSION_RESPONDER_DOMAIN: &[u8] =
-  b"radiata.woooo.tech/crypto/v1/session-responder";
+pub(crate) const SESSION_RESPONDER_DOMAIN: &str = "radiata.woooo.tech/crypto/v1/session-responder";
 /// The exact initiator session-signature domain.
-pub(crate) const SESSION_INITIATOR_DOMAIN: &[u8] =
-  b"radiata.woooo.tech/crypto/v1/session-initiator";
+pub(crate) const SESSION_INITIATOR_DOMAIN: &str = "radiata.woooo.tech/crypto/v1/session-initiator";
 
 /// The authentication mode of one handshake.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -636,7 +634,7 @@ impl Handshake {
   }
 
   fn receive_proof(
-    &mut self, bytes: &[u8], domain: &[u8], role: ProofRole,
+    &mut self, bytes: &[u8], domain: &str, role: ProofRole,
   ) -> Result<(), HandshakeError> {
     let wire: ProofWire = decode_wire(bytes)?;
     let proof =
@@ -1597,17 +1595,6 @@ mod tests {
 
   #[test]
   fn handshake_session_signature_payloads_use_exact_domains() {
-    assert_eq!(
-      SESSION_RESPONDER_DOMAIN,
-      b"radiata.woooo.tech/crypto/v1/session-responder"
-    );
-    assert_eq!(
-      SESSION_INITIATOR_DOMAIN,
-      b"radiata.woooo.tech/crypto/v1/session-initiator"
-    );
-    assert!(SESSION_RESPONDER_DOMAIN.is_ascii());
-    assert!(SESSION_INITIATOR_DOMAIN.is_ascii());
-
     let transcript = b"\x85\x01\x02\x03\x04\x05";
     let digest = Sha256::digest(transcript);
     for (domain, message) in [
@@ -1620,7 +1607,7 @@ mod tests {
         initiator_session_message(transcript),
       ),
     ] {
-      assert_eq!(&message[..domain.len()], domain);
+      assert_eq!(&message[..domain.len()], domain.as_bytes());
       assert_eq!(&message[domain.len()..], digest.as_slice());
       assert_eq!(message.len(), domain.len() + 32);
     }

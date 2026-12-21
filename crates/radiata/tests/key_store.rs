@@ -23,8 +23,8 @@ use radiata::{
 /// file holding a full seed always wins, every reader seals the bytes
 /// it observed by fsyncing them before reporting, and a partially
 /// written key file fails closed as `Unknown` — never overwritten.
-const INTENT_MINT: &[u8] = b"radiata/key-intent/v1 mint\n";
-const INTENT_DELETE: &[u8] = b"radiata/key-intent/v1 delete\n";
+const INTENT_MINT: &str = "radiata/key-intent/v1 mint\n";
+const INTENT_DELETE: &str = "radiata/key-intent/v1 delete\n";
 const SECRET_LEN: usize = 32;
 
 fn new_operation(value: u128) -> KeyOperationId {

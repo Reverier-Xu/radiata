@@ -699,7 +699,10 @@ mod tests {
       .entries
       .iter()
       .filter(|((namespace, key), _)| {
-        namespace == &internal && key.as_bytes().starts_with(b"\x02reference-head\0")
+        namespace == &internal
+          && key
+            .as_bytes()
+            .starts_with(crate::storage::receipt::REFERENCE_HEAD_TAG)
       })
       .map(|(_, value)| u64::from_be_bytes(value.as_bytes().try_into().unwrap()))
       .collect();

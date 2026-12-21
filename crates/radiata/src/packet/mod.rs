@@ -59,13 +59,13 @@ use crate::{
 #[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct RoutingPolicy(QualifiedTag);
 
+pub(crate) const DIRECT_POLICY_TAG: &str = "radiata.woooo.tech/route-policies/direct";
+
 impl RoutingPolicy {
   /// The built-in direct policy: the stream carries no relay policy of
   /// its own, so the node's configured route policy keeps planning the
   /// route to a destination that is not directly connected.
-  pub const DIRECT: Self = Self(QualifiedTag::from_static(
-    "radiata.woooo.tech/route-policies/direct",
-  ));
+  pub const DIRECT: Self = Self(QualifiedTag::from_static(DIRECT_POLICY_TAG));
 
   /// Parses one routing-policy tag: any canonical qualified tag. The
   /// built-in policies live under the built-in domain's

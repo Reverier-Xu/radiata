@@ -111,7 +111,7 @@ impl PublishedOrderPolicy {
   /// The well-known tag the built-in policy is registered under. The
   /// built-in domain is insertion-once reserved: a caller policy can
   /// never claim or replace it.
-  pub const TAG: &'static str = "radiata.woooo.tech/endpoint-policies/published-order";
+  pub const TAG: &str = "radiata.woooo.tech/endpoint-policies/published-order";
 
   /// The built-in policy's canonical tag, parsed once.
   pub fn tag() -> Result<QualifiedTag> {
@@ -148,7 +148,7 @@ impl PreferenceOrderPolicy {
   /// The well-known tag the built-in policy is registered under. The
   /// built-in domain is insertion-once reserved: a caller policy can
   /// never claim or replace it.
-  pub const TAG: &'static str = "radiata.woooo.tech/endpoint-policies/preference-order";
+  pub const TAG: &str = "radiata.woooo.tech/endpoint-policies/preference-order";
 
   /// The built-in policy's canonical tag, parsed once.
   pub fn tag() -> Result<QualifiedTag> {
@@ -233,7 +233,7 @@ impl OutcomeWeightedPolicy {
   /// The well-known tag the built-in policy is registered under. The
   /// built-in domain is insertion-once reserved: a caller policy can
   /// never claim or replace it.
-  pub const TAG: &'static str = "radiata.woooo.tech/endpoint-policies/outcome-weighted";
+  pub const TAG: &str = "radiata.woooo.tech/endpoint-policies/outcome-weighted";
 
   /// The built-in policy's canonical tag, parsed once.
   pub fn tag() -> Result<QualifiedTag> {

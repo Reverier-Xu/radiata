@@ -5,7 +5,7 @@ use crate::{
   simulation::topology::{AddressId, LinkKey, NodeKey, PartitionId, SimResult, SimulationError},
 };
 
-const EVENT_STREAM_DOMAIN: &[u8] = b"radiata.woooo.tech/simulation/event-stream/v2";
+const EVENT_STREAM_DOMAIN: &str = "radiata.woooo.tech/simulation/event-stream/v2";
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct FrameId(u64);
@@ -199,7 +199,7 @@ impl EventLog {
   pub(crate) fn digest(&self) -> Digest {
     let mut hasher = Sha256::new();
     hasher.update((EVENT_STREAM_DOMAIN.len() as u16).to_be_bytes());
-    hasher.update(EVENT_STREAM_DOMAIN);
+    hasher.update(EVENT_STREAM_DOMAIN.as_bytes());
     hasher.update((self.records.len() as u64).to_be_bytes());
     for record in &self.records {
       encode_record(&mut hasher, *record);

@@ -534,7 +534,7 @@ pub struct DefaultLoadBalancer;
 
 impl DefaultLoadBalancer {
   /// The well-known tag the built-in policy is registered under.
-  pub const TAG: &'static str = "radiata.woooo.tech/route-policies/first-match";
+  pub const TAG: &str = "radiata.woooo.tech/route-policies/first-match";
 
   /// The built-in policy's canonical tag, parsed once. The literal is a
   /// fixed canonical constant; the impossible parse failure surfaces as
@@ -1004,7 +1004,7 @@ pub struct DefaultNextHop {
 
 impl DefaultNextHop {
   /// The well-known tag the built-in policy is registered under.
-  pub const TAG: &'static str = "radiata.woooo.tech/route-policies/default";
+  pub const TAG: &str = "radiata.woooo.tech/route-policies/default";
 
   /// The built-in policy's canonical tag, parsed once. The literal is a
   /// fixed canonical constant; the impossible parse failure surfaces as

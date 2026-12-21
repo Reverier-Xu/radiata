@@ -513,7 +513,7 @@ async fn redb_adapter_corrupted_persisted_revision_surfaces_storage_corrupt() {
     {
       let mut meta = write.open_table(store::META_TABLE).unwrap();
       meta
-        .insert(store::REVISION_META_KEY, b"malformed".as_slice())
+        .insert(store::REVISION_META_KEY.as_bytes(), b"malformed".as_slice())
         .unwrap();
     }
     write.commit().unwrap();

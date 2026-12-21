@@ -382,7 +382,7 @@ async fn tls_transport_loopback_derives_identical_exporter_channel_binding() {
   let none_context = client_tls
     .get_ref()
     .1
-    .export_keying_material([0; CHANNEL_BINDING_LEN], EXPORTER_LABEL, None)
+    .export_keying_material([0; CHANNEL_BINDING_LEN], EXPORTER_LABEL.as_bytes(), None)
     .unwrap();
   assert_eq!(none_context, client_binding);
   let other_label = client_tls

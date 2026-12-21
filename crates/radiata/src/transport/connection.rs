@@ -61,13 +61,13 @@ use crate::{
 };
 
 /// The exact RFC 9266 exporter label.
-pub(crate) const EXPORTER_LABEL: &[u8] = b"EXPORTER-Channel-Binding";
+pub(crate) const EXPORTER_LABEL: &str = "EXPORTER-Channel-Binding";
 
 /// The channel binding length in bytes.
 pub(crate) const CHANNEL_BINDING_LEN: usize = 32;
 
 /// The derivation label of every non-TLS channel-binding class constant.
-const CLASS_BINDING_LABEL: &[u8] = b"radiata:transport-binding:";
+const CLASS_BINDING_LABEL: &str = "radiata:transport-binding:";
 
 /// The write half of a raw byte-stream connection behind one mutex, so
 /// data frames, keepalive answers, and hint writes serialize without
@@ -616,7 +616,11 @@ pub(crate) fn exporter_channel_binding<Data>(
   connection: &ConnectionCommon<Data>,
 ) -> Result<[u8; CHANNEL_BINDING_LEN]> {
   connection
-    .export_keying_material([0_u8; CHANNEL_BINDING_LEN], EXPORTER_LABEL, Some(&[]))
+    .export_keying_material(
+      [0_u8; CHANNEL_BINDING_LEN],
+      EXPORTER_LABEL.as_bytes(),
+      Some(&[]),
+    )
     .map_err(|_| Error::internal("channel binding"))
 }
 
@@ -639,7 +643,7 @@ pub(crate) fn custom_channel_binding(tag: &str) -> Result<[u8; CHANNEL_BINDING_L
 
 fn class_channel_binding(label: &str) -> Result<[u8; CHANNEL_BINDING_LEN]> {
   let mut hasher = sha2::Sha256::new();
-  hasher.update(CLASS_BINDING_LABEL);
+  hasher.update(CLASS_BINDING_LABEL.as_bytes());
   hasher.update(label.as_bytes());
   hasher
     .finalize()
