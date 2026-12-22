@@ -1,12 +1,12 @@
-//! The migrated mutating verbs: caller-side admission plus the effect
+//! The mutating verbs: caller-side admission plus the effect
 //! the task manager reconciles.
 //!
-//! Admission is the synchronous half — pure validation, then the task
-//! submission — and never performs IO. The effect is the verb body,
+//! Admission is the synchronous half (pure validation, then the task
+//! submission) and never performs IO. The effect is the verb body,
 //! separate from the supervisor's select loop: same durable writes, same
-//! events, same audit lines, same typed errors. Migrating a verb therefore
-//! moves code and changes only *where* its failures surface (the task's `wait`
-//! instead of the verb call).
+//! events, same audit lines, same typed errors. A verb's failures
+//! therefore surface on the task's `wait`, while an admission failure
+//! surfaces on the verb call itself.
 //!
 //! [`OperationDeps`] is the node-shared handle bundle every effect reads.
 //! It is built once per incarnation in `spawn_runtime` and owned by the
@@ -87,8 +87,8 @@ use crate::{
 /// shutdown path aborts them and the recovery tick reaps finished ones.
 pub(crate) type ConnectionTasks = Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>;
 
-/// The per-incarnation effect planes: every collaborator the migrated
-/// verb effects read. Built once by [`OperationDeps::new`]; every field is
+/// The per-incarnation effect planes: every collaborator the verb
+/// effects read. Built once by [`OperationDeps::new`]; every field is
 /// a cheap clone of state the node already owns, so the bundle adds owners
 /// but never a second truth.
 pub(crate) struct EffectPlanes {
@@ -154,13 +154,13 @@ pub(crate) struct EffectPlanes {
   pub(crate) sync_round_requests: tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<()>>,
   /// The leave plane's signal to the supervisor's control loop: the
   /// leave effect reports a failure that landed after its network
-  /// teardown began, so the node tears down fatally instead of staying
+  /// teardown began, so the node tears down fatally and never stays
   /// `Running` with every listener and session already down (see
   /// [`super::lifecycle::LeaveSignal`]).
   pub(crate) leave_signal: tokio::sync::mpsc::Sender<super::lifecycle::LeaveSignal>,
 }
 
-/// The node-shared operation handles behind every migrated mutating verb,
+/// The node-shared operation handles behind every mutating verb,
 /// read by the manager (bookkeeping) and the verb effects (the planes).
 pub(crate) struct OperationDeps {
   /// The typed event hub: the manager's phase transitions and every
@@ -180,7 +180,7 @@ pub(crate) struct OperationDeps {
   /// pins the lanes' lifetime.
   observation_lanes: OnceLock<ObservationScheduler>,
   /// The trigger engine's shared state (see [`Self::triggers`]). The
-  /// default state has a closed fire queue — a fixture-built dependency
+  /// default state has a closed fire queue: a fixture-built dependency
   /// set without the runtime's engine drops enqueued fires with a warn.
   triggers: TriggerState,
 }
@@ -244,7 +244,7 @@ impl OperationDeps {
   }
 
   /// The effect planes: every production incarnation carries them, so
-  /// the accessor is infallible — effects read the planes directly with
+  /// the accessor is infallible: effects read the planes directly with
   /// no per-effect runtime re-proof.
   pub(super) fn planes(&self) -> &EffectPlanes {
     &self.planes
@@ -259,7 +259,7 @@ impl OperationDeps {
 
   /// Installs the bounded observation lanes' scheduling half. Called
   /// once per incarnation by the task manager spawn, before any effect
-  /// can run; a second install keeps the first and warns — the lanes
+  /// can run; a second install keeps the first and warns: the lanes
   /// belong to the incarnation that first installed them.
   pub(super) fn install_observation_lanes(&self, lanes: ObservationScheduler) {
     if self.observation_lanes.set(lanes).is_err() {
@@ -282,7 +282,7 @@ impl OperationDeps {
 /// credential it issued. The effect dials, merges, and keeps the session
 /// open.
 ///
-/// Admission-time failures are the pure shape checks — the transport
+/// Admission-time failures are the pure shape checks: the transport
 /// selector must resolve in the registry. The dial, the merge handshake,
 /// and the frozen-store refusal are effect-time and surface on the task's
 /// [`Task::wait`].
@@ -292,7 +292,7 @@ pub(crate) async fn join(
 ) -> Result<Task<MergeView>> {
   let transport = extensions.resolve_transport(&receiver.selector())?;
   // The credential is deliberately not `Clone`; the effect needs it on
-  // every retry attempt, so it is shared rather than copied.
+  // every retry attempt, so it is shared.
   let credential = Arc::new(credential);
   let effect: TaskEffect = Arc::new(move |deps, _attempt| {
     let transport = Arc::clone(&transport);
@@ -309,7 +309,7 @@ pub(crate) async fn join(
 /// Admits one member re-connect: key trust only, no join credential. The
 /// effect dials and keeps the session open.
 ///
-/// Admission-time failures are the pure shape checks — the transport
+/// Admission-time failures are the pure shape checks: the transport
 /// selector must resolve in the registry. The dial and member-mode
 /// handshake failures are effect-time and surface on the task's
 /// [`Task::wait`], with the documented dial contract's retry
@@ -320,9 +320,8 @@ pub(crate) async fn connect(
   let transport = extensions.resolve_transport(&receiver.selector())?;
   // The endpoint rides the payload, not just the effect closure: a
   // coalesced submission joins the in-flight dial only when the whole
-  // intent (endpoint and peer) equals the in-flight one — a different
-  // endpoint for the same peer conflicts instead of silently riding a
-  // dial to the old endpoint.
+  // intent (endpoint and peer) equals the in-flight one: a different
+  // endpoint for the same peer conflicts.
   let payload = TaskPayload::PeerDial {
     endpoint: receiver.clone(),
     peer: peer.clone(),
@@ -445,8 +444,8 @@ async fn reconcile_disconnect(deps: Arc<OperationDeps>, peer: NodeId) -> Result<
 /// tasks: the recovery tick reaps finished handles and the shutdown path
 /// awaits the live ones inside its bounded cooperative window, aborting
 /// only the stragglers. Shared by the join effect and `dial_member`, so
-/// every kept outbound session pump — join, member connect, recovery,
-/// and maintenance dial alike — has the one ownership path.
+/// every kept outbound session pump (join, member connect, recovery,
+/// and maintenance dial alike) has the one ownership path.
 pub(super) fn track_connection_task(
   tasks: &ConnectionTasks, task: Pin<Box<dyn Future<Output = ()> + Send>>,
 ) {
@@ -475,9 +474,8 @@ pub(crate) async fn revoke(
 ) -> Result<Task<RevokeOutcome>> {
   // The pinned key rides the payload, not just the effect closure: a
   // coalesced submission joins the in-flight revoke only when it pins
-  // the same key — a different key for the same subject conflicts
-  // instead of silently riding a revoke whose effect checks only the
-  // first caller's comparand.
+  // the same key: a different key for the same subject conflicts, since
+  // the effect checks only the first caller's comparand.
   let payload = TaskPayload::Revoke {
     subject: subject.clone(),
     expected_key: expected_key.clone(),
@@ -599,7 +597,7 @@ pub(crate) async fn resolve_frozen_journal(
 
 /// The revoke effect: sign the tombstone against the pinned expected key,
 /// commit it, then close the exact identity's sessions and announce the
-/// revocation (skipped when the binding was already revoked — the record
+/// revocation (skipped when the binding was already revoked: the record
 /// is permanent until an explicit local purge).
 async fn reconcile_revoke(
   deps: Arc<OperationDeps>, subject: NodeId, expected_key: PublicKey,
@@ -620,7 +618,7 @@ async fn reconcile_revoke(
   // ONE exclusive section against session publication. A handshake whose
   // admission predated this revoke either published before the section
   // ran (the retirement below removes it) or re-checks the ledger after
-  // the section and refuses to publish — the revoked identity never
+  // the section and refuses to publish: the revoked identity never
   // survives as a fresh session either way. The section is short and
   // touches no network negotiation.
   let mut revoked = planes.packet.authorization_boundary().section().await;
@@ -630,7 +628,7 @@ async fn reconcile_revoke(
   // The execution plane is independent of the evidence verdict: a revoked
   // identity must never keep a live session, so the exact identity's
   // sessions retire on every outcome (retiring an already-retired peer is
-  // a no-op). Redial is impossible by construction — the revoked binding
+  // a no-op). Redial is impossible by construction: the revoked binding
   // is gone, so neither recovery candidates nor an inbound handshake can
   // admit this identity again, and a finishing handshake is refused at
   // the publication gate above.
@@ -717,7 +715,7 @@ async fn reconcile_resolve_frozen_journal(deps: Arc<OperationDeps>) -> Result<Ef
 
 /// The checkpoint issue precondition: every known member other than self
 /// whose removal record is not terminal (left or cleaned) must hold at
-/// least one live authenticated session — the crate's own any-one-route
+/// least one live authenticated session: the crate's own any-one-route
 /// connectivity contract. A non-terminal member is still owed tombstone
 /// deliveries, so an epoch issued while it is unreachable could collect
 /// records it has not received yet; a member with a terminal removal
@@ -865,7 +863,7 @@ pub(crate) async fn patch_metadata(
 /// The local descriptor's lazy-publication coordination: the endpoint set
 /// the descriptor was last successfully ensured against, plus the
 /// single-flight flag for the publication task the read views schedule.
-/// Together they keep the lazy path's task population bounded — a
+/// Together they keep the lazy path's task population bounded: a
 /// steady-state member read spawns nothing (the stamp matches), and at
 /// most ONE publication task is ever alive.
 #[derive(Default)]
@@ -880,7 +878,7 @@ struct DescriptorPublication {
 
 impl DescriptorPublication {
   /// Whether the descriptor was already ensured against exactly this
-  /// published endpoint set — a member read then needs no ensure work.
+  /// published endpoint set: a member read then needs no ensure work.
   fn ensured_against(&self, endpoints: &[Endpoint]) -> bool {
     self
       .ensured
@@ -913,7 +911,7 @@ impl DescriptorPublication {
 /// listener endpoints. Shared by the resource-write effects (a writer's
 /// descriptor anchors every record it signs), the listen effect's eager
 /// publication at the listener transition, and the read views' lazy
-/// kick ([`kick_self_descriptor_publication`]) — every caller but the
+/// kick ([`kick_self_descriptor_publication`]): every caller but the
 /// kick awaits it on its own lane, never the supervisor's select loop.
 /// A successful ensure memoizes the endpoint set it settled against, so
 /// steady-state member reads stop scheduling ensure work entirely.
@@ -945,19 +943,18 @@ pub(super) async fn ensure_self_descriptor(deps: &OperationDeps) -> Result<()> {
 const DESCRIPTOR_PUBLICATION_RETRY: Duration = Duration::from_millis(100);
 
 /// Schedules the local descriptor's lazy publication OFF the supervisor's
-/// select loop: the member read views call this instead of awaiting the
+/// select loop: the member read views call this and do not await the
 /// ensure, so a first member read on a node that never bound a listener
-/// can no longer park every control-plane operation behind the descriptor
+/// never parks every control-plane operation behind the descriptor
 /// commit on slow storage. Bounded accounting: the endpoint-set stamp
 /// suppresses the kick in steady state, and the single-flight gate
 /// bounds the population at exactly one task. The scheduled task is
 /// PERSISTENT: it retries a failed ensure (with the short backoff
-/// above) until the publication lands, instead of exiting and waiting
-/// for the next member read to re-kick it — a member-visible write the
-/// read path already answered for must not depend on further reads to
+/// above) until the publication lands, so a member-visible write the
+/// read path already answered for never depends on further reads to
 /// complete, and on slow storage (where one background commit can
-/// outlast the store's whole bounded entry wait) a die-and-re-kick
-/// cycle can lose the entry race indefinitely. The stamp still records
+/// outlast the store's whole bounded entry wait) the entry race is
+/// never lost to a die-and-re-kick cycle. The stamp still records
 /// only successes, so a failing task never suppresses a later kick
 /// once it terminalizes (success or shutdown).
 ///
@@ -965,14 +962,14 @@ const DESCRIPTOR_PUBLICATION_RETRY: Duration = Duration::from_millis(100);
 /// same ownership path as the maintenance plane's in-flight dials): it
 /// holds the metadata store's exclusive handle through the shared deps
 /// Arcs, so the shutdown path must await it inside the bounded
-/// cooperative window and abort the straggler before the reply returns
-/// — a detached spawn would keep the store locked past shutdown. The
+/// cooperative window and abort the straggler before the reply returns:
+/// a detached spawn would keep the store locked past shutdown. The
 /// retry loop observes the same shutdown signal, so a waiting task
 /// exits cooperatively and only a straggler mid-commit needs the abort.
 ///
 /// The kicking read answers from committed state only: on a node whose
 /// descriptor is not yet published, that single read may not include
-/// the local node — the scheduled publication lands asynchronously with
+/// the local node: the scheduled publication lands asynchronously with
 /// its paired [`crate::MemberChanged`] event and revision bump (the
 /// one-to-one promise lives inside the ensure itself), and every later
 /// read observes it. Listener transitions publish synchronously in the
@@ -1004,7 +1001,7 @@ pub(super) fn kick_self_descriptor_publication(deps: &Arc<OperationDeps>) {
       // The first failure is the audible one; a store that keeps
       // refusing (busy, frozen pending reconcile) retries quietly so a
       // persistently degraded device does not spam the same warning per
-      // backoff tick. The task's completion — the descriptor landing —
+      // backoff tick. The task's completion (the descriptor landing)
       // is itself the success signal.
       let mut announced = false;
       loop {
@@ -1052,7 +1049,7 @@ impl Drop for PublicationSlot {
   }
 }
 
-/// The put effect: the moved supervisor body — stamp the host wall-clock
+/// The put effect: stamp the host wall-clock
 /// tuple and commit the whole record in one conditional transaction under
 /// the shared bounded commit-race retry. A committed winner emits exactly
 /// one [`crate::ResourceChanged`] after durability; an accepted but
@@ -1083,9 +1080,9 @@ async fn reconcile_put_resource(
       // register state the write may replace. This pre-check is the
       // early bail; the authoritative re-verification runs inside the
       // commit's own snapshot (`commit_expected_record_ctx`), so the
-      // precondition cannot race away — a register that moved past the
-      // expected version refuses the write instead of being silently
-      // overwritten by a tuple winner. A mismatch is final and never
+      // precondition cannot race away: a register that moved past the
+      // expected version refuses the write, so a tuple winner never
+      // silently overwrites it. A mismatch is final and never
       // retried; the CAS race guard below covers only the
       // snapshot-commit window and re-runs this check per attempt.
       if let Some(expected) = expected {
@@ -1137,8 +1134,7 @@ async fn reconcile_put_resource(
   let (accepted, name, removal, outcome) = committed;
   // A preconditioned write that lost the tuple can no longer be
   // replacing the expected version: the register moved past it, so the
-  // precondition surfaces as an explicit conflict instead of a
-  // silently accepted loser.
+  // precondition surfaces as an explicit conflict.
   let superseded = if expected.is_some() {
     None
   } else {
@@ -1162,11 +1158,11 @@ async fn reconcile_put_resource(
   Ok(EffectOutcome::new(encode_resource_mutation(&view)?))
 }
 
-/// The removal effect: the moved supervisor body — only when the stored
+/// The removal effect: remove only when the stored
 /// winner still equals the caller's observed version exactly and the
 /// removal strictly wins the tuple. The removal record carries the
 /// winner's labels (removal evidence stays comparable), and the effect
-/// touches core metadata only — the resource URI is never followed and
+/// touches core metadata only: the resource URI is never followed and
 /// no caller object is deleted. The resource hooks' `observed` fires on
 /// the removal record after this node's own commit lands.
 async fn reconcile_delete_resource(
@@ -1204,7 +1200,7 @@ async fn reconcile_delete_resource(
       }
       if stored.removed() {
         // The exact removal already won: idempotent, no new transition
-        // (and no event — only a fresh install emits).
+        // (and no event: only a fresh install emits).
         return Ok(super::resources::CommitRace::Final(Ok(
           ResourceMutationView::new(resource::select::resource_view(&stored), true),
         )));
@@ -1214,8 +1210,8 @@ async fn reconcile_delete_resource(
       // rolled-back host clock cannot issue a stale-looking stamp.
       let timestamp_millis = super::resources::issue_write_stamp(&planes.resource_write_clock);
       // A synced record may legally carry the maximum rank; a saturated
-      // register cannot host a further removal and fails closed instead
-      // of wrapping the rank order.
+      // register cannot host a further removal and fails closed, never
+      // wrapping the rank order.
       let removal_rank = stored
         .removal_rank()
         .checked_add(1)
@@ -1277,7 +1273,7 @@ async fn reconcile_delete_resource(
   Ok(EffectOutcome::new(encode_resource_mutation(&view)?))
 }
 
-/// The metadata-patch effect: the moved supervisor body — replace this
+/// The metadata-patch effect: replace this
 /// node's own descriptor's endpoint candidates and capability labels at
 /// a strictly higher revision than `expected_revision`, commit it, and
 /// emit the paired member change and revision bump.
@@ -1459,7 +1455,7 @@ pub(crate) async fn apply_receipt_retention(
 
 /// Admits one immediate anti-entropy round. The effect forwards the
 /// round request to the sync driver (the cursor owner) and resolves
-/// when the round finishes — the driver-side round the wall-clock tick
+/// when the round finishes: the driver-side round the wall-clock tick
 /// also schedules.
 ///
 /// Admission-time failures are the pure shape checks only (a stopped
@@ -1487,7 +1483,7 @@ pub(crate) async fn sync_round(tasks: &TaskClient) -> Result<Task<()>> {
 /// body the tick's inline path runs, so the swept/retained sets are
 /// identical whichever path the incarnation takes. The pass draws from
 /// the controller slot class (its own budget) and declares one attempt,
-/// no coalescing, and a cancellable shutdown — the cadence owner skips
+/// no coalescing, and a cancellable shutdown: the cadence owner skips
 /// overlapping passes and the next tick retries a failed one.
 pub(crate) async fn admit_core_controller(tasks: &TaskClient, kind: TaskKind) -> Result<Task<()>> {
   let effect_kind = kind.clone();
@@ -1566,10 +1562,10 @@ fn trace_live_records(deps: &OperationDeps) -> Result<&AtomicUsize> {
 
 /// Admits one trigger declaration registration: the caller-built row
 /// (the facade has already validated the pattern frame and the target
-/// reconciler) persists durably through the core-verb entry — a
+/// reconciler) persists durably through the core-verb entry: a
 /// replace-with-monotone-watermark write whose commit verdict is
 /// fail-closed (see `crate::trigger::put_trigger_row_ctx`). One
-/// attempt, no coalescing, cancellable — the caller re-drives a typed
+/// attempt, no coalescing, cancellable: the caller re-drives a typed
 /// failure.
 pub(crate) async fn register_trigger(tasks: &TaskClient, row: TriggerRow) -> Result<Task<()>> {
   let effect: TaskEffect = Arc::new(move |deps, _attempt| {
@@ -1629,7 +1625,7 @@ pub(crate) async fn remove_trigger(tasks: &TaskClient, name: String) -> Result<T
   ))
 }
 
-/// The listen effect: the moved supervisor body — bind the advertised
+/// The listen effect: bind the advertised
 /// endpoint, spawn the bounded-backoff accept loop into the node's
 /// tracked connection tasks, register the listener, and publish the
 /// advertised endpoint. Peers dial the advertised name (never the bound
@@ -1663,8 +1659,8 @@ async fn reconcile_listen(
     let hint_provider_driver = driver.clone();
     let hint_provider = move || hint_provider_driver.merge_hint().ok().flatten();
     // Consecutive failed upgrades: drives the bounded accept backoff,
-    // so a persistently failing accept sleeps longer instead of
-    // spinning; a success clears it.
+    // so a persistently failing accept sleeps longer and never spins;
+    // a success clears the count.
     let mut accept_failures: u32 = 0;
     loop {
       let accepted = accept_listener.accept(&hint_provider).await;
@@ -1715,8 +1711,7 @@ async fn reconcile_listen(
           }
           Err(error) => {
             // A typed rejection must reach the dialer before the socket
-            // disappears: close gracefully so the failure frame drains
-            // instead of being lost to a reset (hardening).
+            // disappears: close gracefully so the failure frame drains.
             let _ = connection.close().await;
             tracing::warn!(kind = ?error.kind(), context = %error, "session establishment failed");
           }
@@ -1774,9 +1769,9 @@ async fn reconcile_listen(
   }
   // Eager publication at the listener transition: the member read views
   // never await the lazy ensure inline, so the listener effect publishes
-  // the descriptor here, on this effect's own lane — a read that follows
-  // the listen task's completion deterministically observes the local
-  // node.
+  // the descriptor here, on this effect's own lane, so a read that
+  // follows the listen task's completion deterministically observes the
+  // local node.
   // Best-effort by the maintenance tick's contract: a failed
   // publication defers to the read views' kick and the tick's own
   // rewrite without failing the already-bound listener.
@@ -1791,9 +1786,9 @@ async fn reconcile_listen(
   ))?))
 }
 
-/// The stop-listener effect: the shared teardown — remove the registry
-/// entry, wake and abort the accept loop, unpublish the advertised
-/// endpoint.
+/// The stop-listener effect: the shared teardown, which removes the
+/// registry entry, wakes and aborts the accept loop, and unpublishes the
+/// advertised endpoint.
 async fn reconcile_stop_listener(
   deps: Arc<OperationDeps>, listener: ListenerId,
 ) -> Result<EffectOutcome> {
@@ -1825,7 +1820,7 @@ async fn reconcile_credential(deps: Arc<OperationDeps>, rotate: bool) -> Result<
 
 /// The start-recovery effect: force the immediate cycle on the shared
 /// controller, publish the view, and emit the change event when the
-/// observation moved — the moved supervisor body.
+/// observation moved.
 async fn reconcile_start_recovery(deps: Arc<OperationDeps>) -> Result<EffectOutcome> {
   let planes = deps.planes();
   let mut controller = planes
@@ -1842,10 +1837,9 @@ async fn reconcile_start_recovery(deps: Arc<OperationDeps>) -> Result<EffectOutc
   Ok(EffectOutcome::new(encode_recovery(&after)?))
 }
 
-/// The receipt-retention effect: the idempotent on-demand pass — the
-/// moved supervisor body. The unknown-outcome freeze blocks the pass:
-/// a pending unknown may still reference its receipt, and cleanup
-/// conflicts rather than guesses.
+/// The receipt-retention effect: the idempotent on-demand pass. The
+/// unknown-outcome freeze blocks the pass: a pending unknown may still
+/// reference its receipt, and cleanup reports a conflict.
 async fn reconcile_apply_receipt_retention(deps: Arc<OperationDeps>) -> Result<EffectOutcome> {
   let planes = deps.planes();
   planes.context.require_unblocked()?;
@@ -1876,10 +1870,10 @@ async fn reconcile_sync_round(deps: Arc<OperationDeps>) -> Result<EffectOutcome>
 /// shuts down with the active-leave reason.
 ///
 /// Admission-time failures are the pure shape checks (a stopped node, a
-/// missing acknowledgement marker, a second leave while one is admitted —
-/// the first leave holds its exclusivity slot until its terminal report —
-/// [`ErrorKind::Conflict`]); the frozen-store refusal and every
-/// journal/teardown failure are effect-time and surface on the task's
+/// missing acknowledgement marker, a second leave while one is admitted
+/// (the first leave holds its exclusivity slot until its terminal
+/// report), reported as [`ErrorKind::Conflict`]); the frozen-store refusal and
+/// every journal/teardown failure are effect-time and surface on the task's
 /// [`Task::wait`]. A failure after the network teardown began also shuts
 /// the node down with [`crate::ShutdownReason::Fatal`]: it has no
 /// listeners and no sessions left to serve with.
@@ -1903,7 +1897,7 @@ pub(crate) async fn leave(
   ))
 }
 
-/// The leave effect: crash-retryable ordering — journal the intent and the
+/// The leave effect: crash-retryable ordering: journal the intent and the
 /// signed record before any network effect, announce with the journaled
 /// record, tear the network down, then rotate. A crash anywhere before
 /// rotation resumes at startup with the same journaled record, so the
@@ -1937,8 +1931,8 @@ async fn reconcile_leave(deps: Arc<OperationDeps>) -> Result<EffectOutcome> {
   // the identity is replaced and the old metadata is wiped. Both steps
   // are idempotent, so a concurrent stop-listener or disconnect never
   // fails the leave after a partial teardown. From here on the node's
-  // network is down, so a failure must drive the fatal shutdown instead
-  // of leaving the node silently `Running`.
+  // network is down, so a failure must drive the fatal shutdown; the
+  // node never stays silently `Running`.
   let teardown = async {
     let listener_ids: Vec<ListenerId> = planes
       .listeners
@@ -2144,7 +2138,8 @@ mod lazy_publication_shutdown_tests {
       if Self::parks(&transaction) {
         self.reached.fetch_add(1, Ordering::Relaxed);
         // The wedged commit: it never settles, so only a shutdown abort
-        // can end it — exactly the straggler the grace window bounds.
+        // can end it, which is exactly the straggler the grace window
+        // bounds.
         return Box::pin(std::future::pending());
       }
       self.storage.commit(transaction)
@@ -2224,14 +2219,14 @@ mod lazy_publication_shutdown_tests {
   /// The lazy local-descriptor publication must never spawn
   /// detached, outside every shutdown registry: a member read that
   /// kicks a publication could otherwise still be mid descriptor commit when
-  /// `shutdown()` returns — the storage exclusive lifetime lock
+  /// `shutdown()` returns: the storage exclusive lifetime lock
   /// outlives the reply, and an immediate reopen of the same factory
   /// fails `StorageLocked` until the stray commit finishes. This
   /// drives the real shutdown path end to end against a store whose
   /// descriptor commit parks forever (the slow-storage commit the lazy
   /// path exists for): the kicked task must sit in the tracked
   /// connection-task set, the shutdown reply must resolve inside the
-  /// bounded cooperative window (the grace-edge abort — a wedged
+  /// bounded cooperative window (the grace-edge abort: a wedged
   /// commit can never be waited out), and the same factory must reopen
   /// immediately after the reply, proving the storage capture dropped
   /// before it.
@@ -2247,7 +2242,7 @@ mod lazy_publication_shutdown_tests {
 
     // The kick: one member read on the listenerless node. The view
     // answers from committed state while the publication runs behind
-    // it — the read itself must never await the parked commit.
+    // it: the read itself must never await the parked commit.
     let query = NodeId::parse("node-00000000000000000000p").unwrap();
     client
       .send_command(move |reply| Control::GetMember { node: query, reply })
@@ -2255,8 +2250,8 @@ mod lazy_publication_shutdown_tests {
       .expect("the member read resolves without awaiting the publication");
 
     // The kicked publication reached the store and parked inside its
-    // descriptor commit (the fault): this is the window the finding
-    // describes — a commit mid-flight with the storage handle held.
+    // descriptor commit (the fault): that is the window under test, a
+    // commit mid-flight with the storage handle held.
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
       loop {
         if reached.load(Ordering::Relaxed) >= 1 {
@@ -2269,8 +2264,7 @@ mod lazy_publication_shutdown_tests {
     .expect("the kicked publication must reach its descriptor commit");
 
     // The parked publication's JoinHandle must sit in the tracked set
-    // the shutdown path drains — an empty set is the finding's
-    // detached shape.
+    // the shutdown path drains: an empty set means the task is detached.
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
       loop {
         if !connection_tasks.lock().unwrap().is_empty() {
@@ -2282,11 +2276,11 @@ mod lazy_publication_shutdown_tests {
     .await
     .expect("the lazy publication must register its JoinHandle");
 
-    // The reply resolves via the grace-edge abort — the cooperative
+    // The reply resolves via the grace-edge abort: the cooperative
     // window is 3s and the commit never settles, so the reply may only
     // come from the bounded abort, never an unbounded await (and a
     // detached task, invisible to the drain, would strand the store
-    // instead of freeing it below).
+    // past the reply).
     tokio::time::timeout(std::time::Duration::from_secs(4), client.shutdown())
       .await
       .expect("shutdown must resolve inside the cooperative window")
@@ -2294,7 +2288,7 @@ mod lazy_publication_shutdown_tests {
 
     // The sharpest assertion: with the reply returned, every storage
     // capture is already dropped, so the same factory reopens
-    // immediately — the parked task's store handle went with the
+    // immediately: the parked task's store handle went with the
     // abort, never past the reply. A detached spawn answers
     // `StorageLocked` here until its commit finishes, and this fault
     // never finishes.
@@ -2317,7 +2311,7 @@ mod shared_table_poison_tests {
   use crate::{ErrorKind, NodeConfig, runtime::supervisor::test_support::supervisor_over};
 
   /// A poisoned join credential issuer reports the issuer's named
-  /// internal error instead of a generic one: the lock-poison diagnostic
+  /// internal error, so the lock-poison diagnostic
   /// stays uniform with the other shared tables.
   #[tokio::test]
   async fn reconcile_credential_reports_the_named_join_credential_issuer_error_on_a_poisoned_issuer()
@@ -2365,9 +2359,9 @@ mod leave_teardown_tests {
 
   /// The leave teardown is idempotent per listener: a listener a
   /// concurrent stop already removed is already down, so the leave
-  /// continues with the rest of the teardown instead of failing after a
-  /// partial one. The stop-listener effect still reports the same absence
-  /// typed, so the tolerance stays the leave's own.
+  /// continues with the rest of the teardown. The stop-listener effect
+  /// still reports the same absence typed, so the tolerance stays the
+  /// leave's own.
   #[tokio::test]
   async fn an_already_removed_listener_does_not_fail_the_leave_teardown() {
     let listeners: ListenerRegistry = Arc::new(Mutex::new(BTreeMap::new()));
@@ -2386,9 +2380,9 @@ mod leave_teardown_tests {
   }
 
   /// The tolerance is narrow: only the idempotent `NotFound` is skipped.
-  /// A real teardown failure still fails the leave — and, once the
-  /// teardown began, reports the fatal shutdown instead of leaving the
-  /// node silently `Running` with every listener and session down.
+  /// A real teardown failure still fails the leave, and, once the
+  /// teardown began, reports the fatal shutdown, and the node never stays
+  /// silently `Running` with every listener and session down.
   #[tokio::test]
   async fn a_leave_whose_teardown_fails_reports_the_fatal_shutdown() {
     let reference = Arc::new(crate::storage::contract::ReferenceFactory::new(

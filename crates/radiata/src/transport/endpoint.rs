@@ -12,18 +12,18 @@
 //!   meaningless.
 //! - The custom scheme form `<name>://<opaque>` addresses a registered
 //!   transport (an ESP-NOW radio, an 802.11 link, a serial bus) by its
-//!   registered scheme name — the protocol prefix reserved for that medium —
-//!   with the medium's own address as the opaque remainder. The name is
-//!   registered once per node (`ExtensionRegistry::register_transport`), and
-//!   each registered transport owns exactly one name, so a caller operating
-//!   many transports registers many names. The official transports register
-//!   their own scheme names through the registry's default path, with no
-//!   privilege over a caller registration: a name claimed before the default
-//!   path runs serves the claimant's implementation. The binding is node-local:
-//!   an address carrying a scheme resolves to whatever the local registry binds
+//!   registered scheme name (the protocol prefix reserved for that medium) with
+//!   the medium's own address as the opaque remainder. The name is registered
+//!   once per node (`ExtensionRegistry::register_transport`), and each
+//!   registered transport owns exactly one name, so a caller operating many
+//!   transports registers many names. The official transports register their
+//!   own scheme names through the registry's default path, with no privilege
+//!   over a caller registration: a name claimed before the default path runs
+//!   serves the claimant's implementation. The binding is node-local: an
+//!   address carrying a scheme resolves to whatever the local registry binds
 //!   that name to, and endpoints exchanged across nodes assume both sides bound
-//!   the name identically — a mismatch fails at the session handshake's
-//!   identity proofs, never silently.
+//!   the name identically; a mismatch fails at the session handshake's identity
+//!   proofs, never silently.
 //!
 //! Addresses are endpoint candidates and never identities. Parsing is
 //! purely syntactic and deterministic: it never consults a registry, so
@@ -31,8 +31,8 @@
 //! registered the addressed transport. Every non-canonical
 //! representation (uppercase scheme or host, leading-zero or
 //! out-of-range ports, unbracketed IPv6, surrounding whitespace,
-//! unknown schemes) is rejected instead of normalized, matching the
-//! crate's other canonical value types. Whether a transport for the
+//! unknown schemes) is rejected, matching the crate's other canonical value
+//! types. Whether a transport for the
 //! parsed address actually exists is resolved later, when the selector
 //! is looked up in the extension registry.
 //!
@@ -197,8 +197,8 @@ impl TransportScheme {
   /// The canonical built-in tag of this scheme's official transport: the
   /// identity the transport declares in the crate's built-in tag
   /// inventory (`radiata.woooo.tech/transports/<name>`). The official
-  /// transports register under their scheme names, not their tags; the
-  /// tag remains the declared built-in identity of the transport class.
+  /// transports register under their scheme names; the tag remains the
+  /// declared built-in identity of the transport class.
   /// The full tag stays one contiguous literal per scheme: the built-in
   /// tag inventory's owner-source scan pins these spellings textually.
   pub const fn builtin_tag(self) -> &'static str {
@@ -369,7 +369,7 @@ impl Endpoint {
     }
   }
 
-  /// The same endpoint advertising a different port. Used to keep the
+  /// The same endpoint advertising a different port. Keeps the
   /// caller's advertised host when a named bind resolved a wildcard
   /// socket: the host re-resolves across network moves, the bound port
   /// is the only part the caller learns from the OS. Fails on the
@@ -651,7 +651,7 @@ mod tests {
     for text in [
       "",
       // Unknown-but-well-formed schemes parse as the custom form (they
-      // fail at registry resolution, not at parse); the rejected spellings
+      // fail at registry resolution); the rejected spellings
       // below are grammatically malformed for every form.
       // The insecure WebSocket scheme is reserved and never canonical.
       "ws://relay.example.com",

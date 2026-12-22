@@ -3,10 +3,9 @@
 //! Opening a store reads and decodes the store's schema record and
 //! fails closed on a version this build does not know
 //! ([`ensure_open_schema`]). An absent schema record is the implicit
-//! baseline and stays absent, so opening a store writes nothing. When
-//! the first metadata format change arrives, this module grows the
-//! explicit upgrade path it needs — one registry entry plus one
-//! conditional transaction — not a new engine.
+//! baseline and stays absent, so opening a store writes nothing. The
+//! upgrade path for a metadata format change is one registry entry plus
+//! one conditional transaction.
 
 use std::sync::Arc;
 
@@ -28,8 +27,8 @@ pub(crate) fn schema_namespace() -> Result<StoreNamespace> {
 }
 
 /// Encodes one canonical schema record: kind byte, tag length, tag text.
-/// Test-only today: production writes no schema record, so only test
-/// fixtures and the fail-closed assertions construct one.
+/// Test-only: production writes no schema record, so only test fixtures
+/// and the fail-closed assertions construct one.
 #[cfg(test)]
 pub(crate) fn encode_schema_record(kind: u8, tag: &str) -> StoreValue {
   let mut bytes = Vec::with_capacity(2 + tag.len());
@@ -68,8 +67,8 @@ fn corrupt() -> Error {
 /// closed on open.
 pub(crate) const METADATA_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/metadata";
 
-/// The open-time schema gate: accept a store at the current version —
-/// including the implicit baseline of an absent record — and fail closed
+/// The open-time schema gate: accept a store at the current version
+/// (including the implicit baseline of an absent record) and fail closed
 /// on a version this build does not know, without mutating anything.
 pub(crate) async fn ensure_open_schema(storage: &dyn Storage) -> Result<()> {
   let snapshot = storage.snapshot().await?;
@@ -109,9 +108,9 @@ mod tests {
   }
 
   /// One compiled storage backend under test. The backend dimension is
-  /// this table alone, so a new backend is one row here rather than a new
-  /// copy of every gate test; the label names the backend in every
-  /// assertion message and the factory opens a fresh store for it.
+  /// this table alone, so a new backend is one row here. The label names
+  /// the backend in every assertion message and the factory opens a
+  /// fresh store for it.
   #[cfg(feature = "redb")]
   struct BackendCase {
     label: &'static str,

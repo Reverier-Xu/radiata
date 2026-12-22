@@ -4,11 +4,11 @@
 //! per-key resource watermark.
 //!
 //! Measures convergence time of the resource sync plane at
-//! 512–4096 resources × 8–16 members on loopback, the failure
+//! 512-4096 resources x 8-16 members on loopback, the failure
 //! shape of a flapping peer (session churn resolving ack verdicts as
 //! undelivered), and the watermark acceptance sample: exactly one
 //! write into a converged mid-size catalog must converge within one
-//! detection cadence window plus one reconciliation round — not a full
+//! detection cadence window plus one reconciliation round, with no full
 //! catalog re-send cycle on every
 //! quiet window. The matrix quantifies whether the per-page admission
 //! ack wait (2s bound) changes convergence or steady-state behavior at
@@ -94,7 +94,7 @@ async fn start(seed: u64) -> Node {
 }
 
 /// A scale-lane node over an explicit config (the 128-node lanes tune
-/// the admission block; the other cells ship the legacy defaults).
+/// the admission block; the other cells ship the defaults).
 async fn start_with(seed: u64, config: NodeConfig) -> Node {
   let dir = tempfile::tempdir().unwrap();
   let keys = Arc::new(ScriptedKeys::full_at(700_000 + seed * 1_000));
@@ -257,7 +257,7 @@ async fn merge_with_retry(hub: &mut Node, member: &Node, secret: &str) {
 /// unchanged watermarked entries) and the single-write convergence time
 /// is sampled on every leaf. Under the per-key watermark design the
 /// sample is one detection cadence window plus the amortized scan walk
-/// and one page round — not a full catalog re-send.
+/// and one page round.
 async fn mid_catalog_single_write_cell(peers: usize, resources: u32) {
   let mut nodes = vec![start(0).await];
   let secret = nodes[0]
@@ -330,7 +330,7 @@ async fn mid_catalog_single_write_cell(peers: usize, resources: u32) {
   }
 }
 
-/// The convergence matrix: 512–4096 resources × 8–16 members.
+/// The convergence matrix: 512-4096 resources x 8-16 members.
 /// `RADIATA_BENCH_CELL=peers,resources` runs one cell only (debugging).
 #[ignore = "explicit benchmark: cargo test --release --test sync_scale_benchmark -- --ignored --nocapture"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 16)]
@@ -351,7 +351,7 @@ async fn sync_ack_convergence_matrix() {
 /// The watermark acceptance sample: a converged 4096-record
 /// catalog receives exactly one mid-catalog write. The sample must be
 /// one detection cadence window plus an amortized scan walk (a single
-/// changed page) — orders of magnitude below a full-catalog re-send
+/// changed page): orders of magnitude below a full-catalog re-send
 /// cycle on every quiet window.
 #[ignore = "explicit benchmark: cargo test --release --test sync_scale_benchmark sync_watermark_single_write_converges_within_one_cadence_window -- --ignored --nocapture"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 16)]
@@ -362,7 +362,7 @@ async fn sync_watermark_single_write_converges_within_one_cadence_window() {
 
 /// A flapping peer (session torn down every two seconds mid-convergence)
 /// resolves its ack verdicts as undelivered at the 2s bound; the round
-/// must not serialize behind it — the surviving members converge within
+/// must not serialize behind it: the surviving members converge within
 /// the same order as the clean cell.
 #[ignore = "explicit benchmark: cargo test --release --test sync_scale_benchmark -- --ignored --nocapture"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 16)]
@@ -483,7 +483,7 @@ async fn sync_bindings_over_page_limit_converge_through_two_pages() {
   }
 
   // Trust convergence: every member's PageTrust shows all `peers`
-  // bindings (its own + every other member) — the issuer's snapshot
+  // bindings (its own + every other member): the issuer's snapshot
   // (70 bindings) pages through two wire pages per peer. One poll
   // round over all members, then a single wait between rounds.
   let expected = peers;
@@ -557,8 +557,8 @@ async fn sync_bindings_over_page_limit_converge_through_two_pages() {
 
 /// The one-host 128-node shape: every dialer normalizes to one source
 /// address (the port is dropped by design), so the default strict join
-/// pool — strangers carrying credentials keep the tightest budget, 16
-/// per source per 60 s — paces the bootstrap at the refill rate past the
+/// pool (strangers carrying credentials keep the tightest budget, 16
+/// per source per 60 s) paces the bootstrap at the refill rate past the
 /// 16-token burst. This lane measures that pacing: the join phase is
 /// expected to dominate at roughly one admission per 3.75 seconds. The
 /// production shape (a distinct address per device) does not alias and
@@ -706,7 +706,7 @@ async fn run_128_node_star(config: NodeConfig, merge_deadline: Duration) {
   // Descriptor convergence: the trust binding commits ride the join
   // handshake, but the member descriptor rows reconcile through the
   // plane, which serializes one open round per lane per node (see the
-  // held-hints discipline in `src/reconcile/plane.rs`) — so the hub
+  // held-hints discipline in `src/reconcile/plane.rs`), so the hub
   // serves its peers' descriptor lanes pairwise and the trust loop
   // above exits well before the derived member view is full. Wait for
   // the hub's paged member view explicitly (the assertion below walks

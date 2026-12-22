@@ -6,7 +6,7 @@
 //! provider-owned immutable snapshots, exact lookup, unsigned-byte
 //! ordered scan streams (plain and positioned), receipt replay,
 //! base-revision and per-key conditional commits, cross-family
-//! atomicity, idempotent replays, and reconciliation verdicts — over
+//! atomicity, idempotent replays, and reconciliation verdicts, over
 //! every family of the metadata catalog. The suite asserts each clause,
 //! so a violation fails the caller's own test harness; it is opt-in by
 //! construction: nothing in the crate runs it outside the crate's own
@@ -17,7 +17,7 @@
 //! `assert!`s and `panic!`s with the violated clause, so a failing run
 //! surfaces in the author's test output with the exact divergence. That
 //! style is why the unwrapped reads below are allowed in this one
-//! module — they are the assertions, not silent invariants.
+//! module: they are the assertions, not silent invariants.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

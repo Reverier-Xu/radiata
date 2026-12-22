@@ -242,7 +242,7 @@ async fn concurrent_resource_writes_converge_to_one_winner() {
       break;
     }
     // Schedule the next convergence observation: one deterministic
-    // anti-entropy round per node instead of the wall-clock tick.
+    // anti-entropy round per node.
     issuer.handle.sync().await.unwrap();
     member.handle.sync().await.unwrap();
     if deadline.elapsed() >= Duration::from_secs(30) {
@@ -283,8 +283,8 @@ async fn concurrent_resource_writes_converge_to_one_winner() {
   }
 }
 
-/// Ordinary maintenance — anti-entropy ticks and topology chatter
-/// between two connected members — never erases labels and emits only
+/// Ordinary maintenance (anti-entropy ticks and topology chatter
+/// between two connected members) never erases labels and emits only
 /// the one remote commit event the convergence itself produces, never a
 /// stream of maintenance events.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -401,8 +401,7 @@ async fn restart_preserves_labels_without_event_replay(storage: Arc<dyn StorageF
   // intact. The previous node's shutdown reply returned only after the
   // storage execution barrier drained every database-holding execution
   // (commits and snapshots), so the reopen is
-  // immediate and un-retried — a `StorageLocked` here is a regression,
-  // not a settle to tolerate.
+  // immediate and un-retried: a `StorageLocked` here is a regression.
   let handle = NodeBuilder::new(Arc::clone(&storage))
     .keys(Arc::clone(&keys))
     .start()
@@ -435,7 +434,7 @@ async fn restart_preserves_labels_without_event_replay(storage: Arc<dyn StorageF
   handle.shutdown().await.unwrap();
 }
 
-/// Removal requires the exact observed version — a stale version fails
+/// Removal requires the exact observed version: a stale version fails
 /// closed and never becomes a newer winner; the exact removal wins once,
 /// emits one event, and is idempotent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -630,7 +629,7 @@ async fn remove_resource_requires_the_exact_version() {
 
 /// Conditional write (`resources().put_expected`): the preconditioned
 /// candidate installs only while the stored winner equals the observed
-/// version exactly — a stale observation conflicts explicitly, an
+/// version exactly: a stale observation conflicts explicitly, an
 /// unknown name fails NotFound, and the plain write path stays
 /// last-writer-wins.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -682,7 +681,7 @@ async fn put_resource_with_expected_enforces_the_version_precondition() {
   assert!(outcome.is_current_winner());
 
   // The pre-write version is now stale: replaying the precondition
-  // conflicts explicitly instead of losing the update silently.
+  // conflicts explicitly.
   assert_eq!(
     node
       .handle
@@ -744,7 +743,7 @@ async fn put_resource_with_expected_enforces_the_version_precondition() {
   assert_eq!(outcome.reason(), &ShutdownReason::Explicit);
 }
 
-/// Removal touches only the named resource's core metadata — unrelated
+/// Removal touches only the named resource's core metadata: unrelated
 /// resources stay selected, and neither the URI nor any caller object is
 /// consulted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -821,7 +820,7 @@ async fn remove_preserves_unrelated_metadata() {
 /// must resolve to exactly one commit. Both writes may pass the
 /// effect's pre-check before either lands (the pre-check reads the
 /// register, the commit re-reads it), and a loser's later stamp would
-/// then let the commit's own tuple check replace the register —
+/// then let the commit's own tuple check replace the register,
 /// silently violating the caller's expected version. The commit
 /// boundary re-verifies the precondition inside its own snapshot, so
 /// the loser surfaces the typed [`radiata::ErrorKind::Conflict`]
@@ -898,7 +897,7 @@ async fn concurrent_expected_puts_commit_exactly_one() {
   let (first, second) = (first.unwrap(), second.unwrap());
 
   // Exactly one write commits; the other surfaces the typed CAS
-  // conflict — never a silent overwrite.
+  // conflict.
   let winner = match (&first, &second) {
     (Ok(view), Err(error)) | (Err(error), Ok(view)) => {
       assert_eq!(error.kind(), radiata::ErrorKind::Conflict);

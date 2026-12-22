@@ -3,10 +3,9 @@
 //! A forwarding node holds one [`ForwardingHop`] per in-flight routed
 //! trace: the frame senders toward the upstream holder (for acknowledgement
 //! relay) and toward the validated next hop (for payload relay). Frames
-//! pass through exactly once — chunks keep their wire sequence, memory
+//! pass through exactly once: chunks keep their wire sequence, memory
 //! stays bounded by the two session queues, and every interruption is
-//! reported upstream with an explicit typed acknowledgement instead of a
-//! replay or continuation.
+//! reported upstream with an explicit typed acknowledgement.
 //!
 //! Hop ownership binds to exact session incarnations ([`SessionIdentity`],
 //! never a peer alone): the upstream identity decides which session's
@@ -19,7 +18,7 @@
 //!
 //! Module boundary: the forwarding domain owns its own types (forwarding
 //! hops, pending acknowledgement entries) and may depend on session
-//! infrastructure — bounded frame senders and the session table — but
+//! infrastructure (bounded frame senders and the session table), while
 //! forwarding-domain concepts are never defined in the session module.
 
 use std::{
@@ -75,10 +74,8 @@ pub(crate) enum PendingAck {
 
 /// The untried candidates of a discovering hop: the open frame is
 /// re-encoded per attempt with the same envelope state and an emptied
-/// path (the attempt is an alternative branch at this hop, not extra
-/// depth, and the branch plans its own remainder), so a failed subtree
-/// costs one re-dispatch here instead of an exponential re-walk from the
-/// origin.
+/// path, so the attempt adds no depth and the branch plans its own
+/// remainder; a failed subtree costs one re-dispatch here.
 #[derive(Clone)]
 pub(crate) struct RetryState {
   pub(crate) open: OpenFrame,
@@ -102,16 +99,15 @@ pub(crate) struct SessionIdentity {
 /// the stream's flow-control events, deliberately separated from the
 /// one-shot admission waiter an attempt registers in its session's
 /// pending map. That waiter is consumed exactly once when admission
-/// resolves — the hop itself keeps carrying the attribution afterwards,
+/// resolves, and the hop itself keeps carrying the attribution afterwards,
 /// so a post-admission acknowledgement from the same downstream session
-/// (a mid-stream failure) is still steered instead of being dropped as a
-/// superseded branch's latecomer.
+/// (a mid-stream failure) is still steered.
 #[derive(Clone)]
 pub(crate) enum HopPhase {
   /// Discovering a live downstream branch (pre-admission DFS): the retry
   /// arm carries the untried candidates, and only the live attempt's
-  /// standing waiter may steer the search. Boxed so an admitted hop — the
-  /// stream's steady state for its whole life — stays small.
+  /// standing waiter may steer the search. Boxed so an admitted hop (the
+  /// stream's steady state for its whole life) stays small.
   Discovering(Box<RetryState>),
   /// The destination admitted the stream: a pure relay bound to the
   /// downstream session that acknowledged, whose later flow-control
@@ -120,7 +116,7 @@ pub(crate) enum HopPhase {
   /// A failed attempt's branch search is re-dispatching: the previous
   /// attempt is consumed and the downstream binding is about to move, so
   /// an acknowledgement from the superseded branch in this window is
-  /// dropped — fail-closed, and the re-armed hop deadline self-heals.
+  /// dropped: fail-closed, and the re-armed hop deadline self-heals.
   Redispatching,
 }
 
@@ -174,16 +170,16 @@ pub(crate) struct ForwardingHop {
   /// never orphan a downstream leg without an explicit end.
   pub(crate) relay_lock: Arc<tokio::sync::Mutex<()>>,
   /// The hop's lifecycle phase (see [`HopPhase`]): discovering,
-  /// admitted, or mid re-dispatch. The phase — never the one-shot
-  /// admission waiter in the downstream session's pending map — decides
-  /// which acknowledgements may steer the hop.
+  /// admitted, or mid re-dispatch. The phase decides which
+  /// acknowledgements may steer the hop; the one-shot admission waiter in
+  /// the downstream session's pending map does not.
   pub(crate) phase: HopPhase,
   /// The armed hop-deadline timer of the current attempt. The hop owns
-  /// it: whichever path resolves the attempt — the admission
-  /// acknowledgement, a typed failure, or the expiry itself — takes the
+  /// it: whichever path resolves the attempt (the admission
+  /// acknowledgement, a typed failure, or the expiry itself) takes the
   /// handle off the hop, and the first two abort it, so a resolved
   /// attempt leaves no sleeping timer task behind for the rest of the
-  /// budget. The expiry path detaches instead of aborting, because it
+  /// budget. The expiry path detaches the handle, because it
   /// drives the re-dispatch inside the timer's own task.
   pub(crate) deadline: Option<tokio::task::AbortHandle>,
 }
@@ -229,7 +225,7 @@ pub(crate) async fn open(
   );
   // A poisoned table lock yields an empty set: `open` reports boolean
   // handling and surfaces the empty set as a typed route rejection
-  // downstream instead of propagating an error.
+  // downstream.
   let peers = alive_peers(sessions).unwrap_or_default();
   // The branch candidates of this hop: the alive peers minus the visited
   // chain, the source, and the current holder. They are the fallback
@@ -304,7 +300,7 @@ pub(crate) async fn open(
 
 /// Relays one chunk downstream in strict wire order. Returns `false` when
 /// no such hop exists (unknown or already terminated), which the caller
-/// treats as a silent drop rather than a session violation.
+/// treats as a silent drop.
 pub(crate) async fn relay_chunk(table: &ForwardingTable, frame: ChunkFrame) -> bool {
   let Some(hop) = snapshot(table, &frame.trace_id) else {
     return false;
@@ -373,7 +369,7 @@ pub(crate) async fn relay_end(table: &ForwardingTable, frame: EndFrame) -> bool 
 ///
 /// The binding is the exact upstream session identity, never the peer: a
 /// replacement session for the same peer owns its own hops, so the retired
-/// generation's teardown can no longer interrupt the routes the winner just
+/// generation's teardown cannot interrupt the routes the winner just
 /// registered.
 pub(crate) async fn close_for_session(table: &ForwardingTable, upstream: &SessionIdentity) {
   let candidates: Vec<TraceId> = locked(table)
@@ -395,7 +391,7 @@ pub(crate) async fn close_for_session(table: &ForwardingTable, upstream: &Sessio
     drop(relay);
     // The feeding leg died mid-stream: the synthesized end carries the
     // typed interruption discriminant, which the destination maps to a
-    // `StreamInterrupted` body error instead of a normal completion.
+    // `StreamInterrupted` body error.
     if let Ok(body) = wire::encode_end(&EndFrame {
       trace_id,
       reason: EndReason::Interrupted,
@@ -480,7 +476,7 @@ async fn relay_open(
   // budget cannot park the entry forever, and cancelling the parked
   // send before admission means the open can never land on a branch
   // this hop already abandoned (the queue's admission is one critical
-  // section, so a cancelled park leaves no partial enqueue — and a
+  // section, so a cancelled park leaves no partial enqueue, and a
   // cancelled send releases any reservation it held).
   let dispatched = tokio::time::timeout(
     relay_hop_deadline,
@@ -490,11 +486,11 @@ async fn relay_open(
   match dispatched {
     Ok(Ok(())) => {}
     // A closed downstream queue or an elapsed hop budget both fail the
-    // attempt cleanly: the entry is consumed here — with the frame
-    // never admitted — and the typed failure lets the upstream holder
+    // attempt cleanly: the entry is consumed here, with the frame
+    // never admitted, and the typed failure lets the upstream holder
     // run its own branch search. No hop is registered for a dispatch
     // that never reached the wire, so later frames for the trace drop
-    // silently instead of relaying behind an open that never landed.
+    // silently.
     Ok(Err(_)) | Err(_) => {
       remove_pending(&downstream_acks, &open.trace_id);
       fail_upstream(upstream, &open.trace_id);
@@ -516,7 +512,7 @@ async fn relay_open(
       deadline: None,
       // The untried branches of this hop: a failure acknowledgement from
       // downstream re-dispatches here before surfacing upstream. The
-      // re-dispatch carries no path — the alternative branch plans its
+      // re-dispatch carries no path: the alternative branch plans its
       // own remainder from itself.
       phase: HopPhase::Discovering(Box::new(RetryState {
         open: open.clone(),
@@ -537,8 +533,7 @@ async fn relay_open(
   } else {
     // The open is on the wire and its acknowledgment is now expected:
     // bound this hop's wait explicitly so a stuck branch fails and the
-    // search moves on instead of hanging to the transitive liveness
-    // bounds of the sessions on the path.
+    // search moves on.
     arm_hop_deadline(
       forwarding,
       &downstream_acks,
@@ -572,8 +567,8 @@ pub(crate) fn mark_admitted(table: &ForwardingTable, trace_id: &TraceId) {
       hop.phase = HopPhase::Admitted;
     }
     // The attempt resolved: cancel its deadline timer. The entry was
-    // resolved with it, so the timer's expiry could only have no-oped —
-    // aborting it just stops the sleeping task from lingering for the
+    // resolved with it, so the timer's expiry could only have no-oped;
+    // aborting it stops the sleeping task from lingering for the
     // rest of the budget.
     if let Some(deadline) = hop.deadline.take() {
       deadline.abort();
@@ -581,10 +576,10 @@ pub(crate) fn mark_admitted(table: &ForwardingTable, trace_id: &TraceId) {
   }
 }
 
-/// One downstream attempt failed before admission — a typed failure from
-/// downstream, or this hop's own relay deadline expiring: consume the
+/// One downstream attempt failed before admission (a typed failure from
+/// downstream, or this hop's own relay deadline expiring): consume the
 /// failed attempt's pending entry, re-dispatch the open to this hop's
-/// next untried candidate, and re-register there — a distributed
+/// next untried candidate, and re-register there, a distributed
 /// depth-first search over this hop's loop-free branches. Exhausted
 /// candidates fail the route upstream, where the upstream holder runs
 /// its own retry; the whole exploration is bounded because every
@@ -615,8 +610,8 @@ pub(crate) async fn on_downstream_failure(
   };
   loop {
     let Some(candidate) = retry.candidates.pop() else {
-      // Every untried branch at this hop failed: the route is over —
-      // remove the hop so later frames for the trace drop silently —
+      // Every untried branch at this hop failed: the route is over
+      // (remove the hop so later frames for the trace drop silently)
       // and the failure goes upstream, where the upstream holder runs
       // its own retry over its own untried branches.
       let upstream = {
@@ -679,9 +674,9 @@ pub(crate) async fn on_downstream_failure(
     }
     // The pending entry and the open frame share one lifetime under the
     // hop's own budget here too: a candidate whose queue stays saturated
-    // past the budget counts as a failed attempt — the parked send is
+    // past the budget counts as a failed attempt (the parked send is
     // cancelled before admission, so the open can never land on a branch
-    // the search already abandoned — and the branch search moves on.
+    // the search already abandoned), and the branch search moves on.
     let dispatched = tokio::time::timeout(
       relay_hop_deadline,
       entry
@@ -704,7 +699,7 @@ pub(crate) async fn on_downstream_failure(
       hop.downstream_session = downstream_session;
       // The re-armed retry must consume its OWN attempt's pending entry:
       // the live map is the new branch's, so a failure (or deadline) from
-      // this attempt removes exactly the entry it inserted — never a
+      // this attempt removes exactly the entry it inserted, and never a
       // superseded branch's already-consumed map. Note the inherent swap
       // window: a same-branch ack that lands between send_waiting returning and
       // this table update is misattributed and dropped; the hop deadline then
@@ -767,15 +762,15 @@ async fn plan_path(
 /// Whether an acknowledgement arriving on the session that owns `acks`
 /// may steer the hop registered for `trace_id`. With no forwarding hop
 /// at this node the acknowledgement resolves that session's own pending
-/// admission (the origin's synchronous waiter) exactly as before. With
-/// one, the receiving session must be the hop's current downstream —
-/// the same pending-admission map — and the hop's phase decides what
+/// admission (the origin's synchronous waiter). With
+/// one, the receiving session must be the hop's current downstream
+/// (the same pending-admission map), and the hop's phase decides what
 /// else the acknowledgement must prove: a discovering hop answers only
 /// its live attempt's standing waiter, so a latecomer from a branch the
 /// hop already abandoned (a failed or deadline-expired attempt) cannot
 /// consume the live attempt's entry, clear its retry arm, or flip its
 /// route record. An admitted hop needs
-/// nothing further — its one-shot admission waiter was consumed when
+/// nothing further: its one-shot admission waiter was consumed when
 /// admission resolved, and the downstream session it certified owns
 /// the stream's flow-control events for the stream's whole life, so a
 /// legitimate late failure from it still steers. Lock
@@ -802,9 +797,9 @@ pub(crate) fn ack_from_current_downstream(
 
 /// Relays one acknowledgement from an admitted hop's bound downstream
 /// session upstream with its status preserved: the one-shot admission
-/// waiter was consumed when admission resolved, so the hop itself — the
-/// stream's owner for its whole life — carries the later flow-control
-/// events (a mid-stream failure) instead of the pending-map entry.
+/// waiter was consumed when admission resolved, so the hop itself (the
+/// stream's owner for its whole life) carries the later flow-control
+/// events (a mid-stream failure).
 /// No-op for every other trace: the origin's
 /// `resolve_ack` already handled it through its own waiter, and a
 /// discovering hop's acknowledgements still relay through the standing
@@ -866,9 +861,9 @@ pub(crate) async fn on_session_ack(
     if !resolve_ack(&ack, acks) {
       // The one-shot admission waiter is gone. An origin's
       // waiter is simply finished; an admitted forwarding hop
-      // instead owns the stream for its whole life and carries
-      // the report upstream itself — a legitimate mid-stream
-      // failure from the bound downstream session must not be
+      // owns the stream for its whole life and carries
+      // the report upstream itself, so a legitimate mid-stream
+      // failure from the bound downstream session is not
       // dropped as a superseded branch's latecomer.
       relay_admitted_ack(context.forwarding, &ack);
     }
@@ -878,8 +873,8 @@ pub(crate) async fn on_session_ack(
     // end-of-stream `Delivered`, and the route table's monotonic
     // terminal machine converges them deterministically: the
     // failure overrides a recorded `Delivered`, and once recorded
-    // it refuses every later update — so, when the report
-    // reaches this node, the origin's record ends
+    // it refuses every later update, so when the report
+    // reaches this node the origin's record ends
     // `Failed(StreamInterrupted)` under either ordering.
     if ack.status == AckStatus::Failed {
       flip_terminal_route(context, &ack);
@@ -911,9 +906,8 @@ fn attribute_ack(
 /// A failure for a trace this node is still discovering (it forwarded the
 /// open and the destination has not admitted it yet) belongs to this hop's
 /// branch search: the failed attempt's pending entry is consumed and the
-/// next untried branch is re-dispatched, instead of relaying the failure
-/// upstream. Every other acknowledgement resolves the session's pending
-/// admission exactly as before.
+/// next untried branch is re-dispatched. Every other acknowledgement
+/// resolves the session's pending admission through its own waiter.
 async fn handle_discovering_failure(context: &SessionAckContext<'_>, trace_id: &TraceId) {
   on_downstream_failure(
     context.forwarding,
@@ -928,20 +922,19 @@ async fn handle_discovering_failure(context: &SessionAckContext<'_>, trace_id: &
 /// still terminates the origin's route observation. This writer races the
 /// origin pump's end-of-stream `Delivered`, and the route table's monotonic
 /// terminal machine converges them deterministically: the failure overrides
-/// a recorded `Delivered`, and once recorded it refuses every later update —
-/// so, when the report reaches this node, the origin's record ends
+/// a recorded `Delivered`, and once recorded it refuses every later update,
+/// so when the report reaches this node the origin's record ends
 /// `Failed(StreamInterrupted)` under either ordering.
 fn flip_terminal_route(context: &SessionAckContext<'_>, ack: &AckFrame) {
-  // The pre-read decides what this flip owns: a record that was not yet
+  // The pre-read decides what this flip owns: a record that is not
   // `Failed` transitions here, so subscribers get the `RouteChanged` nudge
-  // the refused pump tail no longer emits. The durable twin mirrors exactly
+  // the refused pump tail skips. The durable twin mirrors exactly
   // the flip: the revision fires only for caller traffic with an origin-side
-  // identity — an already-failed record is final, a relay hop or a
+  // identity (an already-failed record is final, a relay hop or a
   // destination rejection carries no identity to persist, and internal
-  // control traffic stays out of the durable trace store on this path too —
+  // control traffic stays out of the durable trace store on this path too),
   // so the same trace id's durable terminal ends `Failed(StreamInterrupted)`
-  // under either writer ordering instead of keeping the pump tail's
-  // `Delivered` for the whole retention window.
+  // under either writer ordering.
   let prior = context.routes.lock().ok().and_then(|table| {
     let record = table.get(&ack.trace_id)?;
     if matches!(record.state, RouteState::Failed(_)) {
@@ -982,7 +975,7 @@ fn resolve_ack(ack: &AckFrame, acks: &PendingAdmissions) -> bool {
   };
   match entry {
     PendingAck::Wait { notify, .. } => {
-      // The single AckStatus→kind mapping lives on the wire type; `Admitted`
+      // The single AckStatus->kind mapping lives on the wire type; `Admitted`
       // carries the admission time and every rejection its typed kind.
       let outcome = match ack.status.to_kind() {
         None => Ok(from_millis(ack.admitted_at_millis)),
@@ -1037,7 +1030,7 @@ fn remove_pending(acks: &PendingAdmissions, trace_id: &TraceId) {
 /// Removes `trace_id`'s pending entry only if it is still a relay: an
 /// acknowledged attempt already resolved its entry, and the deadline
 /// task's removal then reports nothing to expire. A poisoned map
-/// conservatively reports nothing — the session teardown owns the
+/// conservatively reports nothing: the session teardown owns the
 /// entries in that case.
 fn take_expired_relay(acks: &PendingAdmissions, trace_id: &TraceId) -> bool {
   acks.take_expired(trace_id)
@@ -1108,7 +1101,7 @@ fn fail_upstream(upstream: &BoundedSender, trace_id: &TraceId) {
 
 async fn fail_hop(table: &ForwardingTable, trace_id: &TraceId, kind: ErrorKind) -> bool {
   warn!(kind = ?kind, trace_id = %trace_id, "forwarded route interrupted");
-  // The single ErrorKind→status mapping lives on the wire type.
+  // The single ErrorKind->status mapping lives on the wire type.
   let status = AckStatus::from_kind(kind);
   let Some(hop) = take(table, trace_id) else {
     // A concurrent closer already terminated and removed this hop; its end
@@ -1129,7 +1122,7 @@ mod tests {
 
   /// The loop-free candidate set excludes the visited chain, the source,
   /// and the current holder: a minimum-id policy then walks the ring in
-  /// strictly forward progress instead of cycling between two mutual
+  /// strictly forward progress, never cycling between two mutual
   /// minima until the hop budget dies.
   #[test]
   fn loop_free_candidates_exclude_the_whole_chain() {
@@ -1275,7 +1268,7 @@ mod tests {
 
   // ---- Backpressure crosses hops ----
 
-  /// A saturated downstream queue stalls the relay instead of buffering
+  /// A saturated downstream queue stalls the relay, so nothing buffers
   /// without bound; draining resumes it exactly where it stopped.
   #[tokio::test]
   async fn slow_downstream_stalls_the_relay_until_it_progresses() {
@@ -1362,9 +1355,8 @@ mod tests {
     super::close_for_session(&table, &feeder).await;
     assert!(!super::contains(&table, &trace(4)));
     assert!(!super::contains(&table, &trace(5)));
-    // Both downstream legs received the typed interruption end — never a
-    // normal completion — so the destination surfaces a truncated body
-    // instead of a silently complete one.
+    // Both downstream legs received the typed interruption end (never a
+    // normal completion), so the destination surfaces a truncated body.
     for mut drain in downstreams {
       let frame = drain.recv().await.unwrap();
       assert_eq!(frame.kind, PacketKind::End);
@@ -1387,7 +1379,7 @@ mod tests {
 
   /// Regression: a retired session generation's teardown must
   /// not close the routes a replacement session for the same peer just
-  /// registered. The winner's hop is registered first — the barrier — and
+  /// registered. The winner's hop is registered first (the barrier), and
   /// only then is the old generation's cleanup released; the winner's route
   /// survives untouched while the old generation's own hop still receives
   /// the explicit interrupted end downstream.
@@ -1511,8 +1503,8 @@ mod tests {
       tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 
-    // A concurrent session close must wait out the in-flight chunk relay
-    // instead of enqueueing its end ahead of the queued chunk.
+    // A concurrent session close must wait out the in-flight chunk relay,
+    // so its end queues behind the queued chunk.
     let closer_table = std::sync::Arc::clone(&table);
     let closer_identity = feeder.clone();
     let closer = tokio::spawn(async move {
@@ -1602,7 +1594,7 @@ mod retry_tests {
   /// A failed downstream attempt re-dispatches the open to the hop's
   /// next untried candidate: the new session receives the open, the hop
   /// switches its downstream leg, and the failed session's pending entry
-  /// is consumed instead of relayed upstream.
+  /// is consumed.
   #[tokio::test]
   async fn a_failed_branch_redispatches_on_the_next_candidate() {
     let table = new_table();
@@ -1653,7 +1645,7 @@ mod retry_tests {
       assert!(matches!(hop.phase, super::HopPhase::Discovering(_)));
       // ...and the re-armed retry carries the NEW branch's map, so the
       // next failure (or deadline) consumes exactly the live attempt's
-      // entry — never the superseded branch's already-consumed map.
+      // entry, and never the superseded branch's already-consumed map.
       let super::HopPhase::Discovering(retry) = &hop.phase else {
         panic!("retry stays armed");
       };
@@ -1731,11 +1723,10 @@ mod retry_tests {
   }
 
   /// A silent downstream expires at the configured hop budget: the
-  /// pending entry is consumed and the branch search proceeds — the
-  /// next live candidate is re-dispatched — exactly as if the
+  /// pending entry is consumed and the branch search proceeds (the
+  /// next live candidate is re-dispatched) exactly as if the
   /// downstream had answered with a typed failure. This is the bound
-  /// that keeps a k-hop attempt's latency at k × the hop budget
-  /// instead of the transitive liveness bound.
+  /// that keeps a k-hop attempt's latency at k hop budgets.
   #[tokio::test(start_paused = true)]
   async fn a_silent_downstream_expires_at_the_hop_budget() {
     let table = new_table();
@@ -1787,8 +1778,8 @@ mod retry_tests {
 
   /// The relayed open's pending entry and frame share one lifetime under
   /// the hop's own budget: a downstream whose queue stays saturated past
-  /// the budget fails the dispatch cleanly — the entry is consumed and
-  /// the typed failure reaches the upstream holder — and the parked open
+  /// the budget fails the dispatch cleanly (the entry is consumed and
+  /// the typed failure reaches the upstream holder), and the parked open
   /// can never land on the abandoned branch afterwards, even after the
   /// queue drains (a late admission cannot land after abandonment).
   #[tokio::test(start_paused = true)]
@@ -1839,7 +1830,7 @@ mod retry_tests {
     .await;
     let elapsed = started.elapsed();
 
-    // The dispatch resolved AT the budget instead of parking forever.
+    // The dispatch resolved AT the budget, so it never parks forever.
     assert!(
       elapsed >= budget,
       "the dispatch must use its hop budget ({elapsed:?})"
@@ -1861,7 +1852,7 @@ mod retry_tests {
     assert!(!super::contains(&forwarding, &trace_id));
     // The abandoned branch never receives the open: drain every filler
     // that saturated the queue, wait past several wake backstops, and
-    // nothing arrives — a late admission cannot land after abandonment.
+    // nothing arrives: a late admission cannot land after abandonment.
     for _ in 0..saturated {
       let _ = downstream_rx.recv().await;
     }
@@ -1945,8 +1936,8 @@ mod retry_tests {
   }
 
   /// The hop-deadline timer is owned, not leaked: arming registers the
-  /// attempt's timer on the hop, and resolving the attempt — an admission
-  /// acknowledgement or a typed failure — takes the handle off the hop
+  /// attempt's timer on the hop, and resolving the attempt (an admission
+  /// acknowledgement or a typed failure) takes the handle off the hop
   /// and aborts the sleeping task long before its budget would elapse.
   /// Only the expiry path keeps its own task alive (detached) to drive
   /// the re-dispatch.
@@ -2067,12 +2058,12 @@ mod retry_tests {
   }
 
   /// Acknowledgement attribution: only the
-  /// hop's current downstream attempt — the same pending map, still
-  /// holding the trace's live relay entry — may steer the hop. A late
+  /// hop's current downstream attempt (the same pending map, still
+  /// holding the trace's live relay entry) may steer the hop. A late
   /// acknowledgement from the abandoned branch (a different map, or the
   /// same map after its entry was consumed by the failure or deadline
   /// path) fails the attribution check, and a node without a forwarding
-  /// hop keeps resolving its own admissions as before.
+  /// hop keeps resolving its own admissions.
   #[test]
   fn ack_attribution_requires_the_current_downstreams_live_entry() {
     let table = new_table();
@@ -2108,14 +2099,15 @@ mod retry_tests {
       &live_acks,
       &trace(99)
     ));
-    // A superseded branch's map is not — even if it once held the entry.
+    // A superseded branch's map fails the check, even if it once held the
+    // entry.
     assert!(!super::ack_from_current_downstream(
       &table,
       &stale_acks,
       &trace(99)
     ));
     // The current map after its entry was consumed (the attempt was
-    // already abandoned) is not: the re-dispatch owns the next entry.
+    // already abandoned) fails it too: the re-dispatch owns the next entry.
     live_acks.withdraw(&trace(99));
     assert!(!super::ack_from_current_downstream(
       &table,

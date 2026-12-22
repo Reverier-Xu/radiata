@@ -57,8 +57,8 @@ pub(super) async fn liveness_observer(
     let last = last_activity.load(Ordering::Relaxed);
     // Owned in-flight work holds the session open, but the hold-off is
     // itself deadline-bounded: once the oldest waiting admission has been
-    // outstanding for a full idle deadline, a silent peer no longer
-    // exempts the session from the idle close (which then fails every
+    // outstanding for a full idle deadline, a silent peer stops
+    // exempting the session from the idle close (which then fails every
     // pending admission explicitly with StreamInterrupted).
     let holds_session = if pending_acks.is_empty() {
       false
@@ -289,11 +289,11 @@ mod liveness_tests {
     handle.await.unwrap();
   }
 
-  /// Regression: the close deadline must key on an
-  /// outstanding probe, not on the ping send cadence. With the wall clock
-  /// advancing one tick at a time — no jump the send branch could hide
-  /// behind — a peer that never answers must still be closed by the
-  /// keepalive policy even though pings keep being sent.
+  /// Regression: the close deadline keys on an outstanding probe and
+  /// never on the ping send cadence. With the wall clock advancing one
+  /// tick at a time (no jump the send branch could hide behind), a peer
+  /// that never answers is still closed by the keepalive policy even
+  /// though pings keep being sent.
   #[tokio::test(start_paused = true)]
   async fn keepalive_closes_a_silent_peer_under_continuously_advancing_time() {
     let start = UNIX_EPOCH + Duration::from_secs(1_000);
@@ -349,7 +349,7 @@ mod liveness_tests {
 
   /// An answered probe fully resets the keepalive deadline: the peer
   /// answers the first ping, then goes silent, and the close keys on the
-  /// next unanswered probe — not on the first ping's stamp.
+  /// next unanswered probe.
   #[tokio::test(start_paused = true)]
   async fn an_answered_probe_fully_resets_the_keepalive_deadline() {
     let start = UNIX_EPOCH + Duration::from_secs(1_000);
@@ -444,8 +444,8 @@ mod liveness_tests {
     }
   }
 
-  /// The owned-work hold-off is itself deadline-bounded — a waiting
-  /// admission older than the idle deadline no longer exempts the
+  /// The owned-work hold-off is itself deadline-bounded: a waiting
+  /// admission older than the idle deadline stops exempting the
   /// session, so a peer that never acknowledges cannot hold it open
   /// forever.
   #[tokio::test(start_paused = true)]

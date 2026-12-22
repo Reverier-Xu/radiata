@@ -15,7 +15,7 @@
 //!   conditional expectation is the idempotency primitive, so across retries
 //!   and concurrent creators of one operation id exactly one seed ever reaches
 //!   durable storage, and every later call resolves to it. A lost race re-reads
-//!   the winner instead of overwriting.
+//!   the winner, so the row is never overwritten.
 //! - **Deletion is a conditional commit.** Delete removes the row by its exact
 //!   content digest, so a concurrent change surfaces as a typed conflict that
 //!   re-reads and re-decides, never as a stale overwrite.
@@ -24,7 +24,7 @@
 //! into an in-memory `SigningKey` that zeroizes on drop, and every
 //! completed removal evicts the cached key. The durable seed bytes sit
 //! next to the metadata they anchor, so custody and metadata share one
-//! exclusive lifetime lock, one backup, and one restart story — the
+//! exclusive lifetime lock, one backup, and one restart story: the
 //! provider that can read the identity record can always sign it.
 
 use std::{
@@ -76,7 +76,7 @@ impl MetadataKeyStore {
   /// The seed-row namespace: the reserved `metadata/v1/key-seed` catalog
   /// family, parsed through the catalog's single conversion point. The tag is
   /// a compile-time constant; a parse failure is a programming error that
-  /// fails closed as a typed provider error instead of a panic.
+  /// fails closed as a typed provider error.
   fn namespace() -> Result<StoreNamespace> {
     families::namespace(families::KEY_SEED_NAMESPACE)
   }
@@ -187,7 +187,7 @@ impl MetadataKeyStore {
     let snapshot = self.storage.snapshot().await?;
     if let Some(value) = snapshot.get(&namespace, &Self::row_key(handle)).await? {
       // The row exists but cannot prove a key: the create state is
-      // unknown — fail closed, never overwrite.
+      // unknown, and the store fails closed and never overwrites.
       let Some(signing) = Self::seed_from_row(&value, ProviderErrorContext::KeyCreate).ok() else {
         return Ok(Some(KeyCreateState::Unknown));
       };
@@ -269,7 +269,7 @@ impl KeyProvider for MetadataKeyStore {
       match row {
         // The store's atomic transactions leave no torn state; an
         // undecodable row is foreign corruption that proves nothing,
-        // so the state is unknown — fail closed, never overwrite.
+        // so the state is unknown: fail closed, never overwrite.
         Some(value) => match Self::seed_from_row(&value, ProviderErrorContext::KeyReconcile) {
           Ok(signing) => Ok(KeyCreateState::Present(created_key(&handle, &signing))),
           Err(_) => Ok(KeyCreateState::Unknown),
@@ -414,7 +414,7 @@ mod tests {
   }
 
   /// A concurrent creator that won the race keeps its seed: the losing
-  /// create reports the winner's key instead of overwriting the row.
+  /// create reports the winner's key and leaves the row untouched.
   #[tokio::test]
   async fn lost_create_race_resolves_to_the_winner() {
     let storage = fresh_storage().await;

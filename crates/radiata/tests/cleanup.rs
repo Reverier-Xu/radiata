@@ -80,7 +80,7 @@ async fn trusted_key(issuer: &NodeHandle, member: &NodeId) -> radiata::PublicKey
   let deadline = std::time::Instant::now() + Duration::from_secs(90);
   loop {
     // Schedule the next convergence observation: one deterministic
-    // anti-entropy round on the observer instead of the wall-clock tick.
+    // anti-entropy round on the observer.
     issuer.sync().await.unwrap();
     let page = issuer
       .trust()
@@ -144,7 +144,7 @@ async fn cleanup_converges_and_excludes_the_subject() {
   let observer = start_node(3).await;
   common::merge_with_retry(&observer.handle, &issuer.handle, issuer_endpoint.clone()).await;
   // The observer converges the subject's binding before the cleanup, so
-  // the tombstone applies on arrival rather than waiting a resend cycle.
+  // the tombstone applies on arrival.
   trusted_key(&observer.handle, &subject_id).await;
 
   // Self-cleanup and unknown-subject cleanup fail with typed errors.
@@ -210,9 +210,8 @@ async fn cleanup_converges_and_excludes_the_subject() {
     tokio::time::sleep(Duration::from_millis(5)).await;
   }
 
-  // The member page annotates the cleaned subject instead of leaving it
-  // indistinguishable from a live member: the record is on the observer,
-  // so the page must report Cleaned, never Active.
+  // The member page annotates the cleaned subject: the record is on the
+  // observer, so the page must report Cleaned, never Active.
   let annotated = tokio::time::timeout(Duration::from_secs(10), async {
     loop {
       let status = observer
@@ -383,7 +382,7 @@ async fn checkpoint_converges_and_keeps_the_cluster_compositional() {
   // Clean the subject, then converge the tombstone to the observer
   // BEFORE starting the epoch: the checkpoint's GC sweeps the collected
   // record off the issuer, so the epoch must not start while a member is
-  // still owed the delivery — which is exactly what the precondition
+  // still owed the delivery, which is exactly what the precondition
   // enforces.
   issuer
     .handle

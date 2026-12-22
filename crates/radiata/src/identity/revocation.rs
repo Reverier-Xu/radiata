@@ -10,8 +10,8 @@
 //! closes the revoked identity's sessions, rejects its new sessions and
 //! online operations, refuses a new merge for it, and never adopts a new
 //! binding for it from snapshots. Everything the identity signed before
-//! the revoke — resources, descriptors, trust history, and bindings
-//! already adopted anywhere — stays eligible for ordinary anti-entropy.
+//! the revoke (resources, descriptors, trust history, and bindings
+//! already adopted anywhere) stays eligible for ordinary anti-entropy.
 //!
 //! The permanence asymmetry is deliberate: revocation subjects have live,
 //! hostile keys, and bindings resurface by design (sync, stragglers,
@@ -171,8 +171,8 @@ pub(crate) fn revocation_key(subject: &NodeId) -> StoreKey {
 
 /// The revocation family's deterministic merge decision: two verified
 /// records compete for the single subject slot only over the same pinned
-/// binding — a stored record for a different subject key never competes,
-/// it fails closed — and the canonical winner is the lexicographic
+/// binding (a stored record for a different subject key never competes,
+/// it fails closed), and the canonical winner is the lexicographic
 /// minimum of the canonical encodings, so every holder of either record
 /// converges on the same winner after reconnect. The issuer difference is
 /// legitimate evidence by construction: both records passed strict
@@ -254,7 +254,7 @@ impl RevokeStoreOutcome {
 /// commit is one conditional transaction that pins both the revocation
 /// key's prior state and the trusted binding record's exact digest, so a
 /// concurrent binding change between the snapshot and the commit fails
-/// closed instead of letting the revoke land against a stale key (the
+/// closed, and the revoke never lands against a stale key (the
 /// custody-lane precedent in `deletion.rs`).
 pub(crate) async fn revoke_binding_ctx(
   store: &MetadataStore, entropy: &dyn Entropy, record: &RevocationRecord,
@@ -288,8 +288,8 @@ pub(crate) async fn revoke_binding_ctx(
         return Ok(RevokeStoreOutcome::AlreadyRevoked);
       }
       // A divergent stored record over the same binding is legitimate
-      // partitioned evidence: it merges deterministically instead of
-      // conflicting, so a re-revoke against a foreign record converges
+      // partitioned evidence: it merges deterministically, so a re-revoke
+      // against a foreign record converges
       // (a losing stored record is already-revoked; a winning fresh
       // record replaces it under its exact digest). A stored record for
       // a different binding still fails closed inside the decision.
@@ -308,8 +308,7 @@ pub(crate) async fn revoke_binding_ctx(
     snapshot.revision().clone(),
     vec![
       // The revoke lands only against the exact trusted binding observed
-      // above: a raced binding change conflicts instead of silently
-      // missing the live key.
+      // above: a raced binding change conflicts.
       StoreOperation::Check {
         namespace: binding_namespace,
         key: binding_key,
@@ -419,7 +418,7 @@ pub(crate) async fn is_revoked_ctx(
 }
 
 /// Explicitly clears the local revocation record for `subject`:
-/// the purge is local-only and idempotent — an absent record is a no-op.
+/// the purge is local-only and idempotent: an absent record is a no-op.
 /// It is the operator's deliberate escape from a fat-fingered revoke; a
 /// purge is transient by nature (peers still hold the permanent tombstone
 /// and sync re-delivers it).
@@ -576,8 +575,8 @@ mod tests {
     assert!(is_revoked_ctx(&store, &subject(), &key(7)).await.unwrap());
     assert!(!is_revoked_ctx(&store, &subject(), &key(8)).await.unwrap());
     // The committed record is the family's whole content: the shared
-    // namespace scan decodes it back, and — permanent records being
-    // exempt from every GC pass — it is the only entry the scan finds.
+    // namespace scan decodes it back, and (permanent records being exempt
+    // from every GC pass) it is the only entry the scan finds.
     let known = records::scan_decoded_records(
       &store,
       super::namespace().unwrap(),
@@ -676,8 +675,8 @@ mod tests {
   /// regardless of delivery order: the lexicographic-minimum encoding
   /// replaces the loser through the merge, a local re-revoke against a
   /// winning foreign record reports the idempotent already-revoked
-  /// outcome instead of the old perpetual conflict, and the binding
-  /// stays revoked under the pinned key either way.
+  /// outcome, and the binding stays revoked under the pinned key either
+  /// way.
   #[tokio::test]
   async fn revocations_from_partitioned_issuers_converge_on_the_canonical_winner() {
     let (low_node, low_signing, low_key) = foreign_issuer("node-000000000000000000001", 0x21);
@@ -711,7 +710,7 @@ mod tests {
     assert!(is_revoked_ctx(&store, &subject(), &key(7)).await.unwrap());
 
     // The opposite delivery order converges to the same winner, and the
-    // arriving loser is an unchanged replay rather than a notification.
+    // arriving loser is an unchanged replay that notifies nothing.
     let store = open_store().await;
     trust(&store, &subject(), &key(7)).await;
     trust(&store, &low_node, &low_key).await;
@@ -862,8 +861,8 @@ mod tests {
 /// the child revokes it under deterministic entropy while aborting inside
 /// the backend commit path, and the parent proves the store reopens to
 /// exactly the old (trusted, not revoked) or the new (trusted and revoked
-/// under the exact key) state — never a partial revocation or a damaged
-/// binding — and that the child's transaction reconciles consistently.
+/// under the exact key) state, never a partial revocation or a damaged
+/// binding, and that the child's transaction reconciles consistently.
 #[cfg(all(test, unix, feature = "redb"))]
 mod crash {
   use std::sync::Arc;
@@ -1025,8 +1024,8 @@ mod crash {
     select_point(&backend, point);
     let factory = factory(&backend, &std::path::PathBuf::from(directory));
     // The parent seeded and released the store; retry the cross-process
-    // release window instead of panicking before the scripted crash
-    // point (the same reopen policy the matrix's parent side uses).
+    // release window before the scripted crash point (the same reopen
+    // policy the matrix's parent side uses).
     let store = crate::storage::test_util::crash_reopen::open_store_with_lock_retry(&factory).await;
     match revoke_binding_ctx(
       &store,
@@ -1042,7 +1041,7 @@ mod crash {
 
   /// Every crash boundary reopens to exactly the old or the new state:
   /// the trusted binding is always intact, and the revocation is either
-  /// absent or the exact committed key — never partial or substituted.
+  /// absent or the exact committed key, never partial or substituted.
   /// The matrix runs against every compiled backend (JSON and redb).
   #[tokio::test]
   async fn revoke_crash_boundaries_recover_exact_old_or_new_state() {

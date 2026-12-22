@@ -1,13 +1,13 @@
 //! Bounded runtime status and log observability.
 //!
 //! The status lane proves the public observation of the bounded runtime
-//! responsibilities — lifecycle, sessions, listeners, tasks, queues,
-//! routes, trace metadata, pending transactions, and metadata storage —
-//! while the log-capture lane drives a full workflow with a captured
-//! writer and proves the emitted log stream is real (non-empty) and that
+//! responsibilities: lifecycle, sessions, listeners, tasks, queues,
+//! routes, trace metadata, pending transactions, and metadata storage.
+//! The log-capture lane drives a full workflow with a captured writer and
+//! proves the emitted log stream is real (non-empty) and that
 //! cryptographic secret material (the credential secret) never enters it.
-//! Contextual values — paths, addresses, labels, selectors, bodies,
-//! non-secret identifiers — are allowed in logs by decision; only secret
+//! Contextual values (paths, addresses, labels, selectors, bodies,
+//! non-secret identifiers) are allowed in logs by decision; only secret
 //! bytes are forbidden.
 
 #[cfg(all(test, unix))]
@@ -228,7 +228,7 @@ async fn observability_snapshot_covers_bounded_responsibilities() {
 }
 
 /// A full node workflow emits a real log stream, and cryptographic
-/// secret material — the issued credential secret — never enters it.
+/// secret material (the issued credential secret) never enters it.
 /// Contextual values (paths, addresses, bodies, labels, selectors) may
 /// appear by decision; only secret bytes are forbidden.
 ///
@@ -386,9 +386,8 @@ impl PacketConsumer for DrainAll {
 }
 
 /// a finished packet pump is reaped from the
-/// supervisor's task set as it completes, so the background-task
-/// counter returns to its baseline instead of growing by one per
-/// completed stream until shutdown.
+/// supervisor's task set as it completes, so the background-task counter
+/// returns to its baseline once the streams complete.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn finished_packet_pumps_are_reaped_from_the_task_set() {
   const REAP_PROTOCOL: &str = "example.org/protocols/observability-reap";

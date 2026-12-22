@@ -10,10 +10,9 @@
 //!    healthy path needs no dials at all.
 //! 2. **Dial racing the binding spread.** A member dial fired before the
 //!    target's trusted binding has spread fails with the typed retryable
-//!    `NotFound` — never an authentication failure — and a bounded retry
-//!    succeeds once one forced sync round carries the binding. A dial against a
-//!    member that can never be known pins the same typed refusal
-//!    deterministically.
+//!    `NotFound`, never an authentication failure, and a bounded retry succeeds
+//!    once one forced sync round carries the binding. A dial against a member
+//!    that can never be known pins the same typed refusal deterministically.
 
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
@@ -22,7 +21,7 @@ mod common;
 
 use common::{MemoryStorageFactory, ScriptedKeys, merge_with_retry};
 // The shared multi-cluster gate: the lanes
-// serialize so each cluster owns the machine while it runs — in this
+// serialize so each cluster owns the machine while it runs: in this
 // process through the gate's async mutex and across test-file
 // processes through the kernel file lock under `target/`, so
 // cross-file cluster parallelism is bounded machine-wide too (a
@@ -189,7 +188,7 @@ async fn an_unhealthy_node_dials_its_way_back_to_target() {
   .await;
 
   // The derived target is k(5) = 3 everywhere (the shipped table), and
-  // the hub — four sessions — is healthy without any maintenance work.
+  // the hub (four sessions) is healthy without any maintenance work.
   for node in &nodes {
     let view = connection_degree(node).await;
     assert_eq!(view.target(), 3, "k(5) = 3 for {}", node.id);
@@ -309,15 +308,14 @@ async fn a_member_dial_racing_the_binding_spread_is_typed_retryable() {
   merge_with_retry(&dialer.handle, &hub.handle, hub.endpoint.clone()).await;
 
   // The racing dial against the joined member: the binding spread is a
-  // convergence race, and the migrated connect retries the retryable
-  // `NotFound`, so three outcomes are all contract-honoring — the dial
+  // convergence race, and the connect path retries the retryable
+  // `NotFound`, so three outcomes are all contract-honoring: the dial
   // succeeds once the binding spread lands; it exhausts the retry
   // budget still `NotFound` (the binding never spread to the dialer);
   // or a retry lands after the local spread but before the member
   // learned the dialer's own binding, and the responder's refusal
-  // crosses the wire as the generic `AuthenticationFailed`. What is
-  // never acceptable is `NotTrusted`: a contradicted binding is a
-  // contract violation, not a convergence state.
+  // crosses the wire as the generic `AuthenticationFailed`. `NotTrusted`
+  // is never acceptable: a contradicted binding is a contract violation.
   let raced = match dialer
     .handle
     .connect(member.endpoint.clone(), member.id.clone())

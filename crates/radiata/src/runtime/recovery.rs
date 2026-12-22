@@ -34,7 +34,7 @@ use crate::{
 
 /// Runs the recovery-observation worker: one long-lived task that owns
 /// the recovery cadence and, per tick, runs the recovery tick followed
-/// by the retention sweeps — the exact work the supervisor's
+/// by the retention sweeps, the exact work the supervisor's
 /// select loop would otherwise await inline, so slow
 /// storage never parks control-plane reads and packet admission
 /// behind a tick.
@@ -44,10 +44,10 @@ use crate::{
 /// still in flight, never queueing either. A tick is an observation of
 /// current state (session table, member table, retention deadlines), not
 /// an event to process, so a skipped tick loses nothing the next one
-/// would not recompute — while queueing or merging would only stack
-/// stale observations behind a slow store. Bounded accounting (audit
-/// item 4's lesson): exactly one task for the node's lifetime, aborted
-/// and awaited by the shutdown path — never one spawned task per tick.
+/// would not recompute: queueing or merging would only stack
+/// stale observations behind a slow store. Bounded accounting:
+/// exactly one task for the node's lifetime, aborted
+/// and awaited by the shutdown path, never one spawned task per tick.
 pub(super) async fn run_recovery_worker_with_schedule(state: Arc<TickState>, schedule: &str) {
   let shutdown = state.shutdown.clone();
   let body_state = Arc::clone(&state);
@@ -59,9 +59,9 @@ pub(super) async fn run_recovery_worker_with_schedule(state: Arc<TickState>, sch
 }
 
 /// One recovery pass: the recovery tick plus the retention sweeps. The
-/// trigger evaluation pass moved to its own one-second cadence (see
-/// `retention::run_trigger_evaluation_worker`), so a coarser recovery
-/// cadence does not delay trigger registration or the event cache.
+/// trigger evaluation pass runs on its own one-second cadence (see
+/// `retention::run_trigger_evaluation_worker`), so the coarser recovery
+/// cadence never delays trigger registration or the event cache.
 async fn recovery_pass(state: &TickState) {
   // A failed tick (store outage, tombstone scan failure) must stay
   // visible: silent drops would starve recovery diagnostics.
@@ -76,7 +76,7 @@ async fn recovery_pass(state: &TickState) {
 
 /// The cleaned and left node sets behind the recovery exclusions and the
 /// member status annotations, kept distinct so a cleaned member still
-/// annotates as [`MemberStatus::Cleaned`] rather than left.
+/// annotates as [`MemberStatus::Cleaned`] even when it also left.
 #[derive(Clone, Default)]
 pub(super) struct Departed {
   cleaned: BTreeSet<NodeId>,
@@ -133,8 +133,8 @@ impl Supervisor {
 /// The public recovery observation over the shared controller, with the
 /// poisoned-lock fallback shared by the supervisor's read view and the
 /// recovery worker's before/after emission check: a poisoned lock only
-/// costs the observation — the view reports the recovering fallback
-/// instead of failing the read.
+/// costs the observation, and the view reports the recovering fallback
+/// while the read still answers.
 fn controller_view(recovery: &Arc<Mutex<RecoveryController>>) -> RecoveryView {
   match recovery.lock() {
     Ok(controller) => recovery_view(&controller),
@@ -144,7 +144,7 @@ fn controller_view(recovery: &Arc<Mutex<RecoveryController>>) -> RecoveryView {
 
 /// The full recovery universe with EVERY published endpoint per
 /// member: a multi-homed member's later endpoints stay dial candidates,
-/// and both dial planes rotate through them per member — one serial per
+/// and both dial planes rotate through them per member: one serial per
 /// member, advanced once per dial of that member (endpoint-level
 /// failover), so a member whose first endpoint is unreachable is still
 /// reached on the others. The degree plane
@@ -156,15 +156,15 @@ pub(super) async fn known_online_member_endpoints(
 ) -> Result<BTreeMap<NodeId, Vec<Endpoint>>> {
   // Departed identities (left or cleaned) are no longer cluster
   // members: they never enter the member table, so the recovery plane
-  // cannot count one as pending — that would keep the controller
+  // cannot count one as pending: that would keep the controller
   // Recovering forever, never quiescent, attempts unbounded, and peg
   // the dial backoff at its maximum for every future partition.
   let excluded = departed_exclusions(cache, store).await?.union();
   // The member table IS the recovery universe: every member with a
   // trusted binding, a live descriptor, and a published endpoint is a
   // retry candidate while the node is isolated. Scanning it every tick
-  // (not once at startup) is what lets a first-join leaf — whose
-  // descriptor table filled only after its first recovery tick —
+  // (not once at startup) is what lets a first-join leaf (whose
+  // descriptor table filled only after its first recovery tick)
   // still dial a different member after its bootstrap dies.
   let bindings = trusted_bindings(store).await?;
   let snapshot = store.snapshot().await?;
@@ -187,8 +187,8 @@ pub(super) async fn known_online_member_endpoints(
       continue;
     }
     if descriptor.endpoints().is_empty() {
-      // No published endpoint: recovery stays best-effort, but the
-      // skip is visible in diagnostics instead of silent.
+      // No published endpoint: recovery stays best-effort, and the
+      // skip is visible in diagnostics.
       tracing::debug!(member = %node.as_str(), "no published endpoint; skipped");
       continue;
     }
@@ -201,7 +201,7 @@ impl TickState {
   /// One recovery observation tick: feed the controller the member-table
   /// set (the recovery universe) and the current direct sessions, prune
   /// one redundant recovery-dialed edge per cooldown while connected,
-  /// then — while fully isolated — dial unreachable members whose
+  /// then, while fully isolated, dial unreachable members whose
   /// endpoints are published, through the configured bounded fan-out
   /// (recovery restores authenticated path connectivity to known members
   /// and quiesces; it never dials strangers or the local node, so it
@@ -260,7 +260,7 @@ impl TickState {
     self.maybe_prune_recovery_edges(&direct)?;
     // The documented in-flight bound (the counter bounds in-flight
     // dials, not lifetime volume): checked here to skip the whole step
-    // when already full, and re-checked before EVERY spawn below —
+    // when already full, and re-checked before EVERY spawn below:
     // slots held by previous ticks' dials free up between ticks, so a
     // pre-batch check alone would admit up to `2*fan_out - 1`
     // concurrent dials.
@@ -345,9 +345,9 @@ impl TickState {
   /// the bridge across a partition, so reclaiming it here would re-split
   /// the partition it just healed. It retires with its session (peer
   /// offline, teardown, or shutdown), or is reclaimed by the probe plane
-  /// itself once its bounded lifetime elapses — that plane re-probes in
+  /// itself once its bounded lifetime elapses (that plane re-probes in
   /// the same tick, so the rotation never leaves the node without a
-  /// bridge attempt — and the degree plane's cap of one live probe edge
+  /// bridge attempt), and the degree plane's cap of one live probe edge
   /// per node keeps it from accumulating. A probe edge still counts as a
   /// non-reclaimable edge for the star-preservation rule above: it is a
   /// live route this prune never cuts.
@@ -433,9 +433,9 @@ impl TickState {
 /// Whether one session edge is reclaimable by the redundancy prune: only a
 /// recovery-dialed edge is. Caller-configured, application, and inbound
 /// sessions are the node's own topology, and a bridge-probe edge is the
-/// route across the partition it healed — cutting it would re-split what
+/// route across the partition it healed: cutting it would re-split what
 /// the probe just joined (the degree plane's one-live-probe-edge cap
-/// keeps probe edges from accumulating instead).
+/// keeps probe edges from accumulating).
 fn reclaimable(entry: &SessionEntry) -> bool {
   entry.dial_class() == DialClass::Recovery
 }
@@ -443,13 +443,11 @@ fn reclaimable(entry: &SessionEntry) -> bool {
 /// One scoped in-flight dial slot: [`DialPermit::acquire`] increments
 /// the plane's pending counter and the permit's `Drop` decrements it
 /// exactly once. The permit is a live local across the dial's await, so
-/// every exit path of the dial task — successful completion, the dial's
+/// every exit path of the dial task (successful completion, the dial's
 /// error return, a panic unwinding through a caller-supplied transport's
-/// future, or the shutdown path's abort — runs the drop and releases the
-/// slot. A manual `fetch_add`/`fetch_sub` pair decremented only after the
-/// await would skip the decrement on any panic or cancellation, and the
-/// stranded slot would suppress later maintenance/probe ticks or consume a
-/// recovery fan-out budget for the incarnation's remainder.
+/// future, or the shutdown path's abort) runs the drop and releases the
+/// slot. A stranded slot would suppress later maintenance/probe ticks or
+/// consume a recovery fan-out budget for the incarnation's remainder.
 pub(super) struct DialPermit {
   pending: Arc<AtomicUsize>,
 }
@@ -471,7 +469,7 @@ impl Drop for DialPermit {
 
 /// The plane-owned failure diagnostics the shared dial lifecycle calls
 /// when a member dial resolves to an error: each plane keeps its own
-/// log target, level, and message — a recovery failure is expected while
+/// log target, level, and message: a recovery failure is expected while
 /// a peer restarts and surfaces at warn for the controller's next
 /// observation tick; a maintenance failure is best-effort by contract
 /// and stays at debug.
@@ -483,10 +481,10 @@ pub(super) type DialFailureReport = fn(&NodeId, &Error);
 /// slot releases on completion, panic unwind, or cancellation), and
 /// register the JoinHandle with the tracked connection-task set the
 /// recovery tick reaps and the shutdown path drains. The planes keep
-/// their own selection policies and budgets — the caller picks the
+/// their own selection policies and budgets: the caller picks the
 /// counter the permit bounds, the edge class the session entry carries,
 /// and the failure diagnostics; the helper owns only the execution and
-/// tracking mechanics both planes repeated.
+/// tracking mechanics.
 ///
 /// Outcomes feed the selection policy only after the transport resolves:
 /// an endpoint whose scheme has no registered transport fails before
@@ -522,7 +520,7 @@ pub(super) fn spawn_member_dial(
   // The dial's outcome feeds the endpoint-selection policy's observation
   // table (a no-op under the default published-order policy): the scheme
   // keyed EWMA is what the outcome-weighted built-in ranks candidates
-  // from. Strictly observational — the dial path itself never branches
+  // from. Strictly observational: the dial path itself never branches
   // on it.
   let selector = state.endpoint_selector().clone();
   let dial = tokio::spawn(async move {
@@ -556,7 +554,7 @@ pub(super) fn spawn_member_dial(
   // recovery tick reaps (finished handles) and the shutdown path drains
   // inside its bounded cooperative window, aborting only the stragglers:
   // an in-flight dial is owned and torn down with
-  // the node instead of outliving it.
+  // the node.
   if let Ok(mut handles) = state.connection_tasks().lock() {
     handles.push(dial);
   }
@@ -565,7 +563,7 @@ pub(super) fn spawn_member_dial(
 /// The recovery plane's failure diagnostics for the shared dial
 /// lifecycle: a refused dial is expected while a peer restarts; the
 /// failure surfaces at warn for the recovery controller's next
-/// observation tick instead of vanishing here.
+/// observation tick.
 fn report_recovery_dial_failure(peer: &NodeId, error: &Error) {
   tracing::warn!(
     peer = %peer.as_str(),
@@ -658,8 +656,8 @@ mod tests {
   /// schedule-level serial fails this whenever
   /// gcd(candidate_count, endpoint_count) > 1 (the aliasing above);
   /// per-member serials sweep unconditionally. Driven through the
-  /// endpoint selector — the shared implementation the recovery and
-  /// degree planes both resolve through — with the default
+  /// endpoint selector, the shared implementation the recovery and
+  /// degree planes both resolve through, with the default
   /// published-order policy, so the contract pins the exact rotation
   /// the planes run.
   #[test]
@@ -791,7 +789,7 @@ mod tests {
 
   /// Boundedness of the derived recovery tick:
   /// while one tick's storage IO never resolves, NO further tick work
-  /// piles up behind it — after two more schedule deadlines fire, exactly
+  /// piles up behind it: after two more schedule deadlines fire, exactly
   /// one gated snapshot has been entered. A spawn-per-tick or queued
   /// design would start one tick per deadline and grow the
   /// counter; the single worker (and sched's in-flight skip) holds the
@@ -952,11 +950,10 @@ mod tests {
   }
 
   /// A caller-registered transport whose connect future counts the
-  /// attempt and then panics mid-dial — a custom
+  /// attempt and then panics mid-dial: a custom
   /// transport future unwinding through the dial task. The attempt
   /// counter is the observable: it rising again after the panic proves a
-  /// later dial still launched, which the leaked in-flight counter made
-  /// impossible.
+  /// later dial still launched.
   #[derive(Debug)]
   struct PanickingWire {
     attempts: Arc<AtomicUsize>,
@@ -981,7 +978,7 @@ mod tests {
   }
 
   /// Installs one dialable member (descriptor plus trusted binding)
-  /// straight into the reference factory's state — the same pair
+  /// straight into the reference factory's state, the same pair
   /// `test_support::install_member` lays through the supervisor's store,
   /// injected here before the runtime opens the factory: the real
   /// supervision path owns the store from `spawn_runtime` on, and the
@@ -1015,8 +1012,8 @@ mod tests {
     );
   }
 
-  /// Boots a node through the REAL supervision path — `spawn_runtime` →
-  /// `supervise`, the same construction `NodeBuilder::start` performs —
+  /// Boots a node through the REAL supervision path (`spawn_runtime` then
+  /// `supervise`, the same construction `NodeBuilder::start` performs)
   /// and hands the test the tracked connection-task registry the
   /// shutdown path drains, so the test observes exactly the handles
   /// `into_dependencies` aborts and `finish_shutdown` awaits.
@@ -1032,7 +1029,7 @@ mod tests {
       Arc::new(crate::identity::testing::SequenceEntropy::default());
     let mut extensions = crate::extension_registry::ExtensionRegistry::new();
     extensions.register_default().unwrap();
-    // The panicking custom transport the regression dials through,
+    // The panicking custom transport the panic tests dial through,
     // under its own scheme name: only endpoints that advertise it
     // resolve here, so the other fixtures never touch it.
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -1098,22 +1095,22 @@ mod tests {
   /// shutdown path end to end: the node's recovery worker dials a
   /// member whose endpoint parks in the TLS handshake against a silent
   /// peer (a 30s dial deadline holds it there), then
-  /// `RuntimeClient::shutdown` — control message → `into_dependencies`
-  /// → `finish_shutdown` → reply — must (a) resolve far inside that
+  /// `RuntimeClient::shutdown` (the control message, `into_dependencies`,
+  /// `finish_shutdown`, and the reply) must (a) resolve far inside that
   /// deadline because the dial is aborted, and (b) leave the dial task
   /// finished by then: `finish_shutdown` awaits every drained handle
   /// before the reply resolves, so the dial's transport drops with it
   /// and the silent peer observes the connection close with the reply.
-  /// A detached dial (the finding's shape) holds the socket until the
-  /// deadline: the registration poll and the close poll both time out.
+  /// A detached dial would hold the socket until the deadline, and the
+  /// registration poll and the close poll would both time out.
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn shutdown_aborts_and_awaits_an_in_flight_recovery_dial() {
     let reference = Arc::new(crate::storage::contract::ReferenceFactory::new(
       crate::storage::contract::required_capabilities(),
     ));
-    // A dial deadline far beyond every box below — a parked dial must be
-    // observable as parked, not as briefly slow — and a fan-out of one,
-    // so exactly one dial is ever in flight for the one member.
+    // A dial deadline far beyond every box below, so a parked dial is
+    // observable as parked and never as briefly slow, and a fan-out of
+    // one, so exactly one dial is ever in flight for the one member.
     let config = NodeConfig::new()
       .with_dial_deadline(std::time::Duration::from_secs(30))
       .unwrap()
@@ -1150,8 +1147,7 @@ mod tests {
     .expect("the recovery tick must dial the silent member");
 
     // The parked dial's JoinHandle must sit in the tracked set the
-    // shutdown path drains — an empty set is the finding's detached
-    // shape.
+    // shutdown path drains: an empty set means the dial is detached.
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
       loop {
         if !connection_tasks.lock().unwrap().is_empty() {
@@ -1173,7 +1169,7 @@ mod tests {
     // (b) The dial task was aborted and awaited BEFORE the reply
     // resolved (finish_shutdown awaits every drained handle first), so
     // its transport is gone and the silent peer sees the connection
-    // close immediately — the box only tolerates the peer-side read
+    // close immediately: the box only tolerates the peer-side read
     // wakeup, never a lingering dial.
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
       loop {
@@ -1190,9 +1186,9 @@ mod tests {
 
   /// The in-flight bound, through the real recovery tick: while a
   /// previous step's dial stays parked against a silent peer, the next
-  /// step must hold the in-flight count AT the fan-out bound instead of
-  /// overshooting to `2*fan_out - 1` — the pre-batch gate alone admits
-  /// the overshoot because a slot frees between the steps. Member 101's
+  /// step must hold the in-flight count AT the fan-out bound, clear of
+  /// the `2*fan_out - 1` overshoot the pre-batch gate alone admits
+  /// because a slot frees between the steps. Member 101's
   /// first endpoint refuses connections (its slot frees inside the poll
   /// below), so the second step starts with one held slot and a fan-out
   /// of two: exactly one further dial may launch.
@@ -1231,7 +1227,7 @@ mod tests {
     install_member(&supervisor, &reference, 102, &[second_port]).await;
 
     // Step 1 (attempt 1): 101 dials its refused first endpoint and 102
-    // parks against the silent peer — two slots taken, then one. The
+    // parks against the silent peer: two slots taken, then one. The
     // poll also awaits the parked dial's accept, since the connection
     // lands asynchronously.
     ticks.recovery_tick().await.unwrap();
@@ -1257,8 +1253,8 @@ mod tests {
     );
 
     // Step 2 (attempt 2, once the backoff comes due): one held slot,
-    // fan-out two — the step must stop at the bound instead of spawning
-    // both targets, which would park three dials in flight.
+    // fan-out two: the step must stop at the bound, since spawning
+    // both targets would park three dials in flight.
     tokio::time::timeout(std::time::Duration::from_secs(6), async {
       loop {
         if ticks
@@ -1305,8 +1301,8 @@ mod tests {
   }
 
   /// The scoped permit is the dial slot's mechanism: whichever way the dial
-  /// task's future ends — completion, a panic unwinding through it, or
-  /// the shutdown path's cancellation — the drop runs and the counter
+  /// task's future ends (completion, a panic unwinding through it, or
+  /// the shutdown path's cancellation) the drop runs and the counter
   /// returns to its pre-acquisition value. (The completion path is the
   /// ordinary dial tests above.)
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1348,11 +1344,9 @@ mod tests {
 
   /// The recovery shape, through the real supervision path: a
   /// caller-supplied transport whose connect future panics mid-dial must
-  /// not strand its fan-out slot. A manual `fetch_add`/`fetch_sub`
-  /// pair decremented after the await would skip the decrement on a
-  /// panic; the fan-out gate would then defer every later recovery step
-  /// for the incarnation and the attempt counter would freeze at one. The
-  /// scoped permit releases on the unwind, so the plane keeps dialing.
+  /// not strand its fan-out slot. The scoped permit releases on the
+  /// unwind, so the plane keeps dialing, the fan-out gate admits the
+  /// next step, and the attempt counter keeps climbing.
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn a_panicking_transport_future_releases_its_recovery_slot() {
     let reference = Arc::new(crate::storage::contract::ReferenceFactory::new(
@@ -1414,7 +1408,8 @@ mod tests {
   /// dial path: a member whose first published endpoint (wss) refuses
   /// connections marks that scheme failed when the dial settles, and the
   /// member's next dial lands on its second, unobserved endpoint
-  /// (panicwire) instead of hammering the failing scheme — the selector
+  /// (panicwire) once the observed refusal marks that scheme failed, so
+  /// the next dial leaves the failing scheme alone: the selector
   /// reordered the validated candidate set from observed outcomes.
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn an_observed_dial_failure_reorders_the_member_s_next_dial() {
@@ -1478,7 +1473,7 @@ mod tests {
     // published-order rotation would return to the wss endpoint, but the
     // outcome-weighted policy has wss marked failed and panicwire still
     // unobserved, so the member's candidate set reordered and attempt 3
-    // dials panicwire again — the panicking transport's attempt counter
+    // dials panicwire again: the panicking transport's attempt counter
     // only reaches 2 when the observation path drove the reorder.
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
       loop {
@@ -1494,7 +1489,7 @@ mod tests {
   }
 
   /// A poisoned recovery controller reports the controller's named
-  /// internal error instead of a generic one: the lock-poison diagnostic
+  /// internal error, so the lock-poison diagnostic
   /// stays uniform with the other shared tables.
   #[tokio::test]
   async fn recovery_tick_reports_the_named_recovery_controller_error_on_a_poisoned_controller() {
@@ -1522,7 +1517,7 @@ mod tests {
   /// The bridge probe's landed edge is never reclaimed by the redundancy
   /// prune. Two sub-partitions of a six-node cluster: this node's half
   /// (101, 102) is connected, the probe edge (105) is the route across to
-  /// the far half, and member 104 is still unreachable — cutting the probe
+  /// the far half, and member 104 is still unreachable: cutting the probe
   /// edge would re-split the partition it just joined. The prune keeps
   /// working in the same tick (the recovery-dialed edge 103 is reclaimed
   /// because a caller edge remains), and it still leaves the probe edge
@@ -1571,7 +1566,7 @@ mod tests {
     );
 
     // Partitioned: the prune reclaims the redundant recovery-dialed edge
-    // and must leave the probe edge in place — it is the only route
+    // and must leave the probe edge in place: it is the only route
     // across the partition.
     ticks.recovery_tick().await.unwrap();
     assert_eq!(
@@ -1593,8 +1588,8 @@ mod tests {
 
     // The mesh completes: the far half reconnects (103 through a caller
     // dial, 104 directly), so every known member has an authenticated
-    // path. The probe edge is still not reclaimed — a cut would re-split
-    // the partition it healed — while the caller edges stay put.
+    // path. The probe edge is still not reclaimed (a cut would re-split
+    // the partition it healed), while the caller edges stay put.
     for seed in [103, 104] {
       insert_live_session(
         &sessions,

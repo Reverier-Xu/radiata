@@ -119,13 +119,12 @@ pub(crate) fn decode_stored_row(bytes: &[u8]) -> Result<NodeDescriptor> {
 /// side lives in `crate::reconcile::plane`).
 ///
 /// Applies one received page over a standalone factory handle (unit/offline
-/// test path): the store accepts
-/// only a strictly greater revision, so stale, repeated, downgraded, and
-/// replayed descriptors cannot replace a newer record. One batched
-/// transaction for the whole page — the per-descriptor decisions live in
-/// the store module beside the single-descriptor commit they mirror — so
-/// a page costs one durable commit, not one per descriptor. Returns the
-/// installed descriptor count.
+/// test path): the store accepts only a strictly greater revision, so
+/// stale, repeated, downgraded, and replayed descriptors cannot replace a
+/// newer record. One batched transaction for the whole page, with the
+/// per-descriptor decisions in the store module beside the
+/// single-descriptor commit they mirror, so a page costs one durable
+/// commit. Returns the installed descriptor count.
 #[cfg(test)]
 pub(crate) async fn apply_page(
   factory: &std::sync::Arc<dyn crate::provider::StorageFactory>, page: &MembershipPage,
@@ -143,11 +142,11 @@ pub(crate) async fn apply_page(
 /// The single canonical descriptor decoder: wire rules and error strings
 /// live in exactly one place. Entries are trusted through the session
 /// that delivered them, so decoding checks only schema, version, and
-/// canonical wire rules. Both record shapes are accepted: the
-/// current version 2 (capability labels) and the previous version 1
-/// fixture shape (no labels, empty label set).
+/// canonical wire rules. Both record shapes are accepted: version 2
+/// records carry capability labels, and version 1 records carry no labels
+/// and decode to an empty label set.
 pub(crate) fn decode_descriptor(bytes: &[u8]) -> Result<NodeDescriptor> {
-  // The current record shape (version 2) carries capability labels.
+  // The version 2 record shape carries capability labels.
   if let Ok(wire) =
     decode_canonical::<super::DescriptorWire>(bytes, crate::protocol::CONTROL_CBOR_LIMITS)
     && encode_canonical(&wire, crate::protocol::CONTROL_CBOR_LIMITS)
@@ -166,9 +165,9 @@ pub(crate) fn decode_descriptor(bytes: &[u8]) -> Result<NodeDescriptor> {
       },
     );
   }
-  // The previous fixture shape (record version 1) ends at the `version`
-  // element; a strict version 2 decode fails on the missing labels and
-  // the record falls back to this shape.
+  // A record-version-1 descriptor ends at the `version` element; a strict
+  // version 2 decode fails on the missing labels and the record decodes
+  // through this shape.
   let wire: super::PreviousDescriptorWire =
     decode_canonical(bytes, crate::protocol::CONTROL_CBOR_LIMITS)
       .map_err(|_| Error::invalid_input("node descriptor decode"))?;
@@ -297,7 +296,7 @@ mod tests {
     let encoded = page.encode().unwrap();
     let decoded = MembershipPage::decode(&encoded).unwrap();
     // The repair slice: the page repairs the stale receiver exactly
-    // once (the row applies), and re-applying is idempotent — no
+    // once (the row applies), and re-applying is idempotent: no
     // downgrade, no duplicate install.
     assert_eq!(
       apply_page(&receiver, &decoded).await.unwrap(),
@@ -376,8 +375,8 @@ mod label_fixture_tests {
     )
   }
 
-  /// Current fixtures: a version 2 descriptor round-trips its capability
-  /// labels canonically.
+  /// A version 2 descriptor round-trips its capability labels
+  /// canonically.
   #[test]
   fn version_two_descriptor_round_trips_labels() {
     let descriptor = base(1).with_labels(
@@ -395,12 +394,12 @@ mod label_fixture_tests {
     assert_eq!(decoded.encode().unwrap(), bytes);
   }
 
-  /// Previous fixtures: a version 1 record (no labels element) decodes to
-  /// an empty label set and re-encodes as version 2.
+  /// A record-version-1 descriptor (no labels element) decodes to an
+  /// empty label set and re-encodes as version 2.
   #[test]
   fn version_one_descriptor_decodes_with_empty_labels() {
     let previous = base(2);
-    // Hand-encode the previous wire shape (record_version 1).
+    // Hand-encode a record-version-1 descriptor.
     let wire = super::super::PreviousDescriptorWire {
       schema: NODE_DESCRIPTOR_SCHEMA.to_owned(),
       record_version: 1,
@@ -421,8 +420,8 @@ mod label_fixture_tests {
     assert_eq!(decoded.revision(), previous.revision());
   }
 
-  /// Reordered or duplicate capability labels fail closed instead of
-  /// silently normalizing, keeping descriptor digests deterministic.
+  /// Reordered or duplicate capability labels fail closed, keeping
+  /// descriptor digests deterministic.
   #[test]
   fn noncanonical_label_order_fails_closed() {
     let descriptor = base(3).with_labels(

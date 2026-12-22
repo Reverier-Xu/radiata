@@ -94,8 +94,7 @@ const EVERY_SECOND: &str = "{*}-{*}-{*}T{*}:{*}:{*}Z";
 
 /// A time trigger fires per its `sched` schedule through the runtime's
 /// own dispatch engine (no manual pass), each fire is observable through
-/// the additive `TriggerFired` event, and a stale tick is skipped rather
-/// than replayed.
+/// the additive `TriggerFired` event, and a stale tick is skipped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_time_trigger_fires_per_its_schedule_and_skips_stale_ticks() {
   let runs = Arc::new(AtomicUsize::new(0));
@@ -116,7 +115,7 @@ async fn a_time_trigger_fires_per_its_schedule_and_skips_stale_ticks() {
 
   // The schedule fires once per second through the sched table; wait
   // for at least two runs, then hold for a beat and check the count
-  // tracks the elapsed wall clock rather than exploding.
+  // tracks the elapsed wall clock.
   let started = Instant::now();
   while runs.load(Ordering::SeqCst) < 2 {
     assert!(
@@ -151,7 +150,7 @@ async fn a_time_trigger_fires_per_its_schedule_and_skips_stale_ticks() {
 /// An event trigger fires on a predicate match against the live
 /// resource-change stream (the emit-side evaluation), and while the
 /// target is in flight further matching events are skipped per the
-/// overlap policy — one run, never a queue.
+/// overlap policy: one run, never a queue.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_event_trigger_matches_the_stream_and_skips_overlapping_fires() {
   let runs = Arc::new(AtomicUsize::new(0));
@@ -218,8 +217,7 @@ async fn an_event_trigger_matches_the_stream_and_skips_overlapping_fires() {
     if index == 0 {
       // The engine dispatches events sequentially: the second event must
       // land only once the first fire's admission is bookkept (the parked
-      // target has entered), so wait for that observable state instead of
-      // guessing a beat.
+      // target has entered), so wait for that observable state.
       let started = Instant::now();
       while runs.load(Ordering::SeqCst) < 1 {
         assert!(

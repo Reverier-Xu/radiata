@@ -6,7 +6,7 @@
 //! The seam is pull-shaped: every dial of a member asks the selector once.
 //! The caller hands over the member's candidate set exactly as the
 //! authoritative member-table descriptor published it (see
-//! `runtime/recovery.rs::known_online_member_endpoints` — the recovery
+//! `runtime/recovery.rs::known_online_member_endpoints`: the recovery
 //! scan, the degree maintenance tick, and the bridge probe all read the
 //! same descriptor lists), and the selector returns the one endpoint that
 //! dial consumes. The dial planes keep their own budgets, schedules, and
@@ -17,8 +17,8 @@
 //! A policy never speaks in endpoint values: it orders the validated
 //! candidate set by returning a permutation (possibly a filtered subset)
 //! of candidate *indices*. The selector drops any index outside the
-//! candidate set before use, so a custom policy — buggy, hostile, or
-//! merely confused — can never make the node dial an endpoint the member's
+//! candidate set before use, so a custom policy (buggy, hostile, or
+//! merely confused) can never make the node dial an endpoint the member's
 //! descriptor did not publish. With no dialable ordering left the dial is
 //! skipped and the member stays a candidate for a later tick.
 //!
@@ -29,8 +29,8 @@
 //! probe): each dial of a member advances that member's own serial,
 //! wrapping per member, and the dial lands on the serial's position in the
 //! policy-ordered candidates. Per-member serials decouple member selection
-//! from endpoint rotation — the failover liveness contract pinned by the
-//! recovery suite's exhaustive sweep test — and one shared serial map
+//! from endpoint rotation (the failover liveness contract pinned by the
+//! recovery suite's exhaustive sweep test), and one shared serial map
 //! keeps the runtime dial planes rotating a member's endpoints together.
 //! Under the default [`PublishedOrderPolicy`] the ordering is the identity
 //! over the published list.
@@ -47,7 +47,7 @@ use crate::{Endpoint, Error, NodeId, QualifiedTag, Result, TransportName};
 /// One dial outcome an observant policy can learn from: the dial
 /// established its session (carrying the connect-plus-bootstrap elapsed
 /// time) or it failed (refused, timed out, reset). Strictly observational
-/// input — the policies below reorder candidates from these marks and
+/// input: the policies below reorder candidates from these marks and
 /// never invent quality for a scheme they have not observed.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug)]
@@ -64,11 +64,11 @@ pub enum DialObservation {
 /// [`crate::ExtensionRegistry::register_default`], caller policies under
 /// caller-owned domains through
 /// [`crate::ExtensionRegistry::register_endpoint_policy`]), and the node's
-/// effective instance resolves once in the registration channel — the
+/// effective instance resolves once in the registration channel: the
 /// same discipline as the next-hop route policy.
 ///
 /// The returned ordering is an index sequence over `candidates` in
-/// dial-preference order — typically a permutation (possibly a filtered
+/// dial-preference order, typically a permutation (possibly a filtered
 /// subset); the selector drops out-of-range indices fail-closed and
 /// does not deduplicate, so a policy that repeats an index pins that
 /// member's dial to one endpoint (reordering is the maximum damage a
@@ -87,7 +87,7 @@ pub trait EndpointSelectionPolicy: fmt::Debug + Send + Sync + 'static {
 
 /// Parses one built-in policy's well-known tag literal once; the
 /// impossible parse failure of a fixed canonical constant surfaces as an
-/// internal error instead of a panic (the same shape as the routing
+/// internal error (the same shape as the routing
 /// registry's built-in tags).
 fn builtin_tag(
   slot: &'static OnceLock<std::result::Result<QualifiedTag, ()>>, literal: &'static str,
@@ -100,7 +100,7 @@ fn builtin_tag(
 
 /// The default built-in: the published-order rotation. The ordering is the
 /// identity over the candidate list, so the selector's per-member serial
-/// lands each dial on `(serial − 1) mod len`. Registered under
+/// lands each dial on `(serial - 1) mod len`. Registered under
 /// [`Self::TAG`] by the default pass and resolved as the effective policy
 /// whenever the node configures no preference list and no explicit policy
 /// tag.
@@ -130,9 +130,9 @@ impl EndpointSelectionPolicy for PublishedOrderPolicy {
 /// NodeConfig-declared scheme preference list (e.g. `wss` before `tcp`).
 /// A candidate whose scheme sits in the list ranks by list position; a
 /// candidate with an unknown (or unpreferred) scheme keeps its published
-/// position after every preferred one — the per-candidate fallback is the
+/// position after every preferred one (the per-candidate fallback is the
 /// fail-safe, so no registration or reachability knowledge is needed to
-/// stay correct. With no observations and no list the ordering is exactly
+/// stay correct). With no observations and no list the ordering is exactly
 /// published order.
 ///
 /// The node builder resolves the config's preference list into an
@@ -158,8 +158,8 @@ impl PreferenceOrderPolicy {
 
   /// Builds the policy over one scheme preference list. An empty list is
   /// the no-preference shape: every candidate falls back to published
-  /// order. (The config surface validates the caller's list — nonempty
-  /// and duplicate-free — before it reaches here.)
+  /// order. (The config surface validates the caller's list, nonempty
+  /// and duplicate-free, before it reaches here.)
   pub fn new(preference: Vec<TransportName>) -> Self {
     Self { preference }
   }
@@ -169,8 +169,8 @@ impl EndpointSelectionPolicy for PreferenceOrderPolicy {
   fn rank_candidates(&self, _member: &NodeId, candidates: &[Endpoint]) -> Vec<usize> {
     // A stable sort over the published indices: candidates whose scheme
     // is preferred rank by list position, everything else keeps its
-    // published order behind them. (An explicit group key, not
-    // `Option`'s own ordering — `None` sorts *before* `Some`.)
+    // published order behind them. (An explicit group key: `Option`'s own
+    // ordering would sort `None` before `Some`.)
     let mut ranked: Vec<usize> = (0..candidates.len()).collect();
     ranked.sort_by_key(|&index| {
       match self
@@ -208,21 +208,20 @@ struct SchemeOutcome {
 /// The outcome-weighted built-in: orders candidates by each scheme's
 /// recent dial outcomes, observed node-wide through
 /// [`EndpointSelector::observe_outcome`] (the shared dial lifecycle feeds
-/// every member dial's result). Strictly observant, never creative — the
+/// every member dial's result). Strictly observant, never creative: the
 /// ordering is a stable sort by each scheme's outcome key:
 ///
 /// - **failure EWMA ascending**, then **latency EWMA ascending**;
 /// - an **unobserved** scheme scores zero failures and unknown latency, so it
 ///   keeps its published position ahead of a scheme with observed failures and
-///   behind a scheme with observed deliveries — no scheme is ever assumed good
+///   behind a scheme with observed deliveries; no scheme is ever assumed good
 ///   or bad without evidence;
 /// - with **no** observations at all (cold start) every key is equal and the
 ///   ordering is exactly published order.
 ///
-/// The observation table is owned here, keyed by scheme — not by the sync
-/// plane's per-session `LinkProfile` — so the seam's evidence stays
-/// node-wide and the sync plane's session struct stays private to its own
-/// knobs. A poisoned table degrades to published order (a ranking
+/// The observation table is owned here, keyed by scheme, so the evidence
+/// stays node-wide and the sync plane's session struct stays private to
+/// its own knobs. A poisoned table degrades to published order (a ranking
 /// heuristic never blocks a dial).
 #[derive(Debug, Default)]
 pub struct OutcomeWeightedPolicy {
@@ -301,8 +300,8 @@ impl EndpointSelectionPolicy for OutcomeWeightedPolicy {
 
 /// The node's endpoint selector: the resolved policy plus the per-member
 /// rotation serials the dial planes share. One instance lives on the
-/// node's operation planes; every dial of a member — recovery fan-out,
-/// degree deficit batch, bridge probe — resolves through
+/// node's operation planes; every dial of a member (recovery fan-out,
+/// degree deficit batch, bridge probe) resolves through
 /// [`EndpointSelector::next_endpoint`], which advances that member's own
 /// serial and lands on the serial's position in the policy-ordered
 /// candidates.
@@ -367,8 +366,8 @@ impl EndpointSelector {
     self.policy.observe_outcome(&endpoint.selector(), outcome);
   }
 
-  /// Drops the rotation serials of members that no longer satisfy
-  /// `keep`: a serial for a member that left the member table is dead
+  /// Drops the rotation serials of members outside `keep`: a serial for
+  /// a member that left the member table is dead
   /// rotation phase. The recovery tick retains the live member universe
   /// through this each tick, keeping the serial map bounded by the live
   /// member universe.
@@ -408,7 +407,7 @@ mod tests {
 
   /// The default policy rotates published endpoints: the first dial of a
   /// member lands on its first published endpoint, every further dial
-  /// advances that member's own serial, and the rotation wraps per member —
+  /// advances that member's own serial, and the rotation wraps per member,
   /// independent of every other member's cursor.
   #[test]
   fn published_order_rotates_per_member_and_wraps() {
@@ -561,7 +560,7 @@ mod tests {
   }
 
   /// The fail-closed filter: an ordering that names indices outside the
-  /// validated candidate set never surfaces an unvalidated endpoint — the
+  /// validated candidate set never surfaces an unvalidated endpoint: the
   /// garbage index is dropped, and an ordering with nothing valid left
   /// skips the dial entirely.
   #[test]

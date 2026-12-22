@@ -26,7 +26,7 @@ use crate::{
 pub(crate) struct TrustLane;
 
 impl TrustLane {
-  /// The lane's store namespaces: the lane↔namespace map (the lane
+  /// The lane's store namespaces: the lane<->namespace map (the lane
   /// registry projects it).
   pub(crate) const NAMESPACES: [&str; 1] = [IDENTITY_BINDING_NAMESPACE];
 
@@ -62,9 +62,9 @@ impl Lane for TrustLane {
       let store = ctx.context.store();
       // The same row-level policy as the descriptors lane: a corrupt or
       // misattributed binding row skips; adoption failures keep the
-      // snapshot-accept semantics (transient contention skips one
-      // binding — the repair retries it — and everything else, key
-      // substitution above all, fails closed and propagates).
+      // snapshot-accept semantics (transient contention skips one binding,
+      // the repair retries it, and everything else, key substitution above
+      // all, fails closed and propagates).
       let (decoded, mut refused) = decode_identified(
         rows,
         "binding",
@@ -75,12 +75,12 @@ impl Lane for TrustLane {
         // The per-record adoption policy, row-scoped: transient
         // contention skips one binding (the repair retries it); a
         // revoked subject (revocation tombstones out-rank late binding
-        // rows — the delayed-content mirror order) and a substituted
-        // key are refused evidence — the row is skipped, not stored,
-        // and the batch continues (skipping IS the correct outcome;
-        // these fire on honest input, so an abort here would wedge the
-        // repair on every re-delivery). Everything else — provider
-        // faults above all — is a real write fault and propagates.
+        // rows: the delayed-content mirror order) and a substituted key
+        // are refused evidence: the row stays out of the store and the
+        // batch continues (skipping IS the correct outcome; these fire on
+        // honest input, so an abort here would wedge the repair on every
+        // re-delivery). Everything else, provider faults above all, is a
+        // real write fault and propagates.
         if let Err(error) = trust_store::adopt_binding_ctx(
           store,
           ctx.entropy.as_ref(),
@@ -101,8 +101,8 @@ impl Lane for TrustLane {
             // Revoked and substituted-key rows are refused evidence
             // whose outcome no retry changes: they join the refused
             // list so the receive boundary keeps them out of the
-            // engines. Contention and not-ready are transient — the
-            // row stays a repair candidate exactly as before.
+            // engines. Contention and not-ready are transient: the row
+            // stays a repair candidate.
             if matches!(error.kind(), ErrorKind::Revoked | ErrorKind::NotTrusted) {
               refused.push(rows[*binding_row].clone());
             }

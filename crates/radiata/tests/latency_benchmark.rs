@@ -3,13 +3,13 @@
 //!
 //! Three measurements per lane, like for like:
 //!
-//! 1. **round trip** — bare TLS echoes one 1 KiB message back; radiata opens a
+//! 1. **round trip**: bare TLS echoes one 1 KiB message back; radiata opens a
 //!    stream and awaits the destination's synchronous admission acknowledgement
 //!    (`send_sync`). Both are one wire round trip under the lane's own protocol
 //!    machinery.
-//! 2. **end to end delivery** — radiata only: send instant to the receiver's
+//! 2. **end to end delivery**: radiata only: send instant to the receiver's
 //!    stream-consumer arrival, per probe stream.
-//! 3. **throughput** — 32 MiB as unpaced 32 KiB chunks (the wire chunk bound),
+//! 3. **throughput**: 32 MiB as unpaced 32 KiB chunks (the wire chunk bound),
 //!    end to end into the receiver, in MiB/s.
 //!
 //! Connection establishment is logged for context: TLS handshake versus
@@ -502,7 +502,7 @@ async fn lane_bare_tls() {
 /// The benchmark's tracing init, matching the repo's test convention
 /// (`with_test_writer`, `RUST_LOG` honored). The default filter keeps the
 /// library quiet (`radiata=warn`) while leaving this file's own `info!`
-/// report lines visible — without it an unset `RUST_LOG` hides the report
+/// report lines visible: without it an unset `RUST_LOG` hides the report
 /// the benchmark exists to produce.
 fn init_tracing() {
   use std::sync::Once;

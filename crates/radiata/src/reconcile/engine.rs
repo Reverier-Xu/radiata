@@ -5,25 +5,24 @@
 //! drive inputs (a received message, a local change, an explicit root
 //! exchange, a drain tick) into the exact set of messages to send the
 //! peer. It performs no I/O, spawns nothing, measures no time, and
-//! emits no diagnostics — identical state plus identical input sequence
-//! yields byte-identical output, which is what the phase-3 session seam
-//! and the phase-4 trigger layer build on. Re-drive is always safe:
+//! emits no diagnostics: identical state plus identical input sequence
+//! yields byte-identical output. Re-drive is always safe:
 //! every message processes idempotently, and loss recovery is a root
 //! exchange away.
 //!
 //! # Negotiation algorithm
 //!
 //! Range-based set reconciliation over the item-digest space, in the
-//! shape of the proposal §3 pseudocode: for every received range
+//! shape of the proposal section 3 pseudocode: for every received range
 //! fingerprint `r` over `[start, end]`, with `local` the engine's own
 //! aggregate over the same range,
 //!
-//! - `local == r` — the range is reconciled; nothing is sent.
-//! - `r.count == 0` — the peer proved it holds nothing here, so the engine
-//!   sends its own rows in the range directly (ROWS). The peer's empty
-//!   fingerprint is itself receiver-side evidence of lack, which is why no NEED
-//!   round trip is spent on it.
-//! - `local.count == 0` — the engine holds nothing here but the peer does, so
+//! - `local == r`: the range is reconciled; nothing is sent.
+//! - `r.count == 0`: the peer proved it holds nothing here, so the engine sends
+//!   its own rows in the range directly (ROWS). The peer's empty fingerprint is
+//!   itself receiver-side evidence of lack, which is why no NEED round trip is
+//!   spent on it.
+//! - `local.count == 0`: the engine holds nothing here but the peer does, so
 //!   the engine sends NEED for the range and the peer answers with ROWS.
 //! - otherwise the range splits into [`FANOUT`] children and the engine answers
 //!   with an OFFER carrying its aggregate for each child. The children cover
@@ -33,7 +32,7 @@
 //!   parent plus three digests), so a divergence over the whole digest space
 //!   isolates in 32 OFFER rounds and over any narrower range in at most 34 (the
 //!   last child inherits the division remainder, which is where the couple of
-//!   extra levels over log₄ come from); at singleton width the two non-empty
+//!   extra levels over log4 come from); at singleton width the two non-empty
 //!   cases above are exhaustive (two rows with the same digest are the same row
 //!   by the frozen digest contract), which is the termination argument.
 //!
@@ -41,10 +40,10 @@
 //!
 //! NEED is always sent by the side that locally observes itself lacking
 //! (`local.count == 0`, `r.count > 0`): the requester asks, the
-//! receiver answers with ROWS. The mirror case — the *peer* provably
-//! lacking (`r.count == 0`, `local.count > 0`) — sends ROWS directly
-//! rather than a NEED, because the empty fingerprint already proves the
-//! peer lacks the range and a request round trip would add latency
+//! receiver answers with ROWS. The mirror case, the *peer* provably
+//! lacking (`r.count == 0`, `local.count > 0`), sends ROWS directly:
+//! the empty fingerprint already proves the peer lacks the range, and a
+//! request round trip would add latency
 //! without adding evidence. Both directions therefore converge with the
 //! minimum one payload traversal per differing row, and the proposal's
 //! "payload only crosses a session for ranges the receiver proves it
@@ -58,20 +57,21 @@
 //! ROWS messages (memory) and onto the wire (send). Three bounds close
 //! it, all engine-level:
 //!
-//! - **duplicate merge** — a NEED bound subsumed by a bound whose answer is
+//! - **duplicate merge**: a NEED bound subsumed by a bound whose answer is
 //!   still queued adds zero work (the pending window closes with the backlog:
 //!   once every queued answer has been emitted, a repeated NEED is a fresh
-//!   request — the earlier answer may have been lost — and is answered again);
-//! - **bounded merge set** — at most [`NEED_PENDING_BOUNDS`] distinct bounds
-//!   are remembered; beyond that a NEED is dropped, and a bound that queued
-//!   nothing is never remembered;
-//! - **rows backlog ceiling** — row emission (NEED answers and direct pushes
+//!   request, since the earlier answer may have been lost, and is answered
+//!   again);
+//! - **bounded merge set**: at most [`NEED_PENDING_BOUNDS`] distinct bounds are
+//!   remembered; beyond that a NEED is dropped, and a bound that queued nothing
+//!   is never remembered;
+//! - **rows backlog ceiling**: row emission (NEED answers and direct pushes
 //!   alike) stops packing once [`ROWS_BACKLOG_CEILING`] ROWS messages are
 //!   queued; the remainder waits for a later round.
 //!
 //! Dropped work is never lost state: the peer's fingerprints still
 //! mismatch, and the next root exchange re-drives the transfer in a
-//! fresh bounded batch — the cap trades round count under flood for a
+//! fresh bounded batch: the cap trades round count under flood for a
 //! hard memory bound. The per-drive send bound
 //! ([`MESSAGE_BUDGET_PER_DRIVE`]) holds regardless: no inbound frame,
 //! however forged, makes one drive emit more than the budget.
@@ -82,27 +82,27 @@
 //! when a drive observes divergence (a received ROOT or HINT against a
 //! closed round, or a local change against known divergence) and the
 //! engine initiates; message *responses* (answering OFFER, NEED, ROWS)
-//! are not initiations and always process, whatever the round state —
+//! are not initiations and always process, whatever the round state:
 //! correctness never depends on round accounting. A round closes on a
 //! received DONE, on an observed whole-lane agreement, or when a drive
 //! leaves the engine with an open round, an empty backlog, and no
-//! generated work — the quiescence case, which also emits DONE. An
+//! generated work, the quiescence case, which also emits DONE. An
 //! explicit root exchange ignores the open round and initiates on any
-//! observed divergence: it is the loss-recovery re-drive (the R4
-//! detection cadence), so a round can never wedge the engine shut.
+//! observed divergence: it is the loss-recovery re-drive the detection
+//! cadence issues, so a round can never wedge the engine shut.
 //!
 //! The DONE token is the emitter's whole-lane state digest at close
 //! (root count and xor mixed through a fixed finalizer): when both
 //! sides close the same round after converging, their tokens match,
 //! which makes the pair of DONE messages a cheap agreement receipt.
-//! Mismatched or stale DONEs are harmless — they close the local round
+//! Mismatched or stale DONEs are harmless: they close the local round
 //! slot and nothing else; completeness is always re-established by
 //! fingerprint evidence, never by message counting.
 //!
 //! # Bounds
 //!
 //! Every emitted message respects the wire constants (ranges and bounds
-//! ≤ 32 per message, rows ≤ 64 per message, each ROWS body kept under
+//! <= 32 per message, rows <= 64 per message, each ROWS body kept under
 //! the 64 KiB envelope by a per-message byte budget). One drive returns
 //! at most [`MESSAGE_BUDGET_PER_DRIVE`] messages; surplus work waits in
 //! the outbound backlog and later drives drain it, so a malicious peer
@@ -111,39 +111,37 @@
 //! below), so neither the drive nor the queue behind it is a flood
 //! vector.
 //!
-//! # Lane seam (phase 3)
+//! # Lane seam
 //!
 //! The engine's row set is the lane's exact set of `(key, content)`
 //! rows: content carries whatever merge state the lane encodes
-//! (versions, tombstone markers), and the engine reconciles sets — key
-//! replacement and merge semantics live in the lane's row encoding, not
-//! here. The row-size ceiling is likewise a lane-layer contract: one
+//! (versions, tombstone markers), and the engine reconciles sets: key
+//! replacement and merge semantics live in the lane's row encoding. The
+//! row-size ceiling is likewise a lane-layer contract: one
 //! row must independently fit one ROWS message inside the 64 KiB wire
 //! envelope ([`super::wire::row_fits_message`]), enforced with a typed
-//! error at [`Engine::insert_row`] — a row that cannot cross a session
+//! error at [`Engine::insert_row`]: a row that cannot cross a session
 //! never enters the index.
 //!
-//! The phase-3 migration hooks each lane's store to one engine per
+//! The plane hooks each lane's store to one engine per
 //! session through five attachment points:
 //!
 //! 1. local writes feed [`Engine::insert_row`];
 //! 2. session frames decode to [`Drive::Message`];
-//! 3. the session establishment and the R4 cadence drive
+//! 3. the session establishment and the detection cadence drive
 //!    [`Drive::RootExchange`];
 //! 4. returned messages encode through [`super::wire`] onto the session;
 //! 5. applied-rows fan-out: after this engine applies received ROWS, the
 //!    session layer propagates them to the sibling-session engines of the same
 //!    lane with `insert_row` plus a `Drive::LocalChange` (the multi-hop
-//!    propagation of the proposal §3: the epidemic wave is hints between
-//!    sessions). The engine is per-session isolated — it only marks its own
-//!    dirty set — so the fan-out belongs to the session layer, not here.
+//!    propagation of the proposal section 3: the epidemic wave is hints between
+//!    sessions). The engine is per-session isolated (it only marks its own
+//!    dirty set), so the fan-out belongs to the session layer.
 //!
-//! One deliberate deviation from the proposal's wording: ROWS carries
-//! its own minimal `[key, content]` row encoding rather than reusing
-//! the existing paged row encodings, because the engine is
-//! lane-agnostic and must not know any lane's row schema; the chunk
-//! discipline (32/64 KiB pump bounds) is reused where it belongs, at
-//! the R3 session layer that carries the encoded bodies.
+//! ROWS carries its own minimal `[key, content]` row encoding, because
+//! the engine is lane-agnostic and knows no lane's row schema; the
+//! chunk discipline (32/64 KiB pump bounds) lives at the session layer
+//! that carries the encoded bodies.
 
 use std::{collections::VecDeque, mem};
 
@@ -158,12 +156,11 @@ use super::{
 use crate::{Error, Result};
 
 /// The recursion fan-out factor `b`: one OFFER carries the aggregates
-/// of `b` children of each divergent range. A constant per the proposal
-/// §3 — not a negotiation parameter — trading message size for round
-/// count (log_b instead of log₂).
+/// of `b` children of each divergent range. A constant per the proposal's
+/// section 3, a fixed trade of message size for round count (log_b).
 pub(crate) const FANOUT: u128 = 4;
 
-/// The maximum messages one drive returns: 64 messages × up to 64 rows
+/// The maximum messages one drive returns: 64 messages * up to 64 rows
 /// each bounds a drive's row work at the 4 096-row drain discipline the
 /// existing pump lanes use; surplus work waits in the backlog.
 pub(crate) const MESSAGE_BUDGET_PER_DRIVE: usize = 64;
@@ -176,18 +173,18 @@ const ROW_BYTES_BUDGET: usize = 48 * 1_024;
 /// backlog: row emission (NEED answers and direct pushes) stops packing
 /// once this many ROWS messages are queued, so a message flood bounds
 /// the engine's queued memory at `ROWS_BACKLOG_CEILING` messages of
-/// cloned local rows (≤ `ROWS_BACKLOG_CEILING × ROW_BYTES_BUDGET` bytes
+/// cloned local rows (<= `ROWS_BACKLOG_CEILING * ROW_BYTES_BUDGET` bytes
 /// absolutely; rows that do not exist locally cannot be cloned). The
-/// dropped remainder is never lost state — the peer's fingerprints
+/// dropped remainder is never lost state: the peer's fingerprints
 /// still mismatch and the next root exchange re-drives the transfer in
 /// a fresh batch. Sized at the pump lanes' 4 096-chunk drain discipline
 /// so every honest whole-catalog transfer the tests exercise still fits
 /// one round.
 const ROWS_BACKLOG_CEILING: usize = 4_096;
 
-/// The row-byte ceiling of one eager-delta attachment: the proposal §4's
+/// The row-byte ceiling of one eager-delta attachment: the proposal section 4's
 /// 4 KiB baseline. A piggyback competes with the hint it rides, so the
-/// budget is an order of magnitude under the ROWS message budget — a
+/// budget is an order of magnitude under the ROWS message budget: a
 /// lost eager row costs at most this many bytes, and the negotiation it
 /// was meant to pre-empt re-drives at the detection cadence anyway.
 pub(crate) const EAGER_DELTA_BYTES: usize = 4 * 1_024;
@@ -212,13 +209,13 @@ pub(crate) enum Drive {
   Message(Message),
   /// Local rows changed since the last such drive: emit the coalesced
   /// HINT and initiate if divergence is already known. The fan-out path
-  /// (rows applied from a peer, propagated to siblings) uses this — the
+  /// (rows applied from a peer, propagated to siblings) uses this: the
   /// epidemic wave is notices, never payload.
   LocalChange,
   /// The local-write variant of [`Drive::LocalChange`]: the originator
   /// of a change may piggyback the changed rows themselves onto the
   /// HINT (eager-delta, bounded by the engine's row budget) when the
-  /// session link is healthy — the "push head" of the pull tail. The
+  /// session link is healthy, the "push head" of the pull tail. The
   /// receiver applies the rows idempotently, so the round trip a
   /// negotiation would spend on a small change usually never starts.
   LocalChangeEager,
@@ -243,10 +240,10 @@ pub(crate) struct Engine {
   /// Whether this engine's last outbound negotiation traffic asked the
   /// peer a question (an OFFER or NEED) that has not been answered yet:
   /// a round with an open question is *in motion*, not quiescent, so
-  /// the quiescence DONE must not close it — closing early lets the
+  /// the quiescence DONE must not close it: closing early lets the
   /// next hint open a second negotiation for the same divergence, and
   /// both complete, delivering the payload twice (the budget lane's
-  /// 1.7× finding). Any inbound message clears the flag (it is the
+  /// 1.7x finding). Any inbound message clears the flag (it is the
   /// answer, whatever else it carries).
   awaiting_response: bool,
   /// Locally changed digest ranges, coalesced into sorted disjoint
@@ -257,12 +254,12 @@ pub(crate) struct Engine {
   backlog: VecDeque<Message>,
   /// NEED bounds whose answer work is queued in the backlog: the
   /// duplicate-NEED merge set (see the module's amplification-cap
-  /// section). Cleared wholesale whenever the backlog empties — at that
+  /// section). Cleared wholesale whenever the backlog empties: at that
   /// moment no answer is pending, so a repeated NEED is a fresh request.
   pending_needs: Vec<(u64, u64)>,
   /// Hints that arrived while a round was open: advisory notices held
-  /// for re-examination at round close, bounded like the NEED merge set
-  /// — a hint swallowed outright would strand the wave behind it for a
+  /// for re-examination at round close, bounded like the NEED merge set:
+  /// a hint swallowed outright would strand the wave behind it for a
   /// full detection-cadence window (the propagation stall the budget
   /// lane measured at n=64: the sender's dirty set is cleared by its
   /// own change drive, so nobody re-hints until the cadence ROOT).
@@ -306,7 +303,7 @@ impl Engine {
     self.peer_root == Some(self.index.root())
   }
 
-  /// Whether a negotiated round this engine initiated is in flight —
+  /// Whether a negotiated round this engine initiated is in flight:
   /// the plane's per-lane pull serialization reads it (a node holds a
   /// sibling session's hint while any engine of the same lane still
   /// negotiates, so two parallel answers can never race the same rows
@@ -323,10 +320,10 @@ impl Engine {
 
   /// Stores one local row (an insert or an in-place replacement of the
   /// identical `(key, content)` pair). The row must independently fit
-  /// one ROWS message inside the wire body envelope — the plane's
+  /// one ROWS message inside the wire body envelope, the plane's
   /// tightest row-size constraint, checked here with a typed error so a
   /// row that could never cross a session fails at the local-write
-  /// boundary instead of failing every later ROWS encode. Row updates
+  /// boundary. Row updates
   /// are the lane's concern: an update is a new `(key, content)`
   /// identity, and the old identity leaves the set only through the
   /// lane's own row encoding (versions or tombstones), never through
@@ -338,7 +335,7 @@ impl Engine {
   /// Stores one row without eager-delta candidacy: the receive paths
   /// (a held hint's piggyback applying while its ranges wait) are not
   /// the originator's local write, and their rows must never ride a
-  /// later eager piggyback — the invariant that keeps the eager budget
+  /// later eager piggyback, the invariant that keeps the eager budget
   /// on first-hop pushes only.
   pub(crate) fn insert_row_quiet(&mut self, key: &[u8], content: &[u8]) -> Result<()> {
     self.insert_row_inner(key, content, false)
@@ -356,7 +353,7 @@ impl Engine {
     let digest = digest::item_digest(key, content)?;
     // An identical re-insert changes nothing: the digest set (every
     // aggregate) is unchanged and the row was never news to the peer,
-    // so a rescan pass that re-feeds unchanged rows stays silent —
+    // so a rescan pass that re-feeds unchanged rows stays silent,
     // the steady-state zero-hint contract of the trigger layer.
     if self.index.insert(digest, row).is_none() {
       self.mark_dirty(digest);
@@ -370,8 +367,8 @@ impl Engine {
   /// Removes one held row. The lane-seam counterpart of
   /// [`Engine::insert_row`]: the plane prunes rows the store scan no
   /// longer lists (superseded identities, collected tombstones), so the
-  /// derived view tracks removals instead of growing monotonically. A
-  /// removal is a local change like an insert — the peer's fingerprints
+  /// derived view tracks removals. A
+  /// removal is a local change like an insert: the peer's fingerprints
   /// still carry the removed digest until the next exchange.
   pub(crate) fn remove_row(&mut self, key: &[u8], content: &[u8]) -> Result<bool> {
     let digest = digest::item_digest(key, content)?;
@@ -394,8 +391,8 @@ impl Engine {
   /// [`MESSAGE_BUDGET_PER_DRIVE`] of them, in a deterministic order
   /// (backlog first, then the input's generated work). The quiescence
   /// DONE rides the backlog like every other message, so a
-  /// budget-exhausted drive defers it to the next drive instead of
-  /// exceeding the bound — it is postponed, never dropped.
+  /// budget-exhausted drive defers it to the next drive, and it is
+  /// postponed, never dropped.
   pub(crate) fn drive(&mut self, drive: Drive) -> Result<Vec<Message>> {
     let mut out = Vec::new();
     // The pending-NEED window closes with the backlog: with every
@@ -415,9 +412,9 @@ impl Engine {
     };
     self.drain_backlog(&mut out);
     // Quiescence: an open round with nothing left to say closes with a
-    // DONE receipt — but never a round whose question is still in
-    // flight (see `awaiting_response`). Never fires while work was
-    // generated or backlog remains — those are the round still in
+    // DONE receipt, and a round whose question is still in flight (see
+    // `awaiting_response`) stays open. The close never fires while work
+    // was generated or backlog remains: those are the round still in
     // motion.
     if self.round_open && !self.awaiting_response && self.backlog.is_empty() && generated == 0 {
       self.round_open = false;
@@ -439,7 +436,7 @@ impl Engine {
     }
     // Any inbound *response* (root, offer, need, rows, done) is the
     // answer our last question was waiting for; a hint is an
-    // asynchronous notice, never an answer — clearing on one would let
+    // asynchronous notice, never an answer: clearing on one would let
     // the next drain close the round (quiescence DONE) while our
     // question is still in flight, which re-opens the door to a second
     // negotiation for the same divergence (the duplicate-delivery
@@ -461,7 +458,7 @@ impl Engine {
           // one re-delivers everything the poorer side's own pull is
           // already bringing over the same edge (the reconnect
           // double-pull). The poorer side's descent NEEDs exactly what
-          // it lacks — receiver-evidenced, never redundant.
+          // it lacks: receiver-evidenced, never redundant.
           self.initiate(&[(0, u64::MAX, peer)])?;
         }
         // A divergent ROOT against an open round (or on the richer
@@ -473,7 +470,7 @@ impl Engine {
         // message: the rows are the sender's changed set, idempotent at
         // this boundary, and applying them before the range comparison
         // is what lets a covered hint resolve to silence. A row the
-        // engine already holds is not a change — re-dirtying it would
+        // engine already holds is not a change: re-dirtying it would
         // re-hint identical state (and with a stale peer root, re-push
         // whole ranges) every time a duplicate delivery lands.
         for row in rows {
@@ -506,7 +503,7 @@ impl Engine {
         if self.backlog.len() == before {
           // The offer matched everywhere (silent success): answer with
           // the DONE receipt so the peer's round closes without
-          // waiting for a root exchange — and re-examine the hints that
+          // waiting for a root exchange, and re-examine the hints that
           // waited the round out, exactly like every other close.
           self.round_open = false;
           let done = self.done_message();
@@ -539,8 +536,8 @@ impl Engine {
   }
 
   /// The local-change drive: one coalesced HINT over the changed
-  /// ranges. The hint itself is the trigger — the proposal §4's
-  /// "receive a hint, compare, stay silent or initiate" — so this side
+  /// ranges. The hint itself is the trigger, the proposal's section 4
+  /// "receive a hint, compare, stay silent or initiate", so this side
   /// does not initiate against its last-seen peer root: that root is a
   /// stale observation, and initiating against it (a primed-empty peer
   /// root above all) pushes whole ranges the peer may already hold,
@@ -622,12 +619,12 @@ impl Engine {
   }
 
   /// The root-exchange drive: emit ROOT, then either close on observed
-  /// agreement or initiate over the whole digest space — replacing any
+  /// agreement or initiate over the whole digest space, replacing any
   /// open round, because this drive is the loss-recovery re-drive. The
   /// eager-delta candidacy is consumed here too: this drive is the
   /// session's prime or its cadence re-drive, and a row whose whole set
   /// is being negotiated (or confirmed equal) has no piggyback to
-  /// pre-empt — leaving the candidates pending would piggyback stale
+  /// pre-empt: leaving the candidates pending would piggyback stale
   /// rows onto the next change's hint.
   fn drive_root_exchange(&mut self) -> Result<usize> {
     let before = self.backlog.len();
@@ -635,7 +632,7 @@ impl Engine {
     // The root exchange replaces any open round wholesale: a question
     // whose answer was lost at sea does not survive into the new round
     // (otherwise the stale awaiting flag would pin the round open and
-    // silence every hint until the next cadence — the loss lane's
+    // silence every hint until the next cadence, the loss lane's
     // doubled convergence window). The pending hints fold into the
     // fresh exchange's own divergence pass.
     self.awaiting_response = false;
@@ -660,8 +657,9 @@ impl Engine {
   }
 
   /// Compares one hint's claimed range fingerprints against the local
-  /// aggregates and initiates over the divergent subset — the hint's
-  /// whole contract (match → silence; mismatch → negotiate). Shared by
+  /// aggregates and initiates over the divergent subset: the hint's
+  /// whole contract, where a match is silence and a mismatch negotiates.
+  /// Shared by
   /// the fresh-hint path and the pending-hint replay at round close.
   fn process_hint_ranges(&mut self, ranges: &[RangeFingerprint]) -> Result<()> {
     let divergent: Vec<(u64, u64, Fingerprint)> = ranges
@@ -705,7 +703,7 @@ impl Engine {
     for ranges in &pending {
       // The replay's own divergence work rides the backlog; a fault
       // here is the same fault the fresh path would raise, and the
-      // fresh path retries it on the next drive — the pending hint is
+      // fresh path retries it on the next drive, and the pending hint is
       // spent either way (bounded memory wins over a perfect retry).
       let _ = self.process_hint_ranges(ranges);
     }
@@ -720,7 +718,7 @@ impl Engine {
   }
 
   /// The negotiation core: compares each `(range, peer fingerprint)`
-  /// triple against the local aggregate and queues the response work —
+  /// triple against the local aggregate and queues the response work:
   /// OFFERs first, then NEEDs, then pushed ROWS, deterministically.
   fn process_ranges(&mut self, triples: &[(u64, u64, Fingerprint)]) -> Result<()> {
     let mut offers: Vec<RangeFingerprint> = Vec::new();
@@ -744,7 +742,7 @@ impl Engine {
       if start == end {
         // Unreachable under the digest contract (two rows with one
         // digest are one row); the terminal collision fail-safe
-        // exchanges both directions rather than recursing forever.
+        // exchanges both directions and the recursion stops there.
         pushes.push((start, end));
         needs.push(DigestRange { start, end });
         continue;
@@ -802,7 +800,7 @@ impl Engine {
   /// contained NEED adds zero work), the merge set is bounded
   /// ([`NEED_PENDING_BOUNDS`]), and the emission itself stops at the
   /// rows backlog ceiling ([`ROWS_BACKLOG_CEILING`]). A bound that
-  /// queued nothing is not remembered — the merge set never silences a
+  /// queued nothing is not remembered: the merge set never silences a
   /// NEED that was not actually answered.
   fn answer_need(&mut self, start: u64, end: u64) {
     if self
@@ -823,9 +821,9 @@ impl Engine {
 
   /// Queues the engine's rows in `[start, end]` as bounded ROWS
   /// messages, streaming entry-by-entry and stopping at the rows
-  /// backlog ceiling — the remainder waits for a later round's fresh
+  /// backlog ceiling: the remainder waits for a later round's fresh
   /// budget, never silently lost (fingerprints re-drive it). An
-  /// `answer` to a NEED always emits a message — even an empty one —
+  /// `answer` to a NEED always emits a message (even an empty one)
   /// while ceiling room remains, so the requester observes the request
   /// completed; a push emits nothing for an empty range. Returns how
   /// many messages were queued.
@@ -952,8 +950,8 @@ impl Engine {
 
 /// The initiation ordering over whole-lane roots: the
 /// `(count, xor)`-lesser side initiates. Both sides of an edge compute
-/// the same order, so exactly one initiates — the side whose own state
-/// is the pull's evidence, never the side acting on a stale claim.
+/// the same order, so exactly one initiates, the side whose own state
+/// is the pull's evidence.
 fn root_precedes(local: Fingerprint, peer: Fingerprint) -> bool {
   (local.count(), local.xor()) < (peer.count(), peer.xor())
 }
@@ -1105,7 +1103,7 @@ mod tests {
   }
 
   /// The engine's range fingerprints are inclusive and reach the top
-  /// digest: the group-law branch (`root ⊖ prefix`) matches an explicit
+  /// digest: the group-law branch (`root.remove(prefix)`) matches an explicit
   /// fold oracle at every width, including ranges ending at `u64::MAX`.
   #[test]
   fn reconcile_range_fingerprints_are_inclusive_to_the_top() {
@@ -1209,7 +1207,7 @@ mod tests {
   /// An empty peer converges through both designed payload paths: the
   /// full side pushes its rows on the peer-proved-empty OFFER branches,
   /// and the empty side pulls with a NEED once it learns a non-empty
-  /// peer root (the "local empty → request the peer's rows" case of the
+  /// peer root (the "local empty -> request the peer's rows" case of the
   /// negotiation algorithm).
   #[test]
   fn reconcile_empty_peer_receives_rows_and_converges() {
@@ -1255,7 +1253,7 @@ mod tests {
   }
 
   /// A single-row divergence against a shared base resolves within
-  /// the log₄ round bound: the pair's combined OFFER count never
+  /// the log4 round bound: the pair's combined OFFER count never
   /// exceeds twice the 32-round ceiling of a 64-bit digest space under
   /// fan-out 4 (b=4 quarters the round count a binary split would
   /// need, which is the constant's whole job).
@@ -1293,7 +1291,7 @@ mod tests {
     pair.settle();
     assert_eq!(row_set(&pair.a), row_set(&pair.b));
     let rows_before = row_set(&pair.a);
-    // Replay every logged message to both engines — a superset of any
+    // Replay every logged message to both engines: a superset of any
     // duplicate delivery an adversary can cause.
     let log = pair.log.clone();
     for message in &log {
@@ -1359,7 +1357,7 @@ mod tests {
 
   /// The drive budget is a hard ceiling, DONE included: with the entry
   /// backlog at exactly the budget and an open round, the quiescence
-  /// DONE cannot push the drive over — it rides the backlog and the
+  /// DONE cannot push the drive over: it rides the backlog and the
   /// next drive delivers it (postponed, never dropped).
   #[test]
   fn reconcile_drive_budget_defers_the_quiescence_done() {
@@ -1390,9 +1388,9 @@ mod tests {
 
   /// The row-size ceiling is exactly the single-row ROWS fit, checked
   /// at the local-write boundary: a row at the byte boundary enters
-  /// the index, one byte more is a typed error, and the gap band —
-  /// rows whose digest preimage still fits but whose ROWS body never
-  /// can — is rejected by the gate (not by the digest).
+  /// the index, one byte more is a typed error, and the gap band (rows
+  /// whose digest preimage still fits while their ROWS body never can)
+  /// is rejected by the gate.
   #[test]
   fn reconcile_row_size_ceiling_is_enforced_at_the_write_boundary() {
     let mut engine = Engine::new(LaneId::Descriptors);
@@ -1416,7 +1414,7 @@ mod tests {
 
   /// The duplicate-NEED merge: while an answer is still pending in
   /// the backlog, a repeated (or contained) NEED bound queues exactly
-  /// zero new work — the drive's whole output is the pending answer's
+  /// zero new work: the drive's whole output is the pending answer's
   /// remainder. This is the duplicate half of the amplification cap:
   /// a flood of identical NEEDs multiplies the catalog into the
   /// backlog exactly once, not once per frame.
@@ -1456,7 +1454,7 @@ mod tests {
 
   /// The rows-backlog ceiling: a flood of NEEDs with strictly widening
   /// bounds (each containing every previous one, so no subsumption ever
-  /// merges them — the forged-bound shape no duplicate filter can
+  /// merges them, the forged-bound shape no duplicate filter can
   /// catch) cannot push the queued ROWS backlog past the ceiling, the
   /// per-drive send bound holds throughout, and the engine still
   /// serves a root exchange normally afterward.
@@ -1522,7 +1520,7 @@ mod tests {
   /// The merge-set cap: a flood of pairwise-non-subsumed NEED bounds
   /// (strictly widening starts, answers kept pending by an oversized
   /// catalog) stops growing the remembered set at
-  /// [`NEED_PENDING_BOUNDS`], and a flooded engine still converges —
+  /// [`NEED_PENDING_BOUNDS`], and a flooded engine still converges:
   /// the pair settles byte-identically afterward, because every
   /// dropped bound is re-discovered by the next root exchange.
   #[test]
@@ -1562,7 +1560,7 @@ mod tests {
 
   /// A scripted total-loss scenario: every message is dropped for a
   /// while, inserts accumulate, and the root re-drive recovers full
-  /// convergence — the loss-recovery contract the detection cadence
+  /// convergence, the loss-recovery contract the detection cadence
   /// relies on.
   #[test]
   fn reconcile_total_loss_recovers_through_root_redrive() {
@@ -1593,8 +1591,8 @@ mod tests {
   /// The row-removal seam. A removed row leaves the index, marks
   /// its digest dirty (the peer's fingerprints still carry it until the
   /// next exchange), and a repeated removal is a no-op. Superseded
-  /// identities therefore leave the derived view instead of
-  /// accumulating for the process lifetime.
+  /// identities therefore leave the derived view, so the row set does
+  /// not accumulate for the process lifetime.
   #[test]
   fn reconcile_removed_rows_leave_the_index_and_mark_dirty() {
     let mut engine = Engine::new(LaneId::Descriptors);
@@ -1613,7 +1611,7 @@ mod tests {
 
   /// The steady-state silence contract: re-inserting the identical row
   /// (a rescan pass that re-feeds unchanged rows) marks nothing dirty,
-  /// so a quiet epoch pass emits no hint — only real changes hint.
+  /// so a quiet epoch pass emits no hint: only real changes hint.
   #[test]
   fn reconcile_identical_reinserts_stay_silent() {
     let mut engine = Engine::new(LaneId::Descriptors);
@@ -1670,7 +1668,7 @@ mod tests {
     assert!(out.is_empty(), "a covered hint is silence");
     assert_eq!(receiver.len(), 1, "the piggybacked row applied");
     // The byte budget: rows beyond the eager ceiling wait for the
-    // negotiation instead of piggybacking.
+    // negotiation.
     let mut big = Engine::new(LaneId::Resources);
     let oversized = vec![0x45u8; super::EAGER_DELTA_BYTES];
     big.insert_row(b"k", &oversized).unwrap();
@@ -1686,7 +1684,7 @@ mod tests {
 
   /// The prime consumes the eager candidacy: rows that entered the
   /// engine through a root-exchange drive (the session prime) never
-  /// piggyback onto the next change's hint — only originator rows do.
+  /// piggyback onto the next change's hint: only originator rows do.
   #[test]
   fn reconcile_the_prime_consumes_eager_candidacy() {
     let mut engine = Engine::new(LaneId::Descriptors);
@@ -1703,9 +1701,9 @@ mod tests {
     }
   }
 
-  /// Defect-2 regression (the n=64 propagation stall): a hint that
+  /// The n=64 propagation stall: a hint that
   /// arrives while a round is open must wait for the close and then
-  /// re-examine — never be swallowed. The shape: engine C is mid-round
+  /// re-examine, never be swallowed. The shape: engine C is mid-round
   /// with A over one divergence when B's hint for a *different*
   /// divergence arrives; the round closes, the pending hint initiates
   /// immediately, and a three-hop chain propagates a change through
@@ -1740,7 +1738,7 @@ mod tests {
     );
     // The round with A settles (its questions and answers exchange),
     // the close replays the pending hint, and the replay's negotiation
-    // starts at once — no root exchange needed. C's outputs during the
+    // starts at once: no root exchange needed. C's outputs during the
     // settlement are captured: the replay's opening questions toward B
     // ride them.
     let mut replay_opening: VecDeque<Message> = VecDeque::new();
@@ -1754,7 +1752,7 @@ mod tests {
     // The settled round closed (or its replay work is already queued):
     // either way the waiting hint's divergence must resolve without any
     // root exchange.
-    // Settle C↔B through a full two-queue pump until quiet: the
+    // Settle C<->B through a full two-queue pump until quiet: the
     // replayed hint's negotiation must carry the b-1 row.
     let mut to_b: VecDeque<Message> = c.drive(Drive::Drain).unwrap().into();
     to_b.extend(replay_opening);
@@ -1792,11 +1790,11 @@ mod tests {
   /// The pending-hint set is bounded: hints beyond the cap drop (the
   /// cadence ROOT is the backstop), and the set empties with the
   /// replay.
-  /// A-P3: the awaiting-response invariant, directly. An engine whose
+  /// The awaiting-response invariant, directly. An engine whose
   /// OFFER/NEED question is in flight (no answer has arrived) must not
-  /// close its round on a Drain — the early quiescence DONE is what
+  /// close its round on a Drain: an early quiescence DONE is what
   /// let a second hint open a duplicate negotiation for the same
-  /// divergence (the budget lane's original 1.7× finding). The answer
+  /// divergence (the budget lane's finding). The answer
   /// arrives, the round closes, and only then does the DONE ride.
   #[test]
   fn reconcile_an_unanswered_question_blocks_the_quiescence_done() {
@@ -1848,10 +1846,10 @@ mod tests {
     );
   }
 
-  /// B-P3: the quiet insert keeps the eager budget on the
+  /// The quiet insert keeps the eager budget on the
   /// originator's local-write path. Rows entering an engine through a
-  /// receive path (a held hint's piggyback) mark their digests dirty —
-  /// the peer still needs the change notice — but never arm the
+  /// receive path (a held hint's piggyback) mark their digests dirty,
+  /// since the peer still needs the change notice, and arm no
   /// piggyback candidacy, so a later local change's eager hint cannot
   /// carry rows this node received (the redundancy the budget lane
   /// exists to bound).
@@ -1897,7 +1895,7 @@ mod tests {
 
   /// The meeting-point contract (the ring wave's one-duplicate leak):
   /// two neighbors that both hold a row hint a lacking node in the same
-  /// window; the node negotiates with exactly one — the other's hint
+  /// window; the node negotiates with exactly one: the other's hint
   /// either waits out the round and replays to silence (the row arrived
   /// with the round's answer) or compares equal after the round closed.
   /// One row, one delivery, never two.
@@ -1915,7 +1913,7 @@ mod tests {
     let mut to_a: VecDeque<Message> = c.drive(Drive::Message(hint_a)).unwrap().into();
     let _ = c.drive(Drive::Message(hint_b)).unwrap();
     assert!(c.round_open && c.pending_hints.len() == 1);
-    // Pump the C↔A settlement: C's outbound questions go to A, A's
+    // Pump the C<->A settlement: C's outbound questions go to A, A's
     // replies come back to C, until quiet (C pulls the row from A).
     let mut delivered_rows = 0_usize;
     let mut guard = 0;
@@ -1994,7 +1992,7 @@ mod tests {
 
     /// The convergence property: arbitrary divergent starts (empty,
     /// overlapping, disjoint), adversarial loss, reordering, mid-flight
-    /// inserts, then root re-drive — the pair always settles
+    /// inserts, then root re-drive: the pair always settles
     /// byte-identically, every message respects the wire bounds, and no
     /// drive exceeds the budget.
     #[test]
@@ -2186,8 +2184,8 @@ mod tests {
       }
     }
 
-    /// Everything delivered — deferred messages in their deferral
-    /// order — plus root re-drives, until the pair is both quiet and
+    /// Everything delivered (deferred messages in their deferral
+    /// order) plus root re-drives, until the pair is both quiet and
     /// mutually confirmed converged (each side's last-seen peer root
     /// equals its own): quiet alone is not convergence, because a
     /// stale ROOT can close a round the divergence still lives in.

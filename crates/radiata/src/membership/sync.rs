@@ -44,7 +44,7 @@ pub(crate) const SYNC_PAYLOAD_SCHEMA: &str =
   "radiata.woooo.tech/schemas/v1/membership-sync-payload";
 
 /// The closed set of membership sync payload kinds: this protocol
-/// carries the interactive leave plane only — the owner-signed leave
+/// carries the interactive leave plane only: the owner-signed leave
 /// announcement and its applied receipt. Every anti-entropy lane
 /// (descriptors, trust, resources, tombstones) rides the reconciliation
 /// plane (`crate::reconcile::plane`).
@@ -58,9 +58,8 @@ pub(crate) enum SyncKind {
   /// ([`LeaveRecord`]).
   Leave,
   /// A leave-applied receipt: the applying peer confirms one leave
-  /// record persisted. Additive (post-0.1 peers only): peers that never
-  /// send it leave the announcement on its documented
-  /// bounded-degradation path.
+  /// record persisted. Peers that do not send it leave the announcement
+  /// on its documented bounded-degradation path.
   LeaveApplied,
 }
 
@@ -91,8 +90,7 @@ pub(crate) enum SyncPayload {
   /// An encoded [`LeaveRecord`].
   Leave(ByteVec),
   /// The applying peer's receipt for one leave record, addressed to the
-  /// leaver. A hint only: never re-forwarded, never stored, and absent
-  /// from pre-receipt peers by design.
+  /// leaver. A hint only: never re-forwarded and never stored.
   LeaveApplied { node: NodeId },
 }
 
@@ -208,7 +206,7 @@ pub(crate) fn member_changed(
 /// The leave-plane's applied-receipt signal: bumped once per durable
 /// leave-record install on this node (the node itself being the record's
 /// subject). [`announce_leave`] parks on it so the announcement resolves
-/// on durable application instead of mere admission.
+/// on durable application.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LeaveAppliedSignal {
   notify: Arc<tokio::sync::Notify>,
@@ -250,13 +248,12 @@ const LEAVE_FLUSH_WAIT: Duration = Duration::from_secs(5);
 
 /// The leave-plane announcement: injects the
 /// owner-signed leave record into every connected session and waits at
-/// most [`LEAVE_ACK_WAIT`] for the first durable-install receipt
-/// (post-receipt peers) or the first admission acknowledgement
-/// (pre-receipt peers), then [`LEAVE_FLUSH_WAIT`] for the local flush of
-/// the record bodies. The caller owns the record — signed exactly once
-/// and journaled before this call, so re-drives cannot diverge from what
-/// peers already hold. A timeout degrades to the documented silent
-/// leave, which the cleanup path covers.
+/// most [`LEAVE_ACK_WAIT`] for the first durable-install receipt or the
+/// first admission acknowledgement, then [`LEAVE_FLUSH_WAIT`] for the
+/// local flush of the record bodies. The caller owns the record, signed
+/// exactly once and journaled before this call, so re-drives cannot
+/// diverge from what peers already hold. A timeout degrades to the
+/// documented silent leave, which the cleanup path covers.
 pub(crate) async fn announce_leave(
   context: &LocalIdentityContext, entropy: &Arc<dyn Entropy>, record: &LeaveRecord,
   sessions: &SessionTable, routes: &RouteTable, events: &Arc<EventHub>,
@@ -283,11 +280,11 @@ pub(crate) async fn announce_leave(
   // The waiter is aborted below when neither outcome lands inside the
   // budget: `applied_signal.wait()` has no further bump guaranteed once
   // the leave times out, so a detached waiter would park for the
-  // incarnation's lifetime — one leaked task per timed-out leave.
+  // incarnation's lifetime, one leaked task per timed-out leave.
   let waiter = tokio::spawn(async move {
-    // The receipt is the durable outcome; an admission acknowledgement is
-    // the pre-receipt-peer outcome. Notify permits make the arming race
-    // against a fast receipt harmless.
+    // The receipt is the durable outcome; an admission acknowledgement
+    // means admission without a receipt. Notify permits make the arming
+    // race against a fast receipt harmless.
     let applied = tokio::select! {
       _ = applied_signal.wait() => true,
       _ = acked_waiter.notified() => false,
@@ -336,9 +333,9 @@ pub(crate) async fn announce_leave(
   }
   let deadline = tokio::time::Instant::now() + LEAVE_ACK_WAIT;
   // The wait resolves on whichever lands first: the applied receipt (the
-  // durable outcome) or an admission acknowledgement (pre-receipt peers).
-  // Neither lands inside the budget: the documented silent-leave
-  // degradation. The journaled record keeps the leave retryable.
+  // durable outcome) or an admission acknowledgement. Neither lands inside
+  // the budget: the documented silent-leave degradation. The journaled
+  // record keeps the leave retryable.
   let applied_in_time = tokio::time::timeout_at(deadline, resolved_rx)
     .await
     .ok()
@@ -408,11 +405,11 @@ pub(crate) fn sync_protocol_definition() -> Result<ProtocolDefinition> {
 /// read-decide-rewrite and its race recovery live in the unified
 /// register persist path
 /// ([`crate::membership::store::ensure_local_descriptor_ctx`]); this wrapper
-/// adds the member-set reporting: an install or an endpoint change advances the
-/// store's descriptor revision — a member-set change — so the paired member-set
-/// notification fires here: the transient [`crate::MemberChanged`] event plus
-/// the persistent revision bump, keeping the revision counter's one-to-one
-/// promise.
+/// adds the member-set reporting: an install or an endpoint change
+/// advances the store's descriptor revision (a member-set change), so the
+/// paired member-set notification fires here: the transient
+/// [`crate::MemberChanged`] event plus the persistent revision bump,
+/// keeping the revision counter's one-to-one promise.
 pub(crate) async fn ensure_local_descriptor(
   context: &Arc<LocalIdentityContext>, entropy: &Arc<dyn Entropy>, endpoints: Vec<Endpoint>,
   events: &Arc<EventHub>, revision: &MemberRevisionSignal,
@@ -433,19 +430,19 @@ pub(crate) async fn ensure_local_descriptor(
 }
 
 /// One membership maintenance tick: publish the local descriptor. The
-/// anti-entropy itself rides the reconciliation plane (every lane —
+/// anti-entropy itself rides the reconciliation plane (every lane:
 /// descriptors, trust, resources, tombstones); this tick is only the local
 /// store maintenance whose writes then drive the plane's epoch-rescan
 /// triggers. The identity-tombstone GC is not membership work: it rides
 /// the recovery worker's retention sweeps (`runtime/retention.rs`), gated
-/// on the cleanup checkpoint instead of on the trust lane.
+/// on the cleanup checkpoint.
 ///
 /// The quiescence contract: before any member is admitted the node's
 /// store writes are quiescent (the listen
 /// effect publishes the local descriptor eagerly at the listener bind,
 /// and a member query only SCHEDULES the listenerless node's lazy
 /// publication off the supervisor's select loop), keeping the admission
-/// commit sequence deterministic for fault-injecting providers — nothing
+/// commit sequence deterministic for fault-injecting providers: nothing
 /// here runs before membership exists.
 pub(crate) async fn membership_maintenance_tick(
   context: &Arc<LocalIdentityContext>, entropy: &Arc<dyn Entropy>, local_endpoints: &[Endpoint],
@@ -483,8 +480,7 @@ mod tests {
   }
 
   /// The payload kind registry is closed: known kinds round-trip, and
-  /// every unknown code fails closed at the decode boundary instead of
-  /// guessing.
+  /// every unknown code fails closed at the decode boundary.
   #[test]
   fn sync_kinds_round_trip_and_unknown_codes_fail_closed() {
     let known = [SyncKind::Leave, SyncKind::LeaveApplied];
@@ -549,14 +545,13 @@ mod tests {
     );
   }
 
-  /// Regression: the local descriptor's
-  /// endpoint rewrite must carry the descriptor's existing capability
-  /// labels. A rewrite that rebuilds the descriptor without them
-  /// publishes an empty label set at a higher revision — and that loss
-  /// then propagates to every peer through sync. Both drift directions
-  /// (a listener added, a listener removed) are pinned; the documented
-  /// rollback of a patched-but-unlistened endpoint is pinned by the
-  /// integration test in `tests/membership_sync.rs`.
+  /// The local descriptor's endpoint rewrite must carry the descriptor's
+  /// existing capability labels. A rewrite that rebuilds the descriptor
+  /// without them publishes an empty label set at a higher revision, and
+  /// that loss then propagates to every peer through sync. Both drift
+  /// directions (a listener added, a listener removed) are pinned; the
+  /// documented rollback of a patched-but-unlistened endpoint is pinned by
+  /// the integration test in `tests/membership_sync.rs`.
   #[tokio::test]
   async fn endpoint_rewrites_carry_the_existing_labels() {
     use crate::identity::{
@@ -637,12 +632,12 @@ mod tests {
     assert_eq!(shrunk.labels().get(&tier), Some(&gold));
   }
 
-  /// Regression: the tolerated-conflict path must not notify the member
-  /// set. A concurrent writer's different record — here the same revision
-  /// carrying a label set over the unchanged endpoint set, injected
-  /// between this call's read and its commit — wins the register, so the
-  /// losing ensure neither bumps the member revision nor emits the paired
-  /// event: one install, one bump.
+  /// The tolerated-conflict path must not notify the member set. A
+  /// concurrent writer's different record (here the same revision carrying
+  /// a label set over the unchanged endpoint set, injected between this
+  /// call's read and its commit) wins the register, so the losing ensure
+  /// neither bumps the member revision nor emits the paired event: one
+  /// install, one bump.
   #[tokio::test]
   async fn tolerated_conflict_with_a_different_record_does_not_bump_the_member_revision() {
     use crate::{
@@ -760,10 +755,10 @@ mod tests {
   }
 
   /// The leave-apply lane reports its failures honestly: the apply site
-  /// logs the typed failure and propagates it instead of swallowing it,
-  /// so a stalled leave (the leaver still Active everywhere) is
-  /// attributable from the log. This lane pins both halves: the payload
-  /// errors, and the store stays without the leave record.
+  /// logs the typed failure and propagates it, so a stalled leave (the
+  /// leaver still Active everywhere) is attributable from the log. This
+  /// lane pins both halves: the payload errors, and the store stays
+  /// without the leave record.
   #[tokio::test]
   async fn leave_persist_failure_is_logged_and_propagated_at_the_apply_site() {
     use crate::identity::{
@@ -857,7 +852,7 @@ mod tests {
   /// tombstone lane has evidence to forward), and one live peer whose
   /// payloads the drainer admits or fails per payload kind (the leave
   /// plane's payloads; both reconciled lanes cross the peer plane). The
-  /// drainer drops a failed kind's admission channel — the immediate
+  /// drainer drops a failed kind's admission channel, the immediate
   /// failed verdict of a peer that never admits.
   struct CadenceHarness {
     context: Arc<crate::identity::lifecycle::LocalIdentityContext>,
@@ -929,9 +924,9 @@ mod tests {
           binding.encode().unwrap(),
         );
       }
-      // One known leave record, properly signed by the local identity
-      // (the far node applies it, and the apply path verifies the
-      // signature — a dummy would only ever be delivered).
+      // One known leave record, properly signed by the local identity:
+      // the far node applies it, and the apply path verifies the
+      // signature, so a dummy would only ever be delivered.
       let record = crate::identity::leave::sign_leave_record(&context, &keys.as_provider())
         .await
         .unwrap();
@@ -969,7 +964,7 @@ mod tests {
         crate::resource::retention::RESOURCE_REMOVAL_RETENTION,
       );
       let page_dispatches = Arc::new(AtomicUsize::new(0));
-      // The descriptor rows that actually went on the wire — the
+      // The descriptor rows that actually went on the wire, the
       // redundancy ledger's sent side (the received side is what the
       // peer's store adopts).
       let page_rows = Arc::new(AtomicUsize::new(0));
@@ -982,9 +977,7 @@ mod tests {
       let drainer_peer = peer.clone();
       // The far side of the reconcile lane: an independent node (its own
       // store and plane) whose engines the drainer drives with every
-      // frame we send, and whose responses come back to ours — the
-      // same loopback shape the walk harnesses always used, now with a
-      // real negotiation partner.
+      // frame we send, and whose responses come back to ours.
       let (_peer_reference, peer_factory) = crate::identity::testing::fresh_reference();
       let peer_keys = crate::identity::testing::ScriptedKeys::full_at(9_400);
       let peer_entropy = Arc::new(crate::identity::testing::SequenceEntropy::default());
@@ -1150,15 +1143,13 @@ mod tests {
     }
   }
 
-  /// Regression (the redundant-edge re-emission storm, now the
-  /// zero-emission steady state): a converged mesh emits no ROWS. The
-  /// reconciliation contract's steady state: the descriptor lane's
-  /// only steady traffic is the cadence ROOT exchange, the converged
-  /// binding walk emits nothing, the tombstone plane's only steady
-  /// traffic is its bounded confirmation refresh, and a real catalog
-  /// change pushes exactly one row on the next tick, alone — one
-  /// changed row costs one row on the wire, never a catalog-sized
-  /// re-send.
+  /// The zero-emission steady state: a converged mesh emits no ROWS. The
+  /// reconciliation contract's steady state: the descriptor lane's only
+  /// steady traffic is the cadence ROOT exchange, the converged binding
+  /// walk emits nothing, the tombstone plane's only steady traffic is its
+  /// bounded confirmation refresh, and a real catalog change pushes
+  /// exactly one row on the next tick, alone (one changed row costs one
+  /// row on the wire).
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn a_converged_mesh_emits_nothing_until_a_real_change() {
     use std::sync::atomic::Ordering;
@@ -1202,7 +1193,7 @@ mod tests {
     );
 
     // Steady state over more cadence windows: the ROOT exchanges carry
-    // no rows — the redundancy ledger does not move.
+    // no rows: the redundancy ledger does not move.
     for _ in 0..40 {
       harness.tick().await;
     }
@@ -1272,8 +1263,7 @@ mod tests {
   /// The admitted-but-not-applied heal, row shape: a tombstone row
   /// delivered before its subject's binding skips on arrival, and the
   /// later binding arrival (a store write) re-applies it through the
-  /// plane's derived-view repair — the resend-cadence semantics the
-  /// watermark design carried (`delayed_content_converges_after_revoke`
+  /// plane's derived-view repair (`delayed_content_converges_after_revoke`
   /// is the behavior-level pin).
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn a_tombstone_row_skipped_for_a_missing_binding_heals_on_its_arrival() {

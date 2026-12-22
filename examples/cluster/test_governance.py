@@ -56,8 +56,8 @@ def http(method: str, node: int, path: str, body: dict | None = None, timeout: f
 
 
 def http_status(method: str, node: int, path: str, body: dict | None = None, timeout: float = 10.0):
-    """(status_code, parsed_body_or_None): HTTP errors are data, not
-    failures — the edge scenarios assert on exact failure statuses."""
+    """(status_code, parsed_body_or_None): HTTP errors are data, and
+    the edge scenarios assert on exact failure statuses."""
     try:
         return 200, http(method, node, path, body, timeout)
     except urllib.error.HTTPError as error:
@@ -117,8 +117,8 @@ def version_of(node: int, name: str, deadline_s: float = 30) -> dict | None:
         if status == 200:
             return payload["version"]
         if status == 404:
-            # An explicit absence is an answer, not a timeout: a removal
-            # tombstone reads 404 and must return immediately.
+            # An explicit absence is an answer: a removal tombstone
+            # reads 404 and must return immediately.
             return None
         if time.monotonic() - started > deadline_s:
             return None
@@ -307,7 +307,7 @@ def phase_removal(report: dict) -> None:
 
     # Stale expectation: the same tuple no longer matches the local
     # winner (which is now the tombstone), so the removal must be
-    # rejected with a conflict instead of posing as a newer winner.
+    # rejected with a conflict.
     status, _ = http_status("DELETE", 3, f"/resources/{name}", {"expected": expected})
     assert status == 409, f"stale removal must conflict, got {status}"
 
@@ -389,8 +389,8 @@ def phase_revocation(report: dict) -> None:
     print(f"[revoke] subject n9 = {subject}")
 
     # The member commits one resource while still trusted: revocation is
-    # an authorization boundary, not content erasure, so this record
-    # must stay selectable everywhere afterwards.
+    # an authorization boundary that leaves stored content in place, so
+    # this record must stay selectable everywhere afterwards.
     kept_digest = write_resource(9, "demo.org/resources/revoke-keeps",
                                 {"demo.org/labels/value": "kept"})
     converge(list(range(1, N + 1)), "demo.org/resources/revoke-keeps", kept_digest)
@@ -414,8 +414,9 @@ def phase_revocation(report: dict) -> None:
     assert (try_http("GET", 9, "/status", timeout=3) or {}).get("sessions") == 0, \
         "the revoked member re-established a session"
 
-    # Revocation is not a departure: the descriptor stays stored with the
-    # ACTIVE member status while the trust view says revoked.
+    # Revocation leaves the membership in place: the descriptor stays
+    # stored with the ACTIVE member status while the trust view says
+    # revoked.
     assert member_status(2, subject) == "active", \
         "revocation must not fabricate a leave record"
 

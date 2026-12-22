@@ -95,8 +95,8 @@ async fn status(state: State<SharedState>) -> Json<Value> {
   let members: Option<MemberPage> = node.members().list(PageSpec::first(64).unwrap()).await.ok();
   let member_count = members.as_ref().map_or(0, |page| page.items().len());
   // The library annotates every member page entry with its lifecycle
-  // status (active / left / cleaned), so an operator — and the scenario
-  // tests — can tell live members from departed evidence.
+  // status (active / left / cleaned), so an operator and the scenario
+  // tests can tell live members from departed evidence.
   let member_statuses: std::collections::BTreeMap<String, String> = members
     .as_ref()
     .map(|page| {
@@ -529,7 +529,7 @@ async fn select_resources(
 
 /// Conditional removal: the caller echoes the exact version tuple it
 /// observed, and the removal commits only while that tuple is still the
-/// local winner — a stale request never removes newer metadata.
+/// local winner, so a stale request never removes newer metadata.
 #[derive(serde::Deserialize)]
 pub struct RemoveRequest {
   pub expected: ExpectedVersion,
@@ -574,8 +574,8 @@ async fn remove_resource(
     .delete(name, expected)
     .await
     .map_err(|error| {
-      // A stale expectation is a conflict, not a server fault: the
-      // caller must re-observe and retry.
+      // A stale expectation surfaces as a conflict: the caller must
+      // re-observe and retry.
       (
         StatusCode::CONFLICT,
         Json(json!({"error": error.to_string()})),
@@ -584,8 +584,8 @@ async fn remove_resource(
     .wait()
     .await
     .map_err(|error| {
-      // A stale expectation is a conflict, not a server fault: the
-      // caller must re-observe and retry.
+      // A stale expectation surfaces as a conflict: the caller must
+      // re-observe and retry.
       (
         StatusCode::CONFLICT,
         Json(json!({"error": error.to_string()})),
@@ -627,8 +627,8 @@ pub struct SubjectRequest {
 
 /// Revokes one identity's exact binding: its sessions close and its
 /// new sessions, admissions, and dials fail closed. Stored metadata
-/// stays eligible for ordinary sync (an authorization boundary, not
-/// content erasure).
+/// stays eligible for ordinary sync: revocation is an authorization
+/// boundary.
 async fn revoke(
   state: State<SharedState>, Json(request): Json<SubjectRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
@@ -665,8 +665,8 @@ async fn revoke(
 }
 
 /// Issues the convergent issuer-signed cleanup tombstone for one
-/// decommissioned node. Terminal — the deployment owns the decision to
-/// never clean a merely offline node.
+/// decommissioned node. Cleanup is terminal and the deployment owns the
+/// decision, so a merely offline node is never cleaned automatically.
 async fn cleanup(
   state: State<SharedState>, Json(request): Json<SubjectRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
@@ -700,8 +700,8 @@ async fn cleanup_checkpoint(
 
 /// Opens a one-chunk stream to the first other cluster member and waits
 /// for the consumer's delivery: an on-demand data-plane health probe.
-/// Self-directed streams are not a routing concept (a relay data plane
-/// has no route to itself), so the probe always targets a peer.
+/// A relay data plane has no route to itself, so the probe always
+/// targets a peer.
 async fn stream_probe(state: State<SharedState>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
   // Direct routing reaches session neighbors only, so the probe picks
   // its target from the live session table.
@@ -832,7 +832,7 @@ async fn routed_probe(
   let selector = Selector::parse(selector_text).map_err(bad_request)?;
   // The budget covers the mesh's longest simple path: routes are
   // loop-free by validation, so a generous budget only costs one check
-  // per hop while an 8-hop cap silently fails long relay chains.
+  // per hop.
   let policy = StreamPolicy::new(RoutingPolicy::DIRECT, 128)
     .map_err(internal_error)?
     .load_balancer(QualifiedTag::parse(FIRST_MATCH_BALANCER).map_err(bad_request)?);

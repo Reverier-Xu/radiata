@@ -135,20 +135,19 @@ mod dial_deadline_tests {
   use crate::{Endpoint, ErrorKind, transport::wss::WssTransport};
 
   /// A peer that accepts TCP and then goes silent must surface the typed
-  /// dial failure within the configured deadline instead of hanging the
-  /// dialer. This exercises the one helper every production dial path
-  /// shares (`reconcile_join`, and `reconcile_connect` plus the detached
-  /// recovery and connection-degree dials through `dial_member`); the
-  /// regression it guards is a connect with no bound at all, which
-  /// stalled the supervisor's control loop and pinned recovery slots
-  /// forever.
+  /// dial failure within the configured deadline. This exercises the one
+  /// helper every production dial path shares (`reconcile_join`, and
+  /// `reconcile_connect` plus the detached recovery and
+  /// connection-degree dials through `dial_member`); a connect with no
+  /// bound at all would stall the supervisor's control loop and pin
+  /// recovery slots forever.
   #[tokio::test]
   async fn a_silent_peer_fails_the_dial_within_the_deadline() {
     // The listener accepts and then holds the socket without ever
     // speaking TLS: the TCP connect succeeds, then the handshake stalls
-    // on a socket that never answers. Holding it open matters — an
-    // early drop would reset the connection, let the TLS handshake fail
-    // fast, and bypass the timeout path under test.
+    // on a socket that never answers. Holding it open matters: an early
+    // drop would reset the connection, let the TLS handshake fail fast,
+    // and bypass the timeout path under test.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let holder = tokio::spawn(async move {
@@ -168,8 +167,8 @@ mod dial_deadline_tests {
     // The same coarse typed classification as any other dial failure.
     assert_eq!(error.kind(), ErrorKind::Io);
     assert_eq!(error.context(), "transport connect");
-    // The failure lands on the deadline, not instantaneously (an early
-    // socket error) and not at the unbounded OS connect timeout.
+    // The failure lands on the deadline: it neither returns at once on an
+    // early socket error nor waits for the unbounded OS connect timeout.
     assert!(elapsed >= deadline);
     assert!(
       elapsed < Duration::from_secs(5),

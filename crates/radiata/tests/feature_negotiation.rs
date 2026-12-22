@@ -489,7 +489,7 @@ async fn narrow_initiator_interops_with_full_responder() {
   // the retirement phase below deterministic: tearing the pair's only
   // session fully isolates both nodes, and the recovery plane's
   // any-one-route contract re-dials an isolated node's whole member
-  // table within one recovery tick — the healed session would reappear
+  // table within one recovery tick: the healed session would reappear
   // before the retirement poll observes the teardown and race every
   // assertion after it. With one authenticated path alive on each side,
   // neither node is ever fully isolated, recovery quiesces, and the
@@ -581,7 +581,7 @@ async fn narrow_initiator_interops_with_full_responder() {
   // Retirement: the pair-scoped selection disappears with the session
   // and never authorizes dispatch by itself (no node-wide claim). The
   // built-in default route policy still reaches the member through the
-  // issuer's live bystander session — explicit relay, never a
+  // issuer's live bystander session: explicit relay, never a
   // resurrection of the retired pair session, which stays gone from the
   // session page while the packet arrives.
   let protocol = ProtocolTag::parse(ECHO_PROTOCOL).unwrap();

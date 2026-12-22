@@ -5,7 +5,7 @@
 //! structured tracing event at the `audit` target, describing a
 //! semantic decision the harness's state map verifies: which path a
 //! sync step took, why a session changed, how a journal resolved.
-//! Without the feature every body is empty — production builds carry
+//! Without the feature every body is empty: production builds carry
 //! neither the events nor their field formatting.
 //!
 //! Event contract: one line per decision, stable field names, stable
@@ -29,8 +29,8 @@ pub(crate) fn resource_pass_settled(peer: &str, continued: bool) {
 }
 
 /// The plane that initiated a dial. The audit line carries this typed
-/// initiator instead of a bare recovery flag, so a caller dial, a
-/// recovery dial, and a connection-degree probe stay distinguishable.
+/// initiator, so a caller dial, a recovery dial, and a
+/// connection-degree probe stay distinguishable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DialInitiator {
   /// A caller-configured join or member connect.
@@ -75,10 +75,10 @@ pub(crate) fn dial_settled(peer: &str, initiator: DialInitiator, connected: bool
 
 /// One member descriptor was installed from an anti-entropy page:
 /// the receiving peer adopted a new or higher-revision record. This is
-/// the delivery-truth proof for member metadata propagation — labels,
+/// the delivery-truth proof for member metadata propagation: labels,
 /// revisions, and membership knowledge reach a peer only through this
 /// path, so the harness asserts it after every descriptor-carrying
-/// operation instead of trusting the sender's tick.
+/// operation.
 pub(crate) fn descriptor_installed(node: &str, revision: u64) {
   #[cfg(feature = "audit")]
   debug!(target: "audit", node, revision, "member descriptor installed");
@@ -86,7 +86,7 @@ pub(crate) fn descriptor_installed(node: &str, revision: u64) {
   let _ = (node, revision);
 }
 
-/// One membership diff page went on the wire with `rows` descriptors —
+/// One membership diff page went on the wire with `rows` descriptors,
 /// the sent-side counter for the anti-entropy redundancy ledger: the
 /// ratio of summed `rows` to `descriptor_installed` events is the
 /// delivered-versus-useful traffic ratio, so a regression toward
@@ -120,8 +120,7 @@ pub(crate) fn journal_declared_uncommitted(purpose: &str) {
 
 /// The leave-plane announcement began: `peers` live sessions will carry
 /// the owner-signed record. The harness asserts this line as the proof
-/// that a leave went through the announcement plane instead of silently
-/// degrading to the tombstone lane.
+/// that a leave went through the announcement plane.
 pub(crate) fn leave_announcement_started(peers: usize) {
   #[cfg(feature = "audit")]
   debug!(target: "audit", peers, "leave announcement starting");

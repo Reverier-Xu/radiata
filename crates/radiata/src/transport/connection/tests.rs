@@ -110,7 +110,7 @@ fn upgrade_authority_names_the_canonical_endpoint() {
 }
 
 // A WSS service that routes by Host (a reverse proxy's contract)
-// observes the canonical endpoint authority in the upgrade request —
+// observes the canonical endpoint authority in the upgrade request:
 // the name the endpoint carried, never the IP the dial resolved to.
 #[tokio::test]
 async fn websocket_upgrade_names_the_canonical_endpoint_authority() {
@@ -152,7 +152,7 @@ async fn websocket_upgrade_names_the_canonical_endpoint_authority() {
 
   let (upgrade, authority) = server.await.unwrap();
   upgrade.unwrap();
-  // The upgrade names the endpoint, with the dialed port attached — and
+  // The upgrade names the endpoint with the dialed port attached, and
   // never the socket address the endpoint name resolved to.
   assert_eq!(
     authority.unwrap(),
@@ -726,7 +726,7 @@ async fn tls_transport_maps_a_transient_io_handshake_failure_to_io() {
   let address = listener.local_addr().unwrap();
   let server = tokio::spawn(async move {
     // Accept the TCP connection and drop it before the TLS handshake can
-    // complete: the dialer observes a transport fault, not a bad peer.
+    // complete: the dialer observes a transport fault.
     let (tcp, _) = listener.accept().await.unwrap();
     drop(tcp);
   });

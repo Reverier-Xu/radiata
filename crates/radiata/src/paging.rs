@@ -1,19 +1,18 @@
 //! Keyset-cursor paging over unsigned-byte ordered entries (single
 //! source): membership pages, resource pages, candidate reads, and the
-//! public paged views share one loop and one end-of-stream rule — a page
+//! public paged views share one loop and one end-of-stream rule. A page
 //! at capacity yields a continuation cursor only when at least one
 //! further raw entry provably exists, so no trailing empty page
 //! terminates the stream. Every page starts from a positioned entry
 //! point strictly past the cursor (`StoreSnapshot::scan_from` for
 //! storage scans, one `partition_point` for in-memory tables), so a
-//! page costs O(page) reads instead of replaying the namespace head.
+//! page reads only O(page) entries.
 //!
 //! Two independent bounds shape a page, and this module owns only the
 //! first:
 //!
 //! - **Item count**: [`PAGE_MAX_ITEMS`] caps one page at 64 entries and
-//!   [`check_page_shape`] fails a page above it closed instead of truncating
-//!   it.
+//!   [`check_page_shape`] fails a page above it closed.
 //! - **Bytes**: the shipped anti-entropy wire is [`crate::reconcile::wire`],
 //!   whose ROWS messages are packed under the reconcile engine's
 //!   `ROW_BYTES_BUDGET` (48 KiB of row bytes, headroom under the 64 KiB
@@ -35,8 +34,8 @@ use minicbor::{Decode, Encode, bytes::ByteVec};
 use crate::{Error, Result};
 
 /// The maximum item count of one page: a page above this bound fails
-/// closed instead of being truncated. The count is the only bound this
-/// module owns; one shipped page's bytes are bounded by the reconcile
+/// closed. The count is the only bound this module owns; one shipped
+/// page's bytes are bounded by the reconcile
 /// plane's row budget (`reconcile::engine::ROW_BYTES_BUDGET`). A caller
 /// that supplies no limit gets this cap, so one full-catalog walk costs
 /// the fewest round trips the item cap allows.
@@ -44,7 +43,7 @@ pub(crate) const PAGE_MAX_ITEMS: usize = 64;
 
 /// The test-fixture page envelope: one positional array layout shared by
 /// the membership and resource page round-trip tests. It is **not** a
-/// wire schema — no production lane encodes it; the shipped anti-entropy
+/// wire schema: no production lane encodes it; the shipped anti-entropy
 /// wire is [`crate::reconcile::wire`].
 #[cfg(test)]
 #[derive(Encode, Decode)]
@@ -155,7 +154,7 @@ pub(crate) struct Paged<T> {
 /// The public continuation cursor carried by every paged view (members,
 /// resources, sessions, listeners, topology, trust, candidate reads):
 /// a page resumes strictly after the cursor's opaque bytes. Both
-/// constructors enforce one emptiness rule — a page without a
+/// constructors enforce one emptiness rule: a page without a
 /// continuation is `Option::None` (`PageSpec::first`), never an empty
 /// cursor, so an assembly mistake cannot pose as a first page.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -212,7 +211,7 @@ pub(crate) async fn scan_paged<T>(
 
 /// The synchronous twin of [`scan_paged`] for in-memory ordered entry
 /// tables: identical cursor and end-of-stream rules, positioned by one
-/// `partition_point` over the sorted keys instead of a per-entry skip.
+/// `partition_point` over the sorted keys.
 pub(crate) fn page_keys<T>(
   entries: Vec<(Vec<u8>, T)>, cursor: Option<&[u8]>, limit: usize,
 ) -> Paged<T> {
@@ -237,7 +236,7 @@ pub(crate) fn page_keys<T>(
 /// The shared tail of every keyed page: wraps the page's next raw key
 /// into the opaque continuation cursor and assembles the page through
 /// the caller's page constructor. The cursor names the last *delivered*
-/// key — never the boundary entry the continuation page must deliver —
+/// key, never the boundary entry the continuation page must deliver,
 /// and a page without a continuation passes `Option::None`, the one
 /// emptiness rule [`PageCursor`] enforces.
 pub(crate) fn finish_page<T, P>(
@@ -545,7 +544,7 @@ mod tests {
   /// The positioned-paging complexity contract: paging N entries at page
   /// size L over the reference backend's native positioned scans performs
   /// ~N + pages `next()` steps. The replay-per-page loop this guards
-  /// against re-reads the namespace head every page (~N²/2L ≈ 50_600
+  /// against re-reads the namespace head every page (~N^2/2L ~ 50_600
   /// steps for N = 1000, L = 10).
   #[tokio::test]
   async fn positioned_paging_steps_once_per_entry_plus_one_probe_per_page() {

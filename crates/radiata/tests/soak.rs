@@ -1,8 +1,8 @@
 //! The churn/resource soak harness.
 //!
-//! One four-node cluster runs a duration-bounded mixed workload —
+//! One four-node cluster runs a duration-bounded mixed workload:
 //! admission rotation, session churn (disconnect/reconnect), packet
-//! streaming, and resource metadata writes under provider pressure — then
+//! streaming, and resource metadata writes under provider pressure; then
 //! churn stops and every runtime responsibility must return to its
 //! declared finite baseline: sessions at the star topology, queues and
 //! pending transactions empty, tasks stable, trace records bounded, and
@@ -227,7 +227,7 @@ fn previous_attempt_digest(path: &std::path::Path) -> String {
 
 /// Writes one attempt record to the ledger path: an NDJSON line with the
 /// lineage link and retry classification, counters, typed failure kinds,
-/// and the baseline proof. No node ids, paths, or addresses — counts and
+/// and the baseline proof. No node ids, paths, or addresses: counts and
 /// kinds only. Every appended attempt ran its full configured budget, so
 /// the classification is always `complete`; a product failure retains
 /// its failed line, and a later rerun can never supersede it.
@@ -475,15 +475,15 @@ async fn soak_churn_then_baseline_return() {
   wait_sessions(&[&issuer], 3).await;
 
   // Queues return to the steady-state baseline. The idle-machine
-  // baseline is an empty queue — every sample of the stability window
-  // below reads zero — and the bound is a tolerance for the shared CI
+  // baseline is an empty queue: every sample of the stability window
+  // below reads zero. The bound is a tolerance for the shared CI
   // runners the weekly 8h and release 24h lanes run on, where a 50ms
   // sample can catch the anti-entropy page flight and its acknowledgement
   // in transit. The soak proves the residual stays inside that tolerance
   // and leak-free (the queue audit delta equals the queued count) across
   // the stability window, and publishes the bound it holds into the
   // ledger (`steady_state_queue_max`) so the verify lane compares against
-  // this one number instead of a second hardcoded zero.
+  // this one number.
   const STEADY_STATE_QUEUE_MAX: u64 = 4;
   const STEADY_STATE_QUEUE_BYTES_MAX: u64 = 4_096;
   let deadline = Instant::now() + BASELINE_TIMEOUT;
@@ -529,8 +529,7 @@ async fn soak_churn_then_baseline_return() {
   // The steady-state residual re-reads until the periodic anti-entropy
   // page flight drains: a fresh snapshot can land mid-flight with one
   // page and its acknowledgement still queued, so the baseline polls
-  // until the queue sits inside the bounded residual instead of
-  // asserting one instantaneous sample.
+  // until the queue sits inside the bounded residual.
   let queued_deadline = Instant::now() + BASELINE_TIMEOUT;
   let mut issuer_snapshot;
   let issuer_queued = loop {

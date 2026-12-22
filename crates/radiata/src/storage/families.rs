@@ -77,7 +77,7 @@ pub(crate) fn namespace(tag: &str) -> Result<StoreNamespace> {
 /// value is a [`FamilyCleanup`] vocabulary spelling, validated against
 /// the typed vocabulary at seal and fail-closed on unknown values. The
 /// label is core-verb-writable only: on the swept families the admission
-/// declaration already refuses external writes, so users never set it —
+/// declaration already refuses external writes, so users never set it:
 /// core verbs mutate it through encapsulated semantic operations. The
 /// key lives in the closed `labels` category, so it is an ordinary label
 /// key to the selector grammar: a row that does not carry it simply
@@ -95,16 +95,15 @@ pub(crate) fn validate_cleanup_policy_label(value: &str) -> Result<()> {
 }
 
 /// The owning domain of every catalog family; consumers classify families
-/// through the catalog itself (iterate [`metadata_families`]) instead of
-/// by copying namespace lists.
+/// through the catalog itself (iterate [`metadata_families`]).
 pub(crate) use catalog::{
   FamilyAdmission, FamilyCleanup, FamilyContest, FamilyPin, FamilyPolicy, FamilyRetirement,
   FamilyVisibility, MetadataDomain, MetadataFamily, metadata_families,
 };
 
 /// The declared policy of one catalog family, resolved by namespace: the
-/// single policy lookup for the catalog. An unknown namespace fails closed
-/// — only catalog families carry rows.
+/// single policy lookup for the catalog. An unknown namespace fails
+/// closed: only catalog families carry rows.
 pub(crate) fn family_policy(namespace: &StoreNamespace) -> Result<FamilyPolicy> {
   metadata_families()
     .iter()
@@ -117,7 +116,7 @@ pub(crate) fn family_policy(namespace: &StoreNamespace) -> Result<FamilyPolicy> 
 /// core verb context: only the multiwriter and node-local families do.
 /// A core-verb-gated family refuses such writes (the store's plain
 /// prepare entry maps this to the typed denial), and an unknown
-/// namespace refuses with it — only catalog families carry rows.
+/// namespace refuses with it: only catalog families carry rows.
 pub(crate) fn external_write_admitted(namespace: &StoreNamespace) -> Result<bool> {
   Ok(!matches!(
     family_policy(namespace)?.admission(),
@@ -236,9 +235,9 @@ mod catalog {
     }
 
     /// Parses one policy-label value back to its class. `None` is an
-    /// unknown vocabulary value: a node whose binary predates the value
-    /// never sweeps the row carrying it (bounded-degrading, fail-closed
-    /// on the retention side — the row is retained, never dropped).
+    /// unknown vocabulary value: a node whose binary does not know the
+    /// value never sweeps the row carrying it (bounded-degrading, fail-closed
+    /// on the retention side: the row is retained, never dropped).
     pub(crate) fn from_label_value(value: &str) -> Option<Self> {
       let class = match value {
         "leave-wipe" => Self::LeaveWipe,
@@ -255,9 +254,9 @@ mod catalog {
 
   /// Whether the family's rows permanently pin their subject node while
   /// they live: the sweep engine keeps such a subject's identity binding
-  /// even when a collected tombstone pins it too. This is the declared
-  /// cross-family rule (revocation's permanent exclusion) — declared at
-  /// the catalog row instead of hardcoded into the sweep.
+  /// even when a collected tombstone pins it too. This declared
+  /// cross-family rule (revocation's permanent exclusion) lives at the
+  /// catalog row.
   #[derive(Clone, Copy, Debug, Eq, PartialEq)]
   pub(crate) enum FamilyPin {
     /// A live row of this family permanently pins its subject.
@@ -270,8 +269,7 @@ mod catalog {
   /// retires the subject binding the row pins, in the collection's own
   /// transaction. The per-family declaration parameter of the
   /// checkpoint-watermark class: the retirement semantics are a
-  /// refinement one boolean wide, so they ride the class instead of
-  /// forking a separate sweep class for it.
+  /// refinement one boolean wide, so they ride the class.
   #[derive(Clone, Copy, Debug, Eq, PartialEq)]
   pub(crate) enum FamilyRetirement {
     /// Collection retires the pinned subject binding.
@@ -283,8 +281,8 @@ mod catalog {
   /// The declared policy of one metadata family: the aspects the storage
   /// contract, the enforcement seams, and the sweep engine consume.
   /// Declared per family at the catalog rows, so a new family is correct
-  /// by declaration instead of by consumer edits. The admission aspect
-  /// gates the store's write seam (the plain prepare entry refuses
+  /// by declaration. The admission aspect gates the store's write seam
+  /// (the plain prepare entry refuses
   /// core-verb-gated families), the visibility aspect gates the public
   /// read helpers, the cleanup aspect names the family's sweep class,
   /// and the pin and retirement aspects declare the sweep engine's
@@ -302,7 +300,7 @@ mod catalog {
   impl FamilyPolicy {
     /// Declares the family's aspects; the pin and retirement defaults
     /// (unpinned, keep-pinned-binding) cover every family whose sweep
-    /// class needs no refinement — the catalog rows that need one
+    /// class needs no refinement; the catalog rows that need one
     /// specialize through [`Self::with_pin`] and [`Self::with_retirement`].
     pub(crate) const fn new(
       contest: FamilyContest, admission: FamilyAdmission, visibility: FamilyVisibility,
@@ -356,8 +354,8 @@ mod catalog {
   }
 
   /// One persisted metadata family: the owning domain, its namespace tag,
-  /// and its declared policy. The former per-family `replicated` flag is
-  /// the admission declaration: a node-local family is one no other node
+  /// and its declared policy. The admission declaration carries
+  /// replication: a node-local family is one no other node
   /// may write, so the reconcile plane never carries its rows.
   #[derive(Clone, Copy, Debug, Eq, PartialEq)]
   pub(crate) struct MetadataFamily {
@@ -393,7 +391,7 @@ mod catalog {
 
     /// Whether the reconcile plane replicates this family between nodes:
     /// derived from the admission declaration (a family no other node may
-    /// write is never carried between nodes). Test-only today: the
+    /// write is never carried between nodes). Test-only: the
     /// cross-store comparisons are the consumers, and production already
     /// excludes node-local families by construction (no lane owns their
     /// namespaces).
@@ -560,8 +558,9 @@ mod catalog {
         core_policy(FamilyContest::GuardedSingleRecord, FamilyCleanup::LeaveWipe),
       ),
       // Trigger declarations: node policy, never replicated (no lane
-      // owns the namespace), managed by its own flow — a leave wipes the
-      // identity's credentials, not the node's declared triggers.
+      // owns the namespace), managed by its own flow: a leave wipes the
+      // identity's credentials and leaves the node's declared triggers
+      // alone.
       MetadataFamily::new(
         MetadataDomain::Node,
         TRIGGER_NAMESPACE,
@@ -721,7 +720,7 @@ mod catalog {
 
     /// The label vocabulary is a bijection: every class's spelling
     /// parses back to exactly that class, and no other text parses at
-    /// all — an unknown value is the fail-closed `None` the sweep engine
+    /// all: an unknown value is the fail-closed `None` the sweep engine
     /// and the seal validation consume.
     #[test]
     fn the_cleanup_policy_label_vocabulary_is_a_bijection() {

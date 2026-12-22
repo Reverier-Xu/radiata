@@ -13,18 +13,18 @@
 //! node re-validates the context against its session-authenticated peer
 //! before any forwarding work, so a frame whose claimed current holder is
 //! not the peer that handed it over fails closed before a body byte moves.
-//! Authenticity is per hop, not end-to-end: each hop authenticates its
+//! Authenticity is per hop: each hop authenticates its
 //! immediate predecessor through the mutually authenticated session
 //! transcript (exporter binding), so the origin identity and the visited
-//! chain are hop-attested claims, not end-to-end proofs. Under the
+//! chain are hop-attested claims. Under the
 //! post-admission mutual-trust model every admitted peer is trusted to
 //! relay, so a relay may rewrite the fields it forwards; what no peer can
 //! do is hand a frame to this node while claiming to be someone else.
 //!
 //! The path is the routing decision: a [`RouteNextHop`] policy plans it
 //! once, at the node that opens the delivery, and every hop then follows
-//! it — the next entry is the next hop, no per-hop policy runs. The walk
-//! is bounded by the hop budget, not forced acyclic: a mid-route re-plan
+//! it: the next entry is the next hop, no per-hop policy runs. The walk
+//! is bounded by the hop budget: a mid-route re-plan
 //! (a hop that received an exhausted path plans the remainder from
 //! itself) may revisit the visited chain when the next leg has failed,
 //! because backtracking through an already-relayed node can be the only
@@ -64,7 +64,7 @@ pub(crate) use table::{RouteTable, insert_route, record_terminal_failure};
 
 /// The maximum byte length of one selector input. The bound keeps parsing
 /// work finite and independent of caller payloads; longer inputs are
-/// rejected whole instead of being truncated.
+/// rejected whole.
 pub(crate) const SELECTOR_INPUT_MAX_BYTES: usize = 1_024;
 
 /// The maximum number of predicates in one selector.
@@ -98,9 +98,9 @@ pub(crate) const SELECTOR_MAX_SET_VALUES: usize = 16;
 /// label-selector rules: inequality and `notin` also match entries whose
 /// key is absent, while equality and `in` require presence.
 ///
-/// Parsing normalizes to one canonical representation — predicates sorted
+/// Parsing normalizes to one canonical representation (predicates sorted
 /// by their canonical text with exact duplicates removed, set members
-/// sorted and deduplicated, single spaces — so equal inputs converge to
+/// sorted and deduplicated, single spaces), so equal inputs converge to
 /// one selector and distinct selectors stay distinguishable.
 #[derive(Clone, Eq, PartialEq)]
 pub struct Selector {
@@ -392,9 +392,8 @@ impl Selector {
     // The canonical form is the stored, compared, and re-parsed
     // representation, so it must obey the same frozen input bound as the
     // raw expression: an escaping expansion that would push the canonical
-    // form past the bound fails closed here instead of shipping a
-    // selector whose own canonical text cannot reparse (the round-trip
-    // invariant found by the selector fuzz target).
+    // form past the bound fails closed here (the round-trip invariant the
+    // selector fuzz target found).
     if canonical.len() > SELECTOR_INPUT_MAX_BYTES {
       return Err(Error::invalid_input("selector input"));
     }
@@ -512,7 +511,7 @@ pub trait LoadBalancingPolicy: fmt::Debug + Send + Sync + 'static {
 
 /// Parses one built-in policy's canonical tag once per static slot: the
 /// literal is a fixed canonical constant, so the impossible parse failure
-/// surfaces as an internal error instead of a panic.
+/// surfaces as an internal error.
 fn builtin_tag(
   slot: &'static OnceLock<std::result::Result<QualifiedTag, ()>>, literal: &'static str,
   what: &'static str,
@@ -527,7 +526,7 @@ fn builtin_tag(
 /// canonical node order. It is the default lane for label-addressed
 /// delivery: the node builder installs it under its well-known tag, and a
 /// caller that wants a different selection rule registers their own
-/// [`LoadBalancingPolicy`] and names that tag instead — official and
+/// [`LoadBalancingPolicy`] and names that tag; official and
 /// caller policies have no functional difference.
 #[derive(Debug, Default)]
 pub struct DefaultLoadBalancer;
@@ -538,7 +537,7 @@ impl DefaultLoadBalancer {
 
   /// The built-in policy's canonical tag, parsed once. The literal is a
   /// fixed canonical constant; the impossible parse failure surfaces as
-  /// an internal error instead of a panic.
+  /// an internal error.
   pub(crate) fn tag() -> Result<QualifiedTag> {
     static TAG: OnceLock<std::result::Result<QualifiedTag, ()>> = OnceLock::new();
     builtin_tag(&TAG, Self::TAG, "built-in load balancer tag")
@@ -590,7 +589,7 @@ pub(crate) enum RouteProgress {
 }
 
 /// The routing envelope of one packet (trace metadata: identity, selected
-/// destination, progress — never payload bytes). The per-hop route state
+/// destination, progress, never payload bytes). The per-hop route state
 /// is embedded whole ([`HopState`]), so the wire projection is a move,
 /// never a field-for-field copy.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -670,15 +669,14 @@ impl RouteContext {
   }
 
   /// The same envelope with its remaining path dropped: a re-dispatched
-  /// alternative branch at this hop plans its own path instead of
-  /// following the abandoned attempt's plan.
+  /// alternative branch at this hop plans its own path.
   pub(crate) fn replanned(mut self) -> Self {
     self.hop.path = Vec::new();
     self
   }
 
   /// Rebuilds the envelope from one decoded open frame. A frame without a
-  /// route state is a legacy direct delivery: the authenticated source
+  /// route state is a direct delivery: the authenticated source
   /// held the packet and sent it directly.
   pub(crate) fn from_frame(
     trace_id: TraceId, source: NodeId, destination: NodeId, route: Option<HopState>,
@@ -695,8 +693,8 @@ impl RouteContext {
   }
 
   /// The origin's dispatch of one planned envelope: the first hop of the
-  /// plan and the envelope that hop receives — the plan's tail, with the
-  /// origin as the claimed holder. The origin's own send is not a relay,
+  /// plan and the envelope that hop receives (the plan's tail, with the
+  /// origin as the claimed holder). The origin's own send is not a relay,
   /// so it consumes no budget; every later hop does.
   pub(crate) fn dispatch(self) -> Result<(NodeId, Self)> {
     let mut hops = self.hop.path.into_iter();
@@ -727,13 +725,13 @@ impl RouteContext {
   /// - forwarding requires budget left (`ResourceExhausted`), and the next hop
   ///   is the head of the remaining path.
   ///
-  /// The path is not re-validated hop by hop: it was planned (or named and
-  /// validated) once at the origin, and its construction is what makes the
-  /// walk loop-free. The `plan` closure runs only when the remaining path
-  /// is exhausted at a node that is not the destination — the unlearned
-  /// fallback, and the alternative branch of a re-dispatch — and core
-  /// re-validates what it returns (`InvalidInput` unless it is non-empty
-  /// and duplicate-free, `ResourceExhausted` beyond the budget).
+  /// The path is followed without per-hop re-validation: it was planned
+  /// (or named and validated) once at the origin, and its construction is
+  /// what makes the walk loop-free. The `plan` closure runs only when the
+  /// remaining path is exhausted at a node that is not the destination
+  /// (the unlearned fallback, and the alternative branch of a re-dispatch),
+  /// and core re-validates what it returns (`InvalidInput` unless it is
+  /// non-empty and duplicate-free, `ResourceExhausted` beyond the budget).
   pub(crate) fn receive(
     mut self, local: &NodeId, peer: &NodeId, plan: impl FnOnce(&Self) -> Result<Vec<NodeId>>,
   ) -> Result<RouteProgress> {
@@ -746,7 +744,7 @@ impl RouteContext {
       return Ok(RouteProgress::Arrive);
     }
     // Forwarding work is bounded by the caller-selected hop budget; an
-    // exhausted budget ends the route explicitly instead of looping.
+    // exhausted budget ends the route explicitly.
     if self.hop.remaining_hops == 0 {
       return Err(Error::resource_exhausted("route hops"));
     }
@@ -783,8 +781,8 @@ impl RouteContext {
 
 /// Validates one planned path at the route boundary: non-empty,
 /// duplicate-free, and inside the remaining hop budget. A plan is a
-/// prefix of a route — it may stop short of the destination, in which case
-/// the node that receives its last entry plans the rest — so the plan's
+/// prefix of a route (it may stop short of the destination, in which case
+/// the node that receives its last entry plans the rest), so the plan's
 /// own end is not the destination. The first hop's liveness is the
 /// dispatching node's own check (it holds the session table).
 ///
@@ -834,10 +832,10 @@ pub(crate) fn path_duplicate_free(path: &[NodeId]) -> bool {
 /// Validates one decoded open frame's routing envelope at the local
 /// admission boundary (stream admission, not forwarding). The envelope is
 /// re-checked against the session-authenticated `peer` before anything
-/// else, and a legacy direct frame (no route state) authenticates only
-/// through the exact source-peer match. Forwarding is never a valid
-/// outcome at this boundary — the frame either arrives exactly at `local`
-/// or fails closed — so the plan is hardcoded to a typed refusal.
+/// else, and a frame with no route state (a direct delivery) authenticates
+/// only through the exact source-peer match. Forwarding is never a valid
+/// outcome at this boundary (the frame either arrives exactly at `local`
+/// or fails closed), so the plan is hardcoded to a typed refusal.
 pub(crate) fn receive_open_envelope(
   trace_id: TraceId, source: NodeId, destination: NodeId, route: Option<HopState>, local: &NodeId,
   peer: &NodeId,
@@ -952,16 +950,16 @@ pub trait RouteNextHop: fmt::Debug + Send + Sync + 'static {
   /// through, excluding the local node and ending at the destination.
   ///
   /// `Ok(None)` is the explicit defer signal: this lane is not for the
-  /// policy, and the caller falls back to the node-level route policy
-  /// instead. The built-in direct stream policy is the ordinary defer
-  /// implementation — no special case recognizes its tag anywhere in the
+  /// policy, and the caller falls back to the node-level route policy.
+  /// The built-in direct stream policy is the ordinary defer
+  /// implementation; no special case recognizes its tag anywhere in the
   /// data plane.
   fn plan<'a>(&'a self, view: NextHopView<'a>) -> BoxFuture<'a, Result<Option<Vec<NodeId>>>>;
 }
 
 /// The built-in next-hop policy: it plans over the node's learned
-/// topology graph — the success-rate weighted shortest path from this
-/// node to the destination — and falls back to the historical trace-keyed
+/// topology graph (the success-rate weighted shortest path from this
+/// node to the destination), and falls back to the trace-keyed
 /// single relay while the graph holds no route.
 ///
 /// The learned plan is the primary behavior: every routed delivery the
@@ -969,17 +967,17 @@ pub trait RouteNextHop: fmt::Debug + Send + Sync + 'static {
 /// destination the node has reached before is reached along the path
 /// that has been working, and an edge that keeps failing grows expensive
 /// enough to route around. A learned path is simple by construction,
-/// which is what makes the walk loop-free — the plan is computed once at
+/// which is what makes the walk loop-free: the plan is computed once at
 /// the origin and every hop follows it.
 ///
 /// The fallback keeps delivery working before anything has been learned:
 /// one hop to the live peer that minimizes a trace-keyed hash of the peer
-/// id — a stable, uniform shuffle of the candidate set for the current
+/// id, a stable, uniform shuffle of the candidate set for the current
 /// delivery attempt. The choice is deterministic for a given trace and
 /// candidate set (the same attempt always picks the same relay, which
 /// keeps replay tests simple) and fresh per retry: a caller retrying a
 /// failed delivery opens a new trace, so the next attempt takes a
-/// different relay path instead of repeating a failed one. On branching
+/// different relay path. On branching
 /// topologies, where no stateless policy can tell which neighbor leads
 /// toward the destination, that per-attempt variation is what turns
 /// bounded caller-level retries into delivery.
@@ -993,7 +991,7 @@ pub trait RouteNextHop: fmt::Debug + Send + Sync + 'static {
 /// can never claim or replace [`DefaultNextHop::TAG`].
 ///
 /// A standalone [`DefaultNextHop::default`] instance carries no learned
-/// topology — it is the fallback algorithm on its own, which is exactly
+/// topology: it is the fallback algorithm on its own, which is exactly
 /// what a caller delegating to it from a wrapper policy wants.
 #[derive(Debug, Default)]
 pub struct DefaultNextHop {
@@ -1008,7 +1006,7 @@ impl DefaultNextHop {
 
   /// The built-in policy's canonical tag, parsed once. The literal is a
   /// fixed canonical constant; the impossible parse failure surfaces as
-  /// an internal error instead of a panic.
+  /// an internal error.
   pub(crate) fn tag() -> Result<QualifiedTag> {
     static TAG: OnceLock<std::result::Result<QualifiedTag, ()>> = OnceLock::new();
     builtin_tag(&TAG, Self::TAG, "built-in next-hop policy tag")
@@ -1065,7 +1063,7 @@ impl RouteNextHop for DefaultNextHop {
 
 /// The built-in direct routing policy: the stream-level policy registered
 /// under [`crate::RoutingPolicy::DIRECT`]. Its [`RouteNextHop`]
-/// implementation always defers — this lane is never its own — so a
+/// implementation always defers (this lane is never its own), so a
 /// stream carrying it keeps the node-level route policy's behavior
 /// (direct delivery when the destination is connected, the configured
 /// policy's plan otherwise). It is an ordinary registered implementation:
@@ -1084,12 +1082,12 @@ impl RouteNextHop for DirectRouting {
 /// policy plans over.
 ///
 /// The map is born empty. [`Self::register_default`] installs the core
-/// policies explicitly — the direct stream policy and the default next-hop
-/// policy — under the ordinary insertion-once rule, and every other entry
+/// policies explicitly (the direct stream policy and the default next-hop
+/// policy) under the ordinary insertion-once rule, and every other entry
 /// arrives through an explicit registration call. A caller registration
 /// under the built-in domain stays refused for routing policies, and a
-/// caller-claimed core tag makes the default path conflict instead of
-/// overriding it: there is no override mechanism.
+/// caller-claimed core tag makes the default path conflict:
+/// there is no override mechanism.
 pub(crate) struct RoutingRegistry {
   next_hops: RwLock<BTreeMap<QualifiedTag, Arc<dyn RouteNextHop>>>,
   routing_policies: RwLock<BTreeMap<QualifiedTag, Arc<dyn RouteNextHop>>>,
@@ -1182,8 +1180,7 @@ impl RoutingRegistry {
   }
 
   /// The registered next-hop policy for one tag, when present. A
-  /// poisoned registry lock surfaces as the typed registry error instead
-  /// of degrading to "no policy".
+  /// poisoned registry lock surfaces as the typed registry error.
   pub(crate) fn next_hop_policy(
     &self, tag: &QualifiedTag,
   ) -> Result<Option<Arc<dyn RouteNextHop>>> {
@@ -1198,8 +1195,7 @@ impl RoutingRegistry {
   }
 
   /// The registered stream routing policy for one tag, when present. A
-  /// poisoned registry lock surfaces as the typed registry error instead
-  /// of degrading to "no policy".
+  /// poisoned registry lock surfaces as the typed registry error.
   pub(crate) fn routing_policy(&self, tag: &QualifiedTag) -> Result<Option<Arc<dyn RouteNextHop>>> {
     Ok(
       self
@@ -1248,8 +1244,8 @@ impl fmt::Debug for RoutingRegistry {
 /// The shared route-planning seam of the routing plane: resolves the
 /// registered [`RouteNextHop`] policy named by `tag` against the route
 /// view built from `trace`, `destination`, `local`, the alive `peers`,
-/// and the budget left. `Ok(None)` means this lane yields no path — the
-/// tag names no registered policy, or the policy deferred — and the
+/// and the budget left. `Ok(None)` means this lane yields no path (the
+/// tag names no registered policy, or the policy deferred), and the
 /// callers apply their own observability and fallback; the policy's own
 /// rejection propagates as `Err`.
 pub(crate) async fn resolve_plan(
@@ -1272,7 +1268,7 @@ pub(crate) async fn resolve_plan(
 
 /// One already-resolved policy's route plan: the same view
 /// [`resolve_plan`] builds, for callers that hold the policy itself
-/// (a stream's routing policy) instead of a node-level tag. `Ok(None)`
+/// (a stream's routing policy) in place of a node-level tag. `Ok(None)`
 /// is the policy's explicit defer signal.
 pub(crate) async fn plan_of(
   policy: &dyn RouteNextHop, trace: &TraceId, destination: &NodeId, local: &NodeId,
@@ -1291,7 +1287,7 @@ pub(crate) async fn plan_of(
 
 /// The origin's decided route for one outbound pump: the planned path and
 /// the topology graph that observes the attempt's outcome. `None` at the
-/// pump means a direct delivery — no route envelope and no topology
+/// pump means a direct delivery: no route envelope and no topology
 /// observation.
 pub(crate) struct PlannedRoute {
   /// The path from the origin to the destination: excluding the origin,
@@ -1354,8 +1350,8 @@ mod tests {
       1,
       "one trace must pick one relay regardless of peer order"
     );
-    // Fresh traces (retry attempts) explore the candidate set instead of
-    // repeating one pick: over 64 traces, several distinct relays win.
+    // Fresh traces (retry attempts) explore the candidate set: over 64
+    // traces, several distinct relays win.
     let mut winners = std::collections::BTreeSet::new();
     for seed in 1..=64_u32 {
       let trace = TraceId::parse(&format!("trace-{seed:021}")).unwrap();
@@ -1434,7 +1430,7 @@ mod tests {
   }
 
   /// The policy view exposes the hop budget left for the attempt, so a
-  /// policy can bound its plan by it (C9), and the built-in policy's
+  /// policy can bound its plan by it, and the built-in policy's
   /// learned plan respects that bound.
   #[tokio::test]
   async fn the_policy_view_exposes_the_remaining_hop_budget() {
@@ -1522,7 +1518,7 @@ mod tests {
 
   /// The built-in direct policy is the registry's no-relay lane: it
   /// always defers, so a stream that resolved it as a relay policy keeps
-  /// the node-level route policy's behavior — no data-plane code
+  /// the node-level route policy's behavior; no data-plane code
   /// recognizes its tag.
   #[tokio::test]
   async fn the_direct_routing_policy_defers_every_plan() {
@@ -1583,9 +1579,9 @@ mod tests {
   /// A plan that the local node has to compute is validated at the route
   /// boundary: it must be non-empty, duplicate-free, and no longer than
   /// `remaining_hops + 1` entries (the budget pays for the relays, and the
-  /// destination is reached before it is checked). The carried path is not
-  /// re-validated hop by hop — the origin planned it once — so only the
-  /// peer check and the budget gate a followed path.
+  /// destination is reached before it is checked). The carried path is
+  /// followed without per-hop re-validation (the origin planned it once),
+  /// so only the peer check and the budget gate a followed path.
   #[test]
   fn a_planned_path_is_validated_at_the_route_boundary() {
     let trace = TraceId::generate(&crate::api::SystemEntropy).unwrap();
@@ -1721,7 +1717,7 @@ mod tests {
   }
 
   /// Candidates stream in bounded pages in canonical node order, exposing
-  /// only live members whose owned labels match — never a whole-population
+  /// only live members whose owned labels match, never a whole-population
   /// allocation.
   #[tokio::test]
   async fn matching_candidates_stream_in_bounded_pages() {
@@ -2135,8 +2131,7 @@ mod tests {
     // closing parenthesis may directly abut the next predicate with no
     // whitespace, and the canonical form inserts the separator space, so
     // an input within the raw byte bound can canonicalize past the same
-    // bound. Such an input fails closed instead of shipping a selector
-    // whose own canonical text cannot reparse. Eight notin pairs sit one
+    // bound. Such an input fails closed. Eight notin pairs sit one
     // byte under the raw bound and one over the canonical bound.
     let key = |index: usize| format!("radiata.woooo.tech/labels/{}{index:0>2}", "a".repeat(30));
     let expands = (0..8)

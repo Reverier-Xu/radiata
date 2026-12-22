@@ -1,6 +1,6 @@
 //! The storage-author rails' acceptance, in the external-crate shape:
-//! the public contract suite runs the public memory store — a backend
-//! that is neither redb nor json — to green, exactly as a third-party
+//! the public contract suite runs the public memory store, a backend that
+//! is neither redb nor json, to green, exactly as a third-party
 //! backend author would drive it, and the public commit-semantics
 //! helpers are nameable and callable from outside the crate.
 
@@ -21,7 +21,7 @@ async fn the_storage_contract_suite_runs_the_memory_store_to_green() {
 /// The public commit-semantics derivation is callable from outside the
 /// crate: an absent-record `Absent` expectation holds, an exact-digest
 /// expectation holds only over that digest, and a delete expectation
-/// only over an exactly matching record — the same clauses the
+/// only over an exactly matching record. These are the same clauses the
 /// built-in adapters enforce through the shared helpers.
 #[test]
 fn the_public_commit_semantics_helpers_evaluate_expectations() {

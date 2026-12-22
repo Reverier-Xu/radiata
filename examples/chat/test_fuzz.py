@@ -2,15 +2,15 @@
 """Scenario fuzz harness for the chat example cluster.
 
 Model-driven stateful fuzzing over the chat HTTP surface: a random
-(but seed-reproducible) sequence of atomic cluster operations — merge,
-leave, disconnect, restart, dm, group traffic, node labeling — with a
+(but seed-reproducible) sequence of atomic cluster operations (merge,
+leave, disconnect, restart, dm, group traffic, node labeling) with a
 DUAL assertion after every operation:
 
   1. STATE: the cluster's observable state (rosters, sessions, labels,
      messages, resource views) converges to what the operation's entry
      in the state map says it must be, within a bounded deadline.
   2. PATH: the node logs (parsed from container logs) contain the
-     semantic path events the state map requires — so a green final
+     semantic path events the state map requires, so a green final
      state reached through a wrong execution path fails the run.
 
 Run:
@@ -51,8 +51,8 @@ POLL = 0.5
 # The hub's fixed merge limiter admits 16 handshakes per source per
 # 60 s window, and on a single-host mesh every container's dial shares
 # one normalized source address: the deterministic pre-merge fan-in is
-# paced in waves that fit the window instead of riding the per-join
-# retry deadline into timing-dependent rejections. One under the
+# paced in waves that fit the window, so no join rides its per-join
+# retry deadline into a timing-dependent rejection. One under the
 # limit covers handshake retries inside a single join command.
 MERGE_WINDOW_S = 61.0
 MERGE_WAVE = 15
@@ -101,9 +101,9 @@ def podman_logs(node: int, since_epoch: float) -> str:
 
 def log_stream_stale(node: int, since: float) -> bool:
   """The node's newest log line predates the operation: the container's
-  log stream died mid-run (single-host container logging is
-  lossy — full-debug host-wide windows, per-stream deaths), so a missing
-  path line is unverifiable rather than a violation. A live stream
+  log stream died mid-run (single-host container logging is lossy:
+  full-debug host-wide windows, per-stream deaths), so a missing path
+  line is unverifiable and does not count as a violation. A live stream
   always carries at least the operation's own audit lines."""
   result = subprocess.run(
     [ENGINE, "logs", "--tail", "1", f"{NAME_PREFIX}c{node}"],
@@ -373,7 +373,7 @@ def op_disconnect(model: Model, rng: random.Random, node: int):
     return None, []
   if after == 0:
     # Fully isolated: the recovery plane heals the cut, but EITHER side
-    # may win the race — the isolated node dials out, or the (also
+    # may win the race: the isolated node dials out, or the (also
     # isolated) peer dials back in and the node quiesces over the
     # inbound route. Assert the heal dial on either endpoint.
     return None, [((node, peer), "member dial settled", None,
@@ -480,7 +480,7 @@ def op_group_message(model: Model, rng: random.Random, node: int):
     if model.group_exists:
       # The model says the group exists cluster-wide; a local 404 is a
       # convergence gap. Re-creating here would overwrite the roster
-      # through an unconditional put — wait for convergence instead.
+      # through an unconditional put; wait for convergence.
       deadline = time.monotonic() + 30
       while time.monotonic() < deadline:
         ok, groups = groups_of(node)
@@ -551,7 +551,7 @@ def op_label(model: Model, rng: random.Random, node: int):
     if status == 200:
       break
     # A raced update conflicts; re-read the revision and retry within
-    # the deadline — a stale-revision refusal must never strand the op.
+    # the deadline: a stale-revision refusal must never strand the op.
     if status != 409 or time.monotonic() > deadline:
       raise HarnessError(f"label update failed: {status} {payload}")
     _, fresh = metadata_of(node)
@@ -565,7 +565,7 @@ def op_label(model: Model, rng: random.Random, node: int):
     return None, []
   state_check = label_converged(model, node, key, value, landed_revision)
   # Path: every live merged peer must install the higher-revision
-  # descriptor — labels travel only through the page plane.
+  # descriptor: labels travel only through the page plane.
   updater = node_id_of(node, f"u{node}")
   path = []
   if updater:
@@ -601,8 +601,8 @@ def label_removed(model: Model, node: int, key_name: str, revision: int):
 
 def op_label_remove(model: Model, rng: random.Random, node: int):
   """The node removes one of its own labels: the conditional update
-  without the set. Absence is metadata too — the descriptor page plane
-  must converge the removal, not merely stop advertising the value."""
+  without the set. Absence is metadata too: the descriptor page plane
+  must converge the removal."""
   if node not in model.alive:
     return None, []
   mine = model.labels.get(node, {})
@@ -620,7 +620,7 @@ def op_label_remove(model: Model, rng: random.Random, node: int):
     if status == 200:
       break
     # A raced update conflicts; re-read the revision and retry within
-    # the deadline — same contract as op_label.
+    # the deadline: same contract as op_label.
     if status != 409 or time.monotonic() > deadline:
       raise HarnessError(f"label removal failed: {status} {payload}")
     _, fresh = metadata_of(node)
@@ -655,7 +655,7 @@ def op_start(model: Model, rng: random.Random, node: int):
 
 def op_flush(model: Model, rng: random.Random, node: int):
   """Drains the node's outbox: queued traffic must deliver or stay
-  queued with a typed reason — never vanish."""
+  queued with a typed reason."""
   del rng, model
   status, _ = http(node, "POST", "/flush")
   if status not in (200, 0):
@@ -667,8 +667,8 @@ def op_rotate_credential(model: Model, rng: random.Random, node: int):
   """Rotates the bootstrap hub's join credential generation: the retired
   generation stops admitting immediately, an in-flight join re-fetches
   its token on retry, and every later join issues from the new
-  generation. No model change — membership is untouched by an
-  issuer-side rotation; the assertion is that rotation never strands
+  generation. No model change: membership is untouched by an
+  issuer-side rotation. The assertion is that rotation never strands
   the join plane. The issuer is the bootstrap hub c1, which never
   carries fuzzed ops itself, so the precondition reads the model and
   the mutator drives c1 regardless of the picked node."""
@@ -711,7 +711,7 @@ def checkpoint(checker: Checker, model: Model, state_check, path_expectations: l
   operation's audit path on the responsible nodes. `since` is the
   operation's start: path events emitted any time during the operation
   (including while the state checks or earlier peers' path checks were
-  still waiting) must stay inside the log window — a per-check window
+  still waiting) must stay inside the log window: a per-check window
   silently filters out events of fast nodes checked after slow ones."""
   live = sorted(model.alive & model.merged)
 
@@ -784,7 +784,7 @@ def main() -> None:
 
   # Freshness preflight: the model assumes a fresh cluster (only the
   # hub, nothing merged). A dirty cluster from a previous run would
-  # violate the model immediately — fail fast with the remedy instead.
+  # violate the model immediately, so fail fast with the remedy.
   # With a pre-shaped graph the configured edges are the harness's own
   # doings, so the sessions check is skipped but liveness stays checked.
   for node in range(1, N + 1):
@@ -802,12 +802,12 @@ def main() -> None:
         )
         sys.exit(1)
 
-  # The topology seam: every node first merges through the bootstrap hub
+  # The topology shape: every node first merges through the bootstrap hub
   # (so trust bindings propagate cluster-wide), then a seeded random set
-  # of extra edges is dialed via /connect on top of the star — the
-  # operation matrix then runs over chaotic multi-hop paths instead of a
-  # pure star. Join ops no-op afterwards (everything is merged); the
-  # join-timing races stay covered by the pure-star lanes.
+  # of extra edges is dialed via /connect on top of the star, and the
+  # operation matrix then runs over chaotic multi-hop paths. Join ops
+  # no-op afterwards (everything is merged); the join-timing races stay
+  # covered by the pure-star lanes.
   if args.graph_seed is not None:
     graph_rng = random.Random(args.graph_seed)
     ids: dict[int, str] = {}
@@ -892,8 +892,7 @@ def main() -> None:
       # No legal operation for the sampled node this step (every node in
       # the rotation is departed or the pool is temporarily closed): an
       # empty step is retried, never counted as work. A long idle streak
-      # means the model lost its operation pool entirely — fail loudly
-      # instead of spinning forever.
+      # means the model lost its operation pool entirely; fail loudly.
       idle += 1
       if idle > 200:
         raise HarnessError(f"operation pool exhausted after {idle} idle steps")

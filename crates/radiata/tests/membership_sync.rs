@@ -21,7 +21,7 @@ mod common;
 
 use common::{MemoryStorageFactory, ScriptedKeys};
 // The shared multi-cluster gate: the lanes
-// serialize so each cluster owns the machine while it runs — in this
+// serialize so each cluster owns the machine while it runs: in this
 // process through the gate's async mutex and across test-file
 // processes through the kernel file lock under `target/`, so
 // cross-file cluster parallelism is bounded machine-wide too (a
@@ -29,9 +29,9 @@ use common::{MemoryStorageFactory, ScriptedKeys};
 // to oversubscribe the runner).
 use radiata_test_support::cluster_gate;
 
-/// The sixteen-node lanes run the shipped defaults — one anti-entropy
+/// The sixteen-node lanes run the shipped defaults (one anti-entropy
 /// tick per second, recovery fan-out sixteen with a two-second initial
-/// backoff — so the lanes double as the evidence that the single
+/// backoff), so the lanes double as the evidence that the single
 /// timing profile converges at sixteen-node scale (well inside the
 /// 10,000 ms SLO bound of the quantified 16-node OCI profile when the
 /// operator exports RADIATA_SLO_PROFILE_STRICT=1; no CI workflow sets
@@ -39,7 +39,7 @@ use radiata_test_support::cluster_gate;
 /// share one machine: the test harness runs them concurrently on a
 /// runner that cannot carry several oversubscribed clusters at once,
 /// so the lanes serialize on the shared cluster gate and each cluster
-/// owns the machine while it runs — including against other test
+/// owns the machine while it runs: including against other test
 /// files' clusters.
 fn init_tracing() {
   use std::sync::Once;
@@ -209,8 +209,8 @@ async fn wait_trust(nodes: &[Node], expected: usize, timeout: Duration) {
   let deadline = std::time::Instant::now() + timeout;
   loop {
     // Drive one deterministic anti-entropy round per node so convergence
-    // is scheduled by the test, not by the wall-clock tick cadence; the
-    // bounded check below stays the convergence verdict.
+    // is scheduled by the test; the bounded check below stays the
+    // convergence verdict.
     for node in nodes {
       node.handle.sync().await.unwrap();
     }
@@ -271,7 +271,7 @@ async fn wait_descriptors(nodes: &[Node], expected: usize, revision: u64, timeou
   let deadline = std::time::Instant::now() + timeout;
   loop {
     // Drive one deterministic anti-entropy round per node so convergence
-    // is scheduled by the test, not by the wall-clock tick cadence.
+    // is scheduled by the test.
     for node in nodes {
       node.handle.sync().await.unwrap();
     }
@@ -380,7 +380,7 @@ async fn wait_settled(
   nodes: &[Node], expected: &std::collections::BTreeSet<(u8, u8)>, timeout: Duration,
 ) -> Vec<(u8, u8)> {
   let deadline = std::time::Instant::now() + timeout;
-  // Settling is time-based, not sample-count based: one observation round
+  // Settling is time-based: one observation round
   // over sixteen nodes can itself take seconds under load.
   let mut matched_since: Option<std::time::Instant> = None;
   loop {
@@ -631,7 +631,7 @@ async fn connect_cq4(nodes: &[Node]) {
 async fn rotate_with_retry(issuer: &Node) -> radiata::IssuedMergeCredential {
   let deadline = std::time::Instant::now() + Duration::from_secs(30);
   loop {
-    // The ladder covers both halves of the migrated rotation: the
+    // The ladder covers both halves of the rotation: the
     // admission and the once-only secret's wait.
     let rotated = match issuer.handle.credentials().rotate().await {
       Ok(task) => task.wait().await,
@@ -842,11 +842,10 @@ async fn session_rows_surface(node: &Node) -> Vec<radiata::NodeId> {
 /// the server-allocated session id (unique per incarnation) and the
 /// per-peer replacement generation. The generation advances by one on
 /// an in-place replacement and resets to one when the previous entry
-/// died of its own wire EOF before the new incarnation published —
-/// both are legitimate one-session outcomes of a re-dial, so
-/// replacement is proven by the id changing, never by the generation
-/// number alone. It is each node's OWN local history — the two ends of
-/// a session can sit apart after retried handshakes, so cross-end
+/// died of its own wire EOF before the new incarnation published (both
+/// are legitimate one-session outcomes of a re-dial); replacement is
+/// proven by the id changing. It is each node's OWN local history: the two ends
+/// of a session can sit apart after retried handshakes, so cross-end
 /// equality is never asserted; only per-end deltas are.
 async fn session_incarnation(
   node: &Node, peer: &radiata::NodeId,
@@ -895,7 +894,7 @@ async fn membership_sync_sixteen_node_reciprocal_trust_and_exact_topology() {
   // Reciprocal trust converges over the authenticated sessions: every
   // member's trust page exposes all fifteen bindings.
   // Loaded runners converge slower than the functional bound claims;
-  // these are bounded functional waits, not SLO samples.
+  // these are bounded functional waits.
   wait_trust(&nodes, 15, Duration::from_secs(180)).await;
 
   // Induced 28-edge graph among nodes 0..14, before node 15 merges:
@@ -1022,7 +1021,7 @@ async fn recovery_prunes_redundant_edges_after_the_anchor_returns() {
   // Descriptor readiness: the leaves must hold each other's descriptors
   // BEFORE the hub dies. The recovery universe is the local member
   // table, and the only path a leaf's descriptor takes to its peer is
-  // through the hub's pages — once the hub is gone a missing descriptor
+  // through the hub's pages: once the hub is gone a missing descriptor
   // can never arrive, and the mesh step would dial nothing but the dead
   // hub forever.
   wait_descriptors(&nodes, 3, 1, Duration::from_secs(30)).await;
@@ -1132,7 +1131,7 @@ async fn bump_descriptor_label(
 
 /// Drives deterministic anti-entropy rounds on every node until
 /// `observer`'s member view of `writer` carries the exact revision and
-/// label — one offline write reaching its own side of a partition.
+/// label: one offline write reaching its own side of a partition.
 /// Every node syncs every round: the far side's rounds have no cross
 /// session to ride, which is exactly the isolation under test.
 async fn wait_member_view(
@@ -1165,8 +1164,8 @@ async fn wait_member_view(
 /// across the whole dial window (see [`max_directional_multiplicity`]
 /// for why the raw surfaces, not the deduplicated edge set, carry the
 /// assertion) plus the replacement generations. The partition is a
-/// TRUE two-component split — both cross edges of the cycle cut in
-/// both directions — with one offline descriptor write per component,
+/// TRUE two-component split (both cross edges of the cycle cut in
+/// both directions) with one offline descriptor write per component,
 /// an isolation check that the writes never cross the split, and, after
 /// the harness restores one link, automatic reconciliation of both
 /// sides' member views.
@@ -1179,16 +1178,16 @@ async fn membership_sync_failure_matrix_partition_healing() {
   // degree target (the documented "one link is enough" shape): the
   // derived target for four nodes is k(4) = 3, and the degree-maintenance
   // plane would re-bridge a held two-component split within one 30 s
-  // deficit tick — the pinned target keeps both sides at-target so the
+  // deficit tick: the pinned target keeps both sides at-target so the
   // partition below stays down until the harness restores the link.
   // The bridge probe's first dial sits one ~5-minute bracket out (the
-  // timing boundary is spelled out below). Topology shaping stays caller-shaped
-  // exactly as before: every CQ4 edge is dialed explicitly.
+  // timing boundary is spelled out below). Topology shaping stays
+  // caller-shaped: every CQ4 edge is dialed explicitly.
   //
   // The network task-slot budget: a join or connect dial can hold its
   // slot for a whole dial deadline (30 s), and this lane's own probe
   // dials (the duplicate-delivery dial, the partition-restore dial)
-  // ride the same default two-slot channel as the build phase's dials —
+  // ride the same default two-slot channel as the build phase's dials:
   // a build dial that wedges until its deadline would otherwise queue
   // the lane's dial behind it for tens of seconds. The lane pins a
   // budget that can never queue: at most four caller dials per node
@@ -1199,12 +1198,11 @@ async fn membership_sync_failure_matrix_partition_healing() {
   // per 300 s bracket (degree.rs pins the interval) and this lane's
   // nodes satisfy its trigger condition, counting from cluster build.
   // The lane's bounded waits sum to roughly 200 s plus dial pacing, so
-  // a typical run finishes well inside the bracket — but a heavily
+  // a typical run finishes well inside the bracket; a heavily
   // loaded runner that stretches the lane past five minutes can see one
   // legitimate probe re-bridge the held partition, failing the frozen
   // topology assertions loudly (never silently passing). If that ever
-  // flakes, the fix is a config knob for the probe interval, not a
-  // wider window here.
+  // flakes, the fix is a config knob for the probe interval.
   let config = NodeConfig::new()
     .with_connection_degree(1)
     .with_recovery_schedule("{*}-{*}-{*}T{*}:{*}:{*}Z")
@@ -1240,7 +1238,7 @@ async fn membership_sync_failure_matrix_partition_healing() {
   // dials install the newest entry, retiring the previous connection),
   // never a parallel addition. Multiplicity is asserted on the raw
   // per-direction row counts of both public list surfaces across the
-  // WHOLE dial window — including the in-flight handshake — and the
+  // WHOLE dial window (including the in-flight handshake) and the
   // quiescent end points additionally cross-check the census and the
   // replacement generations.
   //
@@ -1250,9 +1248,9 @@ async fn membership_sync_failure_matrix_partition_healing() {
   // owner (its join dial or the harness's edge dial, whichever the
   // rule kept). A same-direction re-dial from the owner always
   // replaces the incarnation on both ends; a re-dial from the other
-  // side is refused outright by the ownership rule — also a correct
-  // one-session outcome, but not the replacement path this lane
-  // observes.
+  // side is refused outright by the ownership rule, which is also a
+  // correct one-session outcome; this lane observes the replacement
+  // path.
   let pair = if nodes[0].id < nodes[1].id {
     (0_usize, 1_usize)
   } else {
@@ -1262,9 +1260,9 @@ async fn membership_sync_failure_matrix_partition_healing() {
   // incarnation identity is each node's own local history for the
   // peer, and the ends can legitimately sit apart after the build
   // phase's retried handshakes. The dial's observation below is the
-  // per-end one: a NEW incarnation id landed on EACH end. The
-  // generation is not the proof — an in-place replacement advances it,
-  // but when the previous incarnation's wire dies of its own EOF
+  // per-end one: a NEW incarnation id appeared on EACH end. The
+  // session id is the proof: an in-place replacement advances the
+  // generation, and when the previous incarnation's wire dies of its own EOF
   // before the new one publishes (the drain of the callee-side
   // replacement retires the dialer's old connection), the fresh entry
   // restarts at one. Both are the same one-session outcome.
@@ -1302,7 +1300,7 @@ async fn membership_sync_failure_matrix_partition_healing() {
         collected_topology(&nodes).await.into_iter().collect();
       // Each end registered a NEW incarnation (the session id changed;
       // a retried dial can land more than one), and the topology is
-      // still the exact 4-cycle — one undirected session for the
+      // still the exact 4-cycle: one undirected session for the
       // dialed pair.
       if edges == expected_4
         && incarnation_after
@@ -1351,13 +1349,13 @@ async fn membership_sync_failure_matrix_partition_healing() {
   // Converged to exactly one session for the dialed pair: the topology
   // is still the exact 4-cycle (one undirected session for the pair),
   // each end holds a new incarnation of the pair's session (the
-  // replacement landed on both ends), and the quiescent census still
+  // replacement applied on both ends), and the quiescent census still
   // agrees.
   assert_session_census(&nodes).await;
 
   // === A true two-component partition =================================
   // The cycle splits into components {0,1} and {2,3} by cutting BOTH
-  // cross edges — (0,2) and (1,3) — in both directions. One direction's
+  // cross edges ((0,2) and (1,3)) in both directions. One direction's
   // disconnect alone leaves the far side's session to die on its
   // liveness deadline; cutting both directions severs the components
   // deterministically.
@@ -1380,7 +1378,7 @@ async fn membership_sync_failure_matrix_partition_healing() {
       .unwrap();
   }
   // The split settles to exactly the two intra-component edges: a real
-  // component split, not a single edge loss on a connected graph.
+  // component split.
   let expected_split: std::collections::BTreeSet<(u8, u8)> = [(0, 1), (2, 3)].into_iter().collect();
   let deadline = std::time::Instant::now() + Duration::from_secs(15);
   loop {
@@ -1430,7 +1428,7 @@ async fn membership_sync_failure_matrix_partition_healing() {
   );
 
   // Each side's write reaches its own component peer (every node ran
-  // deterministic sync rounds — the far side's rounds had no cross
+  // deterministic sync rounds: the far side's rounds had no cross
   // session to ride).
   wait_member_view(
     &nodes,
@@ -1455,7 +1453,7 @@ async fn membership_sync_failure_matrix_partition_healing() {
 
   // Isolation: the far side's views stay frozen at the pre-split
   // revision with no offline label, and the topology is still exactly
-  // the two components — no edge and no write crossed the split.
+  // the two components; no edge and no write crossed the split.
   let frozen_0 = member_view_of(&nodes[3], &nodes[0].id)
     .await
     .expect("node 3 holds node 0's descriptor from the pre-split baseline");
@@ -1493,7 +1491,7 @@ async fn membership_sync_failure_matrix_partition_healing() {
   // re-establishes over it automatically, and ordinary anti-entropy
   // then reconciles both sides with no further operator action: every
   // node observes BOTH components' offline writes with identical
-  // labels and descriptor digests — the two sides' member views agree.
+  // labels and descriptor digests: the two sides' member views agree.
   connect_with_retry(&nodes[0], nodes[2].endpoint.clone(), nodes[2].id.clone()).await;
   let deadline = std::time::Instant::now() + Duration::from_secs(45);
   loop {
@@ -1552,7 +1550,7 @@ async fn membership_sync_failure_matrix_partition_healing() {
   }
 
   // The healed topology is ONE component again: the restored (0,2)
-  // bridge plus the two intra-component edges — the exact three-edge
+  // bridge plus the two intra-component edges: the exact three-edge
   // path 1-0-2-3. The cut (1,3) edge stays down per the any-one-route
   // contract: no dial plane re-dials a connected node's lost edge at
   // the pinned degree target, and the data plane's routed relay covers
@@ -1611,7 +1609,7 @@ async fn membership_sync_slo_trend_stays_below_bound() {
 
 /// The revised sixteen-node SLO workload. One timed sample covers the
 /// fixed-rate merge (the sixteenth node), exact-node packet delivery, an
-/// owner-revision node-metadata bump, and descriptor convergence — all
+/// owner-revision node-metadata bump, and descriptor convergence: all
 /// inside the 10,000 ms bound; only the exact 16-node profile is
 /// latency-qualified. The resource sync protocol rides the same
 /// authenticated sessions this sample exercises (shared anti-entropy
@@ -1729,7 +1727,7 @@ async fn membership_sync_sixteen_node_revised_workload_slo() {
       "revision-2 convergence timeout; observed revisions of {target}: {observed:?}"
     );
     // Schedule the next convergence sample: one deterministic round per
-    // node instead of waiting on the wall-clock tick cadence.
+    // node.
     for node in &nodes {
       node.handle.sync().await.unwrap();
     }
@@ -1762,12 +1760,8 @@ async fn membership_sync_sixteen_node_revised_workload_slo() {
 ///
 /// Four members label themselves at the label-set maximum (64 entries of
 /// 256-byte values), so one descriptor page overflows both wire bounds
-/// at once: the emission ladder halves the page capacity instead of
-/// failing the sync tick every tick, and the encoded payload ships as
-/// multiple packet chunks instead of terminating the pump as oversize.
-/// Under the pre-fix code this scenario stalled permanently — the page
-/// never left the sender, the cursor never advanced, and the members'
-/// fat label sets never converged anywhere.
+/// at once: the emission ladder halves the page capacity so the sync tick
+/// keeps emitting, and the encoded payload ships as multiple packet chunks.
 #[tokio::test]
 async fn membership_sync_delivers_fat_descriptor_pages() {
   let _cluster_gate = cluster_gate().await;

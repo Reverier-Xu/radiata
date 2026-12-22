@@ -1,17 +1,16 @@
 //! The task manager: the node-local reconcile plane behind the
 //! declarative verb surface. One spawned manager owns admission (id
 //! composition, dedup/coalescing, the `Pending` publication), three
-//! bounded worker pools (one counting semaphore per slot class — the
+//! bounded worker pools (one counting semaphore per slot class: the
 //! core local kinds, the join/connect dials, and the caller-registered
-//! extension workflows — over the per-task reconcile futures), the
+//! extension workflows, over the per-task reconcile futures), the
 //! bounded retry schedule with per-kind policies, and the shutdown
 //! drain (cancellable kinds exit on the cancel watch; the journaled
 //! kinds are awaited to completion).
 //!
-//! Effects are crate-internal closures over the moved verb bodies
-//! (`runtime::task_effects`, landed stage by stage with the verb
-//! migrations); this module knows policies, ordering, and status —
-//! never verb semantics. Each effect runs as its own spawned task
+//! Effects are crate-internal closures over the verb bodies
+//! (`runtime::task_effects`); this module knows policies, ordering, and
+//! status, never verb semantics. Each effect runs as its own spawned task
 //! awaited by its task's worker future, so user-registered hook code
 //! and reconcilers never run on the manager task, and a panicking
 //! effect surfaces as the task's typed internal failure without
@@ -19,7 +18,7 @@
 //! run on the node's bounded observation lanes, off the worker pools:
 //! a wedged or panicking hook can never hold an execution slot, delay
 //! a terminal report, or delay the leave shutdown behind the task's
-//! own success — and the lanes' runners are aborted when the manager
+//! own success, and the lanes' runners are aborted when the manager
 //! drains, so a wedged hook never outlives the incarnation.
 
 use std::{
@@ -101,18 +100,18 @@ pub(crate) const TASK_TERMINAL_HISTORY: usize = 256;
 
 /// The controller runs' own terminal history window: the recurring
 /// controllers terminate on every runtime tick, so their records live
-/// in a separate small window — without the split they would evict the
+/// in a separate small window: without the split they would evict the
 /// user-facing verb tasks from the observation surface within minutes.
 pub(crate) const TASK_CONTROLLER_HISTORY: usize = 32;
 
 /// The per-class admission bound on non-terminal tasks: once one slot
 /// class holds this many live (admitted, unsettled) entries, further
 /// admissions of that class fail typed
-/// [`ErrorKind::Overloaded`](crate::ErrorKind::Overloaded) — the
+/// [`ErrorKind::Overloaded`](crate::ErrorKind::Overloaded): the
 /// caller-facing backpressure of a stalled effect plane. The bound
 /// sits above the admission channel's capacity and the slot budgets (a
 /// full channel of distinct intents still queues behind the slots
-/// without refusing) while capping each class's worst-case memory —
+/// without refusing) while capping each class's worst-case memory:
 /// entries, captured effects, and waiting workers are each bounded by
 /// it. The three slot classes carry separate budgets, so saturating
 /// one class's backlog never consumes another's.
@@ -124,11 +123,10 @@ pub(crate) const TASK_RECONCILE_BACKLOG: usize = 64;
 const RETRY_TIMER_IDLE: Duration = Duration::from_secs(86_400 * 365);
 
 /// The bounded retry schedules: attempt budget plus exponential backoff
-/// (`initial * 4^(attempt-1)`, capped, no jitter — the
+/// (`initial * 4^(attempt-1)`, capped, no jitter: the
 /// lockstep-slamming rationale behind the recovery plane's jitter does
-/// not apply at these scales, and seeded jitter stays additive later).
-/// Each schedule is keyed by the retry class the kind's
-/// admission-resolved registration policy declares (see
+/// not apply at these scales). Each schedule is keyed by the retry class the
+/// kind's admission-resolved registration policy declares (see
 /// [`crate::task::RetryClass`]), never matched off the tag again.
 pub(crate) struct RetryPolicy {
   pub(crate) max_attempts: u32,
@@ -144,7 +142,7 @@ impl RetryPolicy {
   }
 }
 
-/// Join and connect dials: four attempts, 100 ms → 10 s.
+/// Join and connect dials: four attempts, 100 ms to 10 s.
 const NETWORK_RETRY: RetryPolicy = RetryPolicy {
   max_attempts: 4,
   initial: Duration::from_millis(100),
@@ -155,8 +153,8 @@ const NETWORK_RETRY: RetryPolicy = RetryPolicy {
 /// retention, the sync round, frozen-journal resolution): one attempt.
 /// The resource effects own their bounded commit-race retry internally
 /// ([`super::resources::with_commit_race_retry`]), so a `Conflict` that
-/// escapes one of them is a lost CAS — the caller's expected version no
-/// longer matches the register — and is deliberately final: the manager
+/// escapes one of them is a lost CAS (the caller's expected version no
+/// longer matches the register) and is deliberately final: the manager
 /// never re-runs it.
 const ONCE: RetryPolicy = RetryPolicy {
   max_attempts: 1,
@@ -167,7 +165,7 @@ const ONCE: RetryPolicy = RetryPolicy {
 /// Caller-registered custom kinds: only the reconciler's explicit
 /// `Retry` decision re-arms this bounded schedule (the reconciler owns
 /// the semantics; the manager owns the bound). A returned `Err` or an
-/// explicit `Failed` decision terminalizes the task instead — business
+/// explicit `Failed` decision terminalizes the task: business
 /// retry belongs to the caller's logic, not the schedule.
 const EXTENSION_RETRY: RetryPolicy = RetryPolicy {
   max_attempts: 4,
@@ -220,7 +218,7 @@ impl EffectOutcome {
 
   /// The credential effects' outcome: the observation carries the
   /// generation's expiry; the secret rides the consumed-once slot. The
-  /// issue and rotate effects share this one shape — their distinct
+  /// issue and rotate effects share this one shape: their distinct
   /// kind tags (and so their distinct events) live at the admission
   /// sites, never in the outcome.
   pub(crate) fn credential(issued: IssuedMergeCredential) -> Result<Self> {
@@ -243,7 +241,7 @@ pub(crate) struct AttemptContext {
 
 /// One admitted task's effect: a factory called once per attempt with the
 /// node-shared operation handles the manager owns. The verb admissions
-/// build these closures over the moved verb bodies; the effect body is a
+/// build these closures over the verb bodies; the effect body is a
 /// `reconcile_*` function in [`super::task_effects`].
 pub(crate) type TaskEffect = Arc<
   dyn Fn(
@@ -255,8 +253,8 @@ pub(crate) type TaskEffect = Arc<
 >;
 
 /// The payload the coalescing rules compare. A coalescing kind carries
-/// its whole verb input here — the dial intent for Connect, the pinned
-/// expected key for Revoke — so a coalesced submission can never join an
+/// its whole verb input here (the dial intent for Connect, the pinned
+/// expected key for Revoke) so a coalesced submission can never join an
 /// in-flight task whose intent differs from its own.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum TaskPayload {
@@ -267,12 +265,12 @@ pub(crate) enum TaskPayload {
   /// the payload, so coalescing compares it too.
   Peer(NodeId),
   /// The full dial intent for Connect: the endpoint plus the dialed
-  /// peer. The endpoint is part of the compared payload — a coalesced
+  /// peer. The endpoint is part of the compared payload: a coalesced
   /// submission may join an in-flight dial only when it targets the
   /// same endpoint, never silently smuggle a different one.
   PeerDial { endpoint: Endpoint, peer: NodeId },
   /// The full revoke intent: the subject plus the pinned expected key.
-  /// The key is part of the compared payload — a coalesced submission
+  /// The key is part of the compared payload: a coalesced submission
   /// may join an in-flight revoke only when it pins the same key, never
   /// silently satisfy a caller whose comparand was never checked
   /// (the revoke effect checks only the first caller's key).
@@ -351,7 +349,7 @@ pub(crate) struct Submission {
   /// The slot class of the effect this submission was made from, when
   /// any: the attempt body scopes the running effect's class onto its
   /// tokio task (see `RUNNING_EFFECT_CLASS`), and the admission refuses
-  /// a submission into that same class — the nested-submit refusal that
+  /// a submission into that same class: the nested-submit refusal that
   /// turns the same-class recursive-waiting deadlock into a typed
   /// caller error.
   pub(crate) from_class: Option<SlotClass>,
@@ -430,10 +428,9 @@ impl TaskManagerHandle {
   }
 }
 
-/// Everything the manager machinery itself needs. The effect context
-/// (identity, driver, sessions, listeners) joins with the verb
-/// migrations; each stage extends this struct with exactly what its
-/// effects read.
+/// Everything the manager machinery itself needs: the entropy source,
+/// the wall clock, the node-shared operation handles every effect reads,
+/// and the leave plane's signal.
 pub(crate) struct TaskManagerDeps {
   pub(crate) entropy: Arc<dyn Entropy>,
   pub(crate) clock: Arc<dyn WallClock>,
@@ -471,7 +468,7 @@ struct ManagerShared {
   /// off the execution slots and the attempt body. A wedged hook parks
   /// its lane, further observations on that lane drop with a warn once
   /// its inbox fills, and the runners are aborted when this shared
-  /// state drops — wedged observer code never accumulates unbounded
+  /// state drops: wedged observer code never accumulates unbounded
   /// and never outlives the incarnation.
   observations: ObservationLanes,
 }
@@ -484,8 +481,7 @@ impl ManagerShared {
   }
 
   /// The node-local extension registry: the source of the registered
-  /// action hooks (and, for the verb stages, the resource hooks and
-  /// custom-kind reconcilers).
+  /// action hooks, the resource hooks, and the custom-kind reconcilers.
   fn extensions(&self) -> &Arc<ExtensionRegistry> {
     self.operations.extensions()
   }
@@ -519,7 +515,7 @@ impl ManagerShared {
 
   /// Publishes the terminal success with its payloads and its transition
   /// observation. The terminal phase lands in the table before this
-  /// returns — the permit release, the terminal report, and the leave
+  /// returns: the permit release, the terminal report, and the leave
   /// signal all follow from the table, never from the observation.
   fn publish_success(
     &self, id: &TaskId, kind: &TaskKind, output: TaskOutput, secret: Option<IssuedMergeCredential>,
@@ -577,7 +573,7 @@ impl ManagerShared {
 
   /// The table half of a terminal failure: the typed error, the finish
   /// instant, and the phase the entry held before. `None` when the entry
-  /// is gone, or already terminal — no phase transition ever leaves a
+  /// is gone, or already terminal: no phase transition ever leaves a
   /// terminal state, so a failure publication never overwrites one.
   fn record_failure(&self, id: &TaskId, error: Error) -> Option<TaskPhase> {
     let failure = TaskError::from_error(error);
@@ -600,8 +596,8 @@ impl ManagerShared {
   }
 
   /// The transition observation, in the design's order: the typed event
-  /// first — synchronously on the publication path, so the event stream
-  /// is the table's own transition order — then the registered action
+  /// first (synchronously on the publication path, so the event stream
+  /// is the table's own transition order), then the registered action
   /// hooks, in canonical tag order, scheduled onto the task's pinned
   /// observation lane. The observation runs off the execution slots and
   /// off the attempt body, so a wedged or panicking hook can never hold
@@ -657,7 +653,7 @@ pub(crate) fn spawn_task_manager(deps: TaskManagerDeps) -> Result<(TaskClient, T
     observations: ObservationLanes::new(),
   });
   // The bounded observation lanes' scheduling half joins the operation
-  // deps here — before any effect can run — so the resource-write
+  // deps here, before any effect can run, so the resource-write
   // effects schedule their post-commit observations onto the same
   // lanes this manager owns and aborts at drain. The manager keeps the
   // runner handles: the lanes die with the incarnation, never with the
@@ -696,7 +692,7 @@ struct RetryTicket {
 /// ran inside the worker's own future.
 enum WorkerReport {
   /// The task terminalized (success or typed failure). The table's
-  /// terminal phase — read when this report is processed — is the
+  /// terminal phase (read when this report is processed) is the
   /// single truth for the leave completion signal: a leave that
   /// published `Succeeded` still signals the active-leave shutdown even
   /// when a hook observing that publication wedges or panics (the
@@ -762,7 +758,7 @@ async fn run_manager(
   let mut retry_timer: Pin<Box<Sleep>> = Box::pin(tokio::time::sleep(RETRY_TIMER_IDLE));
   // The per-incarnation admission counter: id order == admission order.
   let mut counter: u64 = 0;
-  // The retry schedule: deadline → due tickets (one shared timer at
+  // The retry schedule: deadline to due tickets (one shared timer at
   // the earliest deadline).
   let mut retries: BTreeMap<Instant, Vec<RetryTicket>> = BTreeMap::new();
   // Coalescing bookkeeping over non-terminal tasks: kind + subject.
@@ -832,7 +828,7 @@ async fn run_manager(
             coalescing.retain(|_, (in_flight, _)| in_flight != &id);
             // No observation bookkeeping runs here: the lanes pin a
             // task's observations by id, so the terminal publication's
-            // observation — already scheduled — is the task's last, and
+            // observation (already scheduled) is the task's last, and
             // nothing outlives the task on the manager's side.
             //
             // The leave exclusivity slot clears with the leave task's
@@ -842,7 +838,7 @@ async fn run_manager(
               leave_task = None;
             }
             // The active-leave signal is read off the table's own
-            // (kind, phase) — never off id equality with the slot above:
+            // (kind, phase): never off id equality with the slot above:
             // the terminal publication already landed inside the attempt
             // body, so every `wait` caller observed the outcome before
             // any teardown begins, and no other task's report can steal
@@ -888,7 +884,7 @@ async fn run_manager(
       }
       LoopEvent::Report(None) => {
         // Unreachable while outstanding > 0 (each live worker holds a
-        // report sender); diagnosed rather than propagated.
+        // report sender); diagnosed here.
         tracing::error!("task worker report channel closed with workers outstanding");
       }
       LoopEvent::Cancel => {
@@ -907,7 +903,7 @@ async fn run_manager(
 /// The admission bookkeeping: shutdown gate, spec shape, coalescing,
 /// leave exclusivity, the per-class backlog bound, id composition, the
 /// `Pending` publication, and the first reconcile spawn. The admission
-/// reply always resolves — a dropped reply means the caller went away.
+/// reply always resolves: a dropped reply means the caller went away.
 #[allow(clippy::too_many_arguments)]
 fn admit(
   shared: &Arc<ManagerShared>, counter: &mut u64,
@@ -965,15 +961,15 @@ fn admit_inner(
   spec.check_shape(&policy)?;
   // The nested-submit refusal: a submission made from inside an effect
   // of the same slot class would await a task of its own bounded
-  // channel — the one recursive wait that can self-deadlock on the
-  // class's budget — so it is refused typed instead of admitted.
+  // channel: the one recursive wait that can self-deadlock on the
+  // class's budget, so it is refused typed.
   if from_class == Some(policy.slot_class) {
     return Err(Error::conflict("nested task submit"));
   }
   // Coalescing: kind + subject, accepted only when the whole spec
   // equals the in-flight one. A task's terminal publication (which
   // wakes every `wait`) lands inside its attempt body, before this
-  // loop processes the worker's terminal report — so the bookkeeping
+  // loop processes the worker's terminal report, so the bookkeeping
   // can still name a task the table already shows terminal. The table
   // is the phase's single truth: a terminal candidate is no longer in
   // flight, and its stale entry is dropped in favor of a fresh
@@ -999,9 +995,9 @@ fn admit_inner(
     }
   }
   // Leave exclusivity: the first admitted leave owns the active-leave
-  // signal until its terminal report, so a second leave — concurrent, or
+  // signal until its terminal report, so a second leave (concurrent, or
   // a retry inside the window between the first leave's terminal
-  // publication and that report — is refused instead of replacing the
+  // publication and that report) is refused and never replaces the
   // first. The slot clears on the first leave's terminal report, so a
   // failed leave is still re-admittable.
   if CoreTaskKind::from_tag(&kind) == Some(CoreTaskKind::Leave) && leave_task.is_some() {
@@ -1010,7 +1006,7 @@ fn admit_inner(
   // The per-class backlog bound: admission itself is refused once the
   // class holds its budget of non-terminal entries, so slow effects
   // plus a stream of distinct intents can never accumulate unbounded
-  // admitted work. The bound is per class — a stalled dial backlog
+  // admitted work. The bound is per class: a stalled dial backlog
   // never consumes the local write budget.
   if shared.table.non_terminal_count(policy.slot_class) >= TASK_RECONCILE_BACKLOG {
     return Err(Error::overloaded("task admission"));
@@ -1056,7 +1052,7 @@ fn admit_inner(
 }
 
 /// One running reconcile attempt: pure crate code around the
-/// caller-migrated effect (which runs as its own spawned task, so a
+/// caller-supplied effect (which runs as its own spawned task, so a
 /// panicking effect aborts that task only).
 struct Worker {
   shared: Arc<ManagerShared>,
@@ -1090,8 +1086,8 @@ impl Worker {
       return WorkerReport::Cancelled;
     }
     // The permit gate, drawn from the kind's registered slot channel: a
-    // cancellable kind releases its queue slot on shutdown instead of
-    // waiting out the concurrency bound.
+    // cancellable kind releases its queue slot on shutdown, never waiting
+    // out the concurrency bound.
     let slots = self.shared.slots.for_class(self.policy.slot_class);
     let permit = if cancellable {
       tokio::select! {
@@ -1112,15 +1108,15 @@ impl Worker {
         return WorkerReport::Terminal { id: self.id };
       }
     };
-    // The whole attempt body — the `Running` publication, the effect,
-    // and the terminal publication — runs as its own spawned task, so
+    // The whole attempt body (the `Running` publication, the effect,
+    // and the terminal publication) runs as its own spawned task, so
     // a panic anywhere in it (including inside caller-registered
     // reconciler code) surfaces as the aborted join handled below, and
     // the worker always reports back to the manager. The transition
     // observations (event plus action hooks) do not run here: the event
     // is emitted synchronously on the publication path and the hooks
     // are scheduled on the bounded observation lanes, so the body
-    // settles — and the permit releases — without waiting on any
+    // settles, and the permit releases, without waiting on any
     // observer. The abort-on-drop guard cancels the body when the
     // shutdown cancel wins the select.
     let mut body = AbortOnDrop(tokio::spawn(
@@ -1145,8 +1141,9 @@ impl Worker {
           // the aborted join: the body's resources (any store handles it
           // reached through the shared operation planes) are released
           // before this worker reports, so the shutdown drain never
-          // resolves while effect-held state is still live — and a
-          // wedged effect still releases instead of parking the join.
+          // resolves while effect-held state is still live, and aborting
+          // before the await means a wedged effect still releases its
+          // slot.
           body.0.abort();
           let _ = (&mut body).await;
           return WorkerReport::Cancelled;
@@ -1237,7 +1234,7 @@ impl Attempt {
       Ok(EffectOutcome::Retry(error)) => {
         // The explicit re-arm decision: the schedule's budget bounds it,
         // and the carried error rides the next attempt's context. The
-        // error's kind is not classified here — the decision itself is
+        // error's kind is not classified here: the decision itself is
         // the re-arm request.
         let schedule = retry_policy(self.policy.retry_class);
         if attempt < schedule.max_attempts {
@@ -1303,8 +1300,8 @@ fn rearm_retry_timer(timer: &mut Pin<Box<Sleep>>, retries: &BTreeMap<Instant, Ve
 /// The leave plane's signal for one terminal report, read off the table's
 /// own (kind, phase): only a succeeded leave drives the active-leave
 /// shutdown. A failed leave is the caller's to retry and leaves the node
-/// running — a failure that landed after the leave's own network teardown
-/// began reports the fatal shutdown from the effect instead.
+/// running; a failure that landed after the leave's own network teardown
+/// began reports the fatal shutdown from the effect.
 fn leave_signal_for(table: &TaskTable, id: &TaskId) -> Option<super::lifecycle::LeaveSignal> {
   let (kind, status) = table.status(id)?;
   (CoreTaskKind::from_tag(&kind) == Some(CoreTaskKind::Leave)
@@ -1340,8 +1337,8 @@ mod tests {
 
   /// Builds real operation handles over a fresh in-memory identity (the
   /// production construction path through the supervisor's test
-  /// fixture): the manager tests run the exact production planes
-  /// instead of a stand-in. `extensions` is installed before the
+  /// fixture): the manager tests run the exact production planes.
+  /// `extensions` is installed before the
   /// default pass, the same order the node builder applies. Returns the
   /// operation handles plus the registry Arc they carry (one instance
   /// serves both the manager and a node handle built over it).
@@ -1426,7 +1423,7 @@ mod tests {
     // The leave effect succeeded and published `Succeeded`; the hook
     // panicking while observing that terminal transition is contained
     // in the observation task and never rides the attempt body. The
-    // table's terminal phase — the single truth — drives the
+    // table's terminal phase (the single truth) drives the
     // active-leave signal: the node must not hang on shutdown waiting
     // for a leave that already succeeded.
     handle::<crate::LeaveOutcome>(&client, &id, TaskKind::LEAVE)
@@ -1469,13 +1466,10 @@ mod tests {
     }
   }
 
-  /// The shutdown regression: under a detached-spawn design a
-  /// wedged action hook would survive the whole incarnation — its spawned
-  /// observation task dropped from the manager's bookkeeping at
-  /// the terminal report with nothing ever cancelling it. The bounded
-  /// observation lanes are the manager's own state: the shutdown drain
-  /// drops them, which aborts the parked runner and with it the
-  /// wedged observation.
+  /// The shutdown contract: the bounded observation lanes are the
+  /// manager's own state, so the shutdown drain drops them, which aborts
+  /// the parked runner and with it the wedged observation of a hook that
+  /// never settles.
   #[tokio::test]
   async fn a_wedged_action_hook_is_cancelled_at_shutdown() {
     let started = Arc::new(AtomicBool::new(false));
@@ -1554,7 +1548,7 @@ mod tests {
 
   /// The ordering contract on the lane design: one task's
   /// observations are pinned to one lane's FIFO, so a slow `Running`
-  /// observation is always followed — never overtaken — by the task's
+  /// observation is always followed, never overtaken, by the task's
   /// own terminal observation. Per-observation lane choice would let
   /// the instant terminal observation overtake the slow one; predecessor
   /// chains preserve order but accumulate unbounded
@@ -1618,12 +1612,12 @@ mod tests {
     }
   }
 
-  /// The extension-reconciler regression: an extension reconciler is the one
+  /// The extension-reconciler contract: an extension reconciler is the one
   /// effect class that routinely awaits other admitted tasks through its
   /// public handle. A two-channel split (local plus extension) would
   /// draw from the local channel, so with one local slot already held it
   /// would take the last remaining slot and its child write could never
-  /// start — the workflow would deadlock on the very capacity its own
+  /// start: the workflow would deadlock on the very capacity its own
   /// child needed. The extension channel breaks the cycle: the workflow
   /// draws its own class, and the child takes the local slot the workflow
   /// no longer occupies.
@@ -1694,10 +1688,10 @@ mod tests {
     .expect("terminal");
   }
 
-  /// The admission-bounding regression: a manager that admits unboundedly
-  /// — the submission channel bounding only in-flight messages, with each
+  /// The admission-bounding contract: a manager that admits unboundedly
+  /// (the submission channel bounding only in-flight messages, with each
   /// admission inserting a `Pending` entry and spawning a worker before
-  /// that worker ever draws an execution slot — lets a slow effect plus a
+  /// that worker ever draws an execution slot) lets a slow effect plus a
   /// stream of distinct intents accumulate non-terminal work without
   /// bound. The per-class backlog bound refuses typed once a class
   /// holds its budget, and the budgets are isolated: a saturated local
@@ -1975,7 +1969,7 @@ mod tests {
 
   /// The revoke payload carries the pinned expected key, so coalescing
   /// compares it: two revokes for the same subject with
-  /// different keys are different intents — the second must conflict,
+  /// different keys are different intents: the second must conflict,
   /// never join the in-flight task whose effect checks only the first
   /// caller's comparand. An identical retry still joins and resolves
   /// the first caller's exact outcome.
@@ -2000,8 +1994,8 @@ mod tests {
       .expect("coalesced admission");
     assert_eq!(first, joined);
     // The same subject behind a different pinned key is a different
-    // intent: it conflicts instead of silently riding a revoke whose
-    // precondition would never check its comparand.
+    // intent: it conflicts, never riding a revoke whose precondition
+    // would never check its comparand.
     let smuggled = client
       .submit(
         TaskSpec::new(TaskKind::REVOKE, revoke(0x22)),
@@ -2014,9 +2008,9 @@ mod tests {
     let _ = first; // the wedged first task stays non-terminal for the rest of the test
   }
 
-  /// The regression tail of the key comparison: a joined identical
+  /// The key comparison's tail: a joined identical
   /// retry is the same task, so it resolves the first caller's exact
-  /// revoke outcome — never a second execution with its own closure.
+  /// revoke outcome, never a second execution with its own closure.
   #[tokio::test]
   async fn a_joined_revoke_retry_resolves_the_first_callers_outcome() {
     let (client, _manager) = spawn_task_manager(deps().await).expect("manager");
@@ -2095,8 +2089,8 @@ mod tests {
     assert_eq!(conflict.context(), "leave in progress");
     // Release the gated leave to its typed failure (the `ONCE` policy
     // never retries it): the exclusivity slot clears with the manager's
-    // terminal report — not with the table's terminal publication, which
-    // lands inside the attempt body — so the re-issue is admitted once
+    // terminal report (not with the table's terminal publication, which
+    // lands inside the attempt body), so the re-issue is admitted once
     // that report landed. A successful leave shuts the node down, so only
     // the failed leave has a re-issue path at all.
     release.notify_one();
@@ -2126,12 +2120,9 @@ mod tests {
     assert_ne!(first, reissued);
   }
 
-  /// The leave-signal regression: a second leave admitted in the window
-  /// before the first leave's terminal report is refused instead of
-  /// replacing the first, and the first leave's own success still reaches
-  /// the supervisor's active-leave signal. The id-equality gate let the
-  /// replacement steal the slot, so the first success never signalled and
-  /// the node stayed `Running`.
+  /// A second leave admitted in the window before the first leave's
+  /// terminal report is refused, so the first leave's own success still
+  /// reaches the supervisor's active-leave signal.
   #[tokio::test]
   async fn a_second_leave_before_the_first_terminal_report_is_refused_and_the_first_still_signals()
   {
@@ -2190,7 +2181,7 @@ mod tests {
 
   /// The signal decision reads the table's own (kind, phase) and nothing
   /// else: a leave that published `Succeeded` signals, and no other
-  /// kind's success ever does. The exclusivity slot is not consulted —
+  /// kind's success ever does. The exclusivity slot is not consulted:
   /// the slot's id holds no signal authority, so a raced second
   /// admission cannot change what the table reports.
   #[test]
@@ -2427,7 +2418,7 @@ mod tests {
   /// Every core verb's full execution policy resolves from the
   /// registration channel (the single source the admission reads), and
   /// a caller-registered kind resolves the extension registration's own
-  /// policy record — never a tag-derived fallback.
+  /// policy record, never a tag-derived fallback.
   #[test]
   fn every_core_kind_resolves_its_declared_policy_and_a_caller_kind_resolves_the_extension_record()
   {
@@ -2526,7 +2517,7 @@ mod tests {
 
   /// Builds a running-status runtime client plus its node handle over
   /// the test manager, so the accessor test drives the real public
-  /// surface (`node.tasks()`) against the real manager machinery — one
+  /// surface (`node.tasks()`) against the real manager machinery: one
   /// registry instance serves both the handle (the reconciler lookup)
   /// and the manager (the hook source).
   async fn handle_over_manager(extensions: ExtensionRegistry) -> (crate::NodeHandle, crate::Tasks) {
@@ -2607,7 +2598,7 @@ mod tests {
     );
 
     // The registered kind submits, terminalizes, and stays observable
-    // through get/list/wait — the wait is value-based, so a wait after
+    // through get/list/wait: the wait is value-based, so a wait after
     // the terminal view still resolves immediately.
     let spec = crate::CustomTaskSpec::new(kind.clone(), custom_labels());
     let task = tasks.submit(spec).await.expect("custom admission");

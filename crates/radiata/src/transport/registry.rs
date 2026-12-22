@@ -5,7 +5,7 @@
 //! one addressing scheme name; the map merges the official transports
 //! (direct TLS, WebSocket, plaintext TCP) with every caller-registered
 //! transport provider into one name-keyed namespace, and a dial or bind
-//! resolves its implementation from the endpoint's scheme name alone —
+//! resolves its implementation from the endpoint's scheme name alone:
 //! `tls`, `wss`, and `tcp` for the URL forms, the registered name for
 //! custom forms. Core retains authentication and stream safety: a
 //! transport only carries prelude frames, the session handshake always
@@ -16,7 +16,7 @@
 //! official transports explicitly, under their scheme names like any
 //! caller registration. The node builder calls the default path, so an
 //! ordinary node still resolves every official scheme, while a caller
-//! that builds its own registry sees exactly what it registered — and a
+//! that builds its own registry sees exactly what it registered, and a
 //! caller that claims an official scheme name before the default path
 //! runs serves its own implementation in place of the official one, with
 //! no specialization either way.
@@ -26,8 +26,8 @@
 //! Caller-registered transports implement [`TransportProvider`]: they own
 //! one medium (an ESP-NOW radio, an 802.11 link, a serial bus, a
 //! tunneled socket) and produce ordered, reliable, complete byte
-//! streams. Core owns every wire semantic above the bytes — the frame
-//! discipline, keepalive, the join hint, and the receive limits — so an
+//! streams. Core owns every wire semantic above the bytes (the frame
+//! discipline, keepalive, the join hint, and the receive limits), so an
 //! implementation cannot corrupt message boundaries no matter how it
 //! moves bytes:
 //!
@@ -131,9 +131,9 @@ impl AcceptedStream {
 }
 
 /// A framed session stream produced by a registered [`Transport`]. The
-/// boundary is intentionally concrete: exactly one wire format
-/// exists today and the session handshake drives this type directly; a
-/// second format generalizes behind this same trait.
+/// boundary is intentionally concrete: one wire format exists and the
+/// session handshake drives this type directly; a second format
+/// generalizes behind this same trait.
 pub(crate) trait TransportListener: fmt::Debug + Send + Sync + 'static {
   /// The real bound endpoint (port zero resolves to the OS-assigned
   /// port; a transport provider reports its own dialable form).
@@ -150,7 +150,7 @@ pub(crate) trait TransportListener: fmt::Debug + Send + Sync + 'static {
   ) -> BoxFuture<'a, Result<Connection>>;
 
   /// Signals shutdown: a pending [`Self::accept`] returns the transport's
-  /// shutdown error promptly instead of waiting for a connection. The
+  /// shutdown error promptly. The
   /// bound address itself is released when the listener is dropped
   /// (callers own that lifetime): signal, drop, then rebind on the same
   /// port works.
@@ -218,8 +218,8 @@ pub trait ProviderListener: fmt::Debug + Send + Sync + 'static {
 /// surface of the crate's transport layer.
 ///
 /// Implement this trait to bridge a medium the official transports do not
-/// cover — an ESP-NOW radio, an 802.11 link, a serial bus, a tunneled
-/// socket — and register it under an addressing scheme name you own
+/// cover (an ESP-NOW radio, an 802.11 link, a serial bus, a tunneled
+/// socket) and register it under an addressing scheme name you own
 /// (`ExtensionRegistry::register_transport`). A name is addressed with
 /// the canonical form `<name>://<opaque>`, where the opaque address
 /// grammar is yours: the endpoint hands it to you verbatim through
@@ -614,7 +614,7 @@ mod tests {
 
   /// The official scheme names carry no privilege: a caller registration
   /// under an official name before the default path runs occupies the
-  /// name, and the default path skips it — the caller's implementation
+  /// name, and the default path skips it: the caller's implementation
   /// serves the official selector, with the same adapter treatment as
   /// any other registration.
   #[test]
@@ -654,7 +654,7 @@ mod tests {
   /// dial over the official URL form: the registry resolves `wss://`
   /// addresses to the caller's implementation, and a framed message
   /// round-trips over the caller's medium. An official WSS transport
-  /// could not deliver this connection — success alone proves the
+  /// could not deliver this connection: success alone proves the
   /// caller's implementation handled the dial with no specialization.
   #[tokio::test]
   async fn caller_registration_under_an_official_name_carries_the_dial() {
@@ -680,8 +680,8 @@ mod tests {
     assert_eq!(message.body, b"ping");
   }
 
-  /// A caller-registered TLS-class transport — its own TLS 1.3 stack over
-  /// its own medium — reaches exactly the official connection contract:
+  /// A caller-registered TLS-class transport (its own TLS 1.3 stack over
+  /// its own medium) reaches exactly the official connection contract:
   /// the same adapter framing, the same frame rules, a channel binding
   /// equal on both sides, and a framed message round-trip. This is the
   /// no-downgrade verification from the other side too: the official TLS
@@ -735,8 +735,8 @@ mod tests {
   /// re-resolves as the machine moves networks) while staying dialable;
   /// a literal-IP endpoint keeps binding exactly that address. An
   /// unresolvable name exercises the name branch deterministically: no
-  /// platform-specific resolution order, no address-family surprise —
-  /// and the dial targets the loopback literal, never the wildcard
+  /// platform-specific resolution order, no address-family surprise, and
+  /// the dial targets the loopback literal, never the wildcard
   /// address itself (connecting to the unspecified address is a Linux
   /// quirk; Windows refuses it outright, which would hang a join! on
   /// the never-completing accept).
@@ -750,7 +750,7 @@ mod tests {
     let bound = listener.local_endpoint();
     // A wildcard of either family: dual-stack [::] where IPv6 exists,
     // the IPv4 fallback where it does not. The dial below is the real
-    // assertion — it fails the moment a platform binds [::] with
+    // assertion: it fails the moment a platform binds [::] with
     // IPV6_V6ONLY left enabled and drops every IPv4 dialer.
     assert!(
       bound.host() == Some("::") || bound.host() == Some("0.0.0.0"),
@@ -794,8 +794,8 @@ mod tests {
     let port = listener.local_endpoint().port().unwrap();
 
     // The signal arrives before the accept call: the watch receiver has
-    // an unseen change, so the accept must resolve immediately with the
-    // shutdown error instead of waiting for a connection.
+    // an unseen change, so the accept resolves immediately with the
+    // shutdown error.
     listener.close().await.unwrap();
     let outcome =
       tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept(&|| None))
@@ -897,7 +897,7 @@ mod tests {
 
   /// The shared bus between the in-memory transport and its listeners:
   /// the dialer hands its stream half to the bus, the bound listener
-  /// pulls it out — exactly like a real medium delivers an inbound
+  /// pulls it out, exactly like a real medium delivers an inbound
   /// connection.
   #[derive(Debug)]
   struct WireBus {

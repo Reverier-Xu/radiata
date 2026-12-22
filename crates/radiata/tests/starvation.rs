@@ -154,8 +154,8 @@ async fn reads_and_packets_flow_while_a_join_is_wedged_on_a_silent_peer() {
 
   // Warm the member's lazy self-publication before the wedge: a member
   // read only SCHEDULES the local
-  // descriptor's first publication now, so the probe below exercises
-  // the read lane against the wedged dial, not the publication landing.
+  // descriptor's first publication, so the probe below exercises
+  // the read lane against the wedged dial.
   let warm_deadline = Instant::now() + Duration::from_secs(5);
   loop {
     let warmed = member
@@ -183,9 +183,8 @@ async fn reads_and_packets_flow_while_a_join_is_wedged_on_a_silent_peer() {
 
   // Drive to Running through the task event (value-based and exact,
   // no polling race): the dial is now wedged for the full deadline, and
-  // every probe below must answer from the loop's own lanes — the
-  // pre-refactor shape queued reads and packets behind the inline join
-  // for the whole deadline. The receive is scoped to the join task's
+  // every probe below must answer from the loop's own lanes. The
+  // receive is scoped to the join task's
   // own id: the core's controller passes share the stream by design.
   loop {
     let event = tokio::time::timeout(READ_BOX, join_events.recv())
@@ -283,7 +282,7 @@ async fn reads_and_packets_flow_while_a_join_is_wedged_on_a_silent_peer() {
     "the retry ladder advanced past the first dial"
   );
 
-  // Shutdown cancels the wedged join promptly instead of draining it.
+  // Shutdown cancels the wedged join promptly.
   let started = Instant::now();
   member.shutdown().await.unwrap();
   assert!(
@@ -302,12 +301,11 @@ fn dial_subject(index: usize) -> radiata::NodeId {
   radiata::NodeId::parse(&format!("node-0000000000000000000{index:02x}")).unwrap()
 }
 
-/// The full saturation shape the shared pool froze: four wedged network
+/// The saturation shape: four wedged network
 /// dials holding every network slot at once. Reads, packet admission,
-/// and a local resource write must all still answer inside their boxes
-/// — a write queued behind the dials for a
-/// whole dial deadline was the failure this shape pins, and before the
-/// declarative refactor even the reads and packets froze.
+/// and a local resource write must all still answer inside their boxes:
+/// a write queued behind the dials for a whole dial deadline is the
+/// failure this shape pins.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reads_packets_and_local_writes_flow_while_four_dials_hold_every_network_slot() {
   common::init_tracing();
@@ -350,9 +348,8 @@ async fn reads_packets_and_local_writes_flow_while_four_dials_hold_every_network
 
   // Warm the member's lazy self-publication before the wedge: a member
   // read only SCHEDULES the local
-  // descriptor's first publication now, so the saturation probes below
-  // exercise the read lane against the wedged dials, not the
-  // publication landing.
+  // descriptor's first publication, so the saturation probes below
+  // exercise the read lane against the wedged dials.
   let warm_deadline = Instant::now() + Duration::from_secs(5);
   loop {
     let warmed = member
@@ -443,7 +440,7 @@ async fn reads_packets_and_local_writes_flow_while_four_dials_hold_every_network
   );
 
   // The local plane: a resource write runs on the local channel,
-  // inside the box — this is the probe a shared pool would queue
+  // inside the box, which is the probe a shared pool would queue
   // behind the dials.
   let write = ResourceWrite::new(
     ResourceName::parse("radiata.woooo.tech/resources/starvation-local-write").unwrap(),
@@ -479,8 +476,8 @@ async fn reads_packets_and_local_writes_flow_while_four_dials_hold_every_network
     );
   }
 
-  // Shutdown cancels the wedged dials promptly instead of draining
-  // them (boxed: a regression must fail here, not hang the harness).
+  // Shutdown cancels the wedged dials promptly
+  // (boxed: a regression must fail here, not hang the harness).
   let started = Instant::now();
   tokio::time::timeout(DRIVE_BOX, member.shutdown())
     .await
@@ -563,9 +560,9 @@ fn trace_records(status: &radiata::ObservabilitySnapshot) -> u64 {
 
 /// The periodic-tick lane of the starvation contract: while a recovery-tick
 /// retention sweep commits against a slow device (every commit serialized
-/// behind a 6s delay), the supervisor's own lanes must keep answering — the
-/// storage-free recovery read, the member page (a read, not a commit), and
-/// packet admission. A sweep running inline in the
+/// behind a 6s delay), the supervisor's own lanes must keep answering:
+/// the storage-free recovery read, the member page (a read that commits
+/// nothing), and packet admission. A sweep running inline in the
 /// select loop would park reads and packet admission
 /// behind it for the whole device delay; with the workers, only the
 /// next tick waits.
@@ -573,7 +570,7 @@ fn trace_records(status: &radiata::ObservabilitySnapshot) -> u64 {
 /// The sweep is armed deterministically through the caller-selected
 /// trace retention window (1s): one delivered packet terminalizes a
 /// durable route-trace record on the slow node, the record expires, and
-/// the next tick's trace retention sweep commits its removal — a commit
+/// the next tick's trace retention sweep commits its removal, a commit
 /// that pays the injected delay inside the observation window without
 /// waiting out the 30-day receipt default.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -621,7 +618,7 @@ async fn reads_and_packets_flow_while_a_retention_sweep_wedges_on_slow_storage()
 
   // One delivered packet terminalizes a durable route-trace record on
   // the slow node (observed at the peer), then the 1s retention
-  // deadline elapses before the device goes slow — so the very next
+  // deadline elapses before the device goes slow, so the very next
   // retention sweep has an expired terminal record to commit away.
   probe
     .send(
@@ -639,8 +636,8 @@ async fn reads_and_packets_flow_while_a_retention_sweep_wedges_on_slow_storage()
   })
   .await
   .expect("the arming packet must be delivered");
-  // Observe the durable record as soon as it terminalizes instead of
-  // after a fixed sleep: the retention deadline is 1s and the sweep
+  // Observe the durable record as soon as it terminalizes: the
+  // retention deadline is 1s and the sweep
   // tick is wall-clock anchored, so on a slow runner the next tick can
   // land between the record's expiry and a fixed-delay read, committing
   // the removal before the test ever observes the record. Watching the
@@ -710,8 +707,7 @@ async fn reads_and_packets_flow_while_a_retention_sweep_wedges_on_slow_storage()
 
   // The slow device really was the shape under test: with the delay
   // released, the queued sweep work drains and the durable trace
-  // population returns to zero (boxed so a regression fails instead of
-  // hanging).
+  // population returns to zero (boxed so a regression fails).
   slow.set_commit_delay(Duration::ZERO);
   tokio::time::timeout(Duration::from_secs(15), async {
     loop {
@@ -764,9 +760,9 @@ async fn first_member_read_on_a_listenerless_node_survives_slow_storage() {
   slow.set_commit_delay(COMMIT_DELAY);
   let local = node.local_node().await.unwrap().node_id().clone();
 
-  // The discriminating read: under the pre-fix inline ensure this call
-  // awaited the six-second descriptor commit inside the supervisor's
-  // select loop and blew the box.
+  // The discriminating read: this call answers from committed state
+  // inside the box while the ensure runs off the supervisor's select
+  // loop.
   let started = Instant::now();
   let first = tokio::time::timeout(
     READ_BOX,

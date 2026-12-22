@@ -1,7 +1,7 @@
 //! The chat surface: every user command is a thin mapping from HTTP
 //! onto either the metadata plane (identities, groups, announcements as
 //! resources) or the data channel (DMs, group fan-out, read receipts).
-//! All group fan-out and receipt logic is business-owned on purpose —
+//! All group fan-out and receipt logic is business-owned on purpose:
 //! radiata carries the bytes, the chat room owns the semantics.
 
 use std::sync::Arc;
@@ -27,7 +27,7 @@ const TYPE_USER: &str = "chat-user";
 const TYPE_GROUP: &str = "chat-group";
 const TYPE_ANNOUNCE: &str = "chat-announce";
 /// One comma-joined member list per group: label values are bounded, so
-/// the example caps group rosters instead of inventing a second record kind.
+/// the example caps group rosters.
 const MAX_MEMBERS: usize = 16;
 
 /// The bounded retry for a raced group-join read-modify-write: one
@@ -189,10 +189,8 @@ async fn list_kind(
 ) -> Result<Vec<(Value, radiata::ResourceVersion)>, (StatusCode, Json<Value>)> {
   let selector =
     Selector::parse(&format!("radiata.woooo.tech/resources/type={kind}")).map_err(name_error)?;
-  // Page through the whole selection: a single first page caps the
-  // listing at one page's worth of entries, which silently truncated
-  // every roster at the page bound (the star-128 "never converges"
-  // measurement artifact).
+  // Page through the whole selection: one page caps the listing at the
+  // page bound, so a large roster needs every page.
   let mut out = Vec::new();
   let mut next = Some(PageSpec::first(64).map_err(name_error)?);
   while let Some(spec) = next {
@@ -238,19 +236,18 @@ async fn list_kind(
 // ------------------------------------------------------------ data plane
 
 /// Sends one wire message over the data channel. The message is a
-/// stream, not a resource: no metadata is written, and delivery reaches
-/// exactly the addressed node or nobody. The boolean is the business
-/// verdict; the error string is diagnostics only.
+/// stream: no metadata is written, and delivery reaches exactly the
+/// addressed node or nobody. The error string is diagnostics only.
 async fn send_wire(
   state: &SharedState, peer: &NodeId, message: &WireMessage,
 ) -> Result<(), String> {
   let payload = serde_json::to_vec(message).map_err(|error| error.to_string())?;
   let protocol =
     radiata::ProtocolTag::parse(crate::chat::CHAT_PROTOCOL).map_err(|error| error.to_string())?;
-  // The hop budget must cover the mesh's longest simple path, not a
-  // typical depth: a 32-node chain relay needs 31 hops (an 8-hop budget
-  // never delivered across it), and routes are loop-free by validation,
-  // so a generous budget costs nothing beyond one check per hop.
+  // The hop budget must cover the mesh's longest simple path: a
+  // 32-node chain relay needs 31 hops, and routes are loop-free by
+  // validation, so a generous budget costs nothing beyond one check per
+  // hop.
   let policy = StreamPolicy::new(RoutingPolicy::DIRECT, 128).map_err(|error| error.to_string())?;
   let chunk: Arc<[u8]> = Arc::from(payload.into_boxed_slice());
   let body = futures_util::stream::iter([Ok(chunk)]);
@@ -360,8 +357,8 @@ pub struct DmRequest {
 }
 
 /// Sends one direct message over the data channel. An unreachable peer
-/// does NOT fail the command: the message lands in `pending` and a
-/// later flush retries it — the customer owns the offline queue.
+/// keeps the command successful: the message lands in `pending` and a
+/// later flush retries it, since the customer owns the offline queue.
 async fn send_dm(
   state: State<SharedState>, Json(request): Json<DmRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
@@ -445,8 +442,7 @@ pub struct ListQuery {
 
 /// Lists messages. Viewing the inbox is the read event: every message
 /// shown for the first time is marked seen and a read receipt is sent to
-/// its sender — receipts are user-driven by design, never automatic on
-/// delivery.
+/// its sender. Receipts are user-driven by design.
 async fn list_messages(
   state: State<SharedState>, Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
@@ -461,7 +457,7 @@ async fn list_messages(
       for message in &newly_seen {
         // The receipt targets the MESSAGE AUTHOR, resolved through the
         // roster: on a multi-hop relay the wire-level source is the last
-        // hop node, not the author, so from_node cannot address it.
+        // hop node, so from_node cannot address the author.
         let peer = resolve_user(&state, &message.from_user)
           .await
           .ok_or_else(|| not_found("author node unknown"))?;
@@ -521,8 +517,8 @@ async fn mark_read(
       json!({"receipt_sent": false, "reason": "already seen or unknown"}),
     ));
   };
-  // Same author-targeting rule as the inbox listing: from_node is the
-  // last relay hop on a multi-hop route, not the author.
+  // Same author-targeting rule as the inbox listing: on a multi-hop
+  // route from_node is the last relay hop.
   let peer = resolve_user(&state, &message.from_user)
     .await
     .ok_or_else(|| not_found("author node unknown"))?;
@@ -623,9 +619,8 @@ async fn create_group(
 
 /// Joins one group: a read-modify-write over the member label under an
 /// exact-version precondition. A raced join conflicts explicitly and
-/// retries with a fresh read, so concurrent joins no longer lose
-/// updates; the retry bound keeps a hotly-contended roster from
-/// spinning forever.
+/// retries with a fresh read, so concurrent joins keep their updates;
+/// the retry bound keeps a hotly-contended roster from spinning forever.
 async fn join_group(
   state: State<SharedState>, AxumPath(name): AxumPath<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
@@ -693,7 +688,7 @@ async fn list_groups(state: State<SharedState>) -> Result<Json<Value>, (StatusCo
 
 /// Dissolves one group: a conditional removal of the group resource.
 /// The removal tombstone converges, so every member's group view reads
-/// as gone — further sends fail closed.
+/// as gone and further sends fail closed.
 async fn dissolve_group(
   state: State<SharedState>, AxumPath(name): AxumPath<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
@@ -726,7 +721,7 @@ pub struct GroupMessageRequest {
 
 /// Sends one group message: the sender reads the locally converged
 /// group resource, derives the recipient set, and fans the message out
-/// over the data channel — one receipt per recipient eventually comes
+/// over the data channel; one receipt per recipient eventually comes
 /// back through the same channel.
 async fn send_group_message(
   state: State<SharedState>, AxumPath(name): AxumPath<String>,
@@ -885,14 +880,14 @@ async fn join_chat(
 
 /// The node's full session table plus its connection-degree contract,
 /// for the harness's mesh waits and the redundant-edge verification:
-/// walks every page so the count and the peer edge set stay exact at any
-/// cluster size, not just the first 64 sessions. `sessions` is the raw
-/// live-session count and `distinct` the deduplicated peer count — a gap
-/// between the two is a parallel duplicate edge. `target` is the
-/// maintenance target degree the library derives from the cluster size
-/// (or the operator override) and `healthy` reports whether the node
-/// holds at least that many sessions: the mesh's steady state under the
-/// degree contract is a k-out graph, not a full mesh.
+/// walks every page so the count and the peer edge set stay exact at
+/// any cluster size. `sessions` is the raw live-session count and
+/// `distinct` the deduplicated peer count; a gap between the two is a
+/// parallel duplicate edge. `target` is the maintenance target degree
+/// the library derives from the cluster size (or the operator override)
+/// and `healthy` reports whether the node holds at least that many
+/// sessions: the mesh's steady state under the degree contract is a
+/// k-out graph.
 async fn mesh_sessions(
   state: State<SharedState>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
@@ -929,10 +924,10 @@ async fn mesh_sessions(
 
 /// Read-only task observability: walks every page of the node's task
 /// table into one compact JSON array ({id, kind, phase, attempts}). The
-/// declarative async model — every mutating verb admits a task that walks
-/// the phase machine to a terminal verdict inside the task manager — is
-/// observable from the user seat without any library internals. Kinds
-/// render via Debug.
+/// declarative async model, where every mutating verb admits a task that
+/// walks the phase machine to a terminal verdict inside the task
+/// manager, is observable from the user seat without any library
+/// internals. Kinds render via Debug.
 async fn tasks(state: State<SharedState>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
   let mut tasks: Vec<Value> = Vec::new();
   let mut next = Some(PageSpec::first(64).map_err(name_error)?);
@@ -1077,7 +1072,7 @@ pub struct DisconnectRequest {
 
 /// Tears one session down on purpose. The recovery plane re-dials the
 /// peer while the node is otherwise isolated, so this is a temporary
-/// break, never a departure.
+/// break and the peer stays a cluster member.
 async fn disconnect(
   state: State<SharedState>, Json(request): Json<DisconnectRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
@@ -1101,8 +1096,8 @@ pub struct ConnectRequest {
 
 /// Dials one peer explicitly: the topology shaper uses it to add the
 /// non-tree edges of a shaped graph after the roster converges. A
-/// caller-directed dial is a configured edge — the recovery pruner
-/// never reclaims it.
+/// caller-directed dial is a configured edge: the recovery pruner never
+/// reclaims it.
 async fn connect(
   state: State<SharedState>, Json(request): Json<ConnectRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
@@ -1136,7 +1131,7 @@ async fn leave(state: State<SharedState>) -> Result<Json<Value>, (StatusCode, Js
   // begins; awaiting the shutdown here makes this response and the log
   // line below observe the settled post-leave state: the node stopped
   // with the active-leave reason, and only this HTTP surface keeps the
-  // process alive — the operator stops the container from here.
+  // process alive, since the operator stops the container from here.
   let reason = state.node.wait_for_shutdown().await.map_err(internal)?;
   tracing::info!(
     former = %outcome.former_identity().as_str(),

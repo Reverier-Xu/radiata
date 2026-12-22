@@ -1,13 +1,13 @@
 //! The tombstone lifecycle: the terminal evidence of a member's
 //! departure, and the arms that install it.
 //!
-//! Four record families share one lifecycle — the owner-signed leave
+//! Four record families share one lifecycle: the owner-signed leave
 //! record, the issuer-signed cleanup tombstone, the issuer-signed
 //! revocation, and the unsigned cleanup checkpoint watermark. Every arm
-//! verifies against the permanently retained bindings before it
-//! persists, refuses evidence the cluster already collected instead of
-//! resurrecting it, and reports a real transition through the paired
-//! member-set notification. The same arms serve both planes: the
+//! verifies against the permanently retained bindings before it persists,
+//! refuses evidence the cluster already collected, and reports a real
+//! transition through the paired member-set notification. The same arms
+//! serve both planes: the
 //! interactive leave payload on an authenticated session and the
 //! reconciliation lane's kind-prefixed rows, so both verify, persist,
 //! notify, and collect identically.
@@ -59,11 +59,9 @@ pub(super) async fn tombstone_evidence(store: &MetadataStore) -> Result<Tombston
 
 /// True when the record's timestamp sits at or before the collected
 /// tombstone watermark: the cluster already asserted it collectable, so
-/// re-persisting it would resurrect collected evidence — the receive
-/// side of the sender-side store filter the watermark walk had (a
-/// sender never forwarded a record its own GC had collected; the
-/// reconciliation engines cannot forget rows, so the filter lives
-/// here).
+/// re-persisting it would resurrect collected evidence. A sender never
+/// forwards a record its own GC has collected, and the reconciliation
+/// engines cannot forget rows, so the filter lives here.
 fn collected(checkpoint: Option<i64>, timestamp_millis: i64) -> bool {
   checkpoint.is_some_and(|watermark| timestamp_millis <= watermark)
 }
@@ -98,7 +96,7 @@ pub(crate) fn collected_row(checkpoint: Option<i64>, key: &[u8], content: &[u8])
 /// Applies one encoded owner-signed leave record: verified against the
 /// permanently retained binding before any persistence. A record whose
 /// binding has not converged yet is skipped; the next epoch pass of the
-/// reconciliation plane heals the ordering. The row-key↔record
+/// reconciliation plane heals the ordering. The row-key<->record
 /// attribution is checked at the lane's dispatch boundary. A
 /// durable install answers the sender with the applied receipt when
 /// `runtime` and `source` are present.
@@ -143,11 +141,11 @@ pub(super) async fn apply_leave_record(
   .encode()?;
   let protocol = ProtocolTag::parse(MEMBERSHIP_SYNC_PROTOCOL)?;
   // The applied receipt: one durable-install confirmation back to the
-  // leaver, best-effort and retried by the announcement budget.
-  // Pre-receipt peers simply never send it. The admission ack is
+  // leaver, best-effort and retried by the announcement budget. Peers
+  // that do not apply the record never send it. The admission ack is
   // still observed (delivery truth): the wait runs detached so the
   // pump never serializes behind it, and a failed admission is
-  // diagnostics only — the receipt is a hint, never a trust decision.
+  // diagnostics only: the receipt is a hint, never a trust decision.
   let entropy = Arc::clone(entropy);
   let peer = source.clone();
   match send_payload(runtime, &entropy, &peer, &protocol, &receipt).await {
@@ -197,7 +195,7 @@ async fn apply_cleanup_record(
 /// evidence, verified against the retained issuer and subject bindings
 /// before any persistence, never covered by checkpoints, and never
 /// re-adoptable away. A persisted revocation closes the authorization
-/// boundary immediately on this node too — the same boundary the local
+/// boundary immediately on this node too, on the same boundary the local
 /// revoke effect holds: the durable install lands first, then the
 /// boundary's section records the subject and retires any live session
 /// with the revoked identity, and a handshake already in flight is
@@ -236,8 +234,8 @@ async fn apply_revocation_record(
   drop(revoked);
   // The paired notification the local revoke effect emits: the
   // retirement above removed the session-table entry, so the session
-  // task's own exit path cannot report the change — this lane reports
-  // it, SessionChanged first, then NodeRevoked.
+  // task's own exit path cannot report the change, and this lane reports
+  // it: SessionChanged first, then NodeRevoked.
   if transition.changed_authorization() {
     events.emit(SessionChanged::new(record.subject().clone()));
     events.emit(NodeRevoked::new(record.subject().clone()));
@@ -270,7 +268,7 @@ enum TombstoneRow {
 /// prefix names the kind, the record must decode, its own subject must
 /// match the key it arrived under, and a leave row must carry a signature
 /// that verifies. `None` means the row is skipped with its typed reason
-/// already logged — never an error, because one poison row must not wedge
+/// already logged, never an error, because one poison row must not wedge
 /// the batch. Every `None` is a decided refusal (no retry can make the row
 /// decode, verify, or match its key), so the apply reports it to the
 /// receive boundary as a refused row.
@@ -308,14 +306,13 @@ fn decode_tombstone_row(key: &[u8], content: &[u8]) -> Option<TombstoneRow> {
           return None;
         }
       };
-      // A leave row is terminal evidence carried by its own
-      // signature: a failed signature (AuthenticationFailed from the
-      // strict verify) is an untrustworthy row — skip it, exactly
-      // like a corrupt row, instead of failing the batch. The
-      // evidence check inside the apply (the bound key mismatching
-      // the record's key, NotTrusted) is a policy refusal of the
-      // same class: the row is refused, the batch continues. Real
-      // store write faults still propagate.
+      // A leave row is terminal evidence carried by its own signature: a
+      // failed signature (AuthenticationFailed from the strict verify) is
+      // an untrustworthy row, skipped exactly like a corrupt row. The
+      // evidence check inside the apply (the bound key mismatching the
+      // record's key, NotTrusted) is a policy refusal of the same class:
+      // the row is refused and the batch continues. Real store write
+      // faults still propagate.
       if let Err(error) = record.verify() {
         tracing::warn!(
           node = %record.node(),
@@ -384,9 +381,9 @@ fn decode_tombstone_row(key: &[u8], content: &[u8]) -> Option<TombstoneRow> {
 }
 
 /// Applies one decoded leave row: the record-level apply plus the row's
-/// refusal policy — a NotTrusted answer is the permanently retained
-/// binding disagreeing with the record's key, a refused row the batch
-/// continues past, while real store faults propagate. `receipt` is the
+/// refusal policy. A NotTrusted answer is the permanently retained
+/// binding disagreeing with the record's key; the batch continues past
+/// the refused row, while real store faults propagate. `receipt` is the
 /// applied receipt's target, the peer that carried the row and the client
 /// that reaches it, present together or not at all.
 async fn apply_leave_row(
@@ -414,7 +411,7 @@ async fn apply_leave_row(
 /// Applies one decoded cleanup row: a forged signature
 /// (AuthenticationFailed from the strict verify), a policy refusal
 /// (NotTrusted issuer or subject binding), or a divergent stored record
-/// over a different binding (Conflict) refuses the row — the batch
+/// over a different binding (Conflict) refuses the row, and the batch
 /// continues, so one divergent record can never wedge the tombstone lane.
 /// Real store faults still propagate.
 async fn apply_cleanup_row(
@@ -440,9 +437,9 @@ async fn apply_cleanup_row(
 }
 
 /// Applies one decoded revocation row under the same refusal policy as the
-/// cleanup row — a forged signature, a policy refusal, or a divergent
-/// stored record refuses the row and the batch continues — while real
-/// store faults propagate.
+/// cleanup row: a forged signature, a policy refusal, or a divergent
+/// stored record refuses the row and the batch continues. Real store
+/// faults propagate.
 async fn apply_revocation_row(
   store: &MetadataStore, entropy: &Arc<dyn Entropy>, events: &Arc<EventHub>,
   evidence: &TombstoneEvidence, record: &RevocationRecord, sessions: &SessionTable,
@@ -499,8 +496,7 @@ pub(crate) struct TombstoneApply<'a> {
 /// receipt to the peer that carried the rows; the derived-view repair
 /// passes `None`. Returns the rows the decode phase **refused** (see
 /// [`decode_tombstone_row`]): decided evidence no retry can change, so the
-/// receive boundary drops them from engine admission instead of
-/// re-delivering them forever.
+/// receive boundary drops them from engine admission.
 pub(crate) async fn apply_tombstone_rows(
   apply: &TombstoneApply<'_>, rows: &[(Vec<u8>, Vec<u8>)], source: Option<&NodeId>,
   runtime: Option<&RuntimeClient>,
@@ -509,8 +505,8 @@ pub(crate) async fn apply_tombstone_rows(
   let evidence = tombstone_evidence(store).await?;
   // Row-level fault tolerance, the scan side's corrupt-row policy: one
   // undecodable or misattributed tombstone row is refused with a typed
-  // reason instead of failing the batch — a whole-batch error would wedge
-  // the derived-view repair on the same poison row forever. The refusal is
+  // reason, because a whole-batch error would wedge the derived-view
+  // repair on the same poison row forever. The refusal is
   // collected for the receive boundary; store failures inside the apply
   // arms still propagate, because they are real write faults.
   let mut refused = LaneRows::new();
@@ -569,7 +565,7 @@ pub(crate) async fn apply_tombstone_rows(
 pub(crate) struct TombstonesLane;
 
 impl TombstonesLane {
-  /// The lane's store namespaces, in kind order: the lane↔namespace map,
+  /// The lane's store namespaces, in kind order: the lane<->namespace map,
   /// single-sourced from the wire contract's kind table (the lane
   /// registry projects it).
   pub(crate) const NAMESPACES: [&str; 4] = [
@@ -656,9 +652,8 @@ impl Lane for TombstonesLane {
     Box::pin(async move {
       // The collected-row receive filter: a leave or cleanup record at or
       // before the local checkpoint watermark never enters an engine (its
-      // fingerprints, its fan-out, and its repair-set candidacy alike) —
-      // re-admitting collected evidence is what made the GC rows
-      // re-propagate forever.
+      // fingerprints, its fan-out, and its repair-set candidacy alike), so
+      // collected evidence cannot re-propagate forever.
       let checkpoint = latest_checkpoint_millis_ctx(ctx.context.store()).await?;
       rows.retain(|(key, content)| !collected_row(checkpoint, key, content));
       Ok(())
@@ -685,16 +680,15 @@ impl Lane for TombstonesLane {
         runtime,
       )
       .await?;
-      // The refused rows are the decode-phase refusals — a row with no
-      // kind prefix, an unknown kind prefix, an undecodable record, a
+      // The refused rows are the decode-phase refusals: a row with no kind
+      // prefix, an unknown kind prefix, an undecodable record, a
       // subject/key mismatch, or an untrusted leave signature. They are
       // decided evidence: no re-delivery can make them decode, verify, or
       // match their key, so the receive boundary drops them from engine
-      // admission instead of re-announcing them forever. The in-arm policy
-      // skips (a subject binding that has not converged, contention) stay
-      // out: their retry is the designed transient path and lives in the
-      // engine, so every such row stays a repair candidate until its
-      // binding lands.
+      // admission. The in-arm policy skips (a subject binding that has not
+      // converged, contention) stay out: their retry is the designed
+      // transient path and lives in the engine, so every such row stays a
+      // repair candidate until its binding lands.
       Ok(LaneOutcome { refused })
     })
   }
@@ -732,25 +726,25 @@ mod tests {
     }
   }
 
-  /// Regression (audit #14): re-delivered terminal evidence is a no-op
-  /// success, not a change notification. The member revision and the
-  /// revocation event move only for a real transition: an exact replay
-  /// notifies nothing, a cleanup evidence replacement notifies once (the
-  /// member evidence changed), and a revocation evidence replacement
-  /// over an already-revoked binding fires no second revocation. Session
-  /// retirement stays independent of the evidence verdict: an
-  /// already-revoked identity's live session still retires.
+  /// Re-delivered terminal evidence is a no-op success, not a change
+  /// notification. The member revision and the revocation event move only
+  /// for a real transition: an exact replay notifies nothing, a cleanup
+  /// evidence replacement notifies once (the member evidence changed), and
+  /// a revocation evidence replacement over an already-revoked binding
+  /// fires no second revocation. Session retirement stays independent of
+  /// the evidence verdict: an already-revoked identity's live session
+  /// still retires.
   ///
-  /// Regression: a revocation that changes
-  /// authorization through the sync lane reports the session change too
-  /// — one `SessionChanged` pairing with the one `NodeRevoked`, both for
-  /// the revoked subject, in the same branch — exactly the pair the local
-  /// revoke effect emits. The per-type subscriptions of the hub expose
-  /// counts and payloads, not a cross-type total order (the documented
-  /// parity contract of `tests/event_parity.rs`); the emission order is
-  /// pinned by the source mirroring the local path. Neither event fires
-  /// on the replay, the cleanup replacement, or the evidence-only
-  /// revocation replacement, even when a live session retires there.
+  /// A revocation that changes authorization through the sync lane reports
+  /// the session change too: one `SessionChanged` pairing with the one
+  /// `NodeRevoked`, both for the revoked subject, in the same branch,
+  /// exactly the pair the local revoke effect emits. The per-type
+  /// subscriptions of the hub expose counts and payloads, with no
+  /// cross-type total order (the documented parity contract of
+  /// `tests/event_parity.rs`); the emission order is pinned by the source
+  /// mirroring the local path. Neither event fires on the replay, the
+  /// cleanup replacement, or the evidence-only revocation replacement, even
+  /// when a live session retires there.
   #[tokio::test]
   async fn replayed_tombstone_rows_notify_only_real_transitions() {
     use ed25519_dalek::Signer as _;
@@ -975,12 +969,11 @@ mod tests {
     crate::storage::RowEnvelope::open(&stored).unwrap()
   }
 
-  /// Regression: one divergent terminal record must never
-  /// abort a tombstone batch — the cleanup and revocation arms refuse the
-  /// row (warn + continue) exactly like the leave arm, a same-binding
-  /// divergent cleanup row merges to its canonical winner instead of
-  /// conflicting, and rows ordered after a refused row still apply in
-  /// the same pass. A `?` on the apply arms would wedge the
+  /// One divergent terminal record must never abort a tombstone batch: the
+  /// cleanup and revocation arms refuse the row (warn + continue) exactly
+  /// like the leave arm, a same-binding divergent cleanup row merges to
+  /// its canonical winner, and rows ordered after a refused row still
+  /// apply in the same pass. A `?` on the apply arms would wedge the
   /// derived-view repair on the same poison row every epoch.
   #[tokio::test]
   async fn divergent_tombstone_rows_refuse_row_wise_and_never_abort_the_batch() {
@@ -1086,16 +1079,16 @@ mod tests {
     };
     let rows = vec![
       // The poison rows: pinned keys that diverge from the stored
-      // records' bindings, refused by policy instead of aborting the
-      // batch — one per terminal family.
+      // records' bindings, refused by policy while the batch continues,
+      // one per terminal family.
       row(3, &revoked, revocation_of(&key_at(9_799)).encode().unwrap()),
       row(
         2,
         &cleaned,
         cleanup_of(&key_at(9_798), 5_000).encode().unwrap(),
       ),
-      // The merge row: a same-binding divergent cleanup record, earlier
-      // stamp — it converges instead of conflicting.
+      // The merge row: a same-binding divergent cleanup record with an
+      // earlier stamp; it converges.
       row(
         2,
         &cleaned,
@@ -1144,7 +1137,7 @@ mod tests {
       5_000
     );
     // The leave row ordered after the poison rows applied in the same
-    // pass — the batch did not abort.
+    // pass: the batch did not abort.
     assert!(is_left_ctx(store, &leaver).await.unwrap());
     // The refused revocation row's failed install left the shared
     // authorization boundary untouched: no section was taken, so the
@@ -1159,10 +1152,9 @@ mod tests {
   /// The decode-phase refusals are decided evidence: a row with no kind
   /// prefix, an unknown kind prefix, an undecodable record, a subject/key
   /// mismatch, and an untrusted leave signature all come back as refused
-  /// rows, so the receive boundary drops them from engine admission
-  /// instead of gossiping them forever. The valid row in the same batch
-  /// still applies and is not refused: the refusals are per row, never
-  /// batch-wide.
+  /// rows, so the receive boundary drops them from engine admission. The
+  /// valid row in the same batch still applies and is not refused: the
+  /// refusals are per row, never batch-wide.
   #[tokio::test]
   async fn undecodable_and_unverifiable_rows_are_refused() {
     use ed25519_dalek::Signer as _;
@@ -1288,9 +1280,9 @@ mod tests {
 
   /// The tombstone lane's durable install runs OUTSIDE the authorization
   /// section: the section covers only the ledger record and the session
-  /// retirement. The regression this guards is the install running under
-  /// the section, which held every session publication (and the local
-  /// revoke effect) behind a fsync-bound commit.
+  /// retirement. An install under the section would hold every session
+  /// publication (and the local revoke effect) behind an fsync-bound
+  /// commit.
   #[tokio::test]
   async fn the_revocation_install_lands_before_the_authorization_section() {
     use ed25519_dalek::Signer as _;

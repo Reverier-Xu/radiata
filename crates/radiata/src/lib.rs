@@ -55,8 +55,8 @@ mod view;
 #[doc(hidden)]
 pub mod fuzz_adapters;
 
-/// Behavioral wire-compatibility checks. Test-only: the previous-shape
-/// node descriptor pin and the fail-closed assertions; the production
+/// Behavioral wire-compatibility checks. Test-only: the frozen node
+/// descriptor pin and the fail-closed assertions; the production
 /// wire/record encoders stay the single owners of their formats.
 #[cfg(test)]
 mod compatibility;
@@ -130,8 +130,8 @@ pub use view::{
 
 pub mod contract {
   //! The storage contract suite: the reference oracle a metadata backend
-  //! author runs their own backend through. Opt-in by invocation —
-  //! nothing in the crate runs it on its own backends' behalf — so a
+  //! author runs their own backend through. Opt-in by invocation:
+  //! nothing in the crate runs it on its own backends' behalf, so a
   //! third-party [`Storage`](crate::extension::Storage) implementation
   //! calls [`run_storage_contract`] from its own tests and every clause
   //! of the provider contract (snapshots, conditional commits, receipts,
@@ -152,7 +152,7 @@ pub mod adapters {
   //!
   //! Storage backend selection is always an explicit caller choice; no
   //! feature selects a backend implicitly. Key custody has a documented
-  //! default — the node's metadata store — and these constructors exist
+  //! default (the node's metadata store) and these constructors exist
   //! for custody that must live elsewhere, or for tests.
 
   use std::{path::PathBuf, sync::Arc};
@@ -163,8 +163,8 @@ pub mod adapters {
   /// `path`.
   ///
   /// The file is created when missing and holds one exclusive lifetime
-  /// lock per open store; a second concurrent open fails typed instead of
-  /// aliasing the store. Every commit is fsynced.
+  /// lock per open store; a second concurrent open fails typed. Every
+  /// commit is fsynced.
   #[cfg(feature = "redb")]
   pub fn redb_store(path: PathBuf) -> Arc<dyn StorageFactory> {
     Arc::new(crate::storage::redb::RedbStoreFactory::new(path))
@@ -174,7 +174,7 @@ pub mod adapters {
   /// reference [`Storage`](crate::extension::Storage) implementation.
   ///
   /// Every commit is atomic and receipt-tracked within the process; the
-  /// store's lifetime is the returned handle's — there is no persistence
+  /// store's lifetime is the returned handle's; there is no persistence
   /// beyond it, so **metadata written here is lost when the factory (and
   /// every store opened from it) is dropped or the process exits**. One
   /// factory holds one alias-safe exclusive open, exactly like the file
@@ -196,15 +196,15 @@ pub mod adapters {
   /// directory `path` (created lazily on the first mutating operation).
   ///
   /// Custody for keys that must live outside the node's metadata
-  /// storage — a separate volume, an operator-mounted directory, a
+  /// storage: a separate volume, an operator-mounted directory, a
   /// compliance boundary. One directory holds one key file per operation
   /// id (the raw 32-byte seed, mode 0600 from the first byte on unix)
   /// plus one intent marker per in-flight or interrupted operation, and
   /// every write is fsynced with a directory-entry barrier before the
   /// operation reports. The crash contract is the trait's: a create is
-  /// idempotent per [`KeyOperationId`](crate::KeyOperationId) — the
+  /// idempotent per [`KeyOperationId`](crate::KeyOperationId): the
   /// first secret that reaches durable storage wins across retries and
-  /// concurrent creators — and the `reconcile_*` methods classify
+  /// concurrent creators, and the `reconcile_*` methods classify
   /// interrupted operations purely from durable evidence, failing closed
   /// (`Unknown`) on an artifact that cannot prove its key. A key file
   /// that exists but does not parse is never overwritten; delete it
@@ -214,7 +214,7 @@ pub mod adapters {
   /// open + fsync and key files carry mode 0600 from creation. On other
   /// platforms the directory barrier degrades to a no-op (the last
   /// crash window may lose a directory entry whose removal or creation
-  /// was not yet persisted — every such state resolves to the same
+  /// was not yet persisted, every such state resolves to the same
   /// tri-state answers, never to a fabricated key) and key files take
   /// the volume's default permissions; custody on those platforms
   /// additionally depends on the operator mounting the directory under
@@ -228,7 +228,7 @@ pub mod adapters {
   /// The same operation-id discipline as [`file_key_store`], held
   /// entirely in memory: every custody artifact is lost when this value
   /// is dropped or the process exits. **Identity bindings built on this
-  /// store do not survive a restart** — a restarted node cannot sign,
+  /// store do not survive a restart**: a restarted node cannot sign,
   /// so a cluster joined with an ephemeral key must re-join from
   /// scratch. This constructor exists for tests and for nodes whose
   /// identity is deliberately ephemeral; nothing else. Keys are

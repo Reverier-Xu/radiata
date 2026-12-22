@@ -259,8 +259,7 @@ async fn lifecycle_last_handle_drop_stops_supervisor() {
   drop(providers.factory);
   drop(providers.keys);
   // The supervisor task tears down its driver after the storage release
-  // resolves the wait above, so the remaining provider drops are awaited
-  // instead of raced.
+  // resolves the wait above, so the remaining provider drops are awaited.
   tokio::time::timeout(Duration::from_secs(1), async {
     tokio::join!(
       providers.factory_drops.wait_for(1),
@@ -295,8 +294,8 @@ async fn select_resources_pages_the_empty_catalog() {
 }
 
 /// The lazy local-descriptor install is a member-set change: the first paged
-/// member query on a node with no listener yet SCHEDULES the install — off the
-/// supervisor's select loop, single flight — instead of awaiting it, and the
+/// member query on a node with no listener yet SCHEDULES the install off the
+/// supervisor's select loop in a single flight, and the
 /// scheduled install must still fire the paired `MemberChanged` event and
 /// revision bump exactly once, so a watcher that subscribes before
 /// acting never misses the local node joining its own member set. The

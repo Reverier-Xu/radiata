@@ -1,13 +1,11 @@
-//! Event-parity invariant: the pre-existing event set fires exactly as
-//! the declarative refactor found it, for one scripted
-//! join/leave/resource sequence.
+//! Event-parity invariant: the event set fires exactly as pinned here for
+//! one scripted join/leave/resource sequence.
 //!
 //! The pins below are per node, per event type. A total cross-type
-//! order was never deterministic (concurrent effects interleave under
-//! the scheduler, exactly as they did before the refactor); the parity
-//! contract is *which* events fire, *how often*, with *which payloads*,
-//! and in which order within one type. `TaskChanged` is the refactor's
-//! one deliberate addition and is pinned in `tests/tasks.rs`, not here.
+//! order is not deterministic (concurrent effects interleave under the
+//! scheduler); the parity contract is *which* events fire, *how often*,
+//! with *which payloads*, and in which order within one type.
+//! `TaskChanged` is pinned in `tests/tasks.rs`, not here.
 
 use std::{
   future::Future,
@@ -223,8 +221,7 @@ async fn start_leaver(seed: u64) -> NodeHandle {
 }
 
 /// Drains one subscription's buffered items, failing on lag: parity is
-/// an exact-sequence pin, so a dropped item is a broken invariant, not
-/// a retryable condition.
+/// an exact-sequence pin, so a dropped item is a broken invariant.
 fn drain<E: Event>(subscription: &mut EventSubscription<E>) -> Vec<E> {
   let mut items = Vec::new();
   loop {
@@ -237,7 +234,7 @@ fn drain<E: Event>(subscription: &mut EventSubscription<E>) -> Vec<E> {
   }
 }
 
-/// The seven subscriptions covering one node's pre-existing event set.
+/// The seven subscriptions covering one node's event set.
 struct ExistingEvents {
   member: EventSubscription<MemberChanged>,
   session: EventSubscription<SessionChanged>,
@@ -324,13 +321,12 @@ async fn session_gone(node: &NodeHandle, peer: &NodeId) -> bool {
 /// - issuer `ResourceChanged`: the member's synced row, once, with `Remote`
 ///   origin (a peer-converged commit reports like a local one);
 /// - member `MemberChanged`: self at the resource write (its first descriptor
-///   install precedes the commit) — the one member-initiated round carries the
+///   install precedes the commit): the one member-initiated round carries the
 ///   member's rows to the issuer; the issuer's own rows flow back on the
 ///   issuer's rounds, which never run in this script, so no issuer-side install
 ///   fires on the member;
-/// - member `SessionChanged`: issuer once (join registration — the leave's
-///   local teardown retires the table entry without a second event, exactly as
-///   before the refactor);
+/// - member `SessionChanged`: issuer once (join registration; the leave's local
+///   teardown retires the table entry without a second event);
 /// - member `ResourceChanged`: the one written name, with `Local` origin;
 /// - member `IdentityReplaced`: exactly once (the leave);
 /// - `RouteChanged`/`RecoveryChanged`/`NodeRevoked`: none on either side (no
@@ -478,11 +474,10 @@ async fn existing_events_fire_exactly_once_for_the_scripted_sequence() {
     "a peer-converged row reports as remote"
   );
   assert!(!issuer_resource[0].removal());
-  // Route events ride the untouched data plane (sync-round payloads,
-  // the leave receipt): their count is a function of sync-plane paging
-  // and best-effort delivery, never of any migrated verb, so the parity
-  // pin is structural — packets flowed, nothing lagged — while the six
-  // semantic types above and below are exact.
+  // Route events ride the data plane (sync-round payloads, the leave
+  // receipt): their count is a function of sync-plane paging and
+  // best-effort delivery, so the parity pin is structural (packets flowed,
+  // nothing lagged) while the six semantic types above and below are exact.
   let issuer_routes = drain(&mut issuer_events.route);
   assert!(
     !issuer_routes.is_empty(),

@@ -1,4 +1,4 @@
-//! Caller-registered transport over an official scheme name — integration
+//! Caller-registered transport over an official scheme name: integration
 //! lane.
 //!
 //! Proves there is no transport privilege: one in-memory hub medium
@@ -7,8 +7,8 @@
 //! register_transport`] on every node. The registration lands before the
 //! registry's default path runs, so it occupies the name and the official
 //! WSS transport never installs; the `wss://` selector is then served end
-//! to end by the caller's implementation — an in-memory bus no built-in
-//! transport could ever reach — and two real nodes complete a full secure
+//! to end by the caller's implementation (an in-memory bus no built-in
+//! transport could ever reach), and two real nodes complete a full secure
 //! merge addressed by the official URL form. The control case proves the
 //! opposite direction: with no competing registration, the same flow over
 //! `tls://` is carried by the built-in transport.
@@ -32,8 +32,7 @@ use common::{MemoryStorageFactory, ScriptedKeys};
 /// endpoint text. A registration under an official scheme name receives
 /// the official URL form (`wss://host:port`), so the medium keys its
 /// routing table on the canonical text and interprets the host and port
-/// itself — here the address names a hub destination instead of a network
-/// socket.
+/// itself: here the address names a hub destination.
 #[derive(Debug, Default)]
 struct Hub {
   listeners: Mutex<HashMap<String, mpsc::Sender<Box<dyn TransportStream>>>>,
@@ -243,7 +242,7 @@ async fn merge_over(
 /// default path skips the official transport, and a full secure merge
 /// over the official `wss://` address form completes through the caller's
 /// implementation. The hub has no sockets, so the built-in WSS transport
-/// could not have carried any part of the session — the dial and the
+/// could not have carried any part of the session: the dial and the
 /// listen both resolved to the caller's transport, with no specialization
 /// in either direction.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -3,9 +3,9 @@
 //! table (sleeping until the soonest registered time-trigger window,
 //! then firing the due tick), drains the bounded fire queue the table's
 //! callbacks enqueue into, and matches the live resource-change stream
-//! against the event-trigger cache the evaluation pass refreshes —
-//! reusing the W2-2 emit-side predicate evaluation (one matching path,
-//! never a second one). Each fire admits its target through the
+//! against the event-trigger cache the evaluation pass refreshes,
+//! reusing the emit-side predicate evaluation (one matching path, never
+//! a second one). Each fire admits its target through the
 //! ordinary public task surface (`node.tasks().submit`), with the
 //! declared overlap policy: a fire whose target already has a live
 //! (non-terminal) run for the same trigger is skipped, never queued.
@@ -18,7 +18,7 @@
 //! Event-trigger delivery follows the transient change-stream contract:
 //! a lagged engine warns and moves on (the predicate is a pure function
 //! of the event, so there is nothing to replay), while time triggers'
-//! durability rides the declaration rows — the `sched` table is rebuilt
+//! durability rides the declaration rows: the `sched` table is rebuilt
 //! from them on every incarnation, and a window missed while the node
 //! was down is skipped, never replayed.
 
@@ -40,7 +40,7 @@ type InFlight = BTreeMap<String, TaskId>;
 /// queue's senders are all gone). Before the loop, one evaluation pass
 /// loads the event-trigger cache and the `sched` time-trigger table
 /// immediately (the table's callbacks enqueue into the queue this loop
-/// drains); a startup failure is a warn — the next controller pass
+/// drains); a startup failure is a warn, and the next controller pass
 /// refreshes both halves anyway.
 pub(super) async fn run_trigger_engine(
   deps: Arc<OperationDeps>, tasks: super::task_manager::TaskClient, handle: NodeHandle,
@@ -68,7 +68,7 @@ pub(super) async fn run_trigger_engine(
     tokio::select! {
       _ = shutdown.changed() => break,
       // The evaluation pass changed the table: recompute the next
-      // instant instead of sleeping on a stale one.
+      // instant so the loop never sleeps on a stale one.
       _ = deps.triggers().changed() => {}
       _ = tokio::time::sleep(wait.unwrap_or(Duration::ZERO)), if next.is_some() => {
         let Some(scheduled_at) = next else {
@@ -94,8 +94,7 @@ pub(super) async fn run_trigger_engine(
             tracing::warn!(missed, "the trigger engine lagged the change stream");
           }
           // recv never yields Empty (that is try_recv's poll-level
-          // pending); the arm documents the contract instead of
-          // pretending the type cannot grow.
+          // pending); the arm documents the contract.
           Ok(EventReceive::Empty) => {}
           // The engine holds an operation-deps clone (an event-hub
           // owner) for its whole lifetime, so the subscription only
@@ -145,7 +144,7 @@ async fn dispatch_event(
 /// Dispatches one fire: the overlap policy is skip (a live run for the
 /// same trigger skips the fire), and the target admits through the
 /// ordinary public task surface. `TriggerFired` is emitted once per
-/// admitted run — a skipped or refused fire emits nothing.
+/// admitted run: a skipped or refused fire emits nothing.
 async fn dispatch_fire(
   deps: &Arc<OperationDeps>, tasks: &super::task_manager::TaskClient, handle: &NodeHandle,
   in_flight: &mut InFlight, fire: TriggerFire,

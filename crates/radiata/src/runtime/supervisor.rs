@@ -64,7 +64,7 @@ use crate::{
 /// its oneshot before returning, and the supervisor's select loop
 /// answers one command inline per iteration. The depth is
 /// therefore the accepted number of concurrently unanswered control
-/// reads before a calling handle's `send_command` parks — no
+/// reads before a calling handle's `send_command` parks: no
 /// packet-admission path ever writes a control message and no control
 /// arm admits a packet, so it is independent of
 /// `ADMISSION_CONCURRENCY`. The shutdown path reuses it to pre-size the
@@ -82,7 +82,7 @@ const LEAVE_SIGNAL_CAPACITY: usize = 1;
 /// forwarded to the sync driver (the cursor owner): the only writer is
 /// the `SyncRound` task effect, which sends one oneshot and awaits its
 /// round's completion, so the queue depth is the accepted number of
-/// concurrent on-demand rounds before the submitting effect parks —
+/// concurrent on-demand rounds before the submitting effect parks:
 /// rounds are self-limiting (one page per session per round), so a
 /// small queue with typed backpressure matches the work. A round's
 /// page dispatches ride the packet command channel, never this queue,
@@ -105,12 +105,12 @@ pub(crate) const PACKET_CHANNEL_CAPACITY: usize = CONTROL_CAPACITY;
 /// The bound on simultaneously running packet admission tasks: each
 /// admission may await a caller-supplied routing
 /// policy, so this bounds how many such waits are in flight. A
-/// saturated pool disables the control loop's packet arm instead of
-/// blocking the loop, and the bounded packet command channel carries the
+/// saturated pool disables the control loop's packet arm, and the
+/// bounded packet command channel carries the
 /// backpressure. That backpressure hand-off is the only interaction
 /// with `PACKET_CHANNEL_CAPACITY`: the queue absorbs the burst a
 /// disabled arm cannot drain while the sync dispatch's bounded retry
-/// rides out the window — no fixed ratio ties the two depths.
+/// rides out the window: no fixed ratio ties the two depths.
 pub(crate) const ADMISSION_CONCURRENCY: usize = 4;
 
 /// Depth of the bounded admission-to-loop pump handoff, structurally
@@ -121,8 +121,8 @@ pub(crate) const ADMISSION_CONCURRENCY: usize = 4;
 /// iterations. Equal depth means one fully parallel admission window's
 /// handoffs always fit without parking. The loop is the sole consumer
 /// and reaps the channel whenever it runs, so a finished admission
-/// parks on a full channel for at most one scheduling window — never
-/// behind its own pool — and defensively, a loop that has exited drops
+/// parks on a full channel for at most one scheduling window (never
+/// behind its own pool), and defensively, a loop that has exited drops
 /// the receiving end, so a late handoff send would observe `SendError`
 /// and reject its request with the typed shutdown kind.
 const PUMP_HANDOFF_CAPACITY: usize = ADMISSION_CONCURRENCY;
@@ -194,14 +194,14 @@ pub(crate) struct RuntimeDependencies {
   pub(crate) keys: Option<Arc<dyn KeyProvider>>,
   pub(crate) config: NodeConfig,
   /// The node's effective next-hop route policy tag: the caller's
-  /// selection, or the built-in default policy's tag — resolved once in
+  /// selection, or the built-in default policy's tag, resolved once in
   /// the registration channel (the node builder, after the default
   /// registry pass) and read everywhere the runtime plans a node-level
   /// route. The runtime never defaults the policy itself.
   pub(crate) route_policy: QualifiedTag,
   /// The node's effective endpoint-selection policy: the caller's
   /// selection, or the built-in preference-order policy over a declared
-  /// scheme preference list, or the built-in published-order rotation —
+  /// scheme preference list, or the built-in published-order rotation,
   /// resolved once in the registration channel (the node builder, after
   /// the default registry pass) and wrapped with the per-member rotation
   /// serials every dial plane shares. The runtime never defaults the
@@ -214,8 +214,8 @@ pub(crate) struct RuntimeDependencies {
   /// The typed event hub shared with every node handle.
   pub(crate) events: Arc<EventHub>,
   /// The node's member-set revision signal: bumped one-to-one with the
-  /// MemberChanged emissions so observers await changes instead of
-  /// polling pages.
+  /// MemberChanged emissions so observers await changes and never poll
+  /// pages.
   pub(crate) member_revision: MemberRevisionSignal,
   /// The leave-plane applied-receipt signal: the membership sync
   /// consumer bumps it when this node durably installs a peer's leave
@@ -253,7 +253,7 @@ pub(crate) struct RuntimeDependencies {
   pub(crate) triggers: Option<TriggerState>,
   /// The node-shared operation handles: the session driver, packet
   /// context, shutdown signal, and the effect-side collaborators every
-  /// migrated mutating verb reads. Built here (one construction site)
+  /// mutating verb reads. Built here (one construction site)
   /// and read by the supervisor, the verb effects, and every node
   /// handle.
   pub(crate) operations: Option<Arc<super::task_effects::OperationDeps>>,
@@ -299,7 +299,7 @@ pub(crate) async fn spawn_runtime(
   dependencies.context = Some(context);
   // The core membership sync protocol is registered before the runtime is
   // marked ready: a caller that registered the same tag fails `start`
-  // with a typed conflict instead of a spawned-task panic.
+  // with a typed conflict.
   let sync_definition = sync_protocol_definition()?;
   let runtime_context = Arc::clone(
     dependencies
@@ -370,8 +370,8 @@ pub(crate) async fn spawn_runtime(
   // them, and the dispatch engine owns the receiving end.
   let (trigger_fires, trigger_fires_rx) = tokio::sync::mpsc::channel(TRIGGER_FIRE_QUEUE);
   dependencies.triggers = Some(TriggerState::new(trigger_fires));
-  // The node-shared operation handles are built here rather than inside
-  // the supervisor: the supervisor's own fields, the verb effects, and
+  // The node-shared operation handles are built here, ahead of the
+  // supervisor: the supervisor's own fields, the verb effects, and
   // every node handle must read the same session driver (one credential
   // issuer), the same packet context, and the same shutdown signal.
   let operations = operation_deps(
@@ -406,7 +406,7 @@ pub(crate) async fn spawn_runtime(
   // The trigger dispatch engine: one long-lived task over the fire queue
   // and the live change stream, exiting on the incarnation's shutdown
   // signal. Its reconciler contexts ride an ordinary public node handle
-  // over the internal engine client — no node-command sender, so holding
+  // over the internal engine client: no node-command sender, so holding
   // it never delays the last-handle-drop shutdown detection. The handle
   // joins the tracked task set the shutdown path drains and awaits, so
   // the engine's captures (the operation planes, the store) release
@@ -468,7 +468,7 @@ struct RuntimeSignals {
 
 /// The terminal phase one select arm decides: the reason the one shared
 /// shutdown sequence answers with, and the shutdown reply that triggered
-/// it. Only the explicit `Shutdown` command carries a reply — the
+/// it. Only the explicit `Shutdown` command carries a reply: the
 /// active-leave and control-channel-closed exits have no caller waiting on
 /// a `ShutdownOutcome`, so the reply stays `None` and no handle is left
 /// hanging on one.
@@ -513,7 +513,7 @@ async fn supervise(
     Err(failure) => {
       // Unreachable today: the offer was built in spawn_runtime before
       // the runtime was marked ready, so the only remaining failure is
-      // the internal context invariant. Publish Fatal anyway — a
+      // the internal context invariant. Publish Fatal anyway: a
       // provisioning failure can never mask as an explicit shutdown.
       let (error, dependencies) = *failure;
       tracing::error!(kind = ?error.kind(), "supervisor provisioning failed");
@@ -582,8 +582,7 @@ async fn supervise(
 /// Publishes the running snapshot and hands the caller its ready signal: the
 /// node is observable as running before `start` returns, and a caller that
 /// already dropped the signal (a cancelled start) is reported so `supervise`
-/// runs the one shutdown sequence instead of serving arms no caller can
-/// reach.
+/// runs the one shutdown sequence.
 fn announce_running(lifecycle: &mut LifecyclePublisher, ready: oneshot::Sender<()>) -> bool {
   lifecycle.publish(LifecycleSnapshot::running());
   ready.send(()).is_ok()
@@ -592,7 +591,7 @@ fn announce_running(lifecycle: &mut LifecyclePublisher, ready: oneshot::Sender<(
 /// Terminates any trace record still non-terminal from a previous
 /// incarnation: a restart never continues a body, so a record the previous
 /// process left open terminates explicitly here. A failure is diagnosed and
-/// startup continues — a stale record must never keep a node from running.
+/// startup continues: a stale record must never keep a node from running.
 async fn terminate_stale_traces(supervisor: &Supervisor) {
   if let Some(context) = supervisor.dependencies.context.as_ref()
     && let Err(error) = terminate_stale(
@@ -613,7 +612,7 @@ async fn terminate_stale_traces(supervisor: &Supervisor) {
 /// slow storage or a slow policy never parks control-plane reads and
 /// packet admission behind a tick. Bounded accounting: exactly three
 /// tasks for the node's lifetime, aborted and awaited by the shutdown
-/// path — never one spawned task per tick.
+/// path, never one spawned task per tick.
 fn spawn_tick_workers(supervisor: &Supervisor) -> Result<Vec<tokio::task::JoinHandle<()>>> {
   let ticks = Arc::new(supervisor.tick_state()?);
   let recovery_schedule = supervisor
@@ -636,7 +635,7 @@ fn spawn_tick_workers(supervisor: &Supervisor) -> Result<Vec<tokio::task::JoinHa
 }
 
 /// The control loop: one select iteration serves exactly one ready arm, and
-/// the loop returns only when an arm reaches a terminal phase — a served
+/// the loop returns only when an arm reaches a terminal phase: a served
 /// command never leaves it. The packet plane's admission slot, handoff
 /// channel, and closed-channel flags are loop-local because they are this
 /// loop's own state machine, not the supervisor's.
@@ -647,10 +646,10 @@ async fn run_control_loop(
 ) -> TerminalPhase {
   // The packet admission plane: target
   // resolution, descriptor validation, first-hop selection, and the route
-  // record run in spawned admission tasks, never inline here — a
+  // record run in spawned admission tasks, never inline here: a
   // caller-supplied policy that never resolves parks one bounded
-  // admission slot instead of the control loop's control reads, other
-  // packet admissions, and shutdown. Record-before-pump ordering
+  // admission slot while the control loop's control reads, other packet
+  // admissions, and shutdown keep flowing. Record-before-pump ordering
   // survives the move: the admission task records the route before it
   // hands the ready request back through the bounded channel below, and
   // only the loop (the pump `JoinSet`'s owner) spawns `run_outbound`.
@@ -667,15 +666,15 @@ async fn run_control_loop(
   let mut packets_open = true;
   // The leave plane's signal: the success tears down with the
   // active-leave reason, and a failure after the leave's teardown began
-  // tears down with the failure's kind — the node cannot keep running
+  // tears down with the failure's kind: the node cannot keep running
   // once its listeners and sessions are down. A closed channel means
   // every sender (the manager and the operation planes) is gone, so the
-  // arm is disabled rather than polled again.
+  // arm is disabled.
   let mut leave_signals_open = true;
   loop {
     // Fill the packet arm's admission slot without awaiting: a saturated
     // pool leaves the arm disabled, and the bounded packet command
-    // channel carries the backpressure instead of the loop.
+    // channel carries the backpressure.
     if packets_open && packet_permit.is_none() {
       packet_permit = admission_permits.clone().try_acquire_owned().ok();
     }
@@ -929,8 +928,8 @@ fn pump_outbound(supervisor: &Supervisor, tasks: &mut JoinSet<()>, handoff: Pump
     request,
     route,
   } = handoff;
-  // Core-internal control traffic stays out of the durable trace store —
-  // its volume is a runtime implementation detail, not caller evidence —
+  // Core-internal control traffic stays out of the durable trace store
+  // (its volume is a runtime implementation detail, not caller evidence),
   // so the pump holds no sink for it, and the record flag carries the same
   // exclusion to the read loop's late-failure revision path.
   let trace = if request.internal {
@@ -943,8 +942,8 @@ fn pump_outbound(supervisor: &Supervisor, tasks: &mut JoinSet<()>, handoff: Pump
   });
 }
 
-/// Reaps one finished packet task (an admission or its pump) as it completes
-/// instead of letting its handle accumulate in the task set until shutdown:
+/// Reaps one finished packet task (an admission or its pump) as it completes,
+/// keeping its handle from accumulating in the task set until shutdown:
 /// the set stays bounded by the live
 /// admission-plus-pump count, and a join error (a panicked or aborted task)
 /// stays visible as a diagnostic.
@@ -968,7 +967,7 @@ pub(super) struct Supervisor {
   /// revision it was computed at: the set only changes when a leave or
   /// cleanup tombstone lands or gets GC'd, and every such change commits
   /// (advancing the revision). A tick or member view over an unchanged
-  /// revision reuses the cached set instead of rescanning and decoding
+  /// revision reuses the cached set, never rescanning and decoding
   /// every accumulated tombstone; any other commit also invalidates,
   /// which merely recomputes once (commit-writes are rare metadata
   /// events). The cache is the one shared with the task effects' plane
@@ -981,7 +980,7 @@ pub(super) struct Supervisor {
   pub(super) sync_driver: Option<tokio::task::JoinHandle<()>>,
   // The two periodic-plane workers (recovery observation with the
   // retention sweeps, degree maintenance): spawned once by `supervise`,
-  // aborted and awaited by `into_dependencies` — a fixed two-handle
+  // aborted and awaited by `into_dependencies`, a fixed two-handle
   // population, never one task per tick.
   pub(super) tick_workers: Vec<tokio::task::JoinHandle<()>>,
   pub(super) trace_sink: TraceSink,
@@ -998,7 +997,7 @@ pub(super) struct Supervisor {
 /// never park control-plane reads and packet admission behind a tick.
 /// Built once per incarnation by [`Supervisor::tick_state`] from the one
 /// Arc-held operation-deps handle plus the tick-local counters, so the
-/// workers observe the one truth per collaborator — no second
+/// workers observe the one truth per collaborator: no second
 /// controller, cache, or session table.
 /// Mutation is confined to atomics and the briefly-held controller mutex,
 /// so every method takes `&self` and both workers share one `Arc<TickState>`.
@@ -1007,7 +1006,7 @@ pub(super) struct TickState {
   /// identity context, the calibrated config, the entropy source, the
   /// session table, the driver, the packet context, the connection-task
   /// registry, the recovery controller, and the exclusion cache are read
-  /// through it (see the accessors below) — the same instances the
+  /// through it (see the accessors below), the same instances the
   /// supervisor and the verb effects share, so the workers observe the
   /// one truth per collaborator.
   pub(super) operations: Arc<super::task_effects::OperationDeps>,
@@ -1030,13 +1029,13 @@ pub(super) struct TickState {
   pub(super) maintenance_pending: Arc<AtomicUsize>,
   /// The bridge-probe cadence bracket: maintenance ticks an otherwise
   /// quiescent healthy node waits before its next cross-partition probe
-  /// dial (the plane's residual boundary — see `runtime/degree.rs`).
+  /// dial (the plane's residual boundary; see `runtime/degree.rs`).
   /// Only the maintenance worker mutates it, so a racing read at worst
   /// shifts one probe by one tick.
   pub(super) bridge_probe_ticks: Arc<AtomicU32>,
   /// The bridge-probe plane's own ledger: the probe edge it holds (with
   /// its age in probe intervals) and the peer it just released, so the
-  /// one-edge cap is bounded in time instead of forever (see
+  /// one-edge cap is bounded in time (see
   /// `runtime/degree.rs`).
   pub(super) probe_ledger: Mutex<super::degree::ProbeLedger>,
   /// Recovery-tick cooldown before the next redundant-edge cut. Only
@@ -1045,8 +1044,8 @@ pub(super) struct TickState {
   pub(super) prune_cooldown: Arc<AtomicU32>,
   /// The task manager's client half, when the incarnation carries a
   /// manager (production always does): the controller submissions run
-  /// the sweeps on the task machinery. `None` — the fixture-built
-  /// supervisor without a manager — runs the same engine bodies inline.
+  /// the sweeps on the task machinery. `None` (the fixture-built
+  /// supervisor without a manager) runs the same engine bodies inline.
   pub(super) tasks: Option<TaskClient>,
 }
 
@@ -1115,9 +1114,8 @@ impl TickState {
 }
 
 /// Builds the node-shared packet context (single construction site):
-/// every collaborator is cloned from one struct instead of a
-/// ten-argument positional call where a transposed same-typed `Arc`
-/// would compile and silently miswire.
+/// every collaborator is cloned from one struct, so a transposed
+/// same-typed `Arc` cannot compile and silently miswire.
 fn session_packet_context(
   context: &Arc<LocalIdentityContext>, dependencies: &RuntimeDependencies,
   packet_tx: mpsc::Sender<OutboundRequest>, policy: SessionPolicy,
@@ -1208,7 +1206,7 @@ pub(super) fn operation_deps(
 
 impl Supervisor {
   /// Builds the supervisor; provisioning failures return the dependencies
-  /// so the caller can still run a clean shutdown instead of panicking.
+  /// so the caller can still run a clean shutdown.
   pub(super) fn new(
     dependencies: RuntimeDependencies, packet_tx: mpsc::Sender<OutboundRequest>,
     sync_rounds: mpsc::Receiver<tokio::sync::oneshot::Sender<()>>,
@@ -1218,7 +1216,7 @@ impl Supervisor {
     };
     // The operation handles were built by `spawn_runtime` (one construction
     // site for the driver, packet context, and shutdown signal this
-    // supervisor shares with every migrated verb effect).
+    // supervisor shares with every verb effect).
     let Some(operations) = dependencies.operations.clone() else {
       return Err(Box::new((
         Error::internal("runtime operations"),
@@ -1298,8 +1296,8 @@ impl Supervisor {
 
   fn into_dependencies(mut self) -> (RuntimeDependencies, Vec<tokio::task::JoinHandle<()>>) {
     // Every open session task observes the shutdown signal and closes its
-    // connection instead of being orphaned when the supervisor exits; the
-    // abortable node planes (the anti-entropy driver and the two tick
+    // connection, so no session task is orphaned when the supervisor exits;
+    // the abortable node planes (the anti-entropy driver and the two tick
     // workers) are aborted now and their handles returned so the shutdown
     // path can await them and their storage captures are deterministically
     // dropped before a restarted node reopens the same factory.
@@ -1332,14 +1330,14 @@ impl Supervisor {
     // and the graceful consumer drains) are returned LIVE, not aborted:
     // the signal above is their cooperative exit cue, and the shutdown
     // path gives them one bounded grace window before aborting only the
-    // stragglers — an in-flight consumer apply must complete, and the
+    // stragglers: an in-flight consumer apply must complete, and the
     // reply still waits behind every handle's teardown.
     if let Ok(mut handles) = self.dependencies.connection_tasks.lock() {
       drained.extend(handles.drain(..));
     }
     // Definitive session teardown: the graceful shutdown signal lets live
     // session tasks run their exit cleanup, but an abort landing first
-    // skips it — draining the table here drops each entry's frame sender
+    // skips it: draining the table here drops each entry's frame sender
     // so the detached writer task still exits and the connection closes.
     if let Err(error) = retire_all_sessions(&self.dependencies.sessions) {
       tracing::warn!(kind = ?error.kind(), "session table teardown failed");
@@ -1617,8 +1615,8 @@ mod receipt_retention_sweep_tests {
 /// graceful consumer drains (and every kept session pump) must survive
 /// node shutdown long enough to finish an in-flight apply, while a task
 /// that never settles can only delay the shutdown reply to the
-/// cooperative window's edge. Both drive the real teardown sequence —
-/// `into_dependencies` then `finish_shutdown` — over the shared
+/// cooperative window's edge. Both drive the real teardown sequence
+/// (`into_dependencies` then `finish_shutdown`) over the shared
 /// supervisor fixture, with tokio's paused clock making the window
 /// deterministic.
 #[cfg(test)]
@@ -1720,8 +1718,8 @@ mod shutdown_drain_tests {
     }
   }
 
-  /// An in-flight consumer drain's apply completes at shutdown instead
-  /// of being aborted mid-apply: the tracked drain task is handed out
+  /// An in-flight consumer drain's apply completes at shutdown: the
+  /// tracked drain task is handed out
   /// live by `into_dependencies`, and `finish_shutdown`'s cooperative
   /// window outlasts the apply's settle (the `ConsumerDrainGuard`
   /// contract in `session::inbound`). An abort-everything
@@ -1791,7 +1789,7 @@ mod shutdown_drain_tests {
   }
 
   /// The negative space: a deliberately wedged connection task cannot
-  /// delay the shutdown reply past the cooperative window — the
+  /// delay the shutdown reply past the cooperative window: the
   /// straggler is aborted at the window's edge, reaped, and the reply
   /// resolves, so total shutdown stays bounded no matter what a task
   /// holds.
@@ -1846,8 +1844,8 @@ mod shutdown_drain_tests {
 
   /// `finish_shutdown` provides the storage execution completion barrier:
   /// the shutdown reply must not return while
-  /// the node's storage still has an in-flight execution — represented
-  /// here by a flush that parks on a gate — and must return promptly
+  /// the node's storage still has an in-flight execution (represented
+  /// here by a flush that parks on a gate) and must return promptly
   /// once the barrier resolves. An immediate-return flush would land the
   /// reply while the "execution" still holds the database.
   #[tokio::test]
@@ -1934,8 +1932,8 @@ mod admission_loop_tests {
   };
 
   /// The box a control read or a packet admission must fit in while the
-  /// pending policy's admission slot holds: the pre-fix inline await
-  /// parked both for as long as the policy never resolves.
+  /// pending policy's admission slot holds: an inline await in the loop
+  /// would park both for as long as the policy never resolves.
   const PROBE_BOX: Duration = Duration::from_secs(2);
   /// The box the shutdown drive and the control loop's exit must fit in.
   const SHUTDOWN_BOX: Duration = Duration::from_secs(10);
@@ -2105,7 +2103,7 @@ mod admission_loop_tests {
     }
 
     /// The leave plane's fatal signal must stop the node with the
-    /// failure's kind — never leave it `Running` after its teardown began.
+    /// failure's kind, never leaving it `Running` after its teardown began.
     async fn fatal_leave(self, kind: crate::ErrorKind) {
       self
         .leave
@@ -2207,7 +2205,7 @@ mod admission_loop_tests {
   /// The permit bound is real, not cosmetic: once `ADMISSION_CONCURRENCY`
   /// admissions are parked on the policy, the packet arm disables itself
   /// and a further request waits in the bounded command channel. The loop
-  /// itself keeps serving control reads and shutdown — saturation never
+  /// itself keeps serving control reads and shutdown: saturation never
   /// blocks it.
   #[tokio::test]
   async fn a_saturated_admission_pool_disables_the_packet_arm() {
@@ -2221,8 +2219,8 @@ mod admission_loop_tests {
     pending.wait_for_policy_calls(ADMISSION_CONCURRENCY).await;
 
     // No permit is free and the wedged admissions never release one, so
-    // the overflow request stays queued (the packet arm is disabled)
-    // instead of oversubscribing the policy.
+    // the overflow request stays queued (the packet arm is disabled) and
+    // the policy is never oversubscribed.
     let _overflow_ack = pending.send(99, test_support::member_id(90)).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
@@ -2237,8 +2235,8 @@ mod admission_loop_tests {
 
   /// A stream whose routing-policy tag names no registered policy fails
   /// typed at admission: the sender observes the invalid-input kind and
-  /// the bounded route record ends failed with it, instead of the stream
-  /// silently routing direct.
+  /// the bounded route record ends failed with it, and the stream never
+  /// routes direct.
   #[tokio::test]
   async fn an_unregistered_stream_routing_policy_fails_typed_at_admission() {
     let pending = start_pending_policy_loop().await;
@@ -2305,7 +2303,7 @@ pub(crate) mod test_support {
 
   /// The fixture's runtime inputs: everything `spawn_runtime` hands the
   /// control loop, so a test can drive the real `supervise` loop (control
-  /// reads, packet admission, shutdown) instead of a pre-built supervisor.
+  /// reads, packet admission, shutdown) directly.
   pub(crate) struct RuntimeFixture {
     pub(crate) dependencies: RuntimeDependencies,
     pub(crate) packet_tx: mpsc::Sender<crate::packet::OutboundRequest>,
@@ -2320,7 +2318,7 @@ pub(crate) mod test_support {
   }
 
   /// Builds the runtime dependencies over a fresh in-memory identity
-  /// opened through the caller's factory: no sessions, no listeners — the
+  /// opened through the caller's factory: no sessions, no listeners, the
   /// control and tick planes run against a real store. `prepare` registers
   /// caller extensions (the same public registry path the node builder
   /// uses) before the operation handles are built.
@@ -2387,7 +2385,7 @@ pub(crate) mod test_support {
     };
     // The operation handles are built the way `spawn_runtime` builds them,
     // so the tick drives the exact production packet context and session
-    // driver instead of a stand-in.
+    // driver.
     let (leave_signal, leave_signals) = mpsc::channel(super::LEAVE_SIGNAL_CAPACITY);
     let operations = super::operation_deps(
       &dependencies,
@@ -2455,8 +2453,7 @@ pub(crate) mod test_support {
   /// Installs one active member: trusted binding (injected) plus
   /// descriptor (committed through the store path) with every listed
   /// endpoint (multi-homed members allowed), so the member universe
-  /// counts it and any dial to a silent endpoint stalls in flight
-  /// instead of failing before the test can observe it.
+  /// counts it and any dial to a silent endpoint stalls in flight.
   pub(crate) async fn install_member(
     supervisor: &Supervisor, reference: &Arc<ReferenceFactory>, seed: u64, ports: &[u16],
   ) {
@@ -2485,7 +2482,7 @@ pub(crate) mod test_support {
   }
 
   /// Inserts one live session entry for `peer` into the table: a
-  /// synthetic entry is enough — the tick only reads liveness and the
+  /// synthetic entry is enough: the tick only reads liveness and the
   /// edge class.
   pub(crate) fn insert_live_session(
     sessions: &SessionTable, peer: crate::NodeId, entropy: &dyn crate::api::Entropy,
@@ -2502,7 +2499,7 @@ pub(crate) mod test_support {
 
   /// A silent TCP peer: accepts every connection, counts it, and holds
   /// it open, so a wss dial stalls in the TLS handshake until its
-  /// deadline — and the connection counter tells the test WHICH of a
+  /// deadline, and the connection counter tells the test WHICH of a
   /// member's endpoints was dialed. Holding the socket matters: dropping
   /// it would reset the connection and fail the dial early.
   pub(crate) async fn silent_peer() -> (
@@ -2529,8 +2526,8 @@ pub(crate) mod test_support {
 
   /// A refusing TCP peer: accepts every connection and immediately drops
   /// it, so a wss dial fails fast and deterministically at the handshake
-  /// on every platform — unlike a connect to an unbound port, whose
-  /// refusal timing is OS-dependent (on Windows the connect can hold the
+  /// on every platform. A connect to an unbound port has OS-dependent
+  /// refusal timing (on Windows the connect can hold the
   /// full dial deadline, collapsing the window an in-flight test needs).
   pub(crate) async fn refusing_peer() -> (u16, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

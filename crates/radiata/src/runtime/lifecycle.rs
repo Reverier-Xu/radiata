@@ -66,9 +66,9 @@ impl LifecycleSnapshot {
 /// The leave plane's signal from the task manager (and, for the fatal
 /// case, the leave effect itself) to the supervisor's control loop. A
 /// successful leave starts the active-leave shutdown; a leave whose
-/// network teardown failed after it began cannot leave the node running —
-/// its listeners and sessions are already down — so it starts the fatal
-/// shutdown with the failure's kind instead.
+/// network teardown failed after it began cannot leave the node running
+/// (its listeners and sessions are already down), so it starts the fatal
+/// shutdown with the failure's kind.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum LeaveSignal {
   /// The leave task published `Succeeded`.
@@ -188,7 +188,7 @@ impl RuntimeClient {
   /// without the node-command sender, so a runtime-owned engine holding
   /// it (the trigger dispatch engine's reconciler contexts) never keeps
   /// the supervisor's command channel open after the last external
-  /// `NodeHandle` drops — the drop-detection contract stays with the
+  /// `NodeHandle` drops, so the drop-detection contract stays with the
   /// caller's handles.
   pub(crate) fn internal_engine_client(
     state: watch::Receiver<LifecycleSnapshot>, routes: RouteTable,
@@ -293,7 +293,7 @@ impl RuntimeClient {
     match response.await {
       Ok(result) => result,
       // The command's executor is gone: a shutdown races the reply, and
-      // the lifecycle state names it instead of a generic internal error.
+      // the lifecycle state names it with a typed shutdown error.
       Err(_) => {
         if self.status() != NodeStatus::Running {
           return Err(Error::shutting_down("node control"));

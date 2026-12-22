@@ -10,7 +10,7 @@
 //!
 //! The map is bounded per session by the session policy's
 //! `pending_admissions`: beyond it a reservation fails closed with typed
-//! `Overloaded` backpressure instead of growing the map without limit.
+//! `Overloaded` backpressure and the map never grows without limit.
 //! The entry type itself is the routing domain's ([`PendingAck`]): this
 //! module owns only the map's ownership rules, so no caller locks the map
 //! directly.
@@ -43,8 +43,8 @@ impl PendingAdmissions {
   /// Reserves one pending entry for `trace_id`. `Overloaded` is the typed
   /// backpressure at the per-session bound; `Conflict` means the trace
   /// already holds an entry (a duplicate open for one trace is a
-  /// protocol violation, never an overwrite that would drop the standing
-  /// waiter); `Internal` is the poisoned map.
+  /// protocol violation; the standing waiter stays); `Internal` is the
+  /// poisoned map.
   pub(crate) fn try_reserve_admission(
     &self, trace_id: &TraceId, ack: PendingAck,
   ) -> Result<(), ErrorKind> {
@@ -70,7 +70,7 @@ impl PendingAdmissions {
   /// Removes one entry only if it is still a relay: an acknowledged
   /// attempt already resolved its entry, and the deadline task's removal
   /// then reports nothing to expire. A local waiter is never an expiring
-  /// relay, and a poisoned map conservatively reports nothing — the
+  /// relay, and a poisoned map conservatively reports nothing: the
   /// session teardown owns the entries in that case.
   pub(crate) fn take_expired(&self, trace_id: &TraceId) -> bool {
     let Ok(mut entries) = self.entries.lock() else {
@@ -183,8 +183,8 @@ mod tests {
   }
 
   /// The reservation bound is the typed backpressure, and a duplicate
-  /// reservation for one trace is a conflict instead of an overwrite that
-  /// would drop the standing waiter.
+  /// reservation for one trace is a conflict that leaves the standing
+  /// waiter in place.
   #[test]
   fn reserve_enforces_the_bound_and_refuses_duplicates() {
     let pending = PendingAdmissions::new(2);

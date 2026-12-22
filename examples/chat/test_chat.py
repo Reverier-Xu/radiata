@@ -108,9 +108,8 @@ def sessions_of(node: int) -> int:
 
 
 def sessions_via_status(node: int) -> int:
-    # whoami carries no counters; sessions are read from the mesh state
-    # exposed through /identities' convergence instead. Kept for the
-    # mesh wait via a direct probe of the node's session count.
+    # whoami carries no counters, so the mesh wait probes the node's
+    # session count through /mesh-sessions.
     status, payload = http_status("GET", node, "/mesh-sessions", timeout=3)
     return payload.get("sessions", -1) if payload else -1
 
@@ -119,8 +118,8 @@ def degree_via_status(node: int) -> dict:
     # The connection-degree contract: the maintenance target the library
     # derives from the cluster size (or the operator override) and
     # whether the node holds at least that many sessions. The mesh's
-    # steady state under this contract is a k-out graph, never a full
-    # mesh, so the harness waits on health and stability, not on N-1.
+    # steady state under this contract is a k-out graph, so the harness
+    # waits on health and stability.
     status, payload = http_status("GET", node, "/mesh-sessions", timeout=3)
     return payload if status == 200 and payload else {}
 
@@ -213,12 +212,12 @@ def phase_dm_and_receipts(report: dict) -> None:
     assert result["state"] == "sent", f"an online peer must deliver: {result}"
     msg_id = result["msg_id"]
 
-    # Delivered is not read: no receipt may exist before the recipient
-    # executes the list command.
+    # A delivered message is still unread: no receipt may exist before
+    # the recipient executes the list command.
     assert outbox_state(1, msg_id) == "sent", "a delivered message must not be read yet"
 
-    # The user views the messages: the list IS the read event, the
-    # receipt flows now, not earlier.
+    # The user views the messages: the list IS the read event, so the
+    # receipt flows now.
     view = http("GET", 2, "/messages?unread=true")
     assert any(m["msg_id"] == msg_id for m in view["messages"]), \
         "u2 must hold the delivered dm"
@@ -344,14 +343,14 @@ def phase_hub_death_recovery(report: dict) -> None:
     assert back["state"] == "sent", "a route to the hub must exist again"
     http("GET", 1, "/messages?unread=true")
     wait_outbox_state(2, back["msg_id"], "read")
-    # Recovery is an observation, not a per-sample SLO: the wall clock
-    # here includes two container restarts and the recovery backoff.
+    # Recovery is an observation: the wall clock here includes two
+    # container restarts and the recovery backoff.
     report["hub_death_recovery_seconds"] = round(time.monotonic() - recovery_started, 1)
     # The connection-degree contract: every node settles at or above
     # its maintenance target and the session vector stops changing. The
     # steady state is a k-out mesh (recovery edges retire once the
-    # maintenance edges anchor a node), not a spanning tree, and the
-    # degree of each node follows the cluster size.
+    # maintenance edges anchor a node) and the degree of each node
+    # follows the cluster size.
     samples: list[tuple[int, ...]] = []
     def topology_settled() -> bool:
         samples.append(tuple(sessions_via_status(node) for node in range(1, N + 1)))

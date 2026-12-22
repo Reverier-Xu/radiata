@@ -7,12 +7,11 @@
 //! label: an unknown vocabulary value never sweeps the row carrying it
 //! (bounded-degrading, fail-closed on the retention side), and a row
 //! relabeled into another declared class leaves the pass that class owns.
-//! Rows written before the label carrier existed carry no label and fall
-//! back to the family's declaration, so the declared defaults reproduce
-//! the pre-label behavior exactly.
+//! Rows carrying no policy label fall back to the family's declaration, so
+//! the declared defaults cover those unlabeled rows.
 //!
-//! Today the engine implements the checkpoint-watermark pass: every row
-//! the catalog declares [`FamilyCleanup::CheckpointCollected`], collected
+//! The engine implements the checkpoint-watermark pass: every row the
+//! catalog declares [`FamilyCleanup::CheckpointCollected`], collected
 //! once its signed removal stamp passes the adopted GC watermark, with
 //! the pinned-binding retirement each family declares. The other declared
 //! classes are consumed where their semantics live: the leave wipe scope
@@ -63,9 +62,9 @@ pub(crate) const TOMBSTONE_GC_BATCH: usize = 64;
 
 /// One checkpoint-collectible row: the terminal record's own store key,
 /// its signed removal stamp, and the subject binding the record pins.
-/// Collecting the row retires the pinned binding in the same transaction
-/// — the unit that keeps a collected subject's old key from
-/// authenticating once its terminal evidence is reclaimed.
+/// Collecting the row retires the pinned binding in the same transaction,
+/// the unit that keeps a collected subject's old key from authenticating
+/// once its terminal evidence is reclaimed.
 struct CollectibleRow {
   /// The terminal record's store key inside its family.
   key: StoreKey,
@@ -99,7 +98,7 @@ struct WatermarkFamily {
 
 /// One family's permanent-pin probe: the subject-keyed lookup the engine
 /// runs to decide whether a subject's binding is permanently retained.
-/// `None` is a declared pinning family whose probe is missing — the
+/// `None` is a declared pinning family whose probe is missing: the
 /// engine then treats every subject as pinned (fail-safe: bindings are
 /// retained, never wrongly retired).
 struct PinProbe {
@@ -162,8 +161,7 @@ const PIN_PROBES: [(&str, SubjectKeyProbe); 1] =
 
 /// The checkpoint-watermark families, resolved from the catalog so a
 /// newly declared checkpoint-collected family surfaces as a
-/// missing-adapter warning (its rows stay retained) instead of silently
-/// dropping out of the pass.
+/// missing-adapter warning (its rows stay retained).
 fn watermark_families() -> Result<Vec<WatermarkFamily>> {
   let mut resolved = Vec::new();
   for family in families::metadata_families() {
@@ -217,9 +215,8 @@ fn pin_probes() -> Result<Vec<PinProbe>> {
 }
 
 /// The policy class one row sweeps under: the row's own policy label when
-/// it carries one, the family's declaration otherwise (rows written
-/// before the label carrier existed). `None` is an unknown vocabulary
-/// value — the row is never swept.
+/// it carries one, the family's declaration for an unlabeled row. `None`
+/// is an unknown vocabulary value, and the row is never swept.
 fn row_policy_class(envelope: &RowEnvelope, declared: FamilyCleanup) -> Option<FamilyCleanup> {
   // The reserved key is a fixed valid grammar; a parse failure would
   // degrade every row to its declared fallback, never to a sweep.
@@ -234,9 +231,9 @@ fn row_policy_class(envelope: &RowEnvelope, declared: FamilyCleanup) -> Option<F
 
 /// The engine's entry: the checkpoint-watermark pass over every declared
 /// family, collecting the rows stamped at or before the adopted
-/// `watermark` (the caller reads the checkpoint — the pass's gate: a node
-/// that never issued or received one has no eligible watermark, so the
-/// runtime's cadence owner stays off the tick entirely). Bounded per
+/// `watermark` (the caller reads the checkpoint: the pass's gate, since a
+/// node that never issued or received one has no eligible watermark and
+/// the runtime's cadence owner stays off the tick entirely). Bounded per
 /// family by [`TOMBSTONE_GC_BATCH`]; a raced delete conflicts and stays
 /// for the next pass (hygiene, never security). Holds the writer permit
 /// across each family's sweep like every identity phase.
@@ -273,11 +270,11 @@ async fn collect_family(
 
 /// The bounded collectible-row scan: decode each row's envelope, gate on
 /// the row's policy class, project the collectible facts, and stop after
-/// [`TOMBSTONE_GC_BATCH`] rows stamped at or before the watermark — the
-/// cap counts only watermark-eligible rows, so a fresh head of
-/// over-watermark rows never hides the collectible tail behind it (a
-/// scanned-records cap would study the same over-window prefix every pass
-/// and never consider it).
+/// [`TOMBSTONE_GC_BATCH`] rows stamped at or before the watermark. The cap
+/// counts only watermark-eligible rows, so a fresh head of over-watermark
+/// rows never hides the collectible tail behind it (a scanned-records cap
+/// would study the same over-window prefix every pass and never consider
+/// it).
 async fn collectible_rows(
   store: &MetadataStore, family: &WatermarkFamily, declared: FamilyCleanup, watermark: i64,
 ) -> Result<Vec<CollectibleRow>> {
@@ -316,7 +313,7 @@ async fn collectible_rows(
 /// terminal record plus, where the family declares it, the retirement of
 /// the subject binding the record pins while that binding still equals
 /// the pinned key and the subject is not permanently pinned. A re-bound
-/// subject (the retained key diverged — the revival path already ran)
+/// subject (the retained key diverged, so the revival path already ran)
 /// and a permanently pinned subject keep their bindings. A raced write
 /// conflicts the exact-digest expectations and the row stays for the
 /// next pass. The retired binding changes what the trust lane sends, so
@@ -359,7 +356,7 @@ async fn collect_row(
 /// while that binding still equals the record's pinned key and the
 /// subject carries no live row in a permanently-pinning family. An
 /// undecodable binding fails every authentication read already, so its
-/// retirement is vacuous — the row is collected and the corrupt row is
+/// retirement is vacuous: the row is collected and the corrupt row is
 /// left to its typed readers. A family that declares
 /// [`FamilyRetirement::KeepPinnedBinding`](families::FamilyRetirement)
 /// never retires through this pass at all.
@@ -416,9 +413,8 @@ async fn subject_permanently_pinned(
       // the declaration says is permanently retained.
       // Corrupt pinning rows (present, undecodable) read as present:
       // the binding stays retained as with any live row, while the
-      // tombstone is still collected — unlike the pre-engine guard,
-      // which failed the whole pass and starved the gc every tick.
-      // Today's declarations only produce valid rows.
+      // tombstone is still collected. The current declarations only
+      // produce valid rows.
       None => return Ok(true),
     }
   }
@@ -483,7 +479,7 @@ mod tests {
   /// Encodes one row envelope by hand carrying the given cleanup-policy
   /// label value: the stored shape a foreign or future binary persists.
   /// The local seal validates the vocabulary, so an unknown or
-  /// class-changing value can only ever arrive in stored bytes — exactly
+  /// class-changing value can only ever arrive in stored bytes, exactly
   /// the convergence surface these scenarios exercise.
   fn foreign_policy_row(
     namespace: &crate::StoreNamespace, key: &StoreKey, revision: &crate::StoreRevision,
@@ -566,9 +562,9 @@ mod tests {
   }
 
   /// Tombstone scenario, the declared cross-family policy: a revoked
-  /// subject whose cleanup tombstone is collected keeps its binding —
-  /// the permanent exclusion is the revocation family's declared pin,
-  /// consumed by the engine's retirement probe — while a plain collected
+  /// subject whose cleanup tombstone is collected keeps its binding (the
+  /// permanent exclusion is the revocation family's declared pin,
+  /// consumed by the engine's retirement probe), while a plain collected
   /// subject's binding retires in the same transaction.
   #[tokio::test]
   async fn a_revoked_subjects_binding_is_retained_by_declared_policy() {
@@ -646,7 +642,7 @@ mod tests {
       .unwrap();
     assert_eq!(collected, 2);
     // The collected subject's binding is retired with its tombstone; the
-    // revoked subject's binding stays — permanent exclusion outranks
+    // revoked subject's binding stays: permanent exclusion outranks
     // collection, declared on the revocation family's catalog row.
     let bindings = crate::identity::trust::store::trusted_bindings(store)
       .await
@@ -659,8 +655,8 @@ mod tests {
   /// whose policy label names a value this binary does not know is never
   /// swept (bounded-degrading, fail-closed on the retention side), and a
   /// row relabeled into another declared class leaves the
-  /// checkpoint-watermark pass alone — while the watermark still
-  /// collects a default-labeled tombstone next to them.
+  /// checkpoint-watermark pass alone, while the watermark still collects
+  /// a default-labeled tombstone next to them.
   #[tokio::test]
   async fn unknown_or_relabeled_policy_rows_are_never_swept() {
     let factory = reference_factory();
@@ -743,7 +739,7 @@ mod tests {
   }
 
   /// Tombstone scenario, the provider-only class: the checkpoint sweep
-  /// and the leave wipe never touch the key-seed family — the seed rows
+  /// and the leave wipe never touch the key-seed family: the seed rows
   /// leave only through the provider's own deletion flow.
   #[tokio::test]
   async fn provider_seed_rows_are_swept_only_by_the_provider_flow() {

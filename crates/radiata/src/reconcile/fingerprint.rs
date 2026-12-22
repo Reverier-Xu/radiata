@@ -1,7 +1,7 @@
 //! The fingerprint index: the range-aggregate primitive behind the
 //! reconciliation plane.
 //!
-//! A lane's local state is an ordered set of item digests — one 64-bit
+//! A lane's local state is an ordered set of item digests: one 64-bit
 //! content digest per stored row. The index maintains the pair
 //! `(count, xor of digests)` for every digest range: the
 //! transitive-group fingerprint of range-based set reconciliation.
@@ -13,9 +13,7 @@
 //!
 //! The structure is a derived view of storage: never persisted, never
 //! expired, rebuilt from the store snapshot on start. It therefore
-//! cannot drift from the rows it summarizes — the failure mode that
-//! forced the watermark tables' periodic whole-catalog refresh, which
-//! the reconciliation engines' derived-view repair replaced.
+//! cannot drift from the rows it summarizes.
 //!
 //! Layout: digests partition into `2^BUCKET_BITS` buckets by their top
 //! bits (content digests are uniformly distributed, so buckets stay
@@ -23,7 +21,7 @@
 //! digest-sorted entries plus its aggregate, and a Fenwick tree over
 //! the bucket aggregates answers a strict-prefix fingerprint in
 //! `O(log buckets)`. Every range fingerprint is then the difference of
-//! two prefixes — counts subtract, xors cancel — which is exact because
+//! two prefixes (counts subtract, xors cancel), which is exact because
 //! the aggregate pair forms a group (the property range-based set
 //! reconciliation depends on; see the tests pinning the group laws).
 //! Enumeration is digest-ascending everywhere, the deterministic order
@@ -32,9 +30,9 @@
 use std::mem;
 
 /// The digest-space bucket count as a power of two: 1024 buckets. The
-/// constant trades memory for scan bounds — a prefix query costs the
+/// constant trades memory for scan bounds: a prefix query costs the
 /// Fenwick walk over 1024 slots plus one partial bucket scan, and an
-/// insertion moves one expected `len / 1024`-entry bucket — while
+/// insertion moves one expected `len / 1024`-entry bucket, while
 /// staying flat for every realistic catalog size.
 const BUCKET_BITS: u32 = 10;
 /// [`BUCKET_BITS`] as a bucket count.
@@ -43,7 +41,7 @@ const BUCKETS: usize = 1 << BUCKET_BITS;
 /// The aggregate fingerprint of a set of item digests: how many digests
 /// the set holds and their exclusive-or. The pair forms an abelian
 /// group under [`Fingerprint::combine`] (component-wise count addition
-/// and xor), with [`Fingerprint::remove`] as its inverse — the algebra
+/// and xor), with [`Fingerprint::remove`] as its inverse, the algebra
 /// that makes a range's fingerprint the exact difference of its prefix
 /// fingerprints.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -79,7 +77,7 @@ impl Fingerprint {
 
   /// The group operation: the aggregate of the disjoint union. It is
   /// commutative and associative, and combining with the aggregates of
-  /// overlapping sets double-cancels the overlap's digests — callers
+  /// overlapping sets double-cancels the overlap's digests: callers
   /// must aggregate disjoint sets (or rely on that cancellation
   /// deliberately, as the prefix difference below does not).
   pub(crate) const fn combine(self, other: Self) -> Self {
@@ -104,7 +102,7 @@ impl Fingerprint {
   /// (wrapping, so the inverse stays exact) while the xor is its own
   /// inverse and passes through unchanged. The Fenwick point update
   /// only folds deltas together, so a removal feeds it the
-  /// singleton's inverse rather than the singleton itself.
+  /// singleton's inverse.
   pub(crate) const fn inverse(self) -> Self {
     Self {
       count: self.count.wrapping_neg(),
@@ -147,9 +145,9 @@ impl<V> Bucket<V> {
 /// A digest-ordered map with maintained range aggregates: the derived
 /// local view a reconciliation lane negotiates over.
 ///
-/// Every operation is deterministic — bucket placement is a shift,
+/// Every operation is deterministic (bucket placement is a shift,
 /// entry order is digest order, and no scheduling, hashing seed, or
-/// clock participates — so two indexes over the same digest set are
+/// clock participates), so two indexes over the same digest set are
 /// byte-for-byte interchangeable in every observable: `root`, any
 /// `prefix`/`range` fingerprint, and the `iter`/`range_entries`
 /// enumeration order.
@@ -212,7 +210,7 @@ impl<V> FingerprintIndex<V> {
   }
 
   /// Stores `value` under `digest`. A repeated digest replaces the
-  /// value and returns the old one — the fingerprint is over digests,
+  /// value and returns the old one: the fingerprint is over digests,
   /// so a re-inserted identical digest cannot change any aggregate
   /// (equal digests mean equal row bytes by the digest contract).
   pub(crate) fn insert(&mut self, digest: u64, value: V) -> Option<V> {
@@ -273,8 +271,8 @@ impl<V> FingerprintIndex<V> {
     aggregate
   }
 
-  /// The aggregate of the half-open range `[start, end)`: the prefix
-  /// difference `prefix(end) ⊖ prefix(start)`. An empty or inverted
+  /// The aggregate of the half-open range `[start, end)`: the group
+  /// difference `prefix(end).remove(prefix(start))`. An empty or inverted
   /// range is the empty aggregate.
   pub(crate) fn range(&self, start: u64, end: u64) -> Fingerprint {
     if start >= end {
@@ -408,7 +406,7 @@ mod tests {
   /// lookups, prefix/range fingerprints, and the root must always
   /// agree with the explicit fold, through interleaved inserts and
   /// removes. Digests draw from a 512-wide key space so the replace
-  /// and remove-hit branches are both reached with real probability —
+  /// and remove-hit branches are both reached with real probability:
   /// uniform 64-bit digests would essentially never repeat.
   #[test]
   fn random_operations_match_the_btree_map_oracle() {
@@ -494,7 +492,7 @@ mod tests {
   /// The exact bucket edges: digests at bucket boundaries, the two
   /// u64 extremes, and the strict-prefix boundary semantics. A
   /// re-inserted digest replaces the value without moving any
-  /// aggregate, and remove-then-reinsert cycles restore them — with
+  /// aggregate, and remove-then-reinsert cycles restore them, with
   /// the tree-backed prefix and range asserted between the removal
   /// and the reinsertion.
   #[test]
@@ -533,7 +531,7 @@ mod tests {
     // Remove and reinsert restores the aggregate exactly. The second
     // removal comes from the low bucket, and its prefix/range are
     // asserted before the reinsert, so the tree path is observed
-    // directly after a successful remove — not only through root.
+    // directly after a successful remove, as well as through root.
     let removed = index.remove(u64::MAX).expect("the max digest is stored");
     assert_eq!(removed, "edge");
     assert_ne!(index.root(), root);

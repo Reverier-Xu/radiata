@@ -3,15 +3,14 @@
 //! The real anti-entropy driver pages local metadata over authenticated
 //! sessions; this module drives the same ordinary bounded pages: two
 //! eight-node components that changed owner-revision node records and
-//! generic resources converge, after healing, through those pages — node
+//! generic resources converge, after healing, through those pages: node
 //! records by strictly-increasing owner revision and resources by the
 //! timestamp-maximum tuple. No whole-catalog materialization, no
 //! causal or freshness ordering, no population ceiling: the 1,024-record
-//! profile converges identically through paged scans; a changeless
-//! second pass installs nothing, but the emit side pages its whole
+//! profile converges identically through paged scans. A changeless
+//! second pass installs nothing, and the emit side pages its whole
 //! catalog with no receiver knowledge, so it still re-transfers the full
-//! winner pages — the tests pin the exact re-transferred record count
-//! instead of claiming "nothing".
+//! winner pages; the tests pin the exact re-transferred record count.
 
 use std::{
   sync::Arc,
@@ -117,7 +116,7 @@ async fn put_descriptor(store: &MetadataStore, descriptor: &NodeDescriptor) {
 /// One converge's measured outcome: the records the sweeps installed,
 /// plus every record the emit side packed into pages. The emit path
 /// pages its whole catalog with no knowledge of the receiver, so a
-/// changeless converge still re-transfers full pages — the record
+/// changeless converge still re-transfers full pages; the record
 /// count pins that cost exactly (the byte-level pin lives in the
 /// page-level test's first/second-pass equality).
 struct ConvergeCost {
@@ -160,8 +159,8 @@ async fn converge(sides: [&MetadataStore; 2]) -> ConvergeCost {
         }
       }
       // The member-descriptor side: one page over the emitter's stored
-      // descriptors (the reconcile plane's row shape — the page walk is
-      // gone), applied through the same batched commit.
+      // descriptors (the reconcile plane's row shape), applied through
+      // the same batched commit.
       let mut descriptors = Vec::new();
       let snapshot = emitter.snapshot().await.unwrap();
       let namespace = families::namespace(NODE_DESCRIPTOR_NAMESPACE).unwrap();
@@ -291,9 +290,9 @@ async fn eight_plus_eight_components_merge_by_revision_and_tuple() {
 
   // A changeless second pass installs nothing, but the emit side has no
   // receiver knowledge: it re-transfers the full winner set of both
-  // families. Pin the exact resend volume — per direction 3 resource
-  // winners plus 11 descriptors (8 a-nodes, the shared record, both
-  // writers) — so a future receiver-aware skip cannot pass silently.
+  // families. Pin the exact resend volume (per direction 3 resource
+  // winners plus 11 descriptors: 8 a-nodes, the shared record, both
+  // writers), so a receiver-aware skip cannot pass silently.
   let second_pass = converge([&side_a, &side_b]).await;
   assert_eq!(second_pass.applied, 0, "a changeless pass installs nothing");
   assert_eq!(
@@ -420,8 +419,8 @@ async fn one_thousand_twenty_four_profile_converges_without_a_ceiling() {
   assert!(started.elapsed() < Duration::from_secs(120));
 }
 
-/// Restart and readdress repair through the ordinary tick — never
-/// reconnect-only logic or false convergence acknowledgement. Side B
+/// Restart and readdress repair through the ordinary tick: no
+/// reconnect-only logic and no false convergence acknowledgement. Side B
 /// loses and reopens its store handle (a process restart over durable
 /// storage) mid-convergence, and writer B's endpoint candidate changes at
 /// a strictly higher owner revision (readdress); the ordinary bounded

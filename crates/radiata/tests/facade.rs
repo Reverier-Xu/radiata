@@ -1,9 +1,9 @@
 //! External core-only facade proof.
 //!
 //! This test crate is an external consumer: it exercises the entire
-//! core-only public surface — packet streams over label-selected
+//! core-only public surface (packet streams over label-selected
 //! destinations, paged member/trust/topology/resource/listener/session
-//! views, resource mutations, revocation, leave, and events — without any
+//! views, resource mutations, revocation, leave, and events) with no
 //! business or deployment type ever entering core.
 
 use std::{sync::Arc, time::Duration};
@@ -286,7 +286,7 @@ fn resource_write(name_seed: u8, resource_type: &str) -> ResourceWrite {
 
 /// Generic capability resources flow through the facade, every member
 /// converges on them, revocation preserves their content and never
-/// follows the URI, and leave replaces identities — explicit operations
+/// follows the URI, and leave replaces identities: explicit operations
 /// touch only core metadata.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -338,7 +338,7 @@ async fn resources_revoke_and_leave() {
   let deadline = std::time::Instant::now() + Duration::from_secs(30);
   loop {
     // Schedule the next convergence observation: one deterministic
-    // anti-entropy round on the observer instead of the wall-clock tick.
+    // anti-entropy round on the observer.
     issuer.handle.sync().await.unwrap();
     let page = issuer
       .handle
@@ -441,7 +441,7 @@ async fn resources_revoke_and_leave() {
 }
 
 /// Label-selected packet delivery, every paged view, the resource
-/// lifecycle, and events — all through the public facade.
+/// lifecycle, and events: all through the public facade.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn facade_core_only_operations() {
   {
@@ -468,7 +468,7 @@ async fn facade_core_only_operations() {
   let deadline = std::time::Instant::now() + Duration::from_secs(30);
   loop {
     // Schedule the next convergence observation: one deterministic
-    // anti-entropy round on the observer instead of the wall-clock tick.
+    // anti-entropy round on the observer.
     issuer.handle.sync().await.unwrap();
     let members = issuer
       .handle
@@ -499,7 +499,7 @@ async fn facade_core_only_operations() {
     .unwrap();
   let member_id = member.handle.local_node().await.unwrap().node_id().clone();
   // The exact expected revision is observed through the member's own
-  // public page; the revision compare-and-swap is effect-time now, so a
+  // public page; the revision compare-and-swap runs at effect time, so a
   // raced descriptor ensure surfaces as the task's typed conflict and
   // the ladder re-observes before re-admitting within a bound.
   let deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -535,7 +535,7 @@ async fn facade_core_only_operations() {
   // Wait until the label converges to the issuer's descriptor store: the
   // selector resolves over the issuer's authoritative descriptors.
   // Functional convergence wait: loaded runners converge slower than
-  // the sample window, and this is a setup phase, not an SLO sample.
+  // the sample window.
   let deadline = std::time::Instant::now() + Duration::from_secs(60);
   loop {
     let members = issuer
@@ -559,7 +559,7 @@ async fn facade_core_only_operations() {
       "label never converged"
     );
     // Schedule the next convergence observation: one deterministic
-    // anti-entropy round on the observer instead of the wall-clock tick.
+    // anti-entropy round on the observer.
     issuer.handle.sync().await.unwrap();
     tokio::time::sleep(Duration::from_millis(10)).await;
   }
@@ -712,7 +712,7 @@ async fn facade_core_only_operations() {
   issuer.handle.shutdown().await.unwrap();
 }
 
-/// Resource labels never enable protocol behavior — a resource whose
+/// Resource labels never enable protocol behavior: a resource whose
 /// type names a protocol does not make an unregistered protocol
 /// deliverable; only the transcript-bound feature intersection
 /// authorizes dispatch.
@@ -754,7 +754,7 @@ async fn resource_labels_never_enable_protocols() {
     }
     assert!(deadline.elapsed() < Duration::from_secs(30));
     // Schedule the next convergence observation: one deterministic
-    // anti-entropy round on the observer instead of the wall-clock tick.
+    // anti-entropy round on the observer.
     issuer.handle.sync().await.unwrap();
     tokio::time::sleep(Duration::from_millis(10)).await;
   }

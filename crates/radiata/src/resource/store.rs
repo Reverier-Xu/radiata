@@ -3,7 +3,7 @@
 //! One named resource is one register: a put or removal conditionally
 //! commits exactly one whole record under the register key, and the
 //! commit installs only when the incoming tuple strictly wins over the
-//! stored record. Losing records are accepted and store nothing —
+//! stored record. Losing records are accepted and store nothing:
 //! acceptance never promises a current or future win. A losing,
 //! conflicting, or indeterminate outcome never leaves partial labels or a
 //! hidden causal ordering behind: the storage contract's conditional
@@ -54,10 +54,9 @@ fn register_row_version(record: &ResourceRecord) -> RowVersion {
 /// The public read seam's visibility gate: the resource register is
 /// readable through the crate's public read APIs by declaration (the
 /// family's `PublicRead` visibility), and the gate fails closed if the
-/// catalog ever declares otherwise — a public read helper refuses a
+/// catalog ever declares otherwise: a public read helper refuses a
 /// family whose declared visibility does not admit it. The core-only
-/// families keep their own core read helpers, open where they are open
-/// today.
+/// families keep their own core read helpers.
 pub(crate) fn require_public_read() -> Result<()> {
   let namespace = namespace()?;
   if families::family_policy(&namespace)?.visibility() != families::FamilyVisibility::PublicRead {
@@ -75,7 +74,7 @@ pub(crate) enum ResourceCommitOutcome {
   Installed(#[allow(dead_code)] CommitReceipt),
   /// The register refused the write and keeps its stored winner: either
   /// a greater tuple already occupies it (an accepted write that stores
-  /// nothing and wins nothing — accepted writes may lose tuple order;
+  /// nothing and wins nothing: accepted writes may lose tuple order;
   /// losers stay harmless), or a preconditioned commit found the stored
   /// winner moved past the caller's observed version (only the
   /// preconditioned case maps to the caller's typed version conflict; a
@@ -99,9 +98,9 @@ pub(crate) enum ResourceCommitOutcome {
 /// An undecodable stored row is an error here, not an absence: the
 /// register's content is genuinely unknown, and reporting
 /// "no such resource" would be a fabricated answer. The write path is
-/// where corruption is repaired — a plain put treats the row as
+/// where corruption is repaired: a plain put treats the row as
 /// non-evidence and installs over it (see
-/// [`commit_expected_record_ctx`]) — so a corrupt register is readable
+/// [`commit_expected_record_ctx`]), so a corrupt register is readable
 /// again after its owner's next plain put.
 pub(crate) async fn read_record_ctx(
   store: &MetadataStore, name: &ResourceName,
@@ -134,28 +133,26 @@ pub(crate) async fn commit_record_ctx(
   commit_expected_record_ctx(store, entropy, record, None).await
 }
 
-/// The preconditioned commit for one resource record — the form
+/// The preconditioned commit for one resource record, the form
 /// every production writer enters (plain puts pass `None`): the caller's
 /// observed version (`expected`) is re-verified against the stored
 /// winner **inside the commit's own snapshot**, under the writer
 /// exclusion, so the precondition and the per-key CAS share one view of
-/// the register. The effect's pre-commit check is only an early bail —
+/// the register. The effect's pre-commit check is only an early bail:
 /// the asynchronous commit step between it and this commit is exactly
 /// the window where a concurrent writer could otherwise land a record
 /// the new write beats by tuple order, silently violating the caller's
 /// compare-and-swap. Here a register that moved past `expected` refuses
 /// the write (`Superseded`, surfaced by the effect as the caller's
-/// version conflict) instead of being overwritten; an empty register
-/// cannot match a named prior version and reports the same not-found the
-/// effect's pre-check does.
+/// version conflict). An empty register cannot match a named prior
+/// version and reports the same not-found the effect's pre-check does.
 ///
 /// An undecodable stored winner is non-evidence, exactly as it is for
 /// the page batches ([`crate::storage::incumbent::decode_or_absent`]):
 /// a plain put installs over it through the normal exact-CAS Put, so a
-/// corrupt register heals locally instead of staying unwritable until
-/// some peer happens to page it back. A preconditioned write cannot
+/// corrupt register heals locally. A preconditioned write cannot
 /// verify the caller's observation against a row it cannot read, so it
-/// reports the same not-found an empty register does — the caller's
+/// reports the same not-found an empty register does: the caller's
 /// remedy is the plain put that repairs the row.
 pub(crate) async fn commit_expected_record_ctx(
   store: &MetadataStore, entropy: &dyn Entropy, record: &ResourceRecord,
@@ -212,14 +209,14 @@ pub(crate) async fn commit_expected_record_ctx(
 
 /// One batched register commit for a received page: every record that
 /// wins over the snapshot's stored winner and wins the page's own
-/// same-key ordering lands in ONE durable transaction — one permit hold,
-/// one snapshot, one fsync-bound commit — instead of one transaction per
-/// record. At join fan-out a leaf applies hundreds of records, and the
-/// per-record commit queue (every commit a full durable transaction
-/// serialized through the single-commit state machine) was the
-/// minutes-long roster-convergence tail. Returns the installed records in
-/// commit order; a conflicted commit landed nothing and retries once from
-/// a fresh snapshot before surfacing to the anti-entropy cadence. An
+/// same-key ordering lands in ONE durable transaction (one permit hold,
+/// one snapshot, one fsync-bound commit). At join fan-out a leaf applies
+/// hundreds of records, and the per-record commit queue (every commit a
+/// full durable transaction serialized through the single-commit state
+/// machine) would serialize the whole page. Returns the installed
+/// records in commit order; a conflicted commit landed nothing and retries
+/// once from a fresh snapshot before surfacing to the anti-entropy
+/// cadence. An
 /// undecodable stored incumbent is non-evidence: the incoming record
 /// installs over it through the normal exact-CAS Put.
 pub(crate) async fn commit_page_batch_ctx(
@@ -313,7 +310,7 @@ pub(crate) async fn commit_page_batch_ctx(
       crate::CommitOutcome::Committed(_) => {}
       // A conflict landed nothing: one re-decide from a fresh snapshot
       // is safe, a second one surfaces to the anti-entropy cadence.
-      // An Unknown outcome never retries — durability is indeterminate,
+      // An Unknown outcome never retries: durability is indeterminate,
       // and a retry over a frozen store would mask the CommitUnknown.
       crate::CommitOutcome::Conflict | crate::CommitOutcome::Aborted if attempt == 0 => {
         tracing::debug!("resource page batch conflicted; re-deciding from a fresh snapshot");
@@ -400,7 +397,7 @@ async fn commit_put_ctx(
 /// every fault boundary reopens to exactly the old or the new record
 /// without touching unrelated metadata.
 ///
-/// Unlike the put path, this one cannot treat an undecodable stored row
+/// This path cannot treat an undecodable stored row
 /// as absent: a removal is constructed *from* the stored record (its
 /// type, URI, labels, and removal rank), so a row that does not decode
 /// yields no removable content and the commit fails closed. The caller's
@@ -425,7 +422,7 @@ pub(crate) async fn commit_removal_ctx(
     return Ok(ResourceCommitOutcome::Superseded(existing));
   }
   // A removal that cannot win the tuple is never committed: the caller
-  // sees a typed conflict instead of a fabricated wall-clock winner.
+  // sees a typed conflict.
   if !record.wins_over(&existing) {
     return Err(Error::conflict("resource removal tuple"));
   }
@@ -525,10 +522,9 @@ mod tests {
 
   /// A corrupt stored winner must not make the register permanently
   /// unwritable. The page batches already treat an undecodable row as
-  /// non-evidence; the local writer path must apply the same policy, or
-  /// a node that is the register's only writer can never repair it —
-  /// only some peer's page could, and a node that never receives one
-  /// stays stuck. A plain put therefore installs over the corrupt row
+  /// non-evidence; the local writer path applies the same policy, and
+  /// a node that is the register's only writer can repair it itself. A
+  /// plain put therefore installs over the corrupt row
   /// through the normal exact-CAS Put, and the register reads back
   /// whole. A preconditioned write cannot verify the caller's
   /// observation against a row it cannot decode, so it fails closed
@@ -551,8 +547,7 @@ mod tests {
     inject_entry(&reference, (namespace.clone(), key.clone()), vec![0x00]);
 
     // The corrupt row is not readable: the register's content is
-    // genuinely unknown, so a read reports the decode fault rather than
-    // inventing an absence.
+    // genuinely unknown, so a read reports the decode fault.
     let error = read_record_ctx(&store, &name()).await.unwrap_err();
     assert_ne!(error.kind(), crate::ErrorKind::NotFound);
 
@@ -587,7 +582,7 @@ mod tests {
   /// provider reports `Unknown` exactly once for the batch's transaction,
   /// the typed `CommitUnknown` error surfaces to the anti-entropy cadence
   /// (the store stays frozen for reconcile), and the provider saw exactly
-  /// one commit — a blind retry from a fresh snapshot would both mask the
+  /// one commit. A blind retry from a fresh snapshot would both mask the
   /// freeze and risk a second landing of the same page. `Conflict` and
   /// `Aborted` keep their retry-once semantics; only the indeterminate
   /// arm defers.

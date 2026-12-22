@@ -201,9 +201,9 @@ fn write(name_seed: u8) -> ResourceWrite {
 async fn put_with_retry(handle: &NodeHandle, name_seed: u8) {
   let deadline = std::time::Instant::now() + Duration::from_secs(30);
   loop {
-    // The ladder covers both halves of the migrated write: the
-    // admission and the commit effect, observed through the task's
-    // `wait` — a put whose effect still runs would race the leave.
+    // The ladder covers both halves of the write: the admission and the
+    // commit effect, observed through the task's `wait` (a put whose
+    // effect still runs would race the leave).
     let committed = match handle.resources().put(write(name_seed)).await {
       Ok(task) => task.wait().await,
       Err(error) => Err(error),
@@ -387,8 +387,8 @@ async fn leave_announces_to_connected_peers_before_rotating() {
   listener.shutdown().await.unwrap();
 }
 
-/// Recovery must treat a departed member as forgotten rather than
-/// permanently unreachable: the surviving peers observe one Recovering
+/// Recovery must treat a departed member as forgotten: the surviving
+/// peers observe one Recovering
 /// transition when the departed member's session drops, then quiesce
 /// (connected) once the departed identity is pruned from the recovery
 /// plane. A controller stuck in Recovering would grow its attempts
@@ -460,8 +460,8 @@ async fn recovery_quiesces_after_a_member_departs() {
   // The decisive invariant is the pull view: the departed member must
   // never appear as unreachable. Across several recovery ticks after
   // the departure (long enough for the tick that observes the dead
-  // session), the controller must report zero unreachable members —
-  // without the pruning it would hold the departed identity pending
+  // session), the controller must report zero unreachable members.
+  // Without the pruning it would hold the departed identity pending
   // forever, stay Recovering, grow attempts without bound, and peg the
   // dial backoff at its maximum for every future partition.
   let quiesced = tokio::time::timeout(Duration::from_secs(30), async {
@@ -537,7 +537,7 @@ async fn recovery_heals_a_disconnected_peer_whose_session_returns_and_drops() {
   tokio::time::sleep(Duration::from_secs(5)).await;
 
   // a disconnects b: the session is torn down and b leaves a's recovery
-  // history for now.
+  // history.
   a.disconnect(b_id.clone())
     .await
     .unwrap()
@@ -555,7 +555,7 @@ async fn recovery_heals_a_disconnected_peer_whose_session_returns_and_drops() {
   // Let a recovery tick observe the alive session.
   tokio::time::sleep(Duration::from_secs(5)).await;
   // b drops the session from its side: b is now an unreachable known
-  // member with a published endpoint — the recovery plane must count it
+  // member with a published endpoint: the recovery plane must count it
   // pending and dial it back.
   b.disconnect(a_id.clone())
     .await
@@ -615,7 +615,7 @@ async fn leave_without_peers_completes_without_waiting() {
 }
 
 /// After the leave and a restart, the store shows no old
-/// identity metadata — no cluster, members, trust, or resources — while
+/// identity metadata (no cluster, members, trust, or resources) while
 /// the replacement identity runs and the old key is provider-deleted.
 #[cfg(feature = "redb")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -630,12 +630,11 @@ async fn redb_leave_restart_shows_only_the_replacement() {
 /// A restarted node must passively rejoin connectivity: its persisted
 /// descriptors behind trusted bindings seed the recovery plane once, so
 /// the node dials its known members without operator action. No listener is
-/// opened on the restarted node — the healing is entirely its own outbound
+/// opened on the restarted node: the healing is entirely its own outbound
 /// dial. Past the reconnect, the lane is the runtime recovery-evidence
-/// channel (evidence class `E2e` in the test-support
-/// `ProducerKind` taxonomy — real nodes, real TLS transport, and a
-/// durable reopen — distinct from the `src/simulation` model's
-/// Simulation-classified evidence): both ends' public views converge
+/// channel (evidence class `E2e` in the test-support `ProducerKind`
+/// taxonomy, which covers real nodes, real TLS transport, and a durable
+/// reopen): both ends' public views converge
 /// back to reciprocal trust, one descriptor digest per member, and the
 /// restarted member observed as `Active` and `Connected`, never a
 /// leave.
@@ -707,7 +706,7 @@ async fn restarted_node_passively_reconnects(
   }
   node.shutdown().await.unwrap();
 
-  // Restart on the SAME durable store: no Listen, no join, no connect —
+  // Restart on the SAME durable store: no Listen, no join, no connect;
   // the only path back is recovery seeding from the persisted evidence.
   // The storage shutdown barrier covers every execution that could hold
   // the store's lock past the reply, so the
@@ -872,14 +871,13 @@ async fn leave_restart_shows_only_the_replacement(storage: Arc<dyn StorageFactor
     assert_eq!(keys.deleted_count(), 1);
   }
 
-  // Restart on the same store: members, trust, and resources are wiped —
+  // Restart on the same store: members, trust, and resources are wiped;
   // the replacement identity is born with its own singleton cluster, so
   // the local view resolves to exactly the replacement. The previous
   // node's shutdown reply returned only after the storage execution
   // barrier drained every database-holding execution (commits and
   // snapshots), so the reopen is immediate and
-  // un-retried — a `StorageLocked` here is a regression, not a settle
-  // to tolerate.
+  // un-retried: a `StorageLocked` here is a regression.
   let handle = NodeBuilder::new(Arc::clone(&storage))
     .keys(Arc::clone(&provider))
     .start()

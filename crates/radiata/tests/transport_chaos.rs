@@ -21,7 +21,7 @@
 //! a bus line multi-hop after the churn window. The relay gates are
 //! deliberately a few hops, not the full seventeen-hop tail: a starved
 //! runner's per-hop latency accumulates with hop count, and the lane
-//! must fail fast (every await is bounded) instead of wedging a CI job
+//! must fail fast (every await is bounded) so a CI job never wedges
 //! past its timeout.
 //
 // Unix-only: the fourth transport is a Unix domain socket medium. The
@@ -59,7 +59,7 @@ const BUS_LINES: usize = 3;
 const CONVERGE_TIMEOUT: Duration = Duration::from_secs(240);
 const MERGE_TIMEOUT: Duration = Duration::from_secs(300);
 /// The per-command ceiling: a wedged runtime must fail the lane loudly
-/// instead of hanging the CI job past its timeout. Generous enough that
+/// before the CI job exceeds its timeout. Generous enough that
 /// a merely starved runner never trips it.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 /// Bounded retry budget for a restart racing the previous runtime's
@@ -512,7 +512,7 @@ async fn listen_all(handle: &NodeHandle, sockets: &Path, index: usize) -> Vec<En
     };
     // A restart may race the previous runtime's listener teardown for
     // the same unix path; the bind retries briefly and bounded. The
-    // retry ladder covers both halves of the migrated listen: the
+    // retry ladder covers both halves of the listen: the
     // admission and the bind effect's wait.
     let deadline = std::time::Instant::now() + RESTART_TIMEOUT;
     let listener = loop {
@@ -601,8 +601,8 @@ fn retry_backoff(attempts: u32) -> Duration {
 
 /// Bounds every runtime interaction: a wedged supervisor (dead control
 /// loop, poisoned internal channel) must fail the lane with a named
-/// call instead of hanging the CI job past its timeout. The wrapper is
-/// deliberately applied at every `handle` call site — the in-test
+/// call before the CI job exceeds its timeout. The wrapper is
+/// deliberately applied at every `handle` call site: the in-test
 /// convergence timeouts below cannot fire while a single await inside
 /// them never resolves.
 async fn bounded<F: std::future::Future>(future: F, what: &str) -> F::Output {
@@ -747,7 +747,7 @@ async fn wait_converged(slots: &[Slot], expected: usize, what: &str) {
 
 /// Bounded wait until every indexed slot reports an authenticated path
 /// (the any-one-route contract), driving sync rounds like the
-/// convergence wait. Used where the roster criterion cannot apply — a
+/// convergence wait. Used where the roster criterion cannot apply: a
 /// hub lost without a tombstone keeps its Active row everywhere.
 async fn wait_recovery_connected(slots: &[Slot], indices: &[usize], what: &str) {
   let deadline = std::time::Instant::now() + CONVERGE_TIMEOUT;
@@ -819,7 +819,7 @@ async fn wait_converged_indices(slots: &[Slot], indices: &[usize], expected: usi
   loop {
     // Observe first, concurrently: only the nodes that have not
     // converged drive a round. The driven rounds themselves run
-    // concurrently — each round holds open for its slowest delivery
+    // concurrently: each round holds open for its slowest delivery
     // verdict (a fixed bound), so driving them serially would scale the
     // iteration cost by the node count and starve convergence on a
     // single slow core (the CI starvation-gate failure shape).
@@ -846,8 +846,7 @@ async fn wait_converged_indices(slots: &[Slot], indices: &[usize], expected: usi
       return;
     }
     // Diagnose the stragglers every ten seconds so a timeout names the
-    // stuck nodes AND the exact member each one is missing, instead of
-    // leaving an anonymous count.
+    // stuck nodes AND the exact member each one is missing.
     if last_report.elapsed() >= Duration::from_secs(10) {
       last_report = std::time::Instant::now();
       for index in &stragglers {
@@ -857,7 +856,7 @@ async fn wait_converged_indices(slots: &[Slot], indices: &[usize], expected: usi
           .expect("recovery view");
         // Name absent identities: diff each straggler's member ids
         // against a converged reference node's set, so a missing row
-        // names itself instead of hiding behind a count.
+        // names itself.
         let reference_ids =
           if let Some(index) = indices.iter().find(|index| !stragglers.contains(index)) {
             Some(
@@ -936,7 +935,7 @@ async fn relay_packet(from: &Slot, to: &Slot, what: &str) {
   let before = *to.collector.packets.lock().unwrap();
   // A long relay (bus tail to center crosses seventeen hops) on a
   // starved two-vcpu runner legitimately takes tens of seconds per
-  // attempt; the retry budget outlives that, not the other way round.
+  // attempt; the retry budget outlives that.
   let deadline = std::time::Instant::now() + CONVERGE_TIMEOUT;
   let mut attempts = 0_u32;
   loop {
@@ -1075,8 +1074,8 @@ async fn sixty_four_node_mixed_transport_chaos() {
   //
   // The center is the mesh's articulation point: its loss splits the
   // cluster into four components (twelve isolated spokes plus three bus
-  // lines). This is the mode-1 incident shape — a hub dies
-  // while leaves must re-connect leaf-to-leaf — and the survivors must
+  // lines). This is the hub-loss incident shape: a hub dies
+  // while leaves must re-connect leaf-to-leaf, and the survivors must
   // converge without it: the isolated spokes heal through the recovery
   // plane, the below-target bus members densify through the
   // connection-degree maintenance plane, and the components bridge as
@@ -1091,7 +1090,7 @@ async fn sixty_four_node_mixed_transport_chaos() {
   );
 
   // Every survivor restores an authenticated path (the any-one-route
-  // contract; the roster itself never shrinks — the hub left no
+  // contract; the roster itself never shrinks: the hub left no
   // tombstone, so its member row stays Active everywhere).
   let survivors: Vec<usize> = (1..NODES).collect();
   wait_recovery_connected(&slots, &survivors, "hub loss: survivors re-mesh").await;
@@ -1106,8 +1105,7 @@ async fn sixty_four_node_mixed_transport_chaos() {
   .await;
 
   // The isolated spokes also climb back to
-  // the derived target degree through the maintenance plane, not just
-  // to any one route.
+  // the derived target degree through the maintenance plane.
   wait_degree_healthy(
     &slots,
     &(1..=STAR_SPOKES).collect::<Vec<usize>>(),

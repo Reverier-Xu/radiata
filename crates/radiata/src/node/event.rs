@@ -40,7 +40,7 @@ impl EventOptions {
   /// evaluates it emit-side, at the publication site where the
   /// committed record's labels are already in hand, and a
   /// non-matching event is never delivered to this subscriber. Absent
-  /// predicate: every event, exactly as before.
+  /// predicate: every event is delivered.
   pub fn predicate(mut self, predicate: SubscriptionPredicate) -> Self {
     self.predicate = Some(predicate);
     self
@@ -97,8 +97,8 @@ impl<E: Event> EventSubscription<E> {
   /// Parks the receive future on the subscription and hands it out: an
   /// idle receiver is checked out into a fresh receive future, and an
   /// already-parked one stays where it is, so a cancelled caller leaves
-  /// the receiver owned by the subscription instead of dropping it with
-  /// the caller's frame. `None` once the subscription is terminal.
+  /// the receiver owned by the subscription. `None` once the
+  /// subscription is terminal.
   fn park(&mut self) -> Option<&mut PendingReceive<E>> {
     let state = mem::replace(&mut self.state, SubscriptionState::Terminated);
     self.state = match state {
@@ -118,9 +118,9 @@ impl<E: Event> EventSubscription<E> {
 
   pub async fn recv(&mut self) -> Result<EventReceive<E>> {
     // The receive future is parked on `self` before awaiting, so a
-    // cancelled `recv` leaves the receiver owned by the subscription
-    // instead of dropping it with this future's frame, which would
-    // silently terminate every later receive.
+    // cancelled `recv` leaves the receiver owned by the subscription;
+    // dropping it with this future's frame would silently terminate
+    // every later receive.
     let (raw, receiver) = {
       let Some(pending) = self.park() else {
         return Ok(EventReceive::Closed);
@@ -219,7 +219,7 @@ struct TypedSender<E: Event> {
 
 /// The runtime event hub: one typed subscriber set per event type, plus
 /// one subscriber set per tag on the caller-facing tag-keyed channel.
-/// Events are transient — an emission with no live subscriber is
+/// Events are transient: an emission with no live subscriber is
 /// dropped, a lagging subscriber observes `Lagged` and must re-read
 /// through the paged queries, and nothing is retained for replay after
 /// restart.
@@ -268,9 +268,9 @@ impl EventHub {
   }
 
   /// Emits one event to every live subscriber of its type; a subscriber
-  /// whose channel is full lags instead of blocking the emitter, and a
+  /// whose channel is full lags, so the emitter never blocks, and a
   /// subscriber whose predicate does not admit the event is not
-  /// delivered it at all (evaluated here, at the publication site —
+  /// delivered it at all (evaluated here, at the publication site, with
   /// zero extra I/O).
   pub(crate) fn emit<E: Event>(&self, event: E) {
     let mut subscribers = Self::lock(&self.subscribers);
@@ -305,7 +305,7 @@ impl EventHub {
   /// same bounded broadcast plumbing as the typed channel, with the
   /// [`EventTag`] as the key and the payload as opaque bytes. A publish
   /// with no live subscriber is dropped; a subscriber whose channel is
-  /// full lags instead of blocking the publisher.
+  /// full lags, so the publisher never blocks.
   pub(crate) fn publish(&self, tag: &EventTag, payload: Arc<[u8]>) {
     let event = TaggedEvent::new(tag.clone(), payload);
     let mut subscribers = Self::lock(&self.tagged);
@@ -565,7 +565,7 @@ mod tests {
 
   /// The terminal state is idempotent across every receive shape: after
   /// the channel closes, `recv`, `try_recv`, and the stream each report
-  /// the terminal instead of panicking on the parked state.
+  /// the terminal.
   #[tokio::test]
   async fn a_closed_subscription_reports_the_terminal_from_every_receive_shape() {
     use futures_util::StreamExt;

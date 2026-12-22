@@ -98,7 +98,7 @@ async fn redb_adapter_reopen_preserves_entries_receipts_and_revision() {
 /// redb's `spawn_blocking` task detaches and still lands the durable
 /// receipt and value. This is the reason the
 /// metadata store's frozen slot settles from the landing task's own
-/// completion — never from the future drop.
+/// completion.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn redb_adapter_dropped_commit_future_still_lands_durably() {
   let directory = TempDir::new().unwrap();
@@ -156,7 +156,7 @@ async fn redb_adapter_dropped_commit_future_still_lands_durably() {
 /// A commit whose caller future is cancelled still lands durably, and a
 /// reconcile of the same transaction waits for that detached landing
 /// before reading evidence, so the landing is judged by its final
-/// receipt — never misjudged as `Aborted` while the not-yet-landed
+/// receipt, never misjudged as `Aborted` while the not-yet-landed
 /// receipt is still absent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn redb_adapter_reconcile_waits_for_a_detached_landing_before_judging() {
@@ -204,7 +204,7 @@ async fn redb_adapter_reconcile_waits_for_a_detached_landing_before_judging() {
   task.abort();
   assert!(task.await.unwrap_err().is_cancelled());
 
-  // The reconcile must wait for the detached landing instead of judging
+  // The reconcile must wait for the detached landing before judging
   // the staged-but-not-durable absence as aborted.
   let reconcile = tokio::spawn({
     let storage = Arc::clone(&storage);
@@ -292,7 +292,7 @@ async fn redb_adapter_transaction_digest_conflicts_fail_closed() {
   };
 
   // The same transaction identity with a different operation digest must
-  // fail closed instead of recommitting.
+  // fail closed.
   let forged = StoreTransaction::new(
     TransactionId::parse("txn-000000000000000000041").unwrap(),
     receipt.committed_revision().clone(),
@@ -310,7 +310,7 @@ async fn redb_adapter_transaction_digest_conflicts_fail_closed() {
   ));
 
   // Reconciliation of the exact identity stays authoritative, and a wrong
-  // digest reports DigestConflict rather than deleting the receipt.
+  // digest reports DigestConflict.
   assert!(matches!(
     storage
       .reconcile(receipt.transaction(), receipt.operation_digest())
@@ -406,9 +406,9 @@ async fn redb_adapter_transaction_digest_conflicts_fail_closed() {
   ));
 }
 
-/// A final `write.commit()` failing with an outcome-unknown error — an
+/// A final `write.commit()` failing with an outcome-unknown error (an
 /// I/O failure during the durable write-out, or the sticky `PreviousIo`
-/// aftermath of a prior one — must surface as `CommitOutcome::Unknown`
+/// aftermath of a prior one) must surface as `CommitOutcome::Unknown`
 /// and freeze the metadata store on reconcile evidence: never as a
 /// definite-abort error that unfreezes the store and
 /// lets a fresh retry proceed while the durable state may already hold
@@ -496,10 +496,9 @@ async fn redb_adapter_outcome_unknown_commit_failure_freezes_the_store() {
 
 /// A persisted revision row that is not the 8-byte big-endian
 /// generation is on-disk corruption, never caller input:
-/// every reader that reaches the decoder from persisted data — here
-/// the snapshot revision and the commit precheck — must surface
-/// `StorageCorrupt` and fail closed instead of blaming the caller with
-/// invalid input.
+/// every reader that reaches the decoder from persisted data (here
+/// the snapshot revision and the commit precheck) must surface
+/// `StorageCorrupt` and fail closed.
 #[tokio::test]
 async fn redb_adapter_corrupted_persisted_revision_surfaces_storage_corrupt() {
   let directory = TempDir::new().unwrap();
@@ -507,7 +506,7 @@ async fn redb_adapter_corrupted_persisted_revision_surfaces_storage_corrupt() {
   {
     // Inject the corruption through the real meta table before the
     // store ever opens, so the malformed row is genuine on-disk state
-    // rather than an injected fault.
+    // and no injected fault.
     let database = redb::Database::create(&path).unwrap();
     let write = database.begin_write().unwrap();
     {
@@ -525,8 +524,7 @@ async fn redb_adapter_corrupted_persisted_revision_surfaces_storage_corrupt() {
   assert_eq!(error.kind(), ErrorKind::StorageCorrupt);
 
   // The commit path's precheck decodes the same persisted revision row
-  // and must fail closed the same way instead of committing on top of
-  // an unreadable generation.
+  // and must fail closed the same way.
   let base = StoreRevision::new(Arc::from(0_u64.to_be_bytes())).unwrap();
   let transaction = StoreTransaction::new(
     test_util::transaction_id(9004),
@@ -543,10 +541,9 @@ async fn redb_adapter_corrupted_persisted_revision_surfaces_storage_corrupt() {
   assert_eq!(error.kind(), ErrorKind::StorageCorrupt);
 }
 
-/// A definite-abort commit failure — here a poisoned transaction —
+/// A definite-abort commit failure (here a poisoned transaction)
 /// must stay a definite abort (the narrow boundary above): the metadata
-/// store unfreezes and returns to Ready instead of
-/// blocking on reconcile evidence.
+/// store unfreezes and returns to Ready.
 #[tokio::test]
 async fn redb_adapter_definite_abort_commit_failure_returns_to_ready() {
   let directory = TempDir::new().unwrap();

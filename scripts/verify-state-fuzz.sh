@@ -18,13 +18,13 @@ trap 'rm -rf "$TMP"' EXIT
 
 TARGETS=(admission feature_selection routing)
 FUZZ_TARGET=x86_64-unknown-linux-gnu
-# Gate-closure budget: five uninterrupted wall-clock minutes per
+# Live-fuzz budget: five uninterrupted wall-clock minutes per
 # activated canonical target, ten-second input timeout, 4 GiB RSS bound.
 BUDGET_SECONDS=300
 
 # Ordered replay lane: every retained state-machine
 # corpus entry replays exactly once in filename order through the
-# invariants — single-subject generation binding and replay rejection
+# invariants: single-subject generation binding and replay rejection
 # (admission), digest/dependency/conflict/required refusal
 # (feature_selection), and authenticated holder, one route, budget drain,
 # and duplicate-free chains (routing).

@@ -61,7 +61,7 @@ pub(crate) struct SessionPolicy {
   pub(crate) queue_bytes: usize,
   /// Concurrent outbound admissions awaiting their peer's ack per
   /// session (the pending-acknowledgement map). An internal protection
-  /// bound (like the trace persistence semaphore), not a caller knob: it
+  /// bound (like the trace persistence semaphore): it
   /// caps origin-side memory against a peer that accepts opens without
   /// acknowledging them. The inbound admitted-stream table instead shares
   /// the caller-selected `queue_messages` budget (see `admit_open`).
@@ -77,8 +77,8 @@ pub(crate) struct SessionPolicy {
 }
 
 /// The fixed per-session bound on concurrent admissions awaiting their
-/// peer: beyond it, new opens fail closed with typed
-/// `Overloaded` backpressure instead of growing memory.
+/// peer: beyond it, new opens fail closed with typed `Overloaded`
+/// backpressure and memory stays bounded.
 pub(crate) const MAX_PENDING_ADMISSIONS: usize = 256;
 
 impl SessionPolicy {
@@ -119,10 +119,11 @@ impl SessionPolicy {
 /// (post-receive work is legitimate and must never be cancelled at the wire
 /// EOF). The per-session `queue_messages` bound cannot see those tasks, so a
 /// node-level lifecycle budget carries them: a slot is reserved before
-/// admission and released when the consumer terminates — including after the
-/// wire EOF, across session replacement, and through the consumer drain.
-/// Past the budget, new opens fail closed with typed `Overloaded`
-/// backpressure instead of growing the node's running task population.
+/// admission and released when the consumer terminates (including after
+/// the wire EOF, across session replacement, and through the consumer
+/// drain). Past the budget, new opens fail closed with typed
+/// `Overloaded` backpressure and the node's running task population stays
+/// bounded.
 pub(crate) const MAX_LIVE_CONSUMERS: usize = 1_024;
 
 /// One reserved live-consumer slot: held by the consumer task for its whole
@@ -174,7 +175,7 @@ impl ConsumerBudget {
 
 /// The in-incarnation ledger of durably revoked subjects: the state the
 /// [`AuthorizationBoundary`] sequences revocation against publication
-/// over. NodeId-keyed by construction — a revocation only commits against
+/// over. NodeId-keyed by construction: a revocation only commits against
 /// the exact current trusted binding (`revoke_binding_ctx`), so the
 /// subject names the revoked identity; a stale-key revoke fails before it
 /// reaches this ledger.
@@ -182,7 +183,7 @@ impl ConsumerBudget {
 pub(crate) struct RevokedSubjects(BTreeSet<NodeId>);
 
 impl RevokedSubjects {
-  /// Whether `subject` carries a locally committed revocation — the
+  /// Whether `subject` carries a locally committed revocation: the
   /// final session-publication gate.
   pub(crate) fn contains(&self, subject: &NodeId) -> bool {
     self.0.contains(subject)
@@ -196,7 +197,7 @@ impl RevokedSubjects {
   }
 
   /// Forgets one purged revocation: the operator's escape hatch must
-  /// keep working inside the incarnation, not only after a restart.
+  /// keep working inside the incarnation as well as after a restart.
   pub(crate) fn forget(&mut self, subject: &NodeId) {
     self.0.remove(subject);
   }
@@ -226,7 +227,7 @@ impl RevokedSubjects {
 /// Either boundary order is then safe: a publication that wins the section
 /// inserts before the retirement runs (and the retirement removes it), and
 /// one that loses observes the revoked subject and refuses to publish. The
-/// section is short by construction and never spans network negotiation —
+/// section is short by construction and never spans network negotiation:
 /// only the in-memory ledger and the session table sit inside it.
 ///
 /// The ledger is per-incarnation only: revocations from earlier
@@ -241,8 +242,8 @@ pub(crate) struct AuthorizationBoundary {
 
 impl AuthorizationBoundary {
   /// Acquires the boundary's one exclusive section. Hold it only across
-  /// the short authorization/publication steps the type documents — never
-  /// across network negotiation (handshake rounds, dials).
+  /// the short authorization/publication steps the type documents, and
+  /// never across network negotiation (handshake rounds, dials).
   pub(crate) async fn section(&self) -> MutexGuard<'_, RevokedSubjects> {
     self.revoked.lock().await
   }
@@ -339,13 +340,13 @@ pub(crate) struct SessionPacketContext {
   pub(super) task_drains: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
   /// The node-wide budget on live admitted-stream consumer tasks (see
   /// [`MAX_LIVE_CONSUMERS`]): shared by every session of this node, so a
-  /// consumer that outlives its wire stream — including across session
-  /// replacement — still occupies its slot.
+  /// consumer that outlives its wire stream (including across session
+  /// replacement) still occupies its slot.
   pub(super) live_consumers: ConsumerBudget,
   pub(super) parser_limits: crate::protocol::CborLimits,
   /// The node-level local-delivery plane (see [`LocalDelivery`]): the
   /// shared admitted-stream table and pending-admission map every local
-  /// delivery leg of this node pumps through — the local counterpart of
+  /// delivery leg of this node pumps through: the local counterpart of
   /// one session's read loop, born with this context.
   pub(super) local_delivery: Arc<super::inbound::LocalDelivery>,
   /// The node's authorization boundary between durable revocation and
@@ -528,7 +529,7 @@ pub(crate) struct SessionEntry {
   alive: Arc<AtomicBool>,
   direction: DialDirection,
   /// Which plane dialed this session: pruning only ever retires
-  /// recovery-dialed edges — caller-configured, application, inbound, and
+  /// recovery-dialed edges; caller-configured, application, inbound, and
   /// bridge-probe sessions are never reclaimed by the pruning pass.
   class: DialClass,
   retire: watch::Sender<()>,
@@ -659,7 +660,7 @@ pub(crate) async fn run_session(
   // section shared with the revocation effect, so a revoked identity
   // either is refused here or was already inserted when the revocation's
   // retirement ran and is removed with it. The section ends with the
-  // insertion — it never spans the connection service below.
+  // insertion: it never spans the connection service below.
   let revoked = context.authorization_boundary().section().await;
   if revoked.contains(&peer) {
     drop(revoked);
@@ -802,7 +803,7 @@ async fn teardown_ended_session(
   // interruption explicitly: pending acks fail with StreamInterrupted,
   // forwarded hops relay a failed acknowledgement upstream, and dropped
   // body channels close without an end marker. Every hop fed by THIS
-  // session incarnation terminates downstream explicitly — the winner's
+  // session incarnation terminates downstream explicitly; the winner's
   // routes registered by a replacement session for the same peer are a
   // different identity and stay untouched.
   let (interrupted, relays) = fail_pending_waits(pending_acks);
@@ -852,7 +853,7 @@ pub(crate) fn retire_session(table: &SessionTable, peer: &NodeId) -> Result<()> 
 /// pending admissions fail exactly once and its frame sender drops, so
 /// even a session task whose abort landed before the graceful shutdown
 /// signal (skipping its exit cleanup) still closes its writer and
-/// connection — a peer observes the teardown either way.
+/// connection, and a peer observes the teardown either way.
 pub(crate) fn retire_all_sessions(table: &SessionTable) -> Result<()> {
   let entries: Vec<SessionEntry> = {
     let mut guard = table
@@ -983,7 +984,7 @@ mod replacement_tests {
     let smaller = node(1);
     let larger = node(2);
 
-    // Smaller node keeps its outgoing dial; larger keeps its incoming one —
+    // Smaller node keeps its outgoing dial; larger keeps its incoming one:
     // both sides converge to the smaller's connection.
     assert!(keep_connection(&smaller, &larger, DialDirection::Outgoing));
     assert!(!keep_connection(&smaller, &larger, DialDirection::Incoming));
@@ -1035,9 +1036,9 @@ mod authorization_boundary_tests {
   }
 
   /// The boundary is one exclusive section: a
-  /// second acquirer — the other side of the revocation/publication
-  /// pair — waits until the first releases, so the two critical sections
-  /// can never interleave.
+  /// second acquirer (the other side of the revocation/publication pair)
+  /// waits until the first releases, so the two critical sections can
+  /// never interleave.
   #[tokio::test]
   async fn sections_are_exclusive_until_released() {
     let boundary = AuthorizationBoundary::default();
@@ -1132,8 +1133,8 @@ mod pending_admission_tests {
   }
 
   /// A session at its concurrent-admission bound rejects a new outbound
-  /// open with typed `Overloaded` backpressure instead of growing the
-  /// pending map without limit.
+  /// open with typed `Overloaded` backpressure and the pending map stays
+  /// bounded.
   #[tokio::test]
   async fn admission_bound_rejects_new_opens_with_overloaded() {
     let entry = saturated_entry(4);

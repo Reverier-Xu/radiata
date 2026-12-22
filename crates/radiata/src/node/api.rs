@@ -1,7 +1,7 @@
 //! The resource-scoped accessor surface: the client-go-shaped half of
 //! the [`NodeHandle`](crate::NodeHandle) verb API. Each accessor hangs
-//! off one resource (`node.members()`, `node.resources()`, …) and
-//! carries exactly the verbs that resource supports — a read-only
+//! off one resource (`node.members()`, `node.resources()`, ...) and
+//! carries exactly the verbs that resource supports: a read-only
 //! resource gets `get`/`list`, a mutable one gets `create`/`delete`.
 //!
 //! Accessors are cheap single-use values: every verb consumes the
@@ -33,7 +33,7 @@ use crate::{
 /// listener publishes it synchronously with the listen task, but on a
 /// node that never bound one, the first member query only SCHEDULES
 /// that publication (so a slow store can never stall the query behind
-/// the descriptor's commit) and answers from committed state — that
+/// the descriptor's commit) and answers from committed state, so that
 /// single first query may not yet list the local node. The scheduled
 /// publication lands with its paired
 /// [`MemberChanged`](crate::MemberChanged) event and member-revision
@@ -145,13 +145,13 @@ impl Resources {
   /// with a precondition (compare-and-swap): the candidate commits only
   /// when the stored winner still equals `expected` exactly, so a raced
   /// read-modify-write surfaces as an explicit
-  /// [`crate::ErrorKind::Conflict`] instead of a silently lost update.
+  /// [`crate::ErrorKind::Conflict`].
   ///
   /// Admission-time failures are the pure shape checks (a stopped node,
   /// a malformed write, a resource hook's rejection); the CAS outcome is
   /// effect-time and surfaces on the returned task's [`Task::wait`] (a
-  /// lost race as [`crate::ErrorKind::Conflict`]; an absent register —
-  /// never written, or removal evidence already swept — as
+  /// lost race as [`crate::ErrorKind::Conflict`]; an absent register
+  /// (never written, or removal evidence already swept) as
   /// [`crate::ErrorKind::NotFound`], never `Conflict`).
   pub async fn put_expected(
     self, write: ResourceWrite, expected: ResourceVersion,
@@ -339,8 +339,8 @@ impl Credentials {
   /// [`Task::wait`] on the returned task collects the secret, any later
   /// `wait` fails with [`crate::ErrorKind::InvalidInput`] ("task output
   /// already collected"), and every status view exposes only the
-  /// generation's expiry — an issued credential is a value to hand out
-  /// once, never an observation to keep re-reading. Admission-time
+  /// generation's expiry; an issued credential is a value to hand out
+  /// once. Admission-time
   /// failures are the pure shape checks only (a stopped node); the
   /// frozen-store refusal is effect-time and surfaces on the task's
   /// `wait`.
@@ -350,7 +350,7 @@ impl Credentials {
 
   /// Replaces the live join credential generation: the issued
   /// replacement admits joins from now on and the former generation
-  /// admits none — the revocation/upgrade step next to
+  /// admits none: the revocation/upgrade step next to
   /// [`Credentials::issue`](Credentials::issue).
   ///
   /// The replacement is deliberately once-only: exactly the *first*
@@ -439,8 +439,8 @@ impl Tasks {
     self.require_running()?;
     let client = self.client()?;
     // The watch/shutdown arbitration is the observer's own (shared
-    // with [`crate::Task::wait`]); only the terminal read differs —
-    // this wait resolves with the view, not the typed output.
+    // with [`crate::Task::wait`]); only the terminal read differs: this
+    // wait resolves with the view.
     client.observer.await_terminal(&id).await?;
     client
       .observer
@@ -454,7 +454,7 @@ impl Tasks {
   /// domain) and must have a registered
   /// [`TaskReconciler`](crate::TaskReconciler); anything else is
   /// [`crate::ErrorKind::Unsupported`]. The admitted [`Task`] resolves
-  /// with `()` on the reconciler's success — the workflow's observations
+  /// with `()` on the reconciler's success: the workflow's observations
   /// ride the handle the reconciler itself received, and its optional
   /// output bytes ride the task's
   /// [`TaskOutput`](crate::TaskOutput) payload.
@@ -467,8 +467,8 @@ impl Tasks {
   /// decision re-arms the bounded extension retry schedule; a returned
   /// `Err` or an explicit
   /// [`ReconcileDecision::Failed`](ReconcileDecision::Failed)
-  /// decision terminalizes the task as failed with that error, never
-  /// retried — re-driving a failed workflow is the caller's own
+  /// decision terminalizes the task as failed with that error and never
+  /// retries it; re-driving a failed workflow is the caller's own
   /// re-submission.
   pub async fn submit(&self, spec: CustomTaskSpec) -> Result<Task<()>> {
     let client = self.client()?.clone();
@@ -532,7 +532,7 @@ impl Tasks {
 /// The node's trigger declarations: durable, node-local rows whose
 /// source is a `sched` schedule expression (time triggers) or a
 /// [`crate::SubscriptionPredicate`] (event triggers), and whose target
-/// is a registered caller-owned task reconciler kind — the same rule
+/// is a registered caller-owned task reconciler kind, the same rule
 /// the `tasks().submit` admission enforces.
 ///
 /// Registration is an admitted task (see the returned [`Task`]): the
@@ -543,8 +543,8 @@ impl Tasks {
 /// window after the pass that registered it, and an event trigger is
 /// matched against the live change stream once the next pass has loaded
 /// it (bounded by the one-second evaluation cadence). A window missed
-/// while the node was down is skipped, not replayed — the `sched`
-/// stale-tick policy.
+/// while the node was down is skipped under the `sched` stale-tick
+/// policy.
 ///
 /// Schedule expressions are forwarded to `sched` as written: `Z`, a
 /// fixed offset, an IANA zone, and the device-local frame all resolve
@@ -567,7 +567,7 @@ impl Triggers {
   /// Registers one time trigger: `pattern` is the `sched` schedule text,
   /// `target` the qualified tag of a registered caller-owned task
   /// reconciler. Re-registering an existing name REPLACES its
-  /// declaration outright (a documented overwrite — the new pattern and
+  /// declaration outright (a documented overwrite: the new pattern and
   /// target take over at the next evaluation pass; callers never need
   /// `remove` to change a declaration). `wait()` resolves only after the
   /// durable write landed; a registration that keeps losing commit races
@@ -609,8 +609,8 @@ impl Triggers {
   /// loses a race to a concurrent removal (the name is absent
   /// afterwards, which is the contract). A name that keeps being
   /// re-registered under the removal re-drives bounded and then fails
-  /// typed — the caller learns a live declaration still carries the
-  /// name instead of a silent false success.
+  /// typed: the caller learns a live declaration still carries the
+  /// name.
   pub async fn remove(self, name: &str) -> Result<Task<()>> {
     let client = self.admit_client().await?;
     runtime::remove_trigger(&client, name.to_owned()).await

@@ -4,9 +4,9 @@
 //! A trigger row is a node policy, not cluster state: it lives in the
 //! dedicated node-local trigger family (the reconcile plane owns no lane
 //! for its namespace, so the rows are never carried between nodes) and
-//! survives restarts. One row carries its source — a `sched` schedule
+//! survives restarts. One row carries its source (a `sched` schedule
 //! expression for a time trigger or a [`SubscriptionPredicate`] for an
-//! event trigger — and its target: the qualified tag of a registered
+//! event trigger) and its target: the qualified tag of a registered
 //! caller-owned task reconciler. The row is spec-only: the trigger
 //! *policy* (overlap = skip, missed tick = skip, never replay) is the
 //! `sched` engine's declared behavior, not per-row state.
@@ -14,12 +14,12 @@
 //! The rows are the durable declarations; the `sched` task table is the
 //! runtime state, rebuilt from the rows on every incarnation. A time
 //! trigger's next window is computed from the current clock, so a node
-//! that was down across a window does not replay it — the same
+//! that was down across a window does not replay it, the same
 //! stale-tick policy the `sched` engine applies to a late dispatch. The
 //! evaluation pass keeps the table in step with the rows (registration,
 //! replacement, removal) and refreshes the event-trigger cache. Event
 //! triggers are evaluated push-driven against the live change stream,
-//! reusing the W2-2 emit-side predicate evaluation (one matching path).
+//! reusing the emit-side predicate evaluation (one matching path).
 //!
 //! Schedules name their frame explicitly (`Z`, a fixed offset, or an
 //! IANA zone): the core refuses a device-local pattern at registration,
@@ -55,9 +55,10 @@ pub(crate) const TRIGGER_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/trigg
 
 /// The canonical body of one trigger row.
 pub(crate) const TRIGGER_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/trigger";
-/// Version 2 dropped the time-trigger watermark: the `sched` task table
-/// is the runtime state now, and the row is declaration-only. A version
-/// 1 row fails the schema check and is skipped with a warn (fail-closed).
+/// The `sched` task table is the runtime state, so the row is
+/// declaration-only and carries no watermark. A row whose record version
+/// is not 2 fails the schema check and is skipped with a warn
+/// (fail-closed).
 const TRIGGER_RECORD_VERSION: u16 = 2;
 /// One row is a handful of short strings; the bound matches the other
 /// flat record families.
@@ -71,7 +72,7 @@ pub(crate) const TRIGGER_ROW_CAP: usize = 256;
 
 /// The depth of the fire queue between the evaluation pass (and the
 /// event path) and the dispatch engine: a full queue drops the fire
-/// with a warn — the overlap policy is skip, never queue.
+/// with a warn: the overlap policy is skip, never queue.
 pub(crate) const TRIGGER_FIRE_QUEUE: usize = 64;
 
 /// The bound on a trigger's caller-chosen name: a non-empty bounded
@@ -112,7 +113,7 @@ pub(crate) struct EventTrigger {
 /// evaluation pass refreshes, the bounded fire queue the dispatch
 /// engine drains, and the `sched` task table that drives time triggers.
 /// All three halves are available wherever the operation planes are;
-/// the default state has a closed fire queue (no engine — enqueued
+/// the default state has a closed fire queue (no engine, so enqueued
 /// fires drop with a warn) and an empty scheduler.
 #[derive(Clone)]
 pub(crate) struct TriggerState {
@@ -185,7 +186,7 @@ impl TriggerState {
 
   /// Enqueues one fire for dispatch. `false` when the queue is full or
   /// the engine is gone: a time trigger's tick is dropped (the `sched`
-  /// table has already advanced — missed ticks are never replayed) and
+  /// table has already advanced, and missed ticks are never replayed) and
   /// an event fire follows the transient stream's own contract.
   pub(crate) fn try_enqueue_fire(&self, fire: TriggerFire) -> bool {
     self.fires.try_send(fire).is_ok()
@@ -209,7 +210,7 @@ impl TriggerState {
 
   /// Resolves when the declaration set changed: the evaluation pass
   /// notifies after every sync so the dispatch engine recomputes its
-  /// next instant instead of sleeping on a stale table.
+  /// next instant and never sleeps on a stale table.
   pub(crate) async fn changed(&self) {
     self.wake.notified().await;
   }
@@ -376,7 +377,7 @@ fn trigger_key(name: &str) -> StoreKey {
 
 /// Validates the trigger target the store layer cannot see: a
 /// registered caller-owned task reconciler (the same rule the public
-/// `tasks().submit` admission enforces — the builtin domain is
+/// `tasks().submit` admission enforces: the builtin domain is
 /// reserved).
 pub(crate) fn validate_trigger_target(
   extensions: &ExtensionRegistry, target: &QualifiedTag,
@@ -388,7 +389,7 @@ pub(crate) fn validate_trigger_target(
 }
 
 /// Builds one time-trigger row: the schedule must parse and bind in a
-/// declared frame (the core resolves no device-local timezone — the
+/// declared frame (the core resolves no device-local timezone: the
 /// pattern's frame must name its zone, so fire times never depend on
 /// the host's timezone). The row is declaration-only: the runtime's
 /// next window is computed from the clock when the `sched` table
@@ -430,14 +431,13 @@ fn validate_time_pattern(pattern: &str) -> Result<()> {
 
 /// The host wall clock as a `sched` instant. The crate's [`crate::time`]
 /// seam is the only clock authority; the conversion's failure is
-/// unreachable for a host reading and falls back to the epoch rather
-/// than panicking.
+/// unreachable for a host reading and falls back to the epoch.
 pub(crate) fn timestamp_now() -> Timestamp {
   Timestamp::from_millisecond(now_millis()).unwrap_or(Timestamp::UNIX_EPOCH)
 }
 
 /// The wall-clock wait until `at`: zero when the instant is already due
-/// (the caller's `fire_due` skips a stale tick instead of replaying it).
+/// (the caller's `fire_due` skips a stale tick).
 pub(crate) fn wait_until(now: Timestamp, at: Timestamp) -> Duration {
   let nanos = at.as_nanosecond().saturating_sub(now.as_nanosecond());
   if nanos <= 0 {
@@ -451,7 +451,7 @@ pub(crate) fn wait_until(now: Timestamp, at: Timestamp) -> Duration {
 /// conditional commit lost an optimistic-concurrency race: each retry
 /// re-reads the current row and re-derives the operation against it, so
 /// a bounded burst of racing writers still converges; past the budget
-/// the caller's error surfaces typed (the crate's conflict convention —
+/// the caller's error surfaces typed (the crate's conflict convention:
 /// a lost race is a definitive did-not-land, never a silent success).
 const ROW_COMMIT_ATTEMPTS: usize = 4;
 
@@ -459,7 +459,7 @@ const ROW_COMMIT_ATTEMPTS: usize = 4;
 /// registration write behind `register-trigger`.
 ///
 /// Semantics: re-registering an existing name REPLACES its declaration
-/// (a documented overwrite — callers never need `remove` to change a
+/// (a documented overwrite: callers never need `remove` to change a
 /// declaration). The row is declaration-only; the runtime `sched` table
 /// is rebuilt from it, so a replacement takes effect at the next
 /// evaluation pass with no watermark to carry across declarations.
@@ -469,8 +469,8 @@ const ROW_COMMIT_ATTEMPTS: usize = 4;
 /// fail-closed like every core writer (see
 /// `crate::provider::commit_verdict`): a lost optimistic-concurrency
 /// race is re-driven against a fresh snapshot within
-/// [`ROW_COMMIT_ATTEMPTS`] and otherwise surfaces as the typed conflict
-/// — the caller's `wait()` never resolves success for a put that did
+/// [`ROW_COMMIT_ATTEMPTS`] and otherwise surfaces as the typed conflict:
+/// the caller's `wait()` never resolves success for a put that did
 /// not land.
 pub(crate) async fn put_trigger_row_ctx(
   store: &MetadataStore, entropy: &dyn Entropy, row: &TriggerRow,
@@ -530,8 +530,7 @@ pub(crate) async fn put_trigger_row_ctx(
 /// concurrent removal succeeds too (the name is absent afterwards,
 /// which is the contract). A name that keeps being re-registered under
 /// the removal re-drives within [`ROW_COMMIT_ATTEMPTS`] and then fails
-/// typed — the caller learns a live declaration still carries the name
-/// instead of a silent false success.
+/// typed: the caller learns a live declaration still carries the name.
 pub(crate) async fn remove_trigger_ctx(
   store: &MetadataStore, entropy: &dyn Entropy, name: &str,
 ) -> Result<()> {
@@ -566,8 +565,8 @@ pub(crate) async fn remove_trigger_ctx(
       }
     }
   }
-  // Past the re-drive budget: the name's presence decides the verdict —
-  // absent means a racing removal won (the contract holds), present
+  // Past the re-drive budget: the name's presence decides the verdict.
+  // Absent means a racing removal won (the contract holds), present
   // means a racing registration keeps replacing it.
   let snapshot = store.snapshot().await?;
   if snapshot.get(&namespace, &key).await?.is_none() {
@@ -579,7 +578,7 @@ pub(crate) async fn remove_trigger_ctx(
 /// Lists the stored trigger rows in canonical key order, bounded by
 /// [`TRIGGER_ROW_CAP`]. A corrupt row is skipped with a warn
 /// (bounded-degrading: the declaration is unreadable, so it cannot be
-/// evaluated) — never a failed pass.
+/// evaluated), never a failed pass.
 pub(crate) async fn list_trigger_rows_ctx(store: &MetadataStore) -> Result<Vec<TriggerRow>> {
   let namespace = namespace()?;
   let snapshot = store.snapshot().await?;
@@ -768,7 +767,7 @@ impl TriggerState {
       }
     }
     // The table may have gained or lost a task: wake the dispatch engine
-    // so it recomputes its next instant instead of sleeping on a stale
+    // so it recomputes its next instant and never sleeps on a stale
     // one.
     self.wake.notify_one();
   }
@@ -854,7 +853,7 @@ mod tests {
   /// The node-local pin: no reconcile lane owns the trigger namespace,
   /// so no lane can ever carry a trigger row between nodes, and the
   /// store's write seam refuses external writers for the core-verb-gated
-  /// family — the rows exist only on the node that declared them.
+  /// family: the rows exist only on the node that declared them.
   #[test]
   fn trigger_rows_are_node_local() {
     for lane in crate::reconcile::wire::LaneId::all() {

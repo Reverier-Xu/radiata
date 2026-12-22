@@ -1,6 +1,6 @@
 //! The built-in WebSocket transport: TLS 1.3 WebSocket over TCP.
 //!
-//! **This is the firewall-traversal transport, not the default.** The
+//! **This is the firewall-traversal transport.** The
 //! HTTP upgrade layer makes every session look like ordinary HTTPS web
 //! traffic to middleboxes, so a node can operate behind corporate
 //! proxies, egress filters, and captive networks that only pass web
@@ -114,8 +114,7 @@ impl TransportListener for WssListener {
     Box::pin(async move {
       let tcp = self.base.accept_tcp().await?;
       // The hint is evaluated after the kernel accept: the served
-      // generation is the issuer's current one, not a snapshot from when
-      // the listener started blocking.
+      // generation is the issuer's current one.
       let hint = hint();
       Connection::accept_tls_ws(tcp, config, rules, admission, hint.as_ref()).await
     })

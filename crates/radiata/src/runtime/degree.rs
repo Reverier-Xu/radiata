@@ -4,7 +4,7 @@
 //! member universe until the target is reached.
 //!
 //! Plane separation, deliberately narrow: the maintenance plane is
-//! additive-only — it never prunes sessions, never gates functionality,
+//! additive-only: it never prunes sessions, never gates functionality,
 //! and never touches the zero-session case (the recovery plane's
 //! high-frequency backoff owns a fully offline node). Its deficit dials
 //! land as ordinary caller-class edges, so the recovery plane's
@@ -21,32 +21,32 @@
 //! the others.
 //!
 //! The one deliberate exception to "healthy means dial nothing" is the
-//! bridge probe: EVERY healthy node that still has unconnected members —
-//! two sub-partitions each internally meshed at or above the degree
+//! bridge probe: EVERY healthy node that still has unconnected members
+//! (two sub-partitions each internally meshed at or above the degree
 //! target, including nodes holding surplus app-initiated sessions above
-//! the target — would otherwise never re-bridge, because the deficit
+//! the target) would otherwise never re-bridge, because the deficit
 //! budget is zero (`degree_plan`) and the recovery controller quiesces on
 //! any one route. At most once per probe interval the tick dials ONE
 //! uniformly random unconnected member through the ordinary maintenance
-//! dial path. The interval bracket alone bounds the dial rate — one dial
-//! per node per five minutes, whatever the session count — and a failed
+//! dial path. The interval bracket alone bounds the dial rate (one dial
+//! per node per five minutes, whatever the session count), and a failed
 //! probe dial is recorded at debug level only: a refused or stalled
 //! peer is the probe's expected outcome while a partition persists,
 //! never an error condition.
 //!
 //! The probe is a one-shot bridge attempt, not a densification loop: the
 //! plane probes only while the node holds NO live probe edge, so a landed
-//! bridge caps the node at one probe edge — `k(n) + 1` sessions plus the
-//! caller's own topology, never a full mesh. That edge is never reclaimed
+//! bridge caps the node at one probe edge (`k(n) + 1` sessions plus the
+//! caller's own topology, never a full mesh). That edge is never reclaimed
 //! by the recovery plane's redundancy pruning (a cut would re-split the
-//! partition it healed); it retires with its session — peer offline,
-//! teardown, or shutdown — and the next interval's tick probes again.
+//! partition it healed); it retires with its session (peer offline,
+//! teardown, or shutdown), and the next interval's tick probes again.
 //!
-//! The one-edge cap is bounded in TIME, not forever
+//! The one-edge cap is bounded in TIME
 //! ([`BRIDGE_PROBE_EDGE_LIFETIME_TICKS`]). The probe picks uniformly
 //! among unconnected members, so a pick that lands on the same side of a
 //! partition bridges nothing while still consuming the node's single
-//! edge — and because probe edges are never pruned, that one unlucky pick
+//! edge, and because probe edges are never pruned, that one unlucky pick
 //! would spend the probe for the node's whole lifetime. After the
 //! lifetime the plane reclaims its own edge and re-probes in the same
 //! tick, skipping the peer it just released so the rotation advances.
@@ -79,31 +79,31 @@ pub(super) const DEGREE_MAINTENANCE_TICK_PERIOD: std::time::Duration =
 
 /// The bridge-probe cadence, in maintenance ticks: a healthy node with
 /// unconnected members may dial one of them at most once per this many
-/// eligible ticks (10 × 30s = 5 minutes — pinned by
+/// eligible ticks (10 x 30s = 5 minutes, pinned by
 /// `bridge_probe_interval_is_five_minutes`). The bracket is the sole
 /// storm bound: even a permanently partitioned cluster issues one
 /// probe per node per five minutes, whatever the session count.
 pub(super) const BRIDGE_PROBE_INTERVAL_TICKS: u32 = 10;
 
 /// The bounded lifetime of one bridge-probe edge, in maintenance ticks
-/// (120 × 30 s = one hour). The probe plane reclaims its own edge after
+/// (120 x 30 s = one hour). The probe plane reclaims its own edge after
 /// this long so a landing on the same side of a partition cannot spend
 /// the node's only probe for the rest of its life; because the
 /// replacement probe is issued in the same tick, a real bridge is
-/// re-reached within one dial rather than one interval (see the module
+/// re-reached within one dial (see the module
 /// doc for why the replacement is guaranteed to cross).
 ///
 /// The unit is ticks, not intervals: while a probe edge is live the
 /// cadence bracket stays at its firing value (the probe is suppressed
 /// before the bracket is re-armed, which is what makes the plane probe
-/// again on the very first tick after the edge retires), so the gate —
-/// and this age — advances once per maintenance tick.
+/// again on the very first tick after the edge retires), so the gate,
+/// and this age, advances once per maintenance tick.
 pub(super) const BRIDGE_PROBE_EDGE_LIFETIME_TICKS: u32 = 120;
 
 /// The bridge-probe plane's own bookkeeping: the edge it is currently
 /// holding (with its age in probe intervals) and the peer it just
 /// released, which the replacement probe skips so the rotation advances
-/// instead of re-picking the edge it just cut.
+/// past the edge it just cut.
 #[derive(Debug, Default)]
 pub(super) struct ProbeLedger {
   edge: Option<(NodeId, u32)>,
@@ -119,7 +119,7 @@ pub(super) struct ProbeLedger {
 /// skips a stale tick and a tick whose previous body is still in flight,
 /// never queueing either. A tick recomputes the dial plan from current
 /// state (and its dials are already bounded by the in-flight counter),
-/// so a skipped tick only delays the next deficit batch — queueing
+/// so a skipped tick only delays the next deficit batch: queueing
 /// would stack stale plans behind a slow store for no gain. Bounded
 /// accounting: exactly one task for the node's lifetime, aborted and
 /// awaited by the shutdown path.
@@ -130,7 +130,7 @@ pub(super) async fn run_maintenance_worker_with_schedule(state: Arc<TickState>, 
     let state = Arc::clone(&body_state);
     async move {
       // Best-effort by contract: a failed tick (store outage) waits
-      // for the next one, but never silently — the same attribution
+      // for the next one, but never silently: the same attribution
       // rule as the recovery tick.
       if let Err(error) = state.maintenance_tick().await {
         tracing::warn!(kind = ?error.kind(), "degree maintenance tick failed");
@@ -145,7 +145,7 @@ impl TickState {
   /// member universe and the live session table, and dial the deficit
   /// in tracked tasks (each bounded by the configured dial deadline
   /// plus the authentication deadline, reconciled by the next tick).
-  /// A skipped or failed dial simply waits for the next tick — the
+  /// A skipped or failed dial simply waits for the next tick: the
   /// plane is best-effort by contract.
   pub(super) async fn maintenance_tick(&self) -> Result<()> {
     let store = self.context().store();
@@ -169,8 +169,8 @@ impl TickState {
     if plan.dial_budget == 0 {
       // Healthy at target, fully offline (recovery owns it), or nothing
       // left to reach. The healthy-at-target case with unconnected
-      // members left is the plane's residual boundary — neither
-      // plane dials — so the low-frequency bridge probe takes over.
+      // members left is the plane's residual boundary, where neither
+      // plane dials, so the low-frequency bridge probe takes over.
       return self.bridge_probe_tick(&local, &members, &connected, &plan);
     }
     // Previous tick's dials may still be in flight (dial deadline plus
@@ -201,7 +201,7 @@ impl TickState {
       self.entropy().as_ref(),
     )?;
     // Per-member endpoint rotation: every dial of a member advances that
-    // member's OWN serial, wrapping per member — the same per-member
+    // member's OWN serial, wrapping per member: the same per-member
     // rotation the recovery plane applies, through the shared endpoint
     // selector's serial map. A member
     // whose dialed endpoint is unreachable is retried on its next
@@ -236,22 +236,22 @@ impl TickState {
   }
 
   /// One bridge-probe decision for an otherwise quiescent maintenance
-  /// plane (the dial budget is zero): the residual boundary — two
-  /// sub-partitions each internally meshed at/above the degree target —
+  /// plane (the dial budget is zero): the residual boundary (two
+  /// sub-partitions each internally meshed at/above the degree target)
   /// never re-bridges on its own, because the deficit
   /// budget is zero and the recovery controller quiesces on any one
   /// authenticated route. The probe is deliberately slow and bounded:
   /// it fires for EVERY healthy node with at least one unconnected
-  /// member — including nodes already above the target, whose surplus
+  /// member (including nodes already above the target, whose surplus
   /// app-initiated sessions must not blind them to the far side of a
-  /// partition — at most once per [`BRIDGE_PROBE_INTERVAL_TICKS`]
+  /// partition) at most once per [`BRIDGE_PROBE_INTERVAL_TICKS`]
   /// eligible maintenance ticks (the interval bracket bounds the dial
   /// rate), and dials exactly ONE uniformly random unconnected member
   /// through the SAME deficit machinery (`select_degree_dials`,
   /// endpoint rotation, `spawn_maintenance_dial`). The edge lands as a
   /// probe-class maintenance edge, never caller- or recovery-class: the
-  /// recovery plane's redundancy pruning never reclaims it — the bridge
-  /// that healed a partition must outlive any cut — and the plane stops
+  /// recovery plane's redundancy pruning never reclaims it (the bridge
+  /// that healed a partition must outlive any cut) and the plane stops
   /// probing while it lives, so a node holds at most one probe edge. A
   /// failed probe dial is recorded at debug level only: a refused peer
   /// is the probe's expected outcome while the partition persists, never
@@ -262,7 +262,7 @@ impl TickState {
   ) -> Result<()> {
     // Eligibility is the whole gate: healthy (the deficit path owns
     // below-target states, the recovery plane owns zero sessions) and
-    // at least one unconnected member to reach — a fully connected
+    // at least one unconnected member to reach: a fully connected
     // node never even spends the cadence bracket. Every healthy node
     // qualifies regardless of how far above the target its session
     // count sits: the interval bracket alone bounds the dial rate, so
@@ -273,9 +273,9 @@ impl TickState {
     if !eligible {
       return Ok(());
     }
-    // One bridge dial in flight at a time — the same in-flight bound
+    // One bridge dial in flight at a time: the same in-flight bound
     // the deficit path applies to its batch, so a stalled probe dial
-    // defers the next probe instead of stacking concurrent ones.
+    // defers the next probe.
     if self
       .maintenance_pending
       .load(std::sync::atomic::Ordering::Relaxed)
@@ -297,12 +297,12 @@ impl TickState {
       return Ok(());
     }
     // The one-live-probe-edge cap, bounded in time: a landed probe edge
-    // IS this node's bridge, so no further probe may fire while it lives
-    // — otherwise every interval that succeeds would add one more
+    // IS this node's bridge, so no further probe may fire while it lives:
+    // otherwise every interval that succeeds would add one more
     // permanent edge and a healthy node would densify toward a full mesh.
     // The check sits after the bracket on purpose: the bracket keeps
     // advancing, so the first eligible tick after the probe edge retires
-    // probes again instead of waiting out a fresh interval.
+    // probes again.
     match self.probe_edge_peer() {
       // A poisoned session table suppresses the probe: densifying the
       // mesh is the unsafe direction, and the edge's age simply stops
@@ -328,7 +328,7 @@ impl TickState {
       std::sync::atomic::Ordering::Relaxed,
     );
     // The replacement probe skips the peer whose edge was just reclaimed,
-    // so the rotation advances instead of re-picking the edge it cut. The
+    // so the rotation advances past the edge it cut. The
     // exclusion is single-slot and falls back to the full pool when it
     // would leave nothing to dial.
     let pool = self
@@ -378,8 +378,8 @@ impl TickState {
   }
 
   /// The live bridge-probe edge's peer, if the node holds one. A poisoned
-  /// session-table lock is an error: the caller suppresses the probe
-  /// rather than densify on a table it cannot read.
+  /// session-table lock is an error: the caller suppresses the probe and
+  /// never densifies on a table it cannot read.
   fn probe_edge_peer(&self) -> Result<Option<NodeId>> {
     let sessions = self
       .sessions()
@@ -474,8 +474,8 @@ impl TickState {
   /// lifecycle (see `runtime/recovery.rs`): the maintenance worker never
   /// blocks on a handshake, the scoped permit releases the in-flight
   /// slot on completion, panic, or cancellation, and the JoinHandle
-  /// joins the tracked connection-task set — the probe dials through
-  /// this exact path. The edge class travels with the dial: a deficit
+  /// joins the tracked connection-task set, the same path the probe
+  /// dials through. The edge class travels with the dial: a deficit
   /// dial is caller-class (never reclaimed), a probe dial is probe-class
   /// (never reclaimed either, and capped at one live edge).
   fn spawn_maintenance_dial(
@@ -494,8 +494,8 @@ impl TickState {
 
 /// The replacement probe's candidate pool: the member universe minus the
 /// peer whose probe edge the plane just reclaimed, so the rotation
-/// advances instead of re-picking the edge it cut. `None` when the
-/// exclusion would leave nothing to dial — the caller then probes the
+/// advances past the edge it cut. `None` when the
+/// exclusion would leave nothing to dial: the caller then probes the
 /// full universe, because a rotation that starves the probe is worse than
 /// re-picking one peer.
 fn probe_pool(
@@ -511,7 +511,7 @@ fn probe_pool(
 
 /// The maintenance plane's failure diagnostics for the shared dial
 /// lifecycle: a failed deficit or probe dial is the expected outcome
-/// while a partition or outage persists — recorded at debug only, never
+/// while a partition or outage persists: recorded at debug only, never
 /// an error condition.
 fn report_maintenance_dial_failure(peer: &NodeId, error: &Error) {
   debug!(
@@ -574,8 +574,8 @@ mod tests {
 
   /// Installs one active member whose only endpoint addresses the
   /// panicking custom transport: descriptor through the supervisor's
-  /// store plus the trusted binding injected into the reference factory
-  /// — the same pair `test_support::install_member` lays down for a wss
+  /// store plus the trusted binding injected into the reference factory,
+  /// the same pair `test_support::install_member` lays down for a wss
   /// endpoint.
   async fn install_panicking_member(
     supervisor: &crate::runtime::supervisor::Supervisor,
@@ -603,11 +603,10 @@ mod tests {
   }
 
   /// A caller-registered transport whose connect future counts the
-  /// attempt and then panics mid-dial — a custom transport future
+  /// attempt and then panics mid-dial: a custom transport future
   /// unwinding through the dial task. The attempt
   /// counter is the observable: it rising again after the panic proves a
-  /// later dial still launched, which the leaked in-flight counter made
-  /// impossible.
+  /// later dial still launched.
   #[derive(Debug)]
   struct PanickingWire {
     attempts: Arc<AtomicUsize>,
@@ -687,7 +686,7 @@ mod tests {
     assert_eq!(view.state(), crate::ConnectionDegreeState::Unhealthy);
 
     // The slots release when the dials hit their deadline, so a later
-    // tick can dial again instead of piling up in-flight work.
+    // tick can dial again and in-flight work never piles up.
     tokio::time::timeout(std::time::Duration::from_secs(6), async {
       loop {
         if ticks
@@ -707,7 +706,7 @@ mod tests {
 
   /// Endpoint-level failover for the degree plane: a multi-homed member
   /// whose first endpoint is unreachable is dialed on its SECOND endpoint
-  /// by the next maintenance tick —
+  /// by the next maintenance tick,
   /// the same per-member rotation the recovery plane applies, so maintenance
   /// dials never hammer a dead first endpoint forever. A single-endpoint
   /// projection would dial the first endpoint again and the second listener
@@ -725,8 +724,8 @@ mod tests {
     let (second_port, second_connections, second_holder) = silent_peer().await;
 
     // A three-node cluster: one connected member leaves exactly one
-    // dial candidate — the multi-homed member with both silent
-    // endpoints — so the observed connection counts are deterministic.
+    // dial candidate (the multi-homed member with both silent
+    // endpoints), so the observed connection counts are deterministic.
     install_member(&supervisor, &reference, 101, &[first_port]).await;
     install_member(&supervisor, &reference, 102, &[first_port, second_port]).await;
     insert_live_session(
@@ -786,9 +785,9 @@ mod tests {
 
   /// The same in-flight bound for the deficit path:
   /// with one dial still parked from the previous tick, the next tick
-  /// must hold the batch AT the dial budget instead of overshooting to
-  /// `2*dial_budget - 1` — the pre-batch gate alone admits the
-  /// overshoot because a slot frees between the ticks. A four-node
+  /// must hold the batch AT the dial budget, clear of the
+  /// `2*dial_budget - 1` overshoot the pre-batch gate alone admits
+  /// because a slot frees between the ticks. A four-node
   /// cluster (k(4) = 3) with one live session leaves a deficit of two
   /// and exactly two dial candidates; member 101's first endpoint
   /// refuses connections (its slot frees inside the poll below) and
@@ -832,7 +831,7 @@ mod tests {
     );
 
     // First tick: the budget of two dials 101's refused first endpoint
-    // and parks 102 against the silent peer — two slots taken, then
+    // and parks 102 against the silent peer: two slots taken, then
     // one. The poll also awaits the parked dial's accept, since the
     // connection lands asynchronously.
     ticks.maintenance_tick().await.unwrap();
@@ -857,9 +856,9 @@ mod tests {
       "the parked dial must hold against the counted silent peer"
     );
 
-    // Second tick: one held slot, budget two — the batch must stop at
-    // the bound instead of spawning both candidates, which would park
-    // three dials in flight.
+    // Second tick: one held slot, budget two: the batch must stop at
+    // the bound, since spawning both candidates would park three dials
+    // in flight.
     ticks.maintenance_tick().await.unwrap();
     assert_eq!(
       ticks
@@ -894,7 +893,7 @@ mod tests {
   }
 
   /// The bridge-probe cadence stays on the order of five minutes
-  /// (like the tick period, purely local — never a cluster-wide
+  /// (like the tick period, purely local, never a cluster-wide
   /// contract): pinned so a future recalibration is a deliberate act.
   #[test]
   fn bridge_probe_interval_is_five_minutes() {
@@ -908,7 +907,7 @@ mod tests {
   /// The replacement probe's pool excludes exactly the released peer, and
   /// never empties: with the released peer as the only remaining
   /// candidate the pool is `None`, so the caller falls back to the full
-  /// universe instead of leaving the plane silent.
+  /// universe.
   #[test]
   fn the_probe_pool_excludes_the_released_peer_without_emptying() {
     let endpoint = crate::Endpoint::parse("wss://127.0.0.1:9").unwrap();
@@ -929,7 +928,7 @@ mod tests {
     );
 
     // The released peer is the only member left: no pool, so the caller
-    // probes the full universe rather than skipping the probe.
+    // probes the full universe.
     let only: std::collections::BTreeMap<_, _> = [member_id(105)]
       .into_iter()
       .map(|node| (node, vec![endpoint.clone()]))
@@ -939,8 +938,8 @@ mod tests {
 
   /// The probe edge's bounded lifetime stays on the order of an hour
   /// (purely local, never a cluster-wide contract): pinned so a future
-  /// recalibration is a deliberate act, and so the rotation's cost — one
-  /// reclaim-and-reprobe per lifetime — stays visible next to the
+  /// recalibration is a deliberate act, and so the rotation's cost (one
+  /// reclaim-and-reprobe per lifetime) stays visible next to the
   /// cadence it multiplies.
   #[test]
   fn bridge_probe_edge_lifetime_is_one_hour() {
@@ -952,12 +951,12 @@ mod tests {
   }
 
   /// The bridge probe's residual boundary: two sub-partitions each
-  /// internally meshed at/above the degree target never re-bridge —
+  /// internally meshed at/above the degree target never re-bridge:
   /// the deficit budget is zero and the recovery controller quiesces
   /// on any one route. The bridge probe heals it: a healthy node with
   /// unconnected members issues ONE cross-partition maintenance dial
-  /// per probe interval — never before the interval elapses, never
-  /// through the recovery plane — and the interval bracket alone
+  /// per probe interval, never before the interval elapses and never
+  /// through the recovery plane, and the interval bracket alone
   /// bounds the dial rate.
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn bridge_probe_dials_a_cross_partition_member_within_two_intervals() {
@@ -971,7 +970,7 @@ mod tests {
     let (port, connections, holder) = silent_peer().await;
 
     // Two halves of an eight-node cluster (k(8) = 4): this node's half
-    // — members 101..104 — is fully meshed from here (four live
+    // (members 101..104) is fully meshed from here (four live
     // sessions, exactly the target), and the only unconnected members
     // are the other half (105..107). Every member shares one silent
     // listener, so whichever member the uniform pick chooses, the dial
@@ -992,8 +991,8 @@ mod tests {
     assert_eq!(view.sessions(), 4);
     assert_eq!(view.state(), crate::ConnectionDegreeState::Healthy);
 
-    // The finding's exact shape, one interval long: healthy at target
-    // with a zero dial budget and unconnected members — the ordinary
+    // The boundary's exact shape, one interval long: healthy at target
+    // with a zero dial budget and unconnected members: the ordinary
     // tick dials nothing, and the cadence bracket holds every tick of
     // the interval back.
     for _ in 0..super::BRIDGE_PROBE_INTERVAL_TICKS - 1 {
@@ -1051,7 +1050,7 @@ mod tests {
 
     // The stalled dial releases its slot at the deadline; the re-armed
     // bracket then holds further probes back until the next interval
-    // elapses — at most one probe dial per interval, whatever the
+    // elapses: at most one probe dial per interval, whatever the
     // session count.
     tokio::time::timeout(std::time::Duration::from_secs(6), async {
       loop {
@@ -1079,7 +1078,7 @@ mod tests {
   }
 
   /// Every healthy node with
-  /// unconnected members probes — a node holding surplus app-initiated
+  /// unconnected members probes: a node holding surplus app-initiated
   /// sessions above `target + 1` never stays blind to the far side
   /// of a partition until a session drop: the probe fires at its
   /// interval even at six sessions over a target of four, and the
@@ -1095,8 +1094,8 @@ mod tests {
     let ticks = supervisor.tick_state().unwrap();
     let (port, connections, holder) = silent_peer().await;
 
-    // An eight-node cluster (k(8) = 4) with SIX live sessions — two
-    // above the probe's `target + slack` bound — and one unconnected member
+    // An eight-node cluster (k(8) = 4) with SIX live sessions (two
+    // above the probe's `target + slack` bound) and one unconnected member
     // (107), so the probe's uniform pick is deterministic and the
     // silent listener counts the dial.
     for seed in 101..=106 {
@@ -1152,14 +1151,14 @@ mod tests {
     holder.abort();
   }
 
-  /// The probe is a one-shot bridge attempt, not a densification loop: a
+  /// The probe is a one-shot bridge attempt: a
   /// landed probe edge is the node's one bridge, so the plane probes no
-  /// further while it lives — otherwise every five-minute bracket that
+  /// further while it lives, since every five-minute bracket that
   /// succeeds would add another permanent edge and a healthy node would
   /// densify toward a full mesh. The edge retires with its session (peer
   /// offline, teardown), and the next eligible tick probes again. The
-  /// suppression is bounded in time, not forever — see
-  /// `an_aged_probe_edge_is_reclaimed_and_the_probe_rotates`.
+  /// suppression is bounded in time (see
+  /// `an_aged_probe_edge_is_reclaimed_and_the_probe_rotates`).
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn a_live_probe_edge_suppresses_the_next_probe_until_it_retires() {
     let (reference, config) = test_support::reference_and_config();
@@ -1173,7 +1172,7 @@ mod tests {
 
     // An eight-node cluster (k(8) = 4): four live caller sessions put
     // this node exactly at target, members 106 and 107 stay unconnected
-    // — so the probe is eligible — and the live probe edge to 105 is the
+    // (so the probe is eligible), and the live probe edge to 105 is the
     // bridge the previous probe landed.
     for seed in 101..=104 {
       insert_live_session(
@@ -1197,7 +1196,7 @@ mod tests {
     assert_eq!(view.state(), crate::ConnectionDegreeState::Healthy);
 
     // Two whole brackets: while the probe edge lives, no probe dial may
-    // leave the plane — a second one would make the bridge permanent
+    // leave the plane: a second one would make the bridge permanent
     // surplus on top of the first. The negative observation needs a
     // settle window: a probe dial that (wrongly) left the plane would
     // land on the counted listener inside it.
@@ -1227,7 +1226,7 @@ mod tests {
 
     // The edge retires with its session: the bracket kept advancing while
     // the probe was suppressed, so the very next eligible tick probes
-    // again instead of waiting out a fresh interval.
+    // again.
     crate::session::stream::retire_session(&sessions, &member_id(105)).unwrap();
     ticks.maintenance_tick().await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(6), async {
@@ -1247,8 +1246,8 @@ mod tests {
   /// its whole lifetime is reclaimed by the probe plane itself and the
   /// replacement probe runs in the same tick, skipping the peer it just
   /// released. Without the rotation a single landing on the same side of
-  /// a partition — which bridges nothing but still holds the node's only
-  /// probe edge — would spend the probe for the node's whole lifetime.
+  /// a partition (which bridges nothing while still holding the node's
+  /// only probe edge) would spend the probe for the node's whole lifetime.
   ///
   /// The exclusion is observable through the listeners: two unconnected
   /// members, one on each port, and the reclaimed peer's port must stay
@@ -1341,8 +1340,7 @@ mod tests {
 
   /// The exclusion is single-slot and never starves the probe: when the
   /// reclaimed peer is the ONLY unconnected member left, the replacement
-  /// probe falls back to the full pool and dials it again rather than
-  /// leaving the plane silent.
+  /// probe falls back to the full pool and dials it again.
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn the_replacement_probe_falls_back_when_the_retired_peer_is_the_only_target() {
     let (reference, config) = test_support::reference_and_config();
@@ -1355,7 +1353,7 @@ mod tests {
     let (port, connections, holder) = silent_peer().await;
 
     // Six nodes (k(6) = 3): three caller sessions at target, and member
-    // 105 — the live probe edge — is the only member left unconnected
+    // 105 (the live probe edge) is the only member left unconnected
     // once its edge is reclaimed.
     for seed in 101..=103 {
       insert_live_session(
@@ -1569,7 +1567,7 @@ mod tests {
     .expect("the refused probe dial must be recorded at debug level");
 
     // The failed dial releases its in-flight slot and the plane keeps
-    // probing: the re-armed bracket fires again at the next interval —
+    // probing: the re-armed bracket fires again at the next interval:
     // the failure is non-fatal, never an error condition.
     tokio::time::timeout(std::time::Duration::from_secs(6), async {
       loop {
@@ -1613,7 +1611,7 @@ mod tests {
   }
 
   /// The probe's negative space: a healthy node with NO unconnected
-  /// members never probes — no dial leaves the plane, and the cadence
+  /// members never probes: no dial leaves the plane, and the cadence
   /// bracket is never even spent.
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn a_fully_connected_healthy_node_never_probes() {
@@ -1627,7 +1625,7 @@ mod tests {
     let (port, connections, holder) = silent_peer().await;
 
     // A five-node cluster (k(5) = 3) fully meshed from here: every
-    // member connected and the target exceeded — nothing left to
+    // member connected and the target exceeded: nothing left to
     // reach, so no probe may ever fire.
     for seed in 101..=104 {
       insert_live_session(
@@ -1677,12 +1675,9 @@ mod tests {
 
   /// The maintenance shape: a caller-supplied transport whose
   /// connect future panics mid-dial must not strand its in-flight slot.
-  /// The manual `fetch_add`/`fetch_sub` pair decremented after the
-  /// await, so the panic skipped the decrement — and both the deficit
-  /// gate and the bridge-probe gate read this counter, so every later
-  /// tick deferred ("truncated at the in-flight budget") until restart.
-  /// With the scoped permit the slot releases on the unwind and the next
-  /// tick dials again; the probe shares this exact dial path.
+  /// The scoped permit releases the slot on the unwind, so the deficit
+  /// gate and the bridge-probe gate (both of which read this counter)
+  /// admit the next tick's dial; the probe shares this exact dial path.
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn a_panicking_transport_future_releases_its_maintenance_slot() {
     let (reference, config) = test_support::reference_and_config();
@@ -1708,7 +1703,7 @@ mod tests {
 
     // A three-node cluster (k(3) = 2): member 101 is connected through
     // a live session, member 102 is unconnected and only dialable
-    // through the panicking transport — the deficit of one is exactly
+    // through the panicking transport: the deficit of one is exactly
     // one dial of 102, deterministically.
     let (connected_port, _connected_connections, connected_holder) = silent_peer().await;
     install_member(&supervisor, &reference, 101, &[connected_port]).await;
@@ -1749,8 +1744,8 @@ mod tests {
     .expect("the panicking dial must release its in-flight slot");
 
     // The gate reads the released counter: the next tick dials again.
-    // Under the leaked counter this tick truncated at the budget gate
-    // forever and the attempt count froze at one.
+    // A slot leaked by the panic would truncate this tick at the budget
+    // gate and freeze the attempt count at one.
     ticks.maintenance_tick().await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
       loop {

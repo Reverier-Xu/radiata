@@ -3,7 +3,7 @@
 //! The trace store persists a bounded record: identity
 //! ([`crate::TraceId`] plus both authenticated endpoints), the selected
 //! destination, the attempt count, stream progress, and the terminal
-//! state — never payload bytes. Records ride the conditional
+//! state, never payload bytes. Records ride the conditional
 //! transaction machinery, so every write reconciles by canonical
 //! `TransactionId` and digest, and every stored byte is inspectable.
 //!
@@ -13,8 +13,8 @@
 //! - terminal records expire at their host-wall-clock deadline;
 //! - the terminal population never exceeds the caller-selected cap: the oldest
 //!   expired records leave first, then the oldest terminals;
-//! - a process restart terminates previously active records explicitly
-//!   (`Failed(StreamInterrupted)`); no reopen path continues a body;
+//! - a process restart terminates every record that was active when the process
+//!   stopped (`Failed(StreamInterrupted)`); no reopen path continues a body;
 //! - a terminal record can be revised once more: the same trace id's late
 //!   mid-flight failure rewrites a durable `Delivered` into the explicit
 //!   `Failed(StreamInterrupted)` (the durable twin of the in-memory monotonic
@@ -55,8 +55,8 @@ const MAX_BATCH_OPERATIONS: usize = 64;
 /// the code is the index, so the renumbering stays contiguous and both
 /// directions derive from the same rows. Codes are internal to this
 /// record schema and the table covers every kind; a kind missing from
-/// the table fails the encode closed instead of shipping an unstorage
-/// record, and an unknown stored byte fails the decode closed.
+/// the table fails the encode closed, and an unknown stored byte fails
+/// the decode closed.
 const FAILURE_KINDS: [ErrorKind; 24] = [
   ErrorKind::InvalidInput,
   ErrorKind::Conflict,
@@ -85,8 +85,8 @@ const FAILURE_KINDS: [ErrorKind; 24] = [
 ];
 
 /// The failure code of one [`ErrorKind`]: its index in the single table.
-/// `None` means the kind has not joined the table yet — an internal
-/// invariant break the caller reports instead of encoding a wrong byte.
+/// `None` means the kind is absent from the table, an internal
+/// invariant break the caller reports.
 fn kind_code(kind: ErrorKind) -> Option<u8> {
   FAILURE_KINDS
     .iter()
@@ -95,8 +95,7 @@ fn kind_code(kind: ErrorKind) -> Option<u8> {
 }
 
 /// The kind behind one stored failure byte: a byte outside the table is
-/// schema corruption and fails closed instead of masquerading as
-/// `Internal`.
+/// schema corruption and fails closed.
 fn kind_from_code(code: u8) -> Result<ErrorKind> {
   match FAILURE_KINDS.get(usize::from(code)) {
     Some(kind) => Ok(*kind),
@@ -111,9 +110,9 @@ const PHASE_DELIVERED: u8 = 2;
 const PHASE_FAILED: u8 = 3;
 
 /// The wire phase code and failure byte of one observed route state:
-/// `Selecting` is a pre-routing observation only — it is never persisted,
+/// `Selecting` is a pre-routing observation only: it is never persisted,
 /// so its appearance here is an internal invariant break that fails
-/// closed instead of encoding a wrong byte.
+/// closed.
 fn persist_code(state: &RouteState) -> Result<(u8, Option<u8>)> {
   let kind = match state {
     RouteState::Routing => return Ok((PHASE_ROUTING, None)),
@@ -203,8 +202,8 @@ impl TraceRecord {
 
   /// Applies one route transition beyond the initial routing record.
   /// The state is the single route-state type ([`RouteState`]); the
-  /// in-flight `Streaming` value is reachable through transition tests —
-  /// production records route progress in memory and terminals durably,
+  /// in-flight `Streaming` value is reachable through transition tests.
+  /// Production records route progress in memory and terminals durably,
   /// so production writes only terminal states.
   pub(crate) fn with_transition(mut self, state: RouteState, at: SystemTime) -> Self {
     self.updated_at = at;
@@ -287,8 +286,7 @@ fn key(trace_id: &TraceId) -> StoreKey {
 
 /// Persists one route-trace record through one conditional transaction.
 /// The write reconciles by canonical `TransactionId` and digest; a lost
-/// compare-and-swap surfaces as a typed conflict instead of a silent
-/// overwrite.
+/// compare-and-swap surfaces as a typed conflict.
 pub(crate) async fn put_trace(
   store: &MetadataStore, entropy: &dyn Entropy, clock: &dyn WallClock, mut record: TraceRecord,
 ) -> Result<()> {
@@ -320,7 +318,7 @@ pub(crate) async fn put_trace(
 /// ordering too (the durable twin's mirror of the route table's monotonic
 /// terminal machine). One conditional
 /// write per call: the caller retries a lost store race against the
-/// winner's committed value instead of silently diverging.
+/// winner's committed value.
 async fn revise_terminal_once(
   store: &MetadataStore, entropy: &dyn Entropy, clock: &dyn WallClock, trace_id: &TraceId,
   source: &NodeId, destination: &NodeId, kind: ErrorKind,
@@ -357,9 +355,8 @@ pub(crate) async fn terminate_stale(
   while let Some(entry) = scan.next().await? {
     let record = match decode_trace_record(entry.value().as_bytes()) {
       Ok(record) => record,
-      // A stored row that no longer decodes must not fail the restart
-      // sweep: skip it with evidence — the recovery plane's scan policy
-      // — instead of leaving the record in flight forever.
+      // A stored row that does not decode must not fail the restart
+      // sweep: skip it with evidence (the recovery plane's scan policy).
       Err(error) => {
         tracing::warn!(
           namespace = %space.as_str(),
@@ -416,9 +413,9 @@ pub(crate) async fn sweep(
   while let Some(entry) = scan.next().await? {
     let record = match decode_trace_record(entry.value().as_bytes()) {
       Ok(record) => record,
-      // A stored row that no longer decodes must not fail the retention
-      // sweep: skip it with evidence — the recovery plane's scan policy
-      // — and keep removing the records that did decode.
+      // A stored row that does not decode must not fail the retention
+      // sweep: skip it with evidence (the recovery plane's scan policy)
+      // and keep removing the records that did decode.
       Err(error) => {
         tracing::warn!(
           namespace = %space.as_str(),
@@ -511,7 +508,7 @@ async fn commit_batch(
     CommitOutcome::Conflict | CommitOutcome::Aborted => Ok(0),
     CommitOutcome::Unknown { .. } => {
       // Indeterminate is not a classification: leave the records in
-      // place rather than guessing, and let the next pass finish the
+      // place, and let the next pass finish the
       // job.
       tracing::debug!("trace retention batch ended indeterminate; retried next pass");
       Ok(0)
@@ -586,7 +583,7 @@ mod tests {
   // ---- Trace metadata without body bytes ----
 
   /// Every `ErrorKind` survives the single contiguous failure-code table, and
-  /// an unknown stored byte fails closed instead of decoding as a valid kind.
+  /// an unknown stored byte fails closed.
   #[test]
   fn failure_codes_round_trip_and_reject_unknown() {
     let kinds = [
@@ -631,7 +628,7 @@ mod tests {
   }
 
   /// The record binds identity, selected destination, attempt count,
-  /// progress, and terminal state — and byte-for-byte inspection of the
+  /// progress, and terminal state, and byte-for-byte inspection of the
   /// whole namespace proves no payload bytes enter any record.
   #[tokio::test]
   async fn records_bind_route_metadata_and_never_body_bytes() {
@@ -688,8 +685,8 @@ mod tests {
 
   // ---- Atomic reconcile by TransactionId and digest ----
 
-  /// A lost compare-and-swap surfaces as a typed conflict instead of a
-  /// silent overwrite, and re-writing the identical record is idempotent.
+  /// A lost compare-and-swap surfaces as a typed conflict, and
+  /// re-writing the identical record is idempotent.
   #[tokio::test]
   async fn conflicting_writes_reconcile_atomically() {
     let (_factory, store, clock) = open_store().await;
@@ -699,7 +696,7 @@ mod tests {
       .unwrap();
 
     // A stale-expectation write (prepared against an absent key) must
-    // conflict deterministically rather than clobber the record.
+    // conflict deterministically.
     let space = crate::StoreNamespace::new(crate::QualifiedTag::parse(TRACE_NAMESPACE).unwrap());
     let encoded = record.encode().unwrap();
     let snapshot = store.snapshot().await.unwrap();
@@ -805,8 +802,8 @@ mod tests {
     );
   }
 
-  /// A stored record that no longer decodes is skipped with a logged
-  /// evidence trail instead of failing the sweeps: the corrupt row is
+  /// A stored record that does not decode is skipped with a logged
+  /// evidence trail: the corrupt row is
   /// left untouched while the decodable records still terminate and
   /// expire (the recovery plane's best-effort scan policy).
   #[tokio::test]
@@ -844,7 +841,7 @@ mod tests {
     )
     .await
     .unwrap();
-    // One corrupt row no longer decodes.
+    // One corrupt row: a stored value that does not decode.
     let corrupt_key = StoreKey::new(Arc::from(b"zzz-corrupt-row".to_vec()));
     inject_entry(
       &reference,
@@ -952,7 +949,7 @@ mod tests {
   }
 
   // Retention sweeps re-read the wall clock on every pass, so rollback or
-  // freeze delays expiry and a forward jump expires immediately — no
+  // freeze delays expiry and a forward jump expires immediately; no
   // monotonic-clock assumption.
   #[tokio::test]
   async fn sweep_rereads_wall_time_across_discontinuities() {
@@ -1014,8 +1011,9 @@ mod tests {
   }
 
   // The terminal cap bounds the population that survives the expiry pass
-  // of the same sweep: charging the already-expired terminals against the
-  // cap evicted fresh terminals below the caller's bound.
+  // of the same sweep: the already-expired terminals leave in that pass,
+  // so they never count against the cap and fresh terminals survive
+  // below the caller's bound.
   #[tokio::test]
   async fn sweep_charges_the_terminal_cap_after_expiry() {
     let (_factory, store, clock) = open_store().await;
@@ -1049,7 +1047,7 @@ mod tests {
     }
 
     // Cap three: four terminals exist, but only the two expired ones
-    // leave — the fresh population (two) already fits the cap.
+    // leave, because the fresh population (two) already fits the cap.
     let removed = sweep(
       &store,
       &SystemEntropy,
@@ -1407,10 +1405,10 @@ mod tests {
       .with_transition(super::RouteState::Delivered, sink.clock_now())
   }
 
-  /// A sink whose owning identity context is already dropped — the
-  /// node-after-shutdown shape: the runtime released the store, and the
-  /// detached persistence this sink still holds must skip it instead of
-  /// re-pinning what the shutdown reply released.
+  /// A sink whose owning identity context is already dropped (the
+  /// node-after-shutdown shape): the runtime released the store, and the
+  /// detached persistence this sink still holds must skip it, so nothing
+  /// re-pins what the shutdown reply released.
   async fn torn_down_sink() -> TraceSink {
     let (sink, context, _live_records) = open_sink().await;
     drop(context);
@@ -1419,7 +1417,7 @@ mod tests {
 
   /// Waits (on a wall-clock deadline) until the sink's bounded queue is
   /// empty, so a teardown test observes the detached task's final
-  /// aggregate rather than an in-flight one.
+  /// aggregate.
   async fn drained_drops(sink: &TraceSink) {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while sink.queued() != 0 {
@@ -1435,7 +1433,7 @@ mod tests {
   /// write and lands in the same drop aggregate the queue bound feeds:
   /// the weak handle finds no context, so nothing re-pins the released
   /// store, and the best-effort
-  /// surface keeps its accounting exact — one fed record is exactly one
+  /// surface keeps its accounting exact: one fed record is exactly one
   /// of dropped or persisted.
   #[tokio::test]
   async fn terminal_persistence_after_teardown_skips_and_counts() {
@@ -1486,9 +1484,9 @@ mod tests {
   }
 
   /// The terminal-persistence queue admits at most the bound: overflow
-  /// records drop and are counted instead of queueing without limit,
-  /// every admitted record still persists, and the drop aggregate reads
-  /// back through the observability snapshot's well-known tag.
+  /// records drop and are counted, every admitted record still persists, and
+  /// the drop aggregate reads back through the observability snapshot's
+  /// well-known tag.
   #[tokio::test]
   async fn queue_bound_drops_overflow_records_and_counts_them() {
     let (sink, context, live_records) = open_sink().await;
@@ -1622,11 +1620,11 @@ mod tests {
   }
 
   /// A revision moves an existing durable `Delivered` terminal to the
-  /// explicit failure while keeping the row's bound identity — the
-  /// durable twin of the in-memory monotonic terminal machine's
-  /// "a late failure overrides a recorded `Delivered`": without it, a relay-leg
-  /// death leaves the durable trace claiming `Delivered` for the whole
-  /// retention window while the in-memory record ends
+  /// explicit failure while keeping the row's bound identity: the
+  /// durable twin of the in-memory monotonic terminal machine's rule that
+  /// a late failure overrides a recorded `Delivered`. A relay-leg death
+  /// would otherwise leave the durable trace claiming `Delivered` for the
+  /// whole retention window while the in-memory record ends
   /// `Failed(StreamInterrupted)`.
   #[tokio::test]
   async fn revision_moves_a_delivered_terminal_to_the_failure_kind() {
@@ -1652,7 +1650,7 @@ mod tests {
   }
 
   /// The revision also writes a fresh terminal row when the durable twin
-  /// is still absent — the origin pump's terminal write may be in flight
+  /// is still absent: the origin pump's terminal write may be in flight
   /// when the late failure lands, and the revision must win that ordering
   /// too (last-writer-wins over one trace id, bounded retries).
   #[tokio::test]
@@ -1698,18 +1696,18 @@ mod tests {
 }
 
 /// The persistence handle shared with the packet pump: clones cheaply and
-/// records terminal transitions best-effort — a persistence failure is
+/// records terminal transitions best-effort: a persistence failure is
 /// surfaced as a diagnostic and never corrupts the data plane's explicit
 /// semantics. Concurrent persistence tasks are bounded and the admitted
 /// queue is bounded too, so a burst of completions cannot spawn unbounded
 /// work: once the queue bound is reached, further terminal records are
-/// dropped and counted in the observability snapshot instead of queueing
-/// without limit. The shared live-record counter lets the retention sweep
+/// dropped and counted in the observability snapshot. The shared
+/// live-record counter lets the retention sweep
 /// stay skipped while no durable record exists. The identity context is
 /// held weakly (the same rule the membership sync consumer and the
 /// reconcile plane follow): the detached persistence tasks this sink
 /// spawns are invisible to the shutdown barrier, so a strong reference
-/// would pin the metadata store — and the backend's exclusive file lock —
+/// would pin the metadata store (and the backend's exclusive file lock)
 /// for a few milliseconds past the shutdown reply; a task that upgrades
 /// after the runtime dropped the context skips its write and counts the
 /// drop, consistent with the best-effort semantics here.
@@ -1749,7 +1747,7 @@ const MAX_CONCURRENT_TRACE_PERSISTENCE: usize = 16;
 /// persistence tasks: at most [`MAX_CONCURRENT_TRACE_PERSISTENCE`] run at
 /// once and the rest queue. The durable trace is a best-effort observation
 /// surface, so once this bound is reached the next terminal record is
-/// dropped and counted rather than queueing without limit.
+/// dropped and counted.
 const MAX_QUEUED_TRACE_PERSISTENCE: usize = 64;
 
 /// The maximum attempts one terminal revision makes before giving up with
@@ -1770,7 +1768,7 @@ impl TraceSink {
   ) -> Self {
     // Downgraded here so every construction site keeps its plain strong
     // handle: the caller stays the context's owner, and this sink never
-    // becomes one. The entropy and clock stay strong by design — neither
+    // becomes one. The entropy and clock stay strong by design: neither
     // owns storage, so neither can pin the store past shutdown.
     Self {
       context: std::sync::Arc::downgrade(&context),
@@ -1789,7 +1787,7 @@ impl TraceSink {
 
   /// Upgrades the weak identity handle: `None` means the runtime dropped
   /// the context while this detached task was still queued, parked on a
-  /// permit, or unpolled — the node is shut down and its store is gone.
+  /// permit, or unpolled: the node is shut down and its store is gone.
   fn context_upgrade(
     &self,
   ) -> Option<std::sync::Arc<crate::identity::lifecycle::LocalIdentityContext>> {
@@ -1799,9 +1797,8 @@ impl TraceSink {
   /// Skips one admitted persistence task whose node is already torn
   /// down: re-pinning the store the shutdown reply just released is the
   /// residual lock tail, so the record is dropped into the same aggregate
-  /// the queue-bound drops feed — the durable trace is a best-effort
-  /// observation surface —
-  /// with a debug diagnostic matching that severity.
+  /// the queue-bound drops feed (the durable trace is a best-effort
+  /// observation surface), with a debug diagnostic matching that severity.
   fn drop_after_teardown(&self) {
     let dropped = self
       .dropped
@@ -1818,7 +1815,7 @@ impl TraceSink {
   /// returns immediately. The counter compare-and-swap keeps the queue
   /// depth structurally at or below [`MAX_QUEUED_TRACE_PERSISTENCE`]
   /// under any admission race. One admission truth for every durable
-  /// write — terminal facts and terminal revisions alike.
+  /// write: terminal facts and terminal revisions alike.
   fn admit_persistence(&self, task: impl std::future::Future<Output = ()> + Send + 'static) {
     let admitted = self.pending.try_update(
       std::sync::atomic::Ordering::Relaxed,
@@ -1858,7 +1855,7 @@ impl TraceSink {
   /// failure that flips the in-memory route record to `Failed` revises
   /// this trace id's durable terminal record to `Failed(kind)`. An
   /// existing row keeps its bound identity and only the phase moves; an
-  /// absent row is written fresh from the origin-side identity — the
+  /// absent row is written fresh from the origin-side identity: the
   /// origin pump's terminal write may still be in flight, and the
   /// revision must win that ordering too. Admission shares the bounded
   /// queue with every terminal fact; a lost conditional race is retried

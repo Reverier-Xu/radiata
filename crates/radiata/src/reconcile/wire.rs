@@ -6,7 +6,7 @@
 //! fingerprints for negotiated ranges), `NEED` (the ranges whose rows I
 //! lack), `ROWS` (row payloads), and `DONE` (round-close receipt). The
 //! shapes follow the reconcile v1 message design; the lane field rides
-//! every message — not just `ROOT` — because one protocol stream carries
+//! every message, `ROOT` included, because one protocol stream carries
 //! all four lanes and dispatch happens at the session seam.
 //!
 //! Every body is canonical CBOR through the crate's single canonical
@@ -19,7 +19,7 @@
 //! A range is a half-open-free **inclusive** digest interval
 //! `[start, end]`: inclusivity is what makes the full digest space
 //! `[0, u64::MAX]` representable without a sentinel end value. The
-//! encoding is additive-only in the future.
+//! encoding is additive-only.
 
 use minicbor::{Decode, Decoder, Encode, bytes::ByteVec};
 
@@ -32,7 +32,7 @@ use crate::{
 
 /// The maximum fingerprint-range entries one HINT or OFFER message, and
 /// the maximum bound entries one NEED message, may carry. The HINT bound
-/// is the proposal's ≤32 discipline; OFFER and NEED share it so one
+/// is the proposal's <=32 discipline; OFFER and NEED share it so one
 /// negotiation message never exceeds the hint budget.
 pub(crate) const MAX_RANGES_PER_MESSAGE: usize = 32;
 
@@ -61,7 +61,7 @@ pub(crate) const KIND_ROWS: u8 = 5;
 pub(crate) const KIND_DONE: u8 = 6;
 
 /// One reconciliation lane: an independently converging key space. The
-/// registry is closed — an unknown lane code fails closed at decode,
+/// registry is closed: an unknown lane code fails closed at decode,
 /// and an engine never accepts a message for another lane. The wire-code
 /// maps ([`LaneId::code`], [`LaneId::from_code`]) and the lane set
 /// ([`LaneId::all`]) derive from the lane registry
@@ -80,8 +80,8 @@ pub(crate) enum LaneId {
 
 /// The tombstone lane's row-key kind byte: one key space for the four
 /// terminal record families (a subject can carry more than one kind).
-/// The registry is closed exactly like the lane codes — the prefix set
-/// is frozen wire contract, never an open registration — and this one
+/// The registry is closed exactly like the lane codes (the prefix set
+/// is frozen wire contract, never an open registration), and this one
 /// typed decoder is the single mapping both planes share: the scan side
 /// builds kind-prefixed row keys from it, the apply side dispatches on
 /// it, so the two cannot drift apart.
@@ -194,10 +194,11 @@ pub(crate) struct RangeFingerprint {
 }
 
 /// One reconciled row: its lane key bytes and its content bytes. The
-/// content is the row's canonical payload element — the bytes the owning
-/// family's record codec decodes, and for the envelope-migrated families
-/// the [`crate::storage::RowEnvelope`] payload element exactly. The wire
-/// never carries a digest — the receiver recomputes it with the frozen
+/// content is the row's canonical payload element: the bytes the owning
+/// family's record codec decodes, and the
+/// [`crate::storage::RowEnvelope`] payload element for the families that
+/// store an envelope. The wire
+/// never carries a digest: the receiver recomputes it with the frozen
 /// digest function, so a sender cannot misattribute a payload to a digest
 /// it does not hash to.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -223,7 +224,7 @@ pub(crate) enum Message {
   },
   /// A best-effort notice that the sender's rows inside these ranges
   /// changed. Lossy, duplicable, ignorable by design. The eager-delta
-  /// piggyback (the proposal §4): a healthy-link originator may carry
+  /// piggyback (the proposal section 4): a healthy-link originator may carry
   /// the changed rows themselves (at most [`MAX_ROWS_PER_MESSAGE`],
   /// byte-bounded by the engine's eager budget) so the receiver's
   /// idempotent apply usually closes the change without a negotiation.
@@ -707,9 +708,9 @@ fn bstr_header_len(len: usize) -> usize {
 
 /// The plane's row-size contract: one row must independently fit one
 /// ROWS message body inside the wire envelope ([`MAX_BODY_BYTES`]).
-/// This is the tightest row-size constraint there is — the digest
+/// This is the tightest row-size constraint there is: the digest
 /// preimage and every piggybacked framing of the same row are strictly
-/// smaller — so the engine enforces exactly this at the local-write
+/// smaller, so the engine enforces exactly this at the local-write
 /// boundary: a row that cannot ride one ROWS message alone can never
 /// cross a session.
 pub(crate) fn row_fits_message(key_len: usize, content_len: usize) -> bool {
@@ -836,8 +837,8 @@ mod tests {
     assert_eq!(codes.len(), 4);
   }
 
-  /// The tombstone kind registry — the one mapping the scan side and
-  /// the apply side share — is closed, bijective on its prefixes, and
+  /// The tombstone kind registry (the one mapping the scan side and
+  /// the apply side share) is closed, bijective on its prefixes, and
   /// disjoint from every lane code it rides beside.
   #[test]
   fn reconcile_wire_tombstone_kind_registry_is_closed() {

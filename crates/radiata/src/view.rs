@@ -396,10 +396,10 @@ pub struct MemberView {
 }
 
 /// The node's membership-removal state as observed from the local
-/// terminal records. A signed leave or cleanup record marks a member as no
-/// longer part of the cluster even though its descriptor remains stored as
-/// verification evidence, so the status — not the page membership — is the
-/// authoritative liveness signal.
+/// terminal records. A signed leave or cleanup record marks a member as
+/// removed from the cluster even though its descriptor remains stored as
+/// verification evidence, so the status is the authoritative liveness
+/// signal.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum MemberStatus {
@@ -442,9 +442,9 @@ impl MemberView {
   }
 
   /// The node's membership-removal state. Left and cleaned members keep
-  /// their descriptor as verification evidence but are no longer cluster
-  /// members; count only [`MemberStatus::Active`] entries when computing
-  /// live membership from a member page.
+  /// their descriptor as verification evidence; their record removes
+  /// them from the cluster, so count only [`MemberStatus::Active`] entries
+  /// when computing live membership from a member page.
   pub fn status(&self) -> MemberStatus {
     self.status
   }
@@ -922,7 +922,7 @@ impl TaskView {
 
   /// The succeeded task's output: the payload bytes. For the credential
   /// kinds the payload is the issued generation's expiry observation
-  /// only — see [`TaskView`].
+  /// only: see [`TaskView`].
   pub const fn output(&self) -> Option<&TaskOutput> {
     self.output.as_ref()
   }
@@ -961,9 +961,9 @@ page_view!(
 pub enum ConnectionDegreeState {
   /// At least the target number of authenticated sessions is live.
   Healthy,
-  /// Below the target degree. Everything keeps working — the degree
-  /// gates only this status and the maintenance cadence, never
-  /// functionality — and maintenance is dialing toward the target.
+  /// Below the target degree. Everything keeps working: the degree
+  /// gates only this status and the maintenance cadence. Maintenance is
+  /// dialing toward the target.
   Unhealthy,
 }
 
@@ -972,7 +972,7 @@ pub enum ConnectionDegreeState {
 /// met. The operator's network-health signal: `Unhealthy` with a
 /// session count stuck below the target means the network (or the
 /// peers' published endpoints) cannot carry the mesh the degree
-/// contract asks for — fix the network, or override the target for a
+/// contract asks for: fix the network, or override the target for a
 /// topology the library cannot know.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConnectionDegreeView {

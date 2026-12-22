@@ -132,10 +132,9 @@ pub enum KeyDeleteState {
 /// Every method takes an explicit [`KeyOperationId`] and must be
 /// idempotent with respect to it: a retried operation resolves to the
 /// same durable outcome as the first attempt, whatever crashed in
-/// between. The tri-state returns are the contract's core — a state you
-/// cannot prove (`Present`/`Absent`) must be reported as `Unknown`
-/// rather than guessed, because the node's identity survives crashes
-/// only if custody is exact:
+/// between. The tri-state returns are the contract's core: a state you
+/// cannot prove (`Present`/`Absent`) is reported as `Unknown`, because
+/// the node's identity survives crashes only if custody is exact:
 ///
 /// - `create_ed25519` keyed by one operation id must never mint two different
 ///   secrets across retries: the first secret that reaches durable storage
@@ -247,7 +246,7 @@ impl StoreCapabilities {
   /// advertises: conditional batches, ordered scans, reconciliation, and
   /// the exclusive lifetime lock, at the caller's durability level. One
   /// named constructor so a newly required capability extends a single
-  /// chain instead of one per adapter.
+  /// chain.
   pub fn full_metadata(durability: DurabilityLevel) -> Self {
     Self::new(durability)
       .conditional_batch(true)
@@ -655,11 +654,11 @@ pub trait StoreScan: fmt::Debug + Send {
 /// it to `Stream<Item = Result<StoreEntry>>` so ecosystem stream
 /// combinators compose over provider scans without the crate itself
 /// taking a stream-runtime dependency. The crate has zero internal
-/// callers by design — the boundary exists for code outside the crate —
-/// and an external-driver integration test
-/// (`store_scan_stream_is_externally_drivable`) pins the contract:
-/// items, order, end-of-scan, and the typed error match an explicit
-/// `next()` loop exactly.
+/// callers by design, and the boundary exists for code outside the crate;
+/// an external-driver integration test
+/// (`store_scan_stream_is_externally_drivable`) pins the contract: items,
+/// order, end-of-scan, and the typed error match an explicit `next()` loop
+/// exactly.
 pub fn store_scan_stream(
   scan: Box<dyn StoreScan + '_>,
 ) -> futures_core::stream::BoxStream<'_, Result<StoreEntry>> {
@@ -694,7 +693,7 @@ pub trait StoreSnapshot: fmt::Debug + Send + Sync + 'static {
   ///   order and namespace/prefix filter of [`StoreSnapshot::scan`];
   ///   positioning never reorders or refilters.
   /// - **Strict positioning.** `Some(from)` yields the first key *strictly
-  ///   greater than* `from` first — the keyset-cursor semantics, where a
+  ///   greater than* `from` first, the keyset-cursor semantics, where a
   ///   continuation cursor is the last key already seen and the next page
   ///   resumes after it. Positioning is by key order, so `from` need not exist
   ///   in the store.
@@ -764,8 +763,8 @@ pub trait StorageFactory: fmt::Debug + Send + Sync + 'static {
 ///   transaction against the committing state in a fixed order, and the first
 ///   failing check wins without applying anything: the receipt replay first (a
 ///   transaction id that already carries a receipt returns
-///   [`CommitOutcome::Committed`] when the prepared operation digest matches —
-///   the idempotent replay — and [`CommitOutcome::Conflict`] otherwise), then
+///   [`CommitOutcome::Committed`] when the prepared operation digest matches
+///   (the idempotent replay) and [`CommitOutcome::Conflict`] otherwise), then
 ///   the base-revision check ([`CommitOutcome::Conflict`] for a transaction
 ///   prepared on any revision but the current one), then every operation's
 ///   conditional expectation including `ForgetReceipt`'s digest expectation
@@ -776,8 +775,8 @@ pub trait StorageFactory: fmt::Debug + Send + Sync + 'static {
 /// - **Unknown outcomes.** An adapter that cannot decide whether a commit
 ///   applied (a crash or an indeterminate backend answer) must return
 ///   [`CommitOutcome::Unknown`] carrying the exact transaction identity it was
-///   handed — the original id and operation digest, never a guess — and leave
-///   classification to [`Storage::reconcile`].
+///   handed (the original id and operation digest) and leave classification to
+///   [`Storage::reconcile`].
 /// - **Snapshot immutability.** [`Storage::snapshot`] observes exactly one
 ///   revision; later commits never mutate an outstanding snapshot, so a
 ///   decision made on it stays authoritative until the caller's own commit
@@ -813,7 +812,7 @@ pub trait Storage: fmt::Debug + Send + Sync + 'static {
   /// execution still holds the backend. The node shutdown
   /// relies on this barrier: the reply returns only after flush
   /// resolves, so reopening the same backend cannot race a landing
-  /// execution. The wait is deliberately unbounded — it awaits
+  /// execution. The wait is deliberately unbounded: it awaits
   /// durability obligations, not cancellable effects; a caller that
   /// leaks a snapshot handle can hold the barrier open.
   fn flush<'a>(&'a self) -> BoxFuture<'a, Result<()>>;
@@ -840,9 +839,9 @@ fn digest_store_value(value: &[u8]) -> Digest {
 /// Public for third-party [`Storage`](crate::extension::Storage)
 /// authors: a backend that evaluates conditional operations through this
 /// function inherits the exact commit semantics every built-in adapter
-/// enforces, instead of re-deriving them. The lookups are per-site
-/// closures so the caller keeps its own read order and error contexts.
-/// The clause set (per [`StoreOperation`]): `Check`/`Put` hold their
+/// enforces. The lookups are per-site closures so the caller keeps its
+/// own read order and error contexts. The clause set (per
+/// [`StoreOperation`]): `Check`/`Put` hold their
 /// [`StoreExpectation`] against the entry's content digest, `Delete`
 /// holds only over an exactly-matching existing record, and
 /// `ForgetReceipt` holds only over a stored receipt carrying the exact
@@ -904,9 +903,9 @@ fn expectation_matches(digest: Option<Digest>, expected: &StoreExpectation) -> b
 ///
 /// Public for third-party [`Storage`](crate::extension::Storage) authors:
 /// a backend that runs this precheck in its own `commit` inherits the
-/// exact commit ordering every built-in adapter enforces — receipt
+/// exact commit ordering every built-in adapter enforces (receipt
 /// replay, base revision, then conditional expectations, in that order,
-/// first miss conflicts and nothing applies — and a `Some` outcome must
+/// first miss conflicts and nothing applies), and a `Some` outcome must
 /// be returned to the caller without applying anything. The function is
 /// a pure decision over the closures: it mutates nothing and the apply
 /// phase after a `None` remains the backend's own atomic obligation.

@@ -12,13 +12,13 @@
 //! default path under their scheme names, with no privilege over a
 //! caller registration:
 //!
-//! - [`tls_transport`] — direct TLS 1.3 over TCP. **The default**: the
+//! - [`tls_transport`] - direct TLS 1.3 over TCP. **The default**: the
 //!   simplest, cheapest stream; advertise `tls://` endpoints unless a
 //!   constraint below applies.
-//! - [`wss`] — WebSocket over TLS 1.3. The **firewall-traversal** choice: the
+//! - [`wss`] - WebSocket over TLS 1.3. The **firewall-traversal** choice: the
 //!   HTTP upgrade masquerades as web traffic, for nodes behind proxies and
 //!   web-traffic-only filters.
-//! - [`plain`] — plaintext TCP. For **closed intranet segments with constrained
+//! - [`plain`] - plaintext TCP. For **closed intranet segments with constrained
 //!   IoT devices** that cannot deploy TLS 1.3; the operator owns channel
 //!   confidentiality there.
 //!
@@ -41,8 +41,8 @@
 //!   identical prelude and limit semantics, and derives the channel binding
 //!   each class authenticates over.
 //! - [`endpoint`] carries the public `Endpoint` value type (the built-in
-//!   `<scheme>host[:port]` and the custom `<name>://<opaque>` forms) used to
-//!   address listeners and peers.
+//!   `<scheme>host[:port]` and the custom `<name>://<opaque>` forms) that
+//!   addresses listeners and peers.
 //! - [`registry`] carries the open transport map: the internal
 //!   [`registry::Transport`] boundary and the public
 //!   [`registry::TransportProvider`] extension surface.

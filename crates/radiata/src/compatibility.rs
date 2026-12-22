@@ -1,12 +1,10 @@
 //! Behavioral wire-compatibility checks.
 //!
-//! Current-shape encode/decode behavior is covered by each format
-//! owner's round-trip tests, and accidental byte changes are visible in
-//! git history. This module keeps what current encoders cannot
-//! reconstruct: the previous-shape node descriptor pins that an old
-//! wire shape still decodes through the current reader, and the
-//! behavioral assertions pin that unsupported format versions fail
-//! closed without depending on frozen bytes.
+//! Each format owner's round-trip tests cover encode/decode behavior,
+//! and accidental byte changes are visible in git history. This module
+//! pins the frozen node descriptor bytes that current encoders cannot
+//! regenerate, and asserts that unsupported format versions fail closed
+//! without depending on frozen bytes.
 
 use std::sync::Arc;
 
@@ -27,9 +25,8 @@ use crate::{
   time::from_millis,
 };
 
-/// The frozen previous-shape node descriptor (record version 1, no
-/// capability labels): these bytes were written by an older reader
-/// shape, and the current reader must keep accepting them.
+/// A frozen record-version-1 node descriptor with no capability labels.
+/// The current reader accepts these bytes.
 const NODE_DESCRIPTOR_PREVIOUS_HEX: &str = "87782d726164696174612e776f6f6f6f2e746563682f736368656d61732f76312f6e6f64652d64657363726970746f7201781a6e6f64652d3030303030303030303030303030303030303030315820d54207da194977dcf46adbfec2bc2e75b52d5a8a42184fedfdc00024f0e3e8da81781b7773733a2f2f6e6f6465312e6578616d706c652e6e65743a3434330701";
 
 fn node(value: u8) -> NodeId {
@@ -53,7 +50,7 @@ fn descriptor_key() -> PublicKey {
   PublicKey::from_bytes(signing.verifying_key().to_bytes())
 }
 
-/// The frozen previous-shape node descriptor still decodes through the
+/// The frozen record-version-1 node descriptor decodes through the
 /// current reader: record version 1 carries no capability labels and one
 /// endpoint.
 #[test]

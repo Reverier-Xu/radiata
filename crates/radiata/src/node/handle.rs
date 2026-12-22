@@ -55,8 +55,8 @@ impl NodeHandle {
   /// [`ExtensionRegistry`]. A caller-named path is validated here for
   /// shape (non-empty, duplicate-free, inside the hop budget, ending at
   /// the destination) and at admission for reachability. The routing
-  /// policy tag resolves in the same registry at admission — an
-  /// unregistered policy fails there — and the protocol tag must be
+  /// policy tag resolves in the same registry at admission (an
+  /// unregistered policy fails there), and the protocol tag must be
   /// registered.
   pub fn open_stream(
     &self, target: StreamTarget, protocol: ProtocolTag, policy: StreamPolicy,
@@ -96,12 +96,11 @@ impl NodeHandle {
     ))
   }
 
-  /// Subscribes to this node's member-set revision. Unlike the transient
-  /// event stream, the revision is value-based state: a watcher created
-  /// before an action observes every later change, and a watcher created
-  /// after it reads the current revision immediately. Await
-  /// `MemberRevision::changed` after driving an operation instead of
-  /// polling the member pages with wall-clock sleeps.
+  /// Subscribes to this node's member-set revision. The revision is
+  /// value-based state: a watcher created before an action observes every
+  /// later change, and a watcher created after it reads the current
+  /// revision immediately. Await `MemberRevision::changed` after driving
+  /// an operation.
   pub fn member_revision(&self) -> MemberRevision {
     self.member_revision.clone()
   }
@@ -111,8 +110,8 @@ impl NodeHandle {
 // The client-go-shaped verb surface. Resource accessors hang the
 // standard verbs (get/list/create/delete) off one resource; the
 // node-level operation verbs below carry the cluster lifecycle and
-// operator actions. Each method's contract is the migrated contract of
-// the command or query type it replaces.
+// operator actions. Each method's contract is the declared contract of
+// the command or query type it drives.
 // ---------------------------------------------------------------------
 
 impl NodeHandle {
@@ -240,13 +239,13 @@ impl NodeHandle {
   /// only after the task terminalizes, and the terminal publication
   /// precedes the shutdown signal, so `wait` always observes the outcome
   /// before any teardown begins. A failure after the leave began tearing
-  /// the network down instead shuts the node down with
+  /// the network down shuts the node down with
   /// [`ShutdownReason::Fatal`], because it has no listeners and no
   /// sessions left to serve with.
   ///
   /// Admission-time failures are the pure shape checks (a stopped node, a
-  /// missing acknowledgement marker, a second leave while one is admitted
-  /// — the first leave holds its exclusivity slot until its terminal
+  /// missing acknowledgement marker, a second leave while one is admitted,
+  /// where the first leave holds its exclusivity slot until its terminal
   /// report); the frozen-store refusal and every journal/teardown failure
   /// are effect-time and surface on the task's `wait`.
   ///
@@ -270,7 +269,7 @@ impl NodeHandle {
   /// join.
   ///
   /// Typed dial contract: a peer whose trusted binding has not spread
-  /// to this node yet fails with [`crate::ErrorKind::NotFound`] — a
+  /// to this node yet fails with [`crate::ErrorKind::NotFound`], a
   /// retryable convergence state that the runtime's healing planes
   /// (recovery, connection-degree maintenance) also absorb on their own
   /// cadence. A contradicted or revoked binding, or a rejected
@@ -278,7 +277,7 @@ impl NodeHandle {
   /// [`crate::ErrorKind::Revoked`] and is never retryable. An exhausted
   /// deadline is the exception: a slow handshake ends in the retryable
   /// [`crate::ErrorKind::NotReady`], an elapsed dial deadline in
-  /// [`crate::ErrorKind::Io`] — transient outcomes the dial retry
+  /// [`crate::ErrorKind::Io`]: transient outcomes the dial retry
   /// schedule absorbs, never a permanent identity rejection.
   ///
   /// Returns the admitted [`Task`], whose `wait` resolves with the
@@ -293,8 +292,8 @@ impl NodeHandle {
   /// Closes the authenticated session to one peer: the session is torn
   /// down by the admitted task and the peer leaves the recovery plane
   /// until a later session restores it. The peer's membership (binding
-  /// and descriptor) is untouched — to end a membership, use the leave
-  /// flow instead.
+  /// and descriptor) is untouched; to end a membership, use the leave
+  /// flow.
   ///
   /// The verb's only failure is the admission-time shutdown gate; the
   /// teardown itself is idempotent (a peer with no session is not an
@@ -325,7 +324,7 @@ impl NodeHandle {
   /// Revokes one exact subject binding's connection and admission
   /// authority: a durable local authorization boundary that
   /// closes the identity's sessions and rejects its new sessions, raw
-  /// grants, and admissions — without deleting or reinterpreting any
+  /// grants, and admissions, without deleting or reinterpreting any
   /// stored metadata. `expected_key` pins the exact trusted binding so a
   /// stale or substituted revocation fails closed. Returns the admitted
   /// [`Task`], whose `wait` resolves with the outcome (already-revoked is
@@ -352,11 +351,11 @@ impl NodeHandle {
   }
 
   /// Issues a convergent issuer-signed cleanup tombstone for one
-  /// decommissioned node. Cleanup is an *operational* removal, unlike
-  /// revocation (which is permanent): once the cleanup checkpoint GC has
-  /// collected the tombstone, the subject's retired binding goes with it,
+  /// decommissioned node. Cleanup is an *operational* removal; revocation
+  /// is permanent. Once the cleanup checkpoint GC has collected the
+  /// tombstone, the subject's retired binding goes with it,
   /// and the same node id can only return through a fresh binding issued
-  /// via the join flow (the operator's OTP rebind) — its old key is never
+  /// via the join flow (the operator's OTP rebind); its old key is never
   /// admitted again. The caller is still responsible for not cleaning a
   /// node that is merely offline. Returns the admitted [`Task`], whose
   /// `wait` resolves once the tombstone is persisted.
@@ -403,13 +402,13 @@ impl NodeHandle {
   /// frozen), then deletes the pending journal record for the frozen
   /// purpose in one atomic transaction and unfreezes the store. The
   /// resolution is durable: a restart after it reopens ready with no
-  /// pending journal. There is deliberately no opposite declaration —
+  /// pending journal. There is deliberately no opposite declaration:
   /// without provider evidence there is nothing to anchor a
   /// "committed" override on.
   ///
-  /// On a store that is not frozen on a resolvable pending journal — a
+  /// On a store that is not frozen on a resolvable pending journal (a
   /// ready store, an in-flight commit, or a freeze matching no durable
-  /// journal record — the command fails typed without changing anything.
+  /// journal record), the command fails typed without changing anything.
   /// Returns the admitted [`Task`], whose `wait` resolves once the store
   /// is unfrozen. The task is deliberately non-cancellable on shutdown:
   /// the resolution is one atomic store transaction.
@@ -434,7 +433,7 @@ impl NodeHandle {
   /// forced cycle is due immediately and the retry cadence that follows
   /// doubles from the configured initial backoff again, so an operator
   /// who has just repaired the network does not wait out a backoff that
-  /// grew during the outage. A connected node is unaffected — it already
+  /// grew during the outage. A connected node is unaffected: it already
   /// satisfies the any-one-route contract, and recovery never expands a
   /// connected node's topology.
   ///
@@ -458,7 +457,7 @@ impl NodeHandle {
   /// The connection-degree maintenance observation: the effective
   /// target degree, the live authenticated session count, and whether
   /// the target is met. The pull complement of the maintenance plane's
-  /// work — the operator's signal for reading (and fixing) mesh health.
+  /// work: the operator's signal for reading (and fixing) mesh health.
   pub async fn connection_degree(&self) -> Result<ConnectionDegreeView> {
     self
       .runtime
@@ -498,12 +497,12 @@ impl NodeHandle {
     runtime::apply_receipt_retention(self.runtime.admit()?).await
   }
 
-  /// Runs one full sync round now — the membership maintenance tick
-  /// plus the reconciliation plane's tick — exactly like a wall-clock
-  /// tick, and completes when the round finishes. Convergence checks
-  /// become deterministic: drive rounds, await each, then read the
-  /// registers — no tick-cadence sleeps; the quiet ROOT rotation covers
-  /// the alive set across consecutive rounds.
+  /// Runs one full sync round now (the membership maintenance tick plus
+  /// the reconciliation plane's tick), exactly like a wall-clock tick,
+  /// and completes when the round finishes. Convergence checks become
+  /// deterministic: drive rounds, await each, then read the registers,
+  /// with no tick-cadence sleeps; the quiet ROOT rotation covers the
+  /// alive set across consecutive rounds.
   ///
   /// Internally this is the submit-and-wait of one `SyncRound` task
   /// whose effect forwards the round request to the sync driver (the
@@ -525,10 +524,9 @@ impl NodeHandle {
   /// and must re-read through the paged accessors.
   ///
   /// An [`EventOptions::predicate`] is accepted only on a
-  /// [`ResourceChanged`] subscription — it is the only event type
-  /// with a resource identity and label space to filter on — and any
-  /// other event type fails closed here instead of silently ignoring
-  /// the predicate.
+  /// [`ResourceChanged`] subscription (it is the only event type with a
+  /// resource identity and label space to filter on); any other event
+  /// type fails closed here.
   pub fn watch<E: Event>(&self, options: EventOptions) -> Result<EventSubscription<E>> {
     if self.runtime.status() != NodeStatus::Running {
       return Err(Error::shutting_down("node events"));
@@ -544,8 +542,8 @@ impl NodeHandle {
   /// key.
   ///
   /// The channel shares the typed event hub's contract: subscriptions
-  /// are bounded (each subscriber lags independently instead of
-  /// blocking the publisher), an event with no live subscriber is
+  /// are bounded (each subscriber lags independently, so the publisher
+  /// never blocks), an event with no live subscriber is
   /// dropped, and nothing is retained for replay. The nine sealed crate
   /// event types keep their own typed channel; the two coexist.
   ///
@@ -597,7 +595,7 @@ impl NodeHandle {
   ///
   /// The feed is persisted, not process-local: a watch created after a
   /// restart resumes from the persisted head, and the sequence continues
-  /// with no gap and no reordering. The feed keeps its full history — the
+  /// with no gap and no reordering. The feed keeps its full history: the
   /// library never evicts entries, and trimming it is the operator's
   /// cleanup decision. A watch whose cursor the feed no longer reaches
   /// (the feed was wiped or reset) observes
@@ -632,7 +630,7 @@ impl NodeHandle {
   }
 
   /// Sends one whole body as a single stream and waits for the
-  /// destination's admission acknowledgement — the one-shot form of
+  /// destination's admission acknowledgement: the one-shot form of
   /// [`NodeHandle::open_stream`] plus `send_sync`, with empty metadata.
   /// The returned [`DeliveryAck`] proves authenticated admission to the
   /// destination's bounded incoming stream, never durable retention,
@@ -655,7 +653,7 @@ impl NodeHandle {
 /// Validates the typed watch's options against the subscribed event
 /// type: a subscription predicate is only meaningful on a
 /// [`ResourceChanged`] subscription, and any other event type
-/// fails closed instead of silently ignoring the predicate.
+/// fails closed.
 fn validate_typed_watch_options<E: Event>(options: &EventOptions) -> Result<()> {
   if options.predicate_ref().is_some() && TypeId::of::<E>() != TypeId::of::<ResourceChanged>() {
     return Err(Error::invalid_input("event subscription predicate"));
@@ -665,7 +663,7 @@ fn validate_typed_watch_options<E: Event>(options: &EventOptions) -> Result<()> 
 
 /// Validates the tag-keyed subscription's options: a tagged payload is
 /// opaque bytes, so a subscription predicate has no label space to
-/// evaluate and fails closed instead of silently filtering nothing.
+/// evaluate and fails closed.
 fn validate_tagged_watch_options(options: &EventOptions) -> Result<()> {
   if options.predicate_ref().is_some() {
     return Err(Error::invalid_input("event subscription predicate"));
@@ -679,8 +677,8 @@ mod tests {
   use crate::{ErrorKind, EventOptions, MemberChanged, ResourceChanged, SubscriptionPredicate};
 
   /// A predicate is only meaningful on a `ResourceChanged` subscription:
-  /// any other event type fails closed instead of silently filtering
-  /// nothing, and the `ResourceChanged` subscription itself accepts it.
+  /// any other event type fails closed, and the `ResourceChanged`
+  /// subscription itself accepts it.
   #[test]
   fn a_predicate_is_accepted_only_on_a_resource_changed_watch() {
     let predicate = SubscriptionPredicate::new().domain("example.net").unwrap();
@@ -692,14 +690,14 @@ mod tests {
         .kind(),
       ErrorKind::InvalidInput
     );
-    // Absent predicate: every typed watch, exactly as before.
+    // Absent predicate: every typed watch validates.
     assert!(validate_typed_watch_options::<MemberChanged>(&EventOptions::new()).is_ok());
   }
 
   /// The tag-keyed channel carries opaque payloads with no label space,
-  /// so a predicate-carrying `EventOptions` is refused there — the
-  /// untyped `EventOptions` shape is shared, but the predicate only has
-  /// meaning on a `ResourceChanged` watch.
+  /// so a predicate-carrying `EventOptions` is refused there: the untyped
+  /// `EventOptions` shape is shared, and the predicate only has meaning
+  /// on a `ResourceChanged` watch.
   #[test]
   fn a_predicate_is_refused_on_the_tag_keyed_channel() {
     let predicate = SubscriptionPredicate::new().domain("example.net").unwrap();

@@ -5,8 +5,8 @@
 #   SLO=1 ./up.sh      # audit build + debug logs + per-node log capture
 #                      # for the SLO harness (test_slo.py path evidence)
 #
-# Topology (after test_cluster.py shapes it): ring + chords, not a star
-# or a line. n1 is the join bootstrap; every other instance fetches the
+# Topology (after test_cluster.py shapes it): ring + chords. n1 is the
+# join bootstrap; every other instance fetches the
 # join token from it over HTTP.
 set -euo pipefail
 cd "$(dirname "$0")"

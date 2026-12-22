@@ -5,8 +5,8 @@
 //! Module boundary: the pump owns routing-domain sequencing (the route
 //! envelope, the in-memory route record, the durable terminal trace) and
 //! attaches to the delivery leg it pumps through (see
-//! `crate::session::inbound::DeliveryLeg`) — the leg's bounded frame queue
-//! and its pending-admission map — the outbound counterpart of the relay
+//! `crate::session::inbound::DeliveryLeg`), the leg's bounded frame queue
+//! and its pending-admission map, the outbound counterpart of the relay
 //! path in `crate::routing::forward`.
 //!
 //! Route-record terminal contract: the record is shared between this pump
@@ -16,14 +16,14 @@
 //! `Failed` is final and refuses every later update, while a failure
 //! reported after a recorded `Delivered` still overrides it. `Delivered`
 //! therefore means exactly "the origin enqueued the full body and the
-//! end frame onto its session" — never "the peer consumed the stream" —
-//! and a downstream death — when its report reaches this node —
+//! end frame onto its session", never "the peer consumed the stream".
+//! A downstream death, when its report reaches this node,
 //! deterministically ends the record `Failed(StreamInterrupted)` under
 //! either ordering. The durable route-trace twin mirrors that contract:
 //! a refused end-of-stream update
 //! skips the durable `Delivered` write here, and the read loop's late
 //! failure handler revises the same trace id's durable terminal to
-//! `Failed(StreamInterrupted)` — so the durable evidence converges with
+//! `Failed(StreamInterrupted)`, so the durable evidence converges with
 //! the in-memory record under either writer ordering. The pump
 //! deliberately does not poll the record mid-flight (at-most-once data
 //! plane; the consumer-facing interruption is the typed end reason), so
@@ -72,10 +72,9 @@ fn register_admission(
 /// Streams one admitted body as ordered bounded chunks through the
 /// delivery leg, advancing the route record's forwarded-bytes counter.
 /// Caller chunks larger than the wire's chunk bound are re-chunked into
-/// wire-legal slices here — chunk boundaries are transport-internal (the
+/// wire-legal slices here: chunk boundaries are transport-internal (the
 /// receiver reassembles the body), so one choke point keeps every
-/// caller's body deliverable instead of failing it after the open was
-/// already admitted. Returns the wire failure if the leg's queue dies
+/// caller's body deliverable. Returns the wire failure if the leg's queue dies
 /// mid-stream.
 async fn pump_chunks(
   leg: &DeliveryLeg, routes: &RouteTable, trace_id: &TraceId, mut body: BodyStream,
@@ -111,12 +110,12 @@ async fn pump_chunks(
 ///
 /// `route` is the origin's decided route: the planned path carried in the
 /// envelope and the topology graph that observes the attempt's terminal
-/// outcome. `None` is a direct delivery — no envelope, and nothing for the
+/// outcome. `None` is a direct delivery: no envelope, and nothing for the
 /// graph to learn.
 ///
 /// Every post-admission exit is one terminal decision: a completed body ends
-/// the stream `Completed`, and every failure — a body read error, a failed
-/// or cancelled chunk pump, or a completion that cannot be delivered — ends
+/// the stream `Completed`, and every failure (a body read error, a failed
+/// or cancelled chunk pump, or a completion that cannot be delivered) ends
 /// it `Interrupted`, so the destination's consumer never waits forever on a
 /// stream this node already gave up on. The delivery is
 /// best-effort by construction: when the session queue is already closed the
@@ -155,7 +154,7 @@ pub(crate) async fn run_outbound(
   // charges the path's edges. A pre-queue exit (a dead session, a
   // saturated pending map, an envelope or encode error, a closed frame
   // queue) never left this node, and a caller body-stream error is the
-  // caller's payload failing rather than the route: neither says anything
+  // caller's payload failing: neither says anything
   // about the path, so neither records a graph outcome.
   macro_rules! terminal {
     ($kind:expr) => {{
@@ -242,9 +241,8 @@ pub(crate) async fn run_outbound(
   // Wait for the destination's current-process admission before streaming
   // body chunks; a dead session resolves the wait with StreamInterrupted.
   // The wait is bounded by the admission deadline: a peer that accepts
-  // the open but never acknowledges it fails the stream typed instead of
-  // parking the pump, which is the only bound left when session liveness
-  // is disabled.
+  // the open but never acknowledges it fails the stream typed, and this is
+  // the only bound left when session liveness is disabled.
   let deadline = leg.admission_deadline();
   let outcome: AckOutcome = match tokio::time::timeout(deadline, ack_rx).await {
     Ok(outcome) => outcome.unwrap_or(Err(ErrorKind::StreamInterrupted)),
@@ -278,8 +276,8 @@ pub(crate) async fn run_outbound(
 
   if let Err(kind) = pump_chunks(&leg, &routes, &trace_id, request.body).await {
     // The destination already runs a consumer for this stream: the failure
-    // must terminate it explicitly on the wire rather than leaving it
-    // waiting on a body that will never continue. The route carried the
+    // must terminate it explicitly on the wire, so the consumer never waits
+    // on a body that will never continue. The route carried the
     // open, so the failure is the caller's payload and records no graph
     // outcome.
     debug!(
@@ -309,18 +307,15 @@ pub(crate) async fn run_outbound(
   }
   // End-of-stream terminal: enqueue completion records `Delivered`
   // through the route table's monotonic terminal machine. When a late
-  // mid-flight failure already terminalised the record, the machine
-  // refuses this update and keeps `Failed(StreamInterrupted)` final —
-  // that refusal is the contract, not a lost update: `Delivered`
-  // states that the full body and end left this node, never that the
-  // peer consumed them. The refused tail also skips the `RouteChanged`
-  // emit and the durable `Delivered` twin: the read loop's late-failure
-  // flip emits the nudge and persists the durable revision instead (the
-  // other half of the durable twin's mirror), so the durable trace ends
-  // `Failed(StreamInterrupted)` under either writer ordering instead of
-  // keeping a contradicted `Delivered` for the whole retention window. A
-  // poisoned table lock keeps the legacy behavior (emit plus persist)
-  // rather than guessing.
+  // mid-flight failure already terminalised the record, that machine
+  // refuses this update and keeps `Failed(StreamInterrupted)` final:
+  // `Delivered` states that the full body and end left this node, never
+  // that the peer consumed them. The refused tail also skips the
+  // `RouteChanged` emit and the durable `Delivered` twin, and the read
+  // loop's late-failure flip emits the nudge and persists the durable
+  // revision instead (the other half of the durable twin's mirror), so the
+  // durable trace ends `Failed(StreamInterrupted)` under either writer
+  // ordering. A poisoned table lock keeps emitting and persisting the tail.
   record_route_terminal(
     &routes,
     &events,
@@ -474,7 +469,7 @@ mod route_terminal_contract_tests {
   }
 
   /// Pump-side half of the terminal contract: once a mid-flight failure is
-  /// recorded, the end-of-stream `Delivered` must not overwrite it — the
+  /// recorded, the end-of-stream `Delivered` must not overwrite it: the
   /// route table's monotonic terminal machine refuses the update, so the
   /// origin's final answer stays `Failed` when the failure lands before the
   /// pump's tail.
@@ -496,9 +491,9 @@ mod route_terminal_contract_tests {
     );
   }
 
-  /// The other half: a failure reported after the pump's `Delivered` —
-  /// the realistic ordering, since the post-admission failure report
-  /// trails the tail — still overrides the recorded success.
+  /// The other half: a failure reported after the pump's `Delivered`
+  /// (the realistic ordering, since the post-admission failure report
+  /// trails the tail) still overrides the recorded success.
   #[test]
   fn late_failure_overrides_a_recorded_delivered() {
     let trace_id = trace(2);
@@ -561,17 +556,16 @@ mod pump_tail_durable_tests {
   /// The refused tail must not persist a durable `Delivered`: when a late
   /// mid-flight failure already terminalises the route record `Failed`, the
   /// pump's end-of-stream `Delivered` is refused by the monotonic terminal
-  /// machine — and the refused tail skips the durable `Delivered` twin too,
+  /// machine, and the refused tail skips the durable `Delivered` twin too,
   /// so the durable trace keeps the read loop's revised
-  /// `Failed(StreamInterrupted)`
-  /// instead of contradicting it for the whole retention window.
+  /// `Failed(StreamInterrupted)`.
   #[tokio::test]
   async fn refused_tail_skips_the_durable_delivered_twin() {
     let sink = crate::routing::trace::TraceSink::test_sink().await;
     let trace_id = trace(31);
     let routes: RouteTable = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
     crate::routing::insert_route(&routes, 8, RouteRecord::new(trace_id.clone(), node(2))).unwrap();
-    // The late failure landed first: the record is already terminal.
+    // The late failure is recorded first: the record is already terminal.
     update_route(&routes, &trace_id, |record| {
       record.update(RouteState::Failed(ErrorKind::StreamInterrupted));
     });
@@ -618,8 +612,7 @@ mod pump_tail_durable_tests {
       RouteState::Failed(ErrorKind::StreamInterrupted)
     );
     // ... and the durable twin never received the contradicted
-    // `Delivered`: without the skip, this pump persisted exactly one
-    // durable `Delivered` terminal on the refused tail.
+    // `Delivered`.
     assert!(
       drained_records(&sink).await.is_empty(),
       "a refused tail must not persist a durable Delivered"
@@ -697,10 +690,9 @@ mod body_failure_tests {
 
   /// Regression: a body that fails after admission must end the
   /// destination's stream explicitly. The session queue sees the open, the
-  /// chunks produced before the failure, and then an INTERRUPTED end — never
-  /// a bare return that leaves the remote consumer waiting on a body that
-  /// will never continue — and the origin's route record still ends with the
-  /// typed failure.
+  /// chunks produced before the failure, and then an INTERRUPTED end, so the
+  /// remote consumer never waits on a body that will never continue. The
+  /// origin's route record still ends with the typed failure.
   #[tokio::test]
   async fn body_failure_ends_the_remote_stream_with_an_interrupted_end() {
     let trace_id = trace(51);
@@ -1031,8 +1023,7 @@ mod learned_topology_tests {
     );
   }
 
-  /// The learned topology observes the route, not the caller's payload and
-  /// not a delivery this node never attempted: a caller body-stream error
+  /// The learned topology observes the route: a caller body-stream error
   /// and a pre-queue exit (a dead first-hop session) both leave the planned
   /// path's edges uncharged.
   #[tokio::test]
@@ -1042,7 +1033,7 @@ mod learned_topology_tests {
     let path = vec![node(2), destination.clone()];
 
     // A caller body-stream error after admission: the route carried the
-    // open, so the failure is the payload's, not the path's.
+    // open, so the failure is the payload's.
     let trace_id = trace(63);
     let routes: RouteTable = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
     crate::routing::insert_route(

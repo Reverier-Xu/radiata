@@ -124,8 +124,8 @@ async fn storage_runtime_success_orders_storage_probe_before_identity_and_releas
   assert_eq!(handle.status(), NodeStatus::Running,);
   // The startup order is a prefix property: after the identity init the
   // recovery plane's first tick appends its own reads (the departed prune
-  // and the finding-#4 known-online seeding), so the observation is
-  // asserted as a prefix, not an exact sequence.
+  // and the known-online seeding), so the observation is asserted as a
+  // prefix of the recorded sequence.
   assert!(
     providers.events.events().starts_with(FRESH_START_EVENTS),
     "startup must open and probe storage, then probe key capabilities, then run identity calls: {:?}",

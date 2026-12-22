@@ -57,7 +57,7 @@ async fn redb_crash_child_entry() {
   super::store::select_crash_point(point);
   let factory: Arc<dyn StorageFactory> = Arc::new(RedbStoreFactory::new(directory.into()));
   // The parent released the store before spawning this process: retry
-  // the cross-process release window instead of panicking before the
+  // through the cross-process release window so the child reaches the
   // scripted crash point.
   let storage =
     test_util::crash_reopen::open_provider_with_lock_retry(&factory, requirements()).await;

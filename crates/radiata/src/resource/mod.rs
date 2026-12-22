@@ -243,7 +243,7 @@ pub struct ResourceVersion {
 }
 
 impl ResourceVersion {
-  /// Rebuilds an exact version tuple an observer previously read out of
+  /// Rebuilds an exact version tuple an observer read out of
   /// a public view. Conditional removal compares the whole tuple, so a
   /// caller that stores or forwards observations across a process
   /// boundary (an HTTP service, a job queue) must be able to put the
@@ -332,7 +332,7 @@ struct ResourceRecordBodyWire {
   #[n(5)]
   labels: Vec<(String, String)>,
   /// Host wall-clock UNIX milliseconds, signed (pre-epoch readings stay
-  /// negative instead of collapsing onto the epoch) — the tuple's first
+  /// negative and never collapse onto the epoch): the tuple's first
   /// element.
   #[n(6)]
   timestamp_millis: i64,
@@ -342,8 +342,8 @@ struct ResourceRecordBodyWire {
   /// the same timestamp (the tuple's third element).
   #[n(8)]
   removal_rank: u64,
-  /// Whether this record removes the named resource rather than asserting
-  /// live metadata.
+  /// Whether this record removes the named resource, asserting removal
+  /// evidence over live metadata.
   #[n(9)]
   removed: bool,
 }
@@ -486,8 +486,8 @@ impl ResourceRecord {
     self.removal_rank
   }
 
-  /// Whether this record removes the named resource rather than asserting
-  /// live metadata.
+  /// Whether this record removes the named resource, asserting removal
+  /// evidence over live metadata.
   pub(crate) const fn removed(&self) -> bool {
     self.removed
   }
@@ -757,8 +757,8 @@ mod tests {
   // ---- Timestamp-maximum tuple algebra ----
 
   /// The tuple order is total, antisymmetric, transitive; max-reduction is
-  /// commutative, associative, and idempotent — exhaustively over a small
-  /// permutation space that varies every tuple dimension.
+  /// commutative, associative, and idempotent, checked exhaustively over
+  /// a small permutation space that varies every tuple dimension.
   #[test]
   fn tuple_order_algebra_holds_exhaustively() {
     let n1 = ResourceName::parse("radiata.woooo.tech/resources/obj-1").unwrap();

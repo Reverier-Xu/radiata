@@ -33,10 +33,10 @@
 //! precondition: the candidate is always admitted, but acceptance never
 //! promises it becomes or stays the winner, so a concurrent
 //! read-modify-write can silently lose its update. A caller that must
-//! know reads the mutation view the task's `wait` returns —
-//! [`accepted`](crate::ResourceMutationView::accepted) versus
-//! [`is_current_winner`](crate::ResourceMutationView::is_current_winner)
-//! — or pins the observed tuple as a precondition.
+//! know reads the mutation view the task's `wait` returns
+//! ([`accepted`](crate::ResourceMutationView::accepted) versus
+//! [`is_current_winner`](crate::ResourceMutationView::is_current_winner)),
+//! or pins the observed tuple as a precondition.
 //!
 //! Business read-modify-write therefore pins the exact observed tuple
 //! as a precondition. The tuple survives process boundaries: read it
@@ -45,22 +45,23 @@
 //! [`ResourceVersion::from_parts`](crate::ResourceVersion::from_parts),
 //! and commit conditionally. A raced write fails as
 //! [`ErrorKind::Conflict`](crate::ErrorKind::Conflict) from the admitted
-//! task's `wait` instead of landing quietly; removal is conditional the
+//! task's `wait`; removal is conditional the
 //! same way through [`node.leave`](crate::NodeHandle::leave)'s
 //! resource-plane sibling [`Resources::delete`](crate::Resources::delete).
 //!
 //! Scope the comparison honestly: the precondition protects **this
-//! node's one observation** — the expected tuple is re-verified against
-//! the stored winner inside the commit's own snapshot — it is not a
-//! cluster-wide serialization order, and nothing like a globally
+//! node's one observation**, the expected tuple re-verified against
+//! the stored winner inside the commit's own snapshot. It is a local
+//! check: no cluster-wide serialization order exists, and nothing like a
+//! globally
 //! monotonic resourceVersion exists. Two partitioned writers can each
 //! pin the same observed tuple and each commit on their own side; the
-//! register's timestamp-maximum tuple, not the comparison, still
+//! register's timestamp-maximum tuple still
 //! elects one winner every replica converges to. The ordering tolerates
 //! the clock anomalies wall time itself settles: a rolled-back clock
 //! makes a later local write lose (harmlessly accepted), and a
 //! future-dated writer dominates until wall time catches up. An
-//! accepted candidate that is not the winner — the **accepted loser** —
+//! accepted candidate that is not the winner (the **accepted loser**)
 //! is exactly what
 //! [`ResourceMutationView`](crate::ResourceMutationView) reports, and
 //! the correction path is ordinary convergence: read the current view,
@@ -78,15 +79,14 @@
 //! beats a late-arriving live value by tuple order and anti-entropy
 //! re-establishes the removal. A replica that reconnects after more
 //! than a window offline may therefore re-introduce its pre-removal
-//! rows, and already-deleted data can surface again briefly —
+//! rows, and already-deleted data can surface again briefly,
 //! re-converged away wherever the evidence still survives, while past
-//! a reclaimed window the cluster no longer remembers the deletion at
+//! a reclaimed window the cluster does not remember the deletion at
 //! all and a reappearing row can stay. An integration whose offline
-//! tolerance exceeds the window treats remote removals as expiring,
-//! not permanent. The window is also the basis on which a node treats a
-//! gone register key as reclaimed knowledge, so it is a cluster-wide
-//! contract: keep it uniform across a cluster, and raise it when peers
-//! may be offline longer than it.
+//! tolerance exceeds the window treats remote removals as expiring. The window
+//! is also the basis on which a node treats a gone register key as reclaimed
+//! knowledge, so it is a cluster-wide contract: keep it uniform across a
+//! cluster, and raise it when peers may be offline longer than it.
 //!
 //! ```
 //! use radiata::{
@@ -97,7 +97,7 @@
 //! /// Commits the conditional write a worker performs after the
 //! /// observed version traveled through a queue: the tuple is rebuilt
 //! /// exactly, admission accepts the compare-and-swap, and the effect is
-//! /// awaited through the task — a raced write surfaces as
+//! /// awaited through the task: a raced write surfaces as
 //! /// `ErrorKind::Conflict` from `wait`.
 //! async fn commit_update(
 //!     node: &NodeHandle,
@@ -122,14 +122,15 @@
 //! # 2. The any-one-route connectivity contract
 //!
 //! A node is connected when **at least one** authenticated path to the
-//! cluster exists — never only when a specific topology is up. The
+//! cluster exists. Connectivity never requires a specific topology to be
+//! up. The
 //! recovery plane never expands the topology of a connected node; it
 //! dials candidates from the member table only while the node is fully
 //! isolated, with bounded fan-out and backoff. That verdict is a local
 //! one: a single authenticated path joins the node to its component and
 //! quiesces recovery, and it says nothing about how far the component
 //! reaches. From one route to a converged cluster the stages stay
-//! distinct — bridge discovery (below), each dial under its bounded
+//! distinct: bridge discovery (below), each dial under its bounded
 //! connect and authentication deadlines, whatever transfer size and
 //! relay-path length the route carries, and only then the
 //! reconciliation plane
@@ -137,34 +138,34 @@
 //! spreading membership descriptors, issuer
 //! trust bindings, resource rows, and removal tombstones as
 //! receiver-evidenced exchanges hop by hop, so a wider topology only
-//! shortens paths — it is never a convergence requirement.
+//! shortens paths; it is never a convergence requirement.
 //!
 //! The **connection-degree maintenance plane** complements that
 //! contract: while a node's live session count sits below its target
 //! degree, a periodic tick (30 seconds, purely local) dials uniformly
 //! random unconnected members until the target is reached. The target
-//! is the derived `k(n)` for a cluster of `n` active members — the
+//! is the derived `k(n)` for a cluster of `n` active members (the
 //! smallest `k` keeping the expected number of isolated vertices under
-//! the ten-percent connectivity threshold — and
+//! the ten-percent connectivity threshold), and
 //! [`with_connection_degree`](crate::NodeConfig::with_connection_degree)
 //! overrides it for topologies the library cannot know (a single
-//! public-IP relay needs one link, not seven). The degree is a
-//! maintenance target, never a functional gate: below target everything
+//! public-IP relay needs one link). The degree is a
+//! maintenance target: below target everything
 //! keeps working, the maintenance plane itself never prunes, and only a
 //! fully offline node falls back to the recovery plane's high-frequency
 //! backoff. One deliberate exception keeps the contract honest across
 //! a partition: a healthy node that still has unconnected members and
 //! holds no bridge edge of its own maintains a low-frequency bridge probe
-//! — at most one dial of a uniformly random unconnected member per five
-//! minutes — because two sub-partitions each already meshed at or above
+//! (at most one dial of a uniformly random unconnected member per five
+//! minutes), because two sub-partitions each already meshed at or above
 //! target have a zero deficit budget and a quiesced recovery plane, and
 //! that probe is the only automatic re-bridge attempt.
 //!
 //! A bridge that lands is a one-shot edge, deliberately: the probe dials
 //! through the same maintenance path as a deficit batch but carries its
 //! own edge class, and the plane probes no further while a probe edge is
-//! live — so a node dials at most **one** bridge edge, not one per
-//! five-minute bracket. The pick is uniformly random among unconnected
+//! live, so a node dials at most **one** bridge edge at a time. The pick
+//! is uniformly random among unconnected
 //! members, so the one shot can land on a same-side peer; that edge is
 //! still kept (a cut would re-split what it joined), and the node does not
 //! probe again until it retires. An operator that must guarantee a
@@ -172,21 +173,21 @@
 //! The edge is never reclaimed by the recovery plane's redundancy
 //! pruning: it is the route across the partition it healed, so a cut
 //! would re-split what the probe just joined. It retires with its
-//! session — peer offline, teardown, or node shutdown — and the next
+//! session, peer offline, teardown, or node shutdown, and the next
 //! eligible tick probes again.
 //!
 //! The one-edge cap is bounded in time, because a same-side landing would
 //! otherwise spend the node's only probe for its whole lifetime: after an
 //! hour the probe plane reclaims its own edge and re-probes in the same
 //! tick, skipping the peer it just released. That rotation cannot cost a
-//! real bridge — while the probe edge is the node's only cross-partition
+//! real bridge: while the probe edge is the node's only cross-partition
 //! link, every remaining unconnected member is on the far side, so the
-//! replacement lands on one of them. A stable cluster therefore does
-//! **not** densify: its steady-state session count stays the degree
+//! replacement lands on one of them. A stable cluster therefore keeps
+//! its steady-state session count at the degree
 //! target plus the caller's own topology, plus at most that one bridge.
 //!
 //! Which transport carries a route is never inferred: every dial and
-//! bind resolves its transport from the endpoint's scheme alone — the
+//! bind resolves its transport from the endpoint's scheme alone: the
 //! built-in `tls://`, `wss://`, and `tcp://` forms, or the registered
 //! scheme name of a custom transport provider. There is no automatic
 //! preference or scoring between transports; a multi-homed member's
@@ -195,7 +196,7 @@
 //! transport choice, and confidentiality rides the same choice: the
 //! session handshake always authenticates identities over whatever
 //! medium the endpoint names, but a plaintext-class endpoint (`tcp://`,
-//! a custom medium) encrypts nothing — business encryption
+//! a custom medium) encrypts nothing: business encryption
 //! requirements are the caller's responsibility, discharged by
 //! choosing TLS-class endpoints or a transport provider that ciphers
 //! its own stream.
@@ -203,8 +204,7 @@
 //! [`RecoveryView`](crate::RecoveryView) reports the any-one-route
 //! contract: `is_connected` means "at least one path", and
 //! `unreachable_members` is a bounded diagnostic counter of members the
-//! recovery plane has not reached yet — not a loss list and not a
-//! connectivity verdict.
+//! recovery plane has not reached yet.
 //! [`node.connection_degree()`](crate::NodeHandle::connection_degree)
 //! reports the
 //! degree contract: the effective target, the live session count, and
@@ -212,7 +212,7 @@
 //! is the operator's signal that the network (or the peers' published
 //! endpoints) cannot carry the mesh the degree contract asks for.
 //! Convergence after a partition is bounded by whichever stage is the
-//! bottleneck, never by any fixed topology. A fully isolated node
+//! bottleneck. A fully isolated node
 //! redials the member table on the recovery backoff until one route
 //! lands, and a node still below target adds one deficit-sized top-up
 //! batch per 30 seconds; two sub-partitions each already meshed at or
@@ -246,7 +246,7 @@
 //! removal tombstones converge under one contract, the reconciliation
 //! plane: peers compare **range fingerprints** over their row sets and
 //! exchange row bytes only where the receiving side proves it lacks
-//! them — the one bounded exception is the eager piggyback below. A
+//! them (the one bounded exception is the eager piggyback below). A
 //! push to a peer that may already hold a row is exactly the per-edge
 //! duplication this contract exists to eliminate, so a changed row
 //! crosses each edge at most once per lacking receiver, whatever the
@@ -254,46 +254,45 @@
 //! the authenticated sessions the connection planes maintain.
 //!
 //! Each converged key space (a **lane**) is indexed by content: every
-//! row's `(key, content)` pair is hashed by a frozen digest function —
-//! the first eight bytes of SHA-256 over the canonical CBOR encoding
-//! of the pair, a wire-contract constant — and any digest range
+//! row's `(key, content)` pair is hashed by a frozen digest function
+//! (the first eight bytes of SHA-256 over the canonical CBOR encoding
+//! of the pair, a wire-contract constant), and any digest range
 //! aggregates to the pair `(count, xor of digests)`. The pair forms a
 //! commutative group, so any range's fingerprint is the difference of two
 //! prefix fingerprints, and two peers that agree on a range's fingerprint hold
 //! the same rows there (the remaining disagreement needs a digest collision
 //! *and* a matching count, bounded far below any operational catalog). Merge
-//! semantics stay where they always were — in the lane's row content
-//! and its apply path — so reconciliation changes how rows travel,
-//! never who wins.
+//! semantics live in the lane's row content and its apply path, so
+//! reconciliation decides how rows travel and the lane decides who wins.
 //!
 //! One protocol stream carries six message kinds, every message naming
 //! its lane:
 //!
-//! - `ROOT` — the sender's whole-lane aggregate, exchanged when a session is
+//! - `ROOT` - the sender's whole-lane aggregate, exchanged when a session is
 //!   established and on the quiet detection cadence.
-//! - `HINT` — a best-effort notice that these ranges changed. Hints may be
+//! - `HINT` - a best-effort notice that these ranges changed. Hints may be
 //!   lost, duplicated, or ignored; one that matches the local fingerprints is
 //!   answered with silence.
-//! - `OFFER` — the sender's fingerprints for negotiated subranges.
-//! - `NEED` — the ranges whose rows the sender lacks: the side that observes
+//! - `OFFER` - the sender's fingerprints for negotiated subranges.
+//! - `NEED` - the ranges whose rows the sender lacks: the side that observes
 //!   itself lacking asks, the other side answers.
-//! - `ROWS` — row payloads, applied idempotently through the lane's merge
+//! - `ROWS` - row payloads, applied idempotently through the lane's merge
 //!   semantics.
-//! - `DONE` — the round-close receipt: the sender's whole-lane state digest.
+//! - `DONE` - the round-close receipt: the sender's whole-lane state digest.
 //!   Matching tokens when both sides close the same round are a cheap agreement
 //!   proof; completeness is always re-established by fingerprint evidence,
 //!   never by counting messages.
 //!
 //! Divergence is isolated by multi-way search: each OFFER round splits
 //! a divergent range into four children (the fan-out `b = 4`, a
-//! constant, not a negotiation parameter), so every divergence
-//! isolates in a bounded logarithmic descent — the whole digest space
+//! fixed constant), so every divergence
+//! isolates in a bounded logarithmic descent: the whole digest space
 //! isolates in 32 OFFER rounds, and any narrower range in at most 34
 //! (the last split child inherits the division remainder). Two short circuits
 //! skip the search entirely: a side whose range is empty sends its rows
 //! directly (the peer's empty fingerprint is itself proof of lack),
 //! and a side holding nothing in the range sends NEED. Those two
-//! paths are the only ways row bytes cross a session — the
+//! paths are the only ways row bytes cross a session: the
 //! **receiver-evidenced payload rule**.
 //!
 //! Concurrency is bounded on both sides of an edge. Each session
@@ -301,15 +300,15 @@
 //! node serializes further: while any engine of a lane has a round
 //! open, the node holds sibling sessions' hints and its own queued
 //! root initiations (the prime and cadence drives), while a peer's
-//! inbound ROOT arriving mid-round is dropped rather than held (a
+//! inbound ROOT arriving mid-round is dropped (a
 //! stale whole-lane claim must not initiate; the cadence refresh
-//! replaces it) — all holds bounded at eight entries per lane;
-//! responses are never held — a peer's initiation must always
-//! answer, or two nodes holding each other's hints would deadlock). Whole-lane
-//! initiations are ordered: the data-poorer side of an edge — the `(count,
-//! xor)`-lesser root — initiates, so the richer side never pushes
+//! replaces it), with all holds bounded at eight entries per lane;
+//! responses are never held, because a peer's initiation must always
+//! answer, or two nodes holding each other's hints would deadlock. Whole-lane
+//! initiations are ordered: the data-poorer side of an edge (the `(count,
+//! xor)`-lesser root) initiates, so the richer side never pushes
 //! from a stale claim. Lost messages always recover through the
-//! cadence ROOT exchange, never through re-sending payloads.
+//! cadence ROOT exchange; payloads are never re-sent.
 //!
 //! ## Triggers and adaptation
 //!
@@ -319,42 +318,41 @@
 //!   only the lanes whose key spaces changed (a quiet steady state scans
 //!   nothing) and leaves each peer's engine as one coalesced HINT. Rows a
 //!   consumer applies fan out to the sibling engines at apply time, so a change
-//!   propagates hop by hop as hints — the epidemic wave carries summaries,
-//!   never payloads.
+//!   propagates hop by hop as hints: the epidemic wave carries summaries, never
+//!   payloads.
 //! - **Eager-delta**: on a healthy link, the originator's local-write path
 //!   piggybacks the changed rows onto the HINT under a 4 KiB budget; applied
 //!   idempotently, it usually makes the negotiation unnecessary. It is the
-//!   plane's only unsolicited payload — bounded, and disabled on links the
+//!   plane's only unsolicited payload: bounded, and disabled on links the
 //!   profile distrusts.
 //! - **The quiet cadence**: every 32 sync ticks (32 seconds at the default
-//!   one-second tick) a bounded rotation of peers exchanges ROOTs — the
+//!   one-second tick) a bounded rotation of peers exchanges ROOTs: the
 //!   loss-recovery backstop that heals any drift no message ever observed. On a
 //!   weak link the cadence runs four times as often, every 8 ticks.
 //! - **Link profiles**: each session tracks an EWMA of admission round-trip
 //!   time and dispatch loss. A link is *weak* when loss reaches 10% or RTT
-//!   reaches 1.5 s, and the verdict drives exactly three knobs — the cadence
+//!   reaches 1.5 s, and the verdict drives exactly three knobs: the cadence
 //!   multiplier above, an undelivered hint's retry on a doubling backoff of 1,
 //!   2, 4, 8 ticks (then the cadence absorbs the loss), and the eager-delta
-//!   toggle. All three spend summary redundancy only: the payload path is not a
-//!   knob, and a weak link's premium is retry latency, never duplicate bytes.
+//!   toggle. All three spend summary redundancy only: the payload path stays
+//!   fixed, and a weak link's premium is retry latency.
 //! - **Pruning and the epoch index**: the incremental scan also prunes engine
 //!   rows the store superseded (a revision bump, a lost last-writer-wins race)
 //!   and tombstones the cleanup checkpoint already collected, so a newly
 //!   connected peer receives the lane's current truth, never its history.
 //!
-//! The name is plain [`ResourceName`](crate::ResourceName) parsing —
+//! The name is plain [`ResourceName`](crate::ResourceName) parsing:
 //! pure setup with no node involved, so it doubles as an executed
 //! doctest: the category is fixed to `resources`, and any other
 //! category fails the parse with
-//! [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) instead
-//! of hiding behind `no_run`.
+//! [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput).
 //!
 //! ```
 //! use radiata::ResourceName;
 //!
 //! let name = ResourceName::parse("example.woooo.tech/resources/edge")?;
 //! assert_eq!(name.as_str(), "example.woooo.tech/resources/edge");
-//! // Any other category — this example's old `config` — is `InvalidInput`.
+//! // Any other category, such as `config`, is `InvalidInput`.
 //! assert!(ResourceName::parse("example.woooo.tech/config/edge").is_err());
 //! # Ok::<(), radiata::Error>(())
 //! ```
@@ -364,9 +362,9 @@
 //! # use radiata::ResourceName;
 //! // A resource another member wrote arrives through the plane: from
 //! // the business side it is a plain read once converged. Convergence
-//! // needs no verb — `node.sync()` exists to drive one round now (for
-//! // deterministic tests), not because the plane waits for it; a
-//! // bounded poll like this is the integration's own deadline.
+//! // needs no verb: `node.sync()` exists to drive one round now (for
+//! // deterministic tests); a bounded poll like this is the integration's own
+//! // deadline.
 //! let name = ResourceName::parse("example.woooo.tech/resources/edge")?;
 //! let mut waited = 0;
 //! let view = loop {
@@ -397,7 +395,7 @@
 //! the nodes the packet is forwarded through, excluding the planning node
 //! and ending at the destination. It must be non-empty, duplicate-free,
 //! inside [`NextHopView::remaining_hops`](crate::NextHopView::remaining_hops),
-//! and start at one of [`NextHopView::peers`](crate::NextHopView::peers) —
+//! and start at one of [`NextHopView::peers`](crate::NextHopView::peers);
 //! anything else fails closed at the route boundary. A plan may also stop
 //! short of the destination: the node holding its last entry then plans
 //! the remainder from itself.
@@ -406,23 +404,23 @@
 //! node's learned topology: every routed delivery the node observes
 //! records its path with a success or failure, and the policy answers
 //! with the success-rate weighted shortest path from this node to the
-//! destination — the path that has been working, around the edges that
+//! destination: the path that has been working, around the edges that
 //! have not. A learned path is simple by construction, which is what
 //! makes the walk loop-free: the plan is computed once at the origin and
 //! every hop follows it. While nothing has been learned for a
 //! destination, the policy falls back to the live peer a trace-keyed hash
-//! ranks first — a stable shuffle per delivery attempt — so multi-hop
+//! ranks first (a stable shuffle per delivery attempt), so multi-hop
 //! relay works out of the box: the relay that receives that single hop
 //! plans the rest from itself. Because a retry opens a fresh trace, each
-//! retry attempt takes a different fallback relay instead of repeating a
-//! failed one. Implement the trait to replace the default (a
-//! hub-and-spoke relay, a latency-aware plan, a shard-affine route):
+//! retry attempt takes a different fallback relay. Implement the trait to
+//! replace the default (a hub-and-spoke relay, a latency-aware plan, a
+//! shard-affine route):
 //!
 //! ```
 //! use radiata::{BoxFuture, NextHopView, NodeId, Result, RouteNextHop};
 //!
 //! /// Relays every unconnected destination through the first live
-//! /// peer in canonical order — a deterministic plan spelled out as
+//! /// peer in canonical order: a deterministic plan spelled out as
 //! /// a starting point.
 //! #[derive(Debug)]
 //! struct LowestPeerFirst;
@@ -451,7 +449,7 @@
 //! # fn demo() -> radiata::Result<()> {
 //! let mut registry = ExtensionRegistry::new();
 //! let tag = QualifiedTag::parse("example.woooo.tech/route-policies/lowest")?;
-//! // Arc::new(LowestPeerFirst) — or the built-in DefaultNextHop:
+//! // Arc::new(LowestPeerFirst), or the built-in DefaultNextHop:
 //! let policy: Arc<dyn RouteNextHop> = Arc::new(radiata::DefaultNextHop::default());
 //! registry.register_next_hop(tag.clone(), policy)?;
 //! // NodeConfig::new().with_route_policy(tag) selects it at build time;
@@ -470,9 +468,8 @@
 //! is the built-in defer lane: its implementation returns the trait's
 //! explicit defer signal, so such a stream keeps the node-level behavior;
 //! any other registered policy plans the route for its stream and is
-//! authoritative for it (its rejection fails the route instead of falling
-//! back). A caller policy may defer the same way to hand a stream back to
-//! the node-level policy.
+//! authoritative for it (its rejection fails the route). A caller policy may
+//! defer the same way to hand a stream back to the node-level policy.
 //!
 //! ```no_run
 //! # use radiata::{ExtensionRegistry, QualifiedTag, RouteNextHop, RoutingPolicy, StreamPolicy};
@@ -501,7 +498,7 @@
 //! outside the observed candidates fails closed at the route boundary.
 //!
 //! The built-in [`DefaultLoadBalancer`](crate::DefaultLoadBalancer) picks
-//! the first matching candidate — the default lane for label-addressed
+//! the first matching candidate: the default lane for label-addressed
 //! delivery, installed by the same default path as the routing policies.
 //! A different selection rule (spread the load, prefer a same-zone peer)
 //! is one registration away, and official and caller policies have no
@@ -510,7 +507,7 @@
 //! ```
 //! use radiata::{BoxFuture, CandidateNodeReader, LoadBalancingPolicy, NodeId, Result, Selector};
 //!
-//! /// Spreads matching destinations by a stable per-selector shuffle —
+//! /// Spreads matching destinations by a stable per-selector shuffle:
 //! /// a sketch spelled out as a starting point.
 //! #[derive(Debug)]
 //! struct Shuffled;
@@ -561,9 +558,9 @@
 //! A caller that already knows the route names it in the target:
 //! [`StreamTarget::Path`](crate::StreamTarget::Path) carries the ordered
 //! hops, excluding the sender and ending at the destination. Admission
-//! validates it — non-empty, duplicate-free, inside the hop budget, every
+//! validates it (non-empty, duplicate-free, inside the hop budget, every
 //! hop a known member, the first hop a live session, the last one the
-//! destination — and then every hop follows it exactly; no policy decides
+//! destination) and then every hop follows it exactly; no policy decides
 //! a hop of a caller-named path. Validation is reachability only: the
 //! origin checks what it can see, and each hop is verified by the node
 //! that has to forward to it.
@@ -597,14 +594,14 @@
 //! the failure upstream, so a relay that walked into a dead end
 //! mid-route heals inside the library (each alternative branch plans its
 //! own remainder). The first hop has no such search: the origin plans one
-//! route and dispatches once, and on a sparse branching topology — where
+//! route and dispatches once, and on a sparse branching topology (where
 //! no policy can know which neighbor leads toward the destination before
-//! anything has been learned — a plan that walks into a dead-end subtree
+//! anything has been learned) a plan that walks into a dead-end subtree
 //! fails the stream right at the origin, with the typed delivery error
 //! surfacing to the sender. Caller-level retry is the supported recovery
 //! there: make critical business flows idempotent (a receiver must
 //! tolerate a duplicate delivery), re-send on a delivery failure, and let
-//! each retry's fresh trace plan afresh — the same branching that fails
+//! each retry's fresh trace plan afresh: the same branching that fails
 //! one attempt is what makes a handful of them deliver, and every
 //! attempt's outcome is what the learned topology plans over next time.
 //!
@@ -613,7 +610,7 @@
 //! A protocol is one wire contract: a [`ProtocolTag`](crate::ProtocolTag)
 //! plus the [`PacketConsumer`](crate::PacketConsumer) that receives its
 //! streams. `accept` runs once per admitted stream, after the session's
-//! authentication and admission control — everything inside is
+//! authentication and admission control: everything inside is
 //! application meaning. Failing `accept` rejects that delivery; origin
 //! failures are caller errors, raised through
 //! [`Error::caller`](crate::Error::caller) (or the typed
@@ -621,7 +618,7 @@
 //! never mistakes them for its own faults.
 //!
 //! The consumer runs until the body's terminal item is consumed, while
-//! the session frees the admission slot when the end frame arrives — a
+//! the session frees the admission slot when the end frame arrives; a
 //! delivered body is always drained, never truncated mid-stream.
 //!
 //! ```
@@ -678,10 +675,10 @@
 //!
 //! ## Injecting a different custody provider
 //!
-//! When the key must live outside the metadata storage — on a separate
-//! volume, in an HSM, or in a cloud KMS — inject a provider on the
+//! When the key must live outside the metadata storage (on a separate
+//! volume, in an HSM, or in a cloud KMS), inject a provider on the
 //! builder. The same provider must back every restart of the node, or
-//! the persisted identity can no longer sign.
+//! the persisted identity cannot sign.
 //!
 //! ```no_run
 //! # use radiata::extension::StorageFactory;
@@ -702,15 +699,15 @@
 //! durable file-backed store (one directory, fsynced writes, mode-0600
 //! seeds from creation on unix, evidence-based reconciliation after
 //! crashes). [`adapters::ephemeral_key_store`](crate::adapters::ephemeral_key_store)
-//! holds keys in memory for tests and deliberately ephemeral nodes —
+//! holds keys in memory for tests and deliberately ephemeral nodes:
 //! identity bindings built on it do **not** survive a restart.
 //!
 //! ## The `KeyProvider` extension point
 //!
 //! The [`KeyProvider`](crate::extension::KeyProvider) trait hands the
 //! node creation, signing, and deletion over your keystore; the two
-//! `reconcile_*` methods are the crash-recovery contract — after a
-//! restart they report what actually landed, without assuming the
+//! `reconcile_*` methods are the crash-recovery contract: after a
+//! restart they report what actually committed, without assuming the
 //! outcome of an interrupted operation. Errors mean "this provider
 //! cannot answer right now": the runtime fails the operation closed
 //! and the caller retries; they never mean "the key is gone".
@@ -774,8 +771,8 @@
 //!
 //! Pass the provider to
 //! [`NodeBuilder::keys`](crate::NodeBuilder::keys); the same provider
-//! must back every restart of the node, or the persisted identity can
-//! no longer sign. For `file_key_store` that means the same directory,
+//! must back every restart of the node, or the persisted identity cannot
+//! sign. For `file_key_store` that means the same directory,
 //! durably mounted.
 //!
 //! # 7. Leaving the cluster: `node.leave`
@@ -785,7 +782,7 @@
 //! identity's local core metadata is deleted, and the node shuts down
 //! with the active-leave reason. Constructing the
 //! [`ReplaceIdentityAndDeleteOldCoreMetadata`](crate::ReplaceIdentityAndDeleteOldCoreMetadata)
-//! acknowledgement is the confirmation — it has no `Default`, so the
+//! acknowledgement is the confirmation: it has no `Default`, so the
 //! replacement cannot be issued by accident.
 //!
 //! The leave is journaled before any network effect, and once the
@@ -821,15 +818,16 @@
 //! and retires their pinned bindings in the same transaction. Issue one only
 //! when every node is online and reachable and node wall clocks agree within
 //! one second; the crate uses UNIX timestamps exclusively, so clock agreement
-//! rather than timezone configuration is the obligation. A node whose clock
-//! lags the watermark has its own tombstones treated as already collected —
+//! is the obligation.
+//! A node whose clock
+//! lags the watermark has its own tombstones treated as already collected:
 //! the documented cost of the watermark contract.
 //!
 //! # 8. Operations are tasks
 //!
-//! Every mutating verb — `join`, `leave`, `connect`, `disconnect`,
+//! Every mutating verb (`join`, `leave`, `connect`, `disconnect`,
 //! `revoke`, `cleanup`, the resource writes, `patch_metadata`, the
-//! listener and credential verbs — has the same two-step shape:
+//! listener and credential verbs) has the same two-step shape:
 //! **admission** is fast and does no IO, and the **effect** runs as an
 //! admitted task on the node's task manager.
 //!
@@ -842,7 +840,7 @@
 //!     .listeners()
 //!     .create(radiata::Endpoint::parse("tls://0.0.0.0:9443")?)
 //!     .await?;
-//! // The effect: `wait` resolves with the verb's historical return type
+//! // The effect: `wait` resolves with the verb's typed success type
 //! // (here a `ListenerView`) and its typed errors.
 //! let listener = task.wait().await?;
 //! # let _ = listener;
@@ -852,7 +850,7 @@
 //!
 //! `wait` is value-based: an already-terminal task resolves immediately,
 //! so a caller that admitted a task and only later reads its outcome
-//! never misses the transition. It is the only per-operation await —
+//! never misses the transition. It is the only per-operation await:
 //! nothing polls and nothing sleeps. A task the node's shutdown cancels
 //! before it settles fails with
 //! [`ErrorKind::ShuttingDown`](crate::ErrorKind::ShuttingDown); the two
@@ -864,23 +862,23 @@
 //!
 //! Pick by *who needs the outcome*, not by the verb:
 //!
-//! - **`task.wait()`** — this caller wants this one operation's result before
-//!   moving on. It hands back the verb's historical success type, so a
+//! - **`task.wait()`**: this caller wants this one operation's result before
+//!   moving on. It hands back the verb's typed success type, so a
 //!   read-modify-write (a conditional resource write, a descriptor revision
 //!   CAS) checks its typed [`ErrorKind::Conflict`](crate::ErrorKind::Conflict)
 //!   right here and retries. This is the primary pattern: admit, then wait.
-//! - **`node.tasks().get` / `node.tasks().list`** — this caller wants a status
+//! - **`node.tasks().get` / `node.tasks().list`**: this caller wants a status
 //!   snapshot without blocking: the phase, the attempt count, the time bounds,
 //!   the typed terminal error, and the payload of a succeeded task. Both read
 //!   the node-local table directly (no supervisor round trip) over the bounded
 //!   live-plus-terminal history; an unknown or evicted id reads as `None`. Use
 //!   them for a dashboard, an operator surface, or the "did it finish while I
 //!   was away" question.
-//! - **`node.watch::<TaskChanged>(...)`** — this caller wants to react to
+//! - **`node.watch::<TaskChanged>(...)`**: this caller wants to react to
 //!   *every* task transition of the node, streaming. It is a transient event
 //!   like the rest of the hub: a lagging subscriber observes
 //!   [`EventReceive::Lagged`](crate::EventReceive::Lagged) and re-reads through
-//!   `tasks().get/list` instead of assuming the missed transitions.
+//!   `tasks().get/list`.
 //!
 //! ```no_run
 //! # async fn demo(node: &radiata::NodeHandle) -> radiata::Result<()> {
@@ -905,13 +903,13 @@
 //!
 //! All of that observes memory, deliberately: the task table, the
 //! bounded terminal history, and `TaskChanged` live in the running
-//! process, and a restart loses the observation — never committed
-//! state. Durability is each effect's own footprint: a journaled leave
+//! process, and a restart loses the observation. Durability is each
+//! effect's own footprint: a journaled leave
 //! resumes from its durable record, an admitted resource write
 //! survives as its committed candidate, a revocation as its record.
 //! Whatever an effect never committed existed only as intent, and
-//! uncommitted business intent — a task admitted but not terminal when
-//! the process died — is the application's own to retain and re-drive
+//! uncommitted business intent (a task admitted but not terminal when
+//! the process died) is the application's own to retain and re-drive
 //! after a restart.
 //!
 //! Custom kinds extend the same surface: register a
@@ -924,17 +922,17 @@
 //!
 //! The event hub also carries a caller-owned, tag-keyed channel: choose
 //! an [`EventTag`](crate::EventTag) (a qualified tag, whose built-in
-//! domain is reserved — the crate's own events are the sealed types
+//! domain is reserved; the crate's own events are the sealed types
 //! above), then [`publish`](crate::NodeHandle::publish) opaque bytes
 //! under it and hand
 //! [`subscribe`](crate::NodeHandle::subscribe) receivers the same tag.
 //! Every item is a [`TaggedEvent`](crate::TaggedEvent) carrying the
 //! publishing tag and the payload; the core never inspects either. The
 //! channel keeps the hub's contract: bounded per-subscriber channels (a
-//! slow subscriber lags instead of blocking the publisher), no replay
+//! slow subscriber lags, so the publisher never blocks), no replay
 //! of publishes made before the subscription, and nothing retained
-//! across a restart — it is an in-process signaling surface, not a
-//! queue. For durable state, write it through the resource plane and
+//! across a restart: it is an in-process signaling surface. For durable
+//! state, write it through the resource plane and
 //! let the tagged channel point at it.
 //!
 //! ```no_run
@@ -956,7 +954,7 @@
 //! # 9. Deploying on low-performance devices
 //!
 //! **There is nothing to configure.** Build the node, form the
-//! cluster, send data — the defaults are the deployment. The library
+//! cluster, send data: the defaults are the deployment. The library
 //! ships exactly one timing profile and it is calibrated for the
 //! slowest supported device (slow flash, one or two cores, duty-cycled
 //! peers): a mixed cluster of fast and slow nodes runs on the same
@@ -966,29 +964,29 @@
 //!
 //! Two sizes are worth knowing, and the defaults already answer both:
 //!
-//! - **Memory** is roughly `queue bytes × live sessions` plus local diagnostics
+//! - **Memory** is roughly `queue bytes * live sessions` plus local diagnostics
 //!   and storage. The degree target shapes the steady-state count: about `k(n)`
 //!   maintenance sessions (seven at 64 members, growing with the logarithm of
 //!   the cluster), plus at most one bridge-probe session (it retires with its
 //!   session, or is reclaimed by the probe plane itself after an hour so the
-//!   probe keeps rotating) — the probe is a one-shot bridge attempt, not a
-//!   densification loop: the plane stops probing while a probe edge is live and
-//!   that edge retires rather than accumulating, so the count never drifts
-//!   toward a full mesh. Application-initiated and inbound (hub-side) sessions
-//!   stay on top of that. Plan against `(k(n) + 1) × queue bytes` plus the
-//!   caller's own edges — and, for the live number, the session count
+//!   probe keeps rotating): the probe is a one-shot bridge attempt, the plane
+//!   stops probing while a probe edge is live and that edge retires, so the
+//!   count never drifts toward a full mesh. Application-initiated and inbound
+//!   (hub-side) sessions stay on top of that. Plan against `k(n) + 1` sessions
+//!   of queue bytes plus the caller's own edges, and, for the live number, the
+//!   session count
 //!   [`node.connection_degree()`](crate::NodeHandle::connection_degree)
 //!   reports: a 64-node member at the defaults holds roughly `8 MiB` of
-//!   outbound queue capacity per live session — `8 MiB × 8 ≈ 64 MiB` at the
-//!   typical count (seven maintenance sessions plus one bridge), more on a hub.
+//!   outbound queue capacity per live session, so the typical count (seven
+//!   maintenance sessions plus one bridge) holds about `64 MiB`, more on a hub.
 //!   [`with_session_queue_limits`](crate::NodeConfig::with_session_queue_limits)
 //!   and the degree override are the two knobs that change it materially.
 //! - **Background load** is the reconciliation plane ([chapter
 //!   3](#3-how-state-converges-the-reconciliation-contract)) riding the sync
 //!   tick (one second by default,
 //!   [`with_anti_entropy_schedule`](crate::NodeConfig::with_anti_entropy_schedule)):
-//!   the tick's store scan is incremental — only lanes whose key spaces were
-//!   written since the last pass rescan, so a quiet node scans nothing — and a
+//!   the tick's store scan is incremental (only lanes whose key spaces were
+//!   written since the last pass rescan, so a quiet node scans nothing), and a
 //!   change costs one coalesced summary hint per live session plus the changed
 //!   rows themselves, which cross an edge only under the receiver-evidenced
 //!   rule or as the bounded eager piggyback, never as a whole-catalog re-send
@@ -997,25 +995,24 @@
 //!   rotation window (two peers per tick), so the per-tick cost is independent
 //!   of the connection degree: a denser node spreads its cadence exchanges
 //!   across consecutive ticks. The tick settles delivery verdicts off the tick
-//!   path, so a hub's per-tick hold-down stays at the dispatch cost rather than
-//!   the slowest peer's ack bound. The degree-maintenance tick adds bounded
-//!   work on two cadences: one deficit-sized dial batch per 30 seconds while a
-//!   node heals below target, and — healthy, not fully meshed, and holding no
-//!   probe edge — at most one bridge-probe dial per five minutes (the one-shot
-//!   re-bridge path of [chapter
-//!   2](#2-the-any-one-route-connectivity-contract)); a fully connected node
-//!   spends nothing, and a node already holding its bridge edge spends nothing
-//!   either.
+//!   path, so a hub's per-tick hold-down stays at the dispatch cost. The
+//!   degree-maintenance tick adds bounded work on two cadences: one
+//!   deficit-sized dial batch per 30 seconds while a node heals below target,
+//!   and (healthy, not fully meshed, and holding no probe edge) at most one
+//!   bridge-probe dial per five minutes (the one-shot re-bridge path of
+//!   [chapter 2](#2-the-any-one-route-connectivity-contract)); a fully
+//!   connected node spends nothing, and a node already holding its bridge edge
+//!   spends nothing either.
 //!
 //! Delivery across restarts stays the application's job (the data
 //! plane is at-most-once): a `Failed` or interrupted stream is a
 //! typed, bounded observation, not a silent loss. The chat example
-//! ships the reference pattern — queue locally, re-drive on the typed
+//! ships the reference pattern: queue locally, re-drive on the typed
 //! outcome, and let the bounded budgets turn congestion into fast
-//! failures instead of queueing.
+//! failures.
 //!
 //! The setters on [`NodeConfig`](crate::NodeConfig) are operator
-//! escape hatches for *measured* problems, not integration steps: the
+//! escape hatches for *measured* problems: the
 //! timing ones are cluster-wide contracts and must move together; the
 //! resource ones (queues, diagnostics budget, dial deadline) are safe
 //! to scale per device. Their contracts live on the type.

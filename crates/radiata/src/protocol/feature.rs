@@ -75,7 +75,7 @@ impl FeatureDefinition {
   /// contract fingerprint.
   ///
   /// The definition constructor is uniform: it does not reserve the
-  /// built-in domain. Reservation is a registration decision —
+  /// built-in domain. Reservation is a registration decision:
   /// [`crate::ExtensionRegistry::register_feature`] refuses caller
   /// definitions under that domain, while the explicit default path
   /// installs the official definitions.
@@ -521,7 +521,7 @@ mod tests {
     );
     // No registry-side reservation check: a mutated definition is an
     // ordinary definition, so the build either succeeds or fails on the
-    // ordinary graph rules — never on a built-in namespace reservation.
+    // ordinary graph rules.
     if let Err(error) = FeatureRegistry::build(definitions) {
       assert_ne!(
         error.context(),

@@ -1,9 +1,9 @@
 //! The built-in plaintext TCP transport.
 //!
 //! **Scope: closed intranet segments that cannot operate TLS 1.3.** The
-//! intended occupants are constrained IoT devices — microcontrollers
+//! intended occupants are constrained IoT devices (microcontrollers
 //! with kilobytes of RAM, no hardware acceleration, and no prospect of
-//! a TLS 1.3 stack — attached to a physically or administratively closed
+//! a TLS 1.3 stack) attached to a physically or administratively closed
 //! network segment. On this transport the operator owns
 //! confidentiality and integrity entirely: there is no encryption, no
 //! server certificate, and no man-in-the-middle protection at the
@@ -13,7 +13,7 @@
 //! confidentiality: never expose a `tcp://` listener to an untrusted
 //! network.
 //!
-//! The wire format is the framing layer's tag discipline — the same
+//! The wire format is the framing layer's tag discipline: the same
 //! bounds and keepalive semantics as the TLS classes, and the same
 //! single-frame join hint before the handshake.
 
@@ -55,7 +55,7 @@ impl Transport for PlainTransport {
     Box::pin(async move {
       let base = TcpListenerBase::bind(&endpoint, TransportScheme::Tcp).await?;
       // One unconditional runtime signal that the plaintext channel is
-      // live: the module docs own the standing guidance, but an operator
+      // live: the module docs own the standing guidance, and an operator
       // watching logs never sees a silent `tcp://` bind.
       tracing::warn!(
         bound = %base.local_endpoint(),

@@ -15,8 +15,8 @@ use crate::{Endpoint, Error, ListenerId, Result};
 /// The accept-loop backoff: every consecutive failed upgrade delays the
 /// next accept by one step, capped at `ACCEPT_BACKOFF_MAX_STEPS` steps,
 /// so a persistently broken accept cannot spin hot; one success clears
-/// the backoff. A single failed upgrade still costs nothing (the delay
-/// applies only from the second consecutive failure on).
+/// the backoff. A single failed upgrade costs nothing (the delay applies
+/// only from the second consecutive failure on).
 pub(super) const ACCEPT_BACKOFF_STEP: Duration = Duration::from_millis(100);
 pub(super) const ACCEPT_BACKOFF_MAX_STEPS: u32 = 5;
 
@@ -44,7 +44,7 @@ pub(super) async fn stop_listener(
     return Err(Error::not_found("listener"));
   };
   // Close only wakes the pending accept so it observes the shutdown;
-  // the address is released by dropping the listener — the removal
+  // the address is released by dropping the listener: the removal
   // above and the aborted accept task drop the last owners, so a
   // later rebind on the same port works.
   let _ = listener_handle.close().await;
@@ -90,8 +90,8 @@ mod stop_listener_tests {
   use crate::{ErrorKind, identity::ListenerId, runtime::supervisor::ListenerRegistry};
 
   /// A poisoned listener registry reports the registry's named internal
-  /// error instead of a generic one: the lock-poison diagnostic stays
-  /// uniform with the other shared tables.
+  /// error, so the lock-poison diagnostic stays uniform with the other
+  /// shared tables.
   #[tokio::test]
   async fn stop_listener_reports_the_named_listener_registry_error_on_a_poisoned_registry() {
     let listeners: ListenerRegistry = Arc::new(Mutex::new(BTreeMap::new()));

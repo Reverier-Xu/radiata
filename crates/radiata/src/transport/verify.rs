@@ -68,8 +68,7 @@ impl ServerCertVerifier for BootstrapCertVerifier {
     &self, _message: &[u8], _cert: &CertificateDer<'_>, _dss: &DigitallySignedStruct,
   ) -> Result<HandshakeSignatureValid, RustlsError> {
     // TLS 1.2 is compiled out and both configurations pin TLS 1.3, so this
-    // path is unreachable; refuse unconditionally instead of accepting
-    // anything.
+    // path is unreachable; the verifier refuses unconditionally.
     Err(PeerIncompatible::Tls12NotOffered.into())
   }
 

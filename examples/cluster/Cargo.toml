@@ -9,7 +9,7 @@ publish = false
 
 # A customer-style service built on the radiata library: an HTTP
 # resource getter/setter over a 9-instance sparse cluster. This crate is
-# intentionally OUTSIDE the radiata workspace — a customer project
+# intentionally OUTSIDE the radiata workspace: a customer project
 # depends on the published/path library and brings its own web stack.
 
 [dependencies]

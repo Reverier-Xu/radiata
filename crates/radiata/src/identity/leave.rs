@@ -9,7 +9,7 @@
 //! 2. The replacement key is created through the provider under that operation
 //!    id; an indeterminate create reconciles, never duplicates.
 //! 3. One resumable idempotent transaction swaps the local-identity singleton
-//!    to the replacement — after this commit the node is never the former
+//!    to the replacement: after this commit the node is never the former
 //!    identity again.
 //! 4. The old identity's domain metadata (trust, membership, resources, traces,
 //!    credentials, admissions, revocations) is wiped in bounded idempotent
@@ -66,8 +66,8 @@ const INTENT_KEY: &str = "leave";
 /// replacement coordinates. One record per store; presence means a leave
 /// is in progress and must resume before the node serves. The former
 /// key's create operation rides along because the key-deletion phase
-/// must drive the provider delete under that exact operation — the
-/// pairing the built-in key stores validate.
+/// must drive the provider delete under that exact operation, the pairing
+/// the built-in key stores validate.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct LeaveIntent {
   former_node: NodeId,
@@ -322,7 +322,7 @@ pub(crate) struct JournaledLeave {
 /// Phase J of the leave pipeline, before any network effect: journal the
 /// intent, then sign and persist the terminal record into the leave
 /// family (which the wipe deliberately spares). The intent leads so a
-/// crash in between resumes as "intent without record" — the record is
+/// crash in between resumes as "intent without record": the record is
 /// signed fresh because nothing was announced yet, by the startup resume
 /// or by a same-process re-drive alike. A crash after this phase resumes
 /// at startup with the same journaled record.
@@ -337,8 +337,8 @@ pub(crate) async fn journal_leave(
     // the record persist never completed (the first drive failed between
     // the two writes). Repair exactly like the startup resume: sign fresh
     // while the former key is still live. The identity swap cannot have
-    // happened — the swap runs strictly after this function returns a
-    // record — and a replacement-side identity without a record fails
+    // happened (the swap runs strictly after this function returns a
+    // record), and a replacement-side identity without a record fails
     // closed inside the repair.
     ensure_journaled_record(context, keys, store, entropy, &intent).await?;
     let record = self_leave_record(store, &intent.former_node)
@@ -467,7 +467,7 @@ async fn wipe_family(
       CommitWithReconcile::Committed => {}
       // A concurrent write raced the batch: restart the family scan with
       // a fresh snapshot; the bounded budget makes a permanent storm a
-      // typed failure instead of an unbounded retry.
+      // typed failure.
       CommitWithReconcile::Aborted => {
         retries += 1;
         if retries > WIPE_RETRIES {
@@ -597,8 +597,7 @@ async fn complete_leave(
 ///
 /// The whole phase sequence holds one writer permit: the phases are
 /// read-decide-commit sections that must not interleave with each other,
-/// and each phase's helper receives this permit instead of acquiring
-/// again.
+/// and each phase's helper receives this permit.
 pub(crate) async fn run_leave(
   store: &MetadataStore, keys: &Arc<dyn KeyProvider>, entropy: &dyn Entropy, stored: &StoreValue,
   intent: &LeaveIntent,
@@ -676,9 +675,8 @@ async fn begin_intent(
   };
   let payload: Arc<[u8]> = Arc::from(intent.encode()?);
   // Losing the Absent expectation to an external writer is transient:
-  // the bounded retries re-snapshot and re-prepare the same intent
-  // instead of surfacing the conflict to the caller (the wipe batches
-  // use the same bounded-retry precedent).
+  // the bounded retries re-snapshot and re-prepare the same intent (the
+  // wipe batches use the same bounded-retry precedent).
   const INTENT_RACE_BUDGET: usize = 8;
   for _ in 0..INTENT_RACE_BUDGET {
     let snapshot = store.snapshot().await?;
@@ -733,7 +731,7 @@ pub(crate) async fn resume_if_pending(
 
 /// Completes the journaled record after a crash in the intent-to-record
 /// window: the intent committed but the terminal leave record never
-/// persisted, so the resume signs it fresh here — while the former key
+/// persisted, so the resume signs it fresh here while the former key
 /// is still live, because the identity swap below deletes it. A
 /// replacement-side identity without a record is unreachable through
 /// the journaled flow and fails closed as corrupt.
@@ -951,7 +949,7 @@ mod tests {
   /// The leave-side GC batch bound counts collectible records, not
   /// scanned ones: with `TOMBSTONE_GC_BATCH` leave records stamped after
   /// the watermark occupying the lexicographically smallest store keys,
-  /// the stale tail record behind them is still collected — a
+  /// the stale tail record behind them is still collected; a
   /// scanned-records cap would study the same fresh head every pass and
   /// never reach it.
   #[tokio::test]
@@ -998,7 +996,7 @@ mod tests {
   /// boundary the session driver reads: collecting a leave record
   /// retires the leaver's pinned binding, the node id revives only
   /// through a fresh merge under a new key, and a late old-key leave
-  /// record is unverifiable evidence — accepted (and re-collected)
+  /// record is unverifiable evidence: accepted (and re-collected)
   /// while the subject is unknown, refused once the subject re-bound,
   /// and never able to resurrect the old identity.
   #[tokio::test]
@@ -1086,7 +1084,7 @@ mod tests {
 
     // A late old-key record while the subject is unknown: accepted as
     // convergent evidence (the binding lanes may still be behind) and
-    // re-collected by the next pass — never a resurrection, the old key
+    // re-collected by the next pass, never a resurrection: the old key
     // still resolves to nothing.
     persist_leave_record_ctx(context.store(), entropy.as_ref(), &record)
       .await
@@ -1111,7 +1109,7 @@ mod tests {
     assert!(!is_left_ctx(context.store(), &subject).await.unwrap());
 
     // The revival path: a fresh merge under a new key installs the new
-    // binding — the only resurrection the contract allows.
+    // binding: the only resurrection the contract allows.
     let new_key = PublicKey::from_bytes(scripted_signing(82).verifying_key().to_bytes());
     let rebind = MergeProposal::new(
       subject.clone(),
@@ -1128,7 +1126,7 @@ mod tests {
     );
 
     // A late old-key record after the revival: unverifiable evidence
-    // against the re-bound subject — refused, no re-exclusion, no
+    // against the re-bound subject, refused, no re-exclusion, no
     // resurrection.
     assert_eq!(
       persist_leave_record_ctx(context.store(), entropy.as_ref(), &record)
@@ -1165,8 +1163,7 @@ mod tests {
   /// family (the trust store's one durable family), it is wiped with the
   /// old identity, and every other catalog family is either wiped or
   /// named here as surviving the leave. A family added to the registry
-  /// without a deliberate wiped-or-exempt decision fails here instead of
-  /// silently escaping the wipe.
+  /// without a deliberate wiped-or-exempt decision fails here.
   #[test]
   fn the_wipe_scope_covers_every_trust_family() {
     let wiped = wipe_namespaces();
@@ -1203,7 +1200,7 @@ mod tests {
 
   /// One leave swaps the identity, wipes every old
   /// domain family, deletes the former key through the custody protocol,
-  /// and clears its intent — the store holds only the replacement
+  /// and clears its intent: the store holds only the replacement
   /// identity afterwards.
   #[tokio::test]
   async fn leave_swaps_identity_wipes_metadata_and_deletes_former_key() {
@@ -1289,9 +1286,9 @@ mod tests {
         .is_some()
     );
 
-    // Re-driving the live command resumes the pending intent and
-    // completes — the operator is never stuck with a serving node that
-    // holds an unresolvable leave (the startup resume path is identical).
+    // Re-driving the live command resumes the pending intent and completes:
+    // the operator is never stuck with a serving node that holds an
+    // unresolvable leave (the startup resume path is identical).
     let (former, replacement) = execute(&context, &keys.as_provider(), entropy.as_ref())
       .await
       .unwrap();
@@ -1311,7 +1308,7 @@ mod tests {
   }
 
   /// A leave interrupted after the identity
-  /// swap resumes to completion — never a mixed identity, a duplicate
+  /// swap resumes to completion: never a mixed identity, a duplicate
   /// key, or restored old metadata.
   /// The crash-retryable ordering (phase J leads): a journaled drive
   /// reuses its signed record verbatim on re-drive, and a crash after
@@ -1355,8 +1352,7 @@ mod tests {
   /// A same-process re-drive in the intent-without-record window (the
   /// first drive failed between the two journaled writes) repairs exactly
   /// like the startup resume: the record is signed fresh while the former
-  /// key is still live, instead of failing the command with a misleading
-  /// internal error.
+  /// key is still live.
   #[tokio::test]
   async fn re_drive_repairs_an_intent_without_record() {
     let factory = reference_factory();
@@ -1453,8 +1449,8 @@ mod crash {
   //!
   //! The child drives a leave against the selected backend store and
   //! aborts at one selected commit-path boundary of the intent commit or
-  //! the identity swap. The parent reopens the store — which runs the
-  //! leave resume — and proves the outcome equals exactly the untouched
+  //! the identity swap. The parent reopens the store (which runs the
+  //! leave resume) and proves the outcome equals exactly the untouched
   //! control (the intent never committed) or the completed control
   //! (replacement identity, wiped metadata, former-key tombstone, no
   //! intent), never a mixed or partial phase.
@@ -1552,8 +1548,8 @@ mod crash {
     };
     let entropy = Arc::new(SequenceEntropy::starting_at(entropy_offset));
     // Crash-matrix children open right after the parent released the
-    // store: retry the cross-process release window instead of failing
-    // before the scripted crash point.
+    // store: retry the cross-process release window so the child reaches
+    // the scripted crash point.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let context = loop {
       match lifecycle::open_local_identity(
@@ -1768,10 +1764,9 @@ mod crash {
             observed.noise,
           );
           // The swap and record phases commit the intent before the
-          // crash, so the resume always finishes the leave — and a
-          // finished leave always carries the former node's record,
-          // re-signed fresh by the resume when the crash hit the
-          // intent-to-record window.
+          // crash, so the resume always finishes the leave, and a finished
+          // leave always carries the former node's record, re-signed fresh
+          // by the resume when the crash hit the intent-to-record window.
           if phase != "intent" {
             assert!(
               is_completed,

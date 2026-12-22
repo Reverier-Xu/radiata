@@ -28,16 +28,14 @@ use crate::{
   provider::{Storage, StorageFactory, StoreScan, StoreSnapshot},
 };
 
-// The `relay-*` table names are historical frozen names: they predate the
-// metadata-family namespace split but are persisted inside existing redb
-// files, so they must never change.
+// The `relay-*` table names are frozen wire names persisted inside
+// existing redb files, so they must never change.
 const ENTRIES_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("relay-entries-v1");
 const DIGESTS_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("relay-digests-v1");
 const RECEIPTS_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("relay-receipts-v1");
 const VALUE_DIGEST_BYTES: usize = 32;
 // Visible to the adapter's test module so corruption tests inject
-// malformed rows through the real tables instead of restating the
-// frozen names.
+// malformed rows through the real tables.
 pub(super) const META_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("relay-meta-v1");
 pub(super) const REVISION_META_KEY: &str = "revision";
 const RECEIPT_VALUE_BYTES: usize = 40;
@@ -48,7 +46,7 @@ const RECEIPT_VALUE_BYTES: usize = 40;
 /// an empty inlined stub. A child test process selects one commit boundary
 /// through the environment and aborts when execution reaches it. The abort
 /// goes through the shared record-then-abort helper, so the parent can prove
-/// the scripted boundary was reached instead of settling for a non-zero exit.
+/// the scripted boundary was reached.
 #[cfg(test)]
 static CRASH_POINT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
@@ -61,8 +59,8 @@ pub(crate) fn select_crash_point(point: u8) {
 /// crash from here on reopens to the committed state and every earlier
 /// point (`1..6`: after begin, after conditions, after mutations, after
 /// the revision bump, after the receipt insert) to the old one. The
-/// crash matrices import this instead of restating the boundary, so
-/// renumbering a hook desyncs nothing. Must track the `crash_hook`
+/// crash matrices import this, so renumbering a hook desyncs nothing.
+/// Must track the `crash_hook`
 /// numbering in this module.
 #[cfg(test)]
 pub(crate) const FIRST_COMMITTED_POINT: u8 = 6;
@@ -126,7 +124,7 @@ pub(crate) fn release_landing_hold() {
 /// park/release signal is global, so two concurrently armed holds
 /// would release each other's parked commits and turn each test's
 /// "still parked" window into a race. The guard is held for the
-/// [`LandingHold`] struct's life — the test's armed window — and
+/// [`LandingHold`] struct's life (the test's armed window) and
 /// released by its drop.
 #[cfg(test)]
 static LANDING_HOLD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -136,7 +134,7 @@ static LANDING_HOLD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// and wedge every later commit in the binary. Drop it explicitly at
 /// the moment the landing should proceed. Construction takes the
 /// test-binary-wide hold lock, so concurrently armed holds serialize
-/// behind it instead of releasing each other's parked commits.
+/// behind it.
 #[cfg(test)]
 pub(crate) struct LandingHold {
   _lock: std::sync::MutexGuard<'static, ()>,
@@ -222,8 +220,7 @@ fn take_commit_failure(transaction: &TransactionId) -> Option<redb::CommitError>
 struct BackfillScanFault {
   /// The armed threshold, `usize::MAX` when disarmed. Shared through an
   /// `Arc` so the open's blocking task observes and disarms this
-  /// factory's own fault rather than a copy that would fire again on a
-  /// later open.
+  /// factory's own fault, and no copy can fire again on a later open.
   #[cfg(test)]
   after: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -398,8 +395,8 @@ struct RedbStorage {
   /// reconciler of the same transaction waits on the entry's landing
   /// signal before reading receipts, so a cancelled commit is judged by
   /// its final receipt and never by a not-yet-landed absence. An empty
-  /// map is half of the completion barrier [`Storage::flush`] awaits —
-  /// the snapshot readers are the other half — so no in-flight execution
+  /// map is half of the completion barrier [`Storage::flush`] awaits
+  /// (the snapshot readers are the other half), so no in-flight execution
   /// still holds the database or is about to commit.
   detached:
     Arc<std::sync::Mutex<std::collections::BTreeMap<TransactionId, Arc<tokio::sync::Notify>>>>,
@@ -409,7 +406,7 @@ struct RedbStorage {
   /// The in-flight snapshot executions: a
   /// snapshot's `spawn_blocking` read clones the database and the
   /// returned handle keeps the read transaction open, so a live slot
-  /// pins the `Database` — and its file lock — exactly like a detached
+  /// pins the `Database`, and its file lock, exactly like a detached
   /// commit does. [`Storage::flush`] awaits the gate draining, so the
   /// barrier covers every execution that holds the database, not only
   /// commits.
@@ -421,9 +418,9 @@ struct RedbStorage {
 /// read is admitted until the returned snapshot handle drops. The
 /// detached-commit registry cannot see these executions (they never
 /// register a transaction), yet they can hold the last
-/// `Arc<Database>` past the shutdown reply — a restart then loses the
-/// race for the file lock and observes `StorageLocked` — so the flush
-/// barrier drains this gate as well.
+/// `Arc<Database>` past the shutdown reply, so a restart then loses the
+/// race for the file lock and observes `StorageLocked`. The flush
+/// barrier therefore drains this gate as well.
 #[derive(Default)]
 struct SnapshotReaders {
   live: std::sync::Mutex<usize>,
@@ -471,8 +468,8 @@ impl Drop for SnapshotReadGuard {
 }
 
 /// Fires one detached commit's landing signal and removes its registry
-/// entry on every exit path of the execution — completion, error, or
-/// panic — so a reconciler never waits on a finished execution. The
+/// entry on every exit path of the execution (completion, error, or
+/// panic), so a reconciler never waits on a finished execution. The
 /// signal fires strictly after the blocking commit returned, so a woken
 /// reconciler reads final durable evidence. The guard is constructed
 /// INSIDE the blocking closure that performs the durable work: its
@@ -524,7 +521,7 @@ impl Storage for RedbStorage {
       // before the task is admitted and rides the returned handle:
       // the blocking task clones the database,
       // so an execution the awaiting future abandoned still pins the
-      // `Database` — and its file lock — until the handle drops, and
+      // `Database`, and its file lock, until the handle drops, and
       // the flush barrier must see it.
       let guard = readers.acquire();
       let snapshot = tokio::task::spawn_blocking(move || {
@@ -552,12 +549,11 @@ impl Storage for RedbStorage {
     // returned future is ever polled: the commit still lands durably
     // when the caller is cancelled (or never polls), and a reconcile of
     // the same transaction observes the in-flight landing from the
-    // moment commit is called — no drop window can hide it. The
+    // moment commit is called; no drop window can hide it. The
     // completion guard rides the blocking
     // commit itself: it lives and drops inside
     // the `spawn_blocking` closure, so the registry entry and the
-    // landing signal track the true durable operation rather than any
-    // async task that happens to be awaiting it.
+    // landing signal track the true durable operation.
     let id = transaction.id().clone();
     let landed = Arc::new(tokio::sync::Notify::new());
     registry
@@ -628,16 +624,16 @@ impl Storage for RedbStorage {
   fn flush<'a>(&'a self) -> BoxFuture<'a, Result<()>> {
     // The completion barrier, deliberately distinct from the durability
     // guarantee: every commit already fsyncs (`Durability::Immediate`),
-    // so a landed transaction needs no second flush — what a shutdown
+    // so a landed transaction needs no second flush. What a shutdown
     // caller must additionally know is that no in-flight execution
     // still holds the database or is about to commit. This awaits the
     // detached registry draining to empty, so every registered
     // execution has ended (committed, failed, or rolled back) before
     // the caller resumes, and then the
     // snapshot readers draining to idle: a
-    // snapshot execution — its blocking read still running or its
-    // handle still held — pins the database exactly like a commit
-    // does, and leaving it outside the barrier let the file lock
+    // snapshot execution (its blocking read still running or its
+    // handle still held) pins the database exactly like a commit
+    // does, and leaving it outside the barrier would let the file lock
     // outlive the shutdown reply. Sequencing is sound because the
     // barrier runs only after every runtime plane is torn down, so no
     // new execution of either kind can be admitted behind it.
@@ -673,7 +669,7 @@ impl Storage for RedbStorage {
           return Ok(());
         }
         // A caller that leaks a snapshot handle holds the barrier open;
-        // surface the wait instead of hanging the shutdown silently.
+        // surface the wait so the shutdown never hangs silently.
         tracing::debug!("storage flush waiting for snapshot readers to drain");
         let notified = readers.settled.notified();
         tokio::pin!(notified);
@@ -694,7 +690,7 @@ struct RedbSnapshot {
   transaction: redb::ReadTransaction,
   revision: StoreRevision,
   /// The reader slot this snapshot holds (see [`SnapshotReadGuard`]):
-  /// dropping the handle — not the blocking read's return — is what
+  /// dropping the handle, not the blocking read's return, is what
   /// releases the database, so the barrier waits for handles too.
   /// Drop-only, like the landing hold's `_lock`.
   _readers: SnapshotReadGuard,
@@ -875,8 +871,8 @@ fn internal(context: ProviderErrorContext) -> Error {
 /// before redb's create-or-open (a mode applied only after creation would
 /// leave a crash window with a world-readable seed), and an existing file
 /// whose permissions are wider than 0600 is tightened before its bytes
-/// are read, warning once per open — a mode defect must surface as
-/// custody hygiene, not as silent exposure. Non-unix platforms keep
+/// are read, warning once per open: a mode defect surfaces as custody
+/// hygiene. Non-unix platforms keep
 /// their volume defaults, like the file-backed key store; the mapping of
 /// the underlying filesystem errors is the key store's own
 /// [`crate::keys::io_error`].
@@ -942,7 +938,7 @@ fn current_generation(
 /// Decodes the persisted 8-byte big-endian generation counter. The
 /// bytes come from the on-disk revision row (or a receipt tail), never
 /// from the caller, so any other shape is storage corruption that
-/// fails closed rather than invalid input.
+/// fails closed.
 fn decode_revision(bytes: &[u8], context: ProviderErrorContext) -> Result<u64> {
   let raw: [u8; 8] = bytes
     .try_into()
@@ -1006,8 +1002,8 @@ struct OpenWrite {
 
 /// Runs an open's write phase: nothing at all when the read-only
 /// preflight found the file fully initialized, otherwise exactly the
-/// steps it found missing — each one `Durability::Immediate` write
-/// transaction, so the crash-safety of a needed upgrade is unchanged.
+/// steps it found missing, each one a `Durability::Immediate` write
+/// transaction, so a needed upgrade keeps the store's crash-safety.
 fn upgrade_on_open(
   database: &Database, scan_fault: &BackfillScanFault, writes: &OpenWriteCounter,
 ) -> Result<()> {
@@ -1044,9 +1040,7 @@ where
 /// schema is complete when the meta revision row and every table exist,
 /// and the value digests are complete when no entry lacks its sidecar
 /// row. `None` means nothing is missing, so reopening an initialized
-/// store takes no write transaction — no write lock and no fsync —
-/// instead of an initialize commit plus a whole-table backfill scan
-/// under the write lock.
+/// store takes no write transaction: no write lock and no fsync.
 fn open_write_steps(database: &Database) -> Result<Option<OpenWrite>> {
   let read = database
     .begin_read()
@@ -1145,9 +1139,9 @@ fn initialize(database: &Database) -> Result<()> {
   Ok(())
 }
 
-/// Backfills persisted value digests for entries written before the
-/// digest table existed. One write transaction over the whole table: a
-/// legacy file upgrades transparently on its first open, and a crash
+/// Backfills persisted value digests for entries that carry no digest
+/// sidecar row. One write transaction over the whole table: a pre-digest
+/// file upgrades transparently on its first open, and a crash
 /// leaves the file at the complete old or new state. Fresh files find
 /// nothing to backfill. The factory's scan fault is consulted at the
 /// top of every iteration, so a test can fail the open between two
@@ -1354,9 +1348,9 @@ fn commit_blocking(database: &Database, transaction: StoreTransaction) -> Result
   };
   hold_before_commit(transaction.id());
   // The final durable commit is the one outcome-unknown boundary: a
-  // failure here is classified rather than blanket-mapped, because a
-  // failed write-out can leave the durable state indeterminate instead
-  // of provably rolled back.
+  // failure here is classified, because a failed write-out can leave the
+  // durable state indeterminate, and no
+  // blanket mapping could tell that from a provable rollback.
   if let Err(error) = commit_durable(write, transaction.id()) {
     return classify_commit_failure(error, &transaction);
   }
@@ -1408,12 +1402,11 @@ fn map_commit_error(error: redb::CommitError, context: ProviderErrorContext) -> 
 }
 
 /// Classifies a failed final durable commit ([`commit_durable`]). An
-/// I/O failure during the write-out — or the sticky [`PreviousIo`]
-/// aftermath of a prior one — can neither prove the transaction landed
+/// I/O failure during the write-out, or the sticky [`PreviousIo`]
+/// aftermath of a prior one, can neither prove the transaction landed
 /// nor prove it rolled back, so the in-doubt identity surfaces as
 /// [`CommitOutcome::Unknown`] and the metadata store freezes on
-/// reconcile evidence instead of unfreezing and retrying as if nothing
-/// landed. Every other commit failure is provably not committed
+/// reconcile evidence. Every other commit failure is provably not committed
 /// (`TransactionPoisoned`, a closed database, ...) and stays a
 /// definite-abort error through [`map_commit_error`]. Deliberately
 /// narrow: only these two indeterminate variants freeze
@@ -1491,19 +1484,19 @@ mod followup_tests {
     storage::test_util,
   };
 
-  /// A failing backfill scan is the open's failure — never a silent
+  /// A failing backfill scan is the open's failure, never a silent
   /// early EOF that commits a partial digest upgrade and reports the
   /// open successful: the injected iterator
   /// error fails the open typed, the digest table stays empty (no
   /// partial upgrade was committed), and a later open completes the
-  /// whole backfill instead of resuming a mislabeled "finished" one.
+  /// whole backfill.
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn backfill_scan_failure_fails_the_open_and_commits_nothing() {
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("store.redb");
-    // A legacy file: two entries whose digest sidecar rows are absent
-    // (written through the real entries table the way pre-digest files
-    // were), keyed with the composite prefix the scan iterates.
+    // A pre-digest file: two entries whose digest sidecar rows are absent
+    // (written through the real entries table), keyed with the composite
+    // prefix the scan iterates.
     let namespace = test_util::namespace("redb-backfill-fault");
     let legacy: [(&[u8], &[u8]); 2] = [(b"legacy-a", b"value-a"), (b"legacy-b", b"value-b")];
     {
@@ -1519,8 +1512,8 @@ mod followup_tests {
       write.commit().unwrap();
     }
 
-    // The scan fails after the first legacy entry: the open must fail
-    // with the mapped iterator error instead of succeeding over a
+    // The scan fails after the first entry: the open must fail
+    // with the mapped iterator error, never succeeding over a
     // partial scan.
     let factory = RedbStoreFactory::with_backfill_scan_fault(path.clone(), 1);
     let error = factory
@@ -1531,7 +1524,7 @@ mod followup_tests {
     assert_eq!(error.context(), "storage open");
 
     // No partial upgrade was committed: the digest table is exactly as
-    // empty as the legacy file left it.
+    // empty as the pre-digest file left it.
     {
       let database = redb::Database::create(&path).unwrap();
       let read = database.begin_read().unwrap();
@@ -1617,9 +1610,8 @@ mod followup_tests {
   }
 
   /// `flush` is the execution completion barrier: while a commit is
-  /// parked just before its durable landing,
-  /// flush must not resolve — an immediate `Ok(())` is
-  /// exactly the shutdown race — and once the
+  /// parked just before its durable landing, flush must not resolve (an
+  /// immediate `Ok(())` is exactly the shutdown race), and once the
   /// execution ends, flush resolves and the parked commit has landed.
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn flush_waits_for_an_in_flight_execution_to_end() {
@@ -1670,7 +1662,7 @@ mod followup_tests {
   /// The barrier covers the detached case the shutdown path actually
   /// meets: the commit's caller is cancelled mid-flight, the execution
   /// keeps running, and flush still waits for the true landing before
-  /// resolving — then the durable evidence is there to read.
+  /// resolving, so the durable evidence is there to read.
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn flush_waits_for_a_cancelled_callers_detached_execution() {
     let directory = TempDir::new().unwrap();
@@ -1719,8 +1711,8 @@ mod followup_tests {
   }
 
   /// The barrier also covers the read side: a
-  /// snapshot handle still held — or a snapshot blocking task still
-  /// running — clones and pins the `Database` past the shutdown reply,
+  /// snapshot handle still held, or a snapshot blocking task still
+  /// running, clones and pins the `Database` past the shutdown reply,
   /// and a restart on the same factory then races the file-lock release
   /// and observes `StorageLocked`. While a snapshot handle is alive,
   /// flush must not resolve; when the handle drops, flush resolves.
@@ -1735,7 +1727,7 @@ mod followup_tests {
       .into();
 
     // The snapshot's blocking read has already returned, but the
-    // handle keeps the reader slot — exactly the shape the shutdown
+    // handle keeps the reader slot, exactly the shape the shutdown
     // path leaves behind when a plane's snapshot outlives the barrier.
     let snapshot = storage.snapshot().await.unwrap();
     let flush = tokio::spawn({
@@ -1749,7 +1741,7 @@ mod followup_tests {
     );
 
     // Dropping the handle releases the slot; the barrier resolves
-    // behind it, and — the shutdown contract this guards — the factory
+    // behind it, and the factory (the shutdown contract this guards)
     // can reopen the same file immediately afterwards.
     drop(snapshot);
     flush.await.unwrap().unwrap();
@@ -1795,9 +1787,9 @@ mod followup_tests {
   }
 
   /// redb 5.0's locking generation check is a lock, not an I/O fault: a
-  /// handle from a redb that speaks the previous locking protocol — here
+  /// handle from a redb that speaks another locking protocol (here
   /// synthesized as the variant itself, since the cross-version file it
-  /// describes cannot be produced from one redb build — classifies as
+  /// describes cannot be produced from one redb build) classifies as
   /// `StorageLocked` through the same mapping a second in-process handle
   /// takes.
   #[test]

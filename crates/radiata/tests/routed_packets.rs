@@ -1,6 +1,6 @@
 //! Three-hop routed packet streams over real TLS, in two lanes.
 //!
-//! Four nodes form a linear topology A — B — C — D with sessions only
+//! Four nodes form a linear topology A-B-C-D with sessions only
 //! between adjacent members. The explicit lane registers a shared
 //! next-hop policy and selects it through the configuration; the default
 //! lane installs no policy anywhere and still relays through the
@@ -269,7 +269,7 @@ impl Node {
 
   /// Dials the peer, retrying transient handshake failures: under
   /// parallel test load a dial can race listener readiness, and one closed
-  /// handshake is a retryable transport event, not a delivery failure.
+  /// handshake is a retryable transport event.
   async fn connect_to(&self, peer: &Node) {
     let endpoint = peer.endpoint().clone();
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -446,7 +446,7 @@ async fn boot_linear_four(with_policy: bool) -> (Vec<Node>, SharedTable) {
       "every member must hold all four trust bindings"
     );
     // Schedule the next convergence observation: one deterministic
-    // anti-entropy round per node instead of the wall-clock tick.
+    // anti-entropy round per node.
     for node in &nodes {
       node.handle.sync().await.unwrap();
     }
@@ -456,10 +456,10 @@ async fn boot_linear_four(with_policy: bool) -> (Vec<Node>, SharedTable) {
   (nodes, table)
 }
 
-/// Wires the caller-session chain B—C and C—D and cuts the A—D leg from
+/// Wires the caller-session chain B-C and C-D and cuts the A-D leg from
 /// both endpoints (an intentional disconnect is never re-healed by
 /// recovery), so D is reachable only through the chain. Waits until the
-/// live undirected topology settles to exactly {A—B, A—C, B—C, C—D} and
+/// live undirected topology settles to exactly {A-B, A-C, B-C, C-D} and
 /// stays stable before any packet moves.
 async fn settle_linear_chain(nodes: &[Node]) {
   nodes[1].connect_to(&nodes[2]).await;
@@ -721,9 +721,8 @@ async fn routed_packets_cross_three_hops_and_interrupt_explicitly() {
 /// A caller-registered stream-level routing policy is authoritative for
 /// its stream: registered under a caller-domain tag, selected through
 /// `StreamPolicy::new(RoutingPolicy::from(tag), hops)`, it plans the
-/// route its stream follows — and a policy over an empty table fails the
-/// route with a typed delivery error instead of falling back to the
-/// node-level policy.
+/// route its stream follows, and a policy over an empty table fails the
+/// route with a typed delivery error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_registered_stream_routing_policy_delivers_along_its_chain() {
   init_tracing();
@@ -792,8 +791,7 @@ async fn a_registered_stream_routing_policy_delivers_along_its_chain() {
   let delivered_before_failure = nodes[3].collector.packets.lock().unwrap().len();
 
   // The empty-table lane: the same policy shape over a table with no
-  // entries plans nothing, so the route fails typed at admission instead
-  // of falling back to the node-level policy.
+  // entries plans nothing, so the route fails typed at admission.
   let empty_policy = StreamPolicy::new(
     RoutingPolicy::from(QualifiedTag::parse(EMPTY_POLICY_TAG).unwrap()),
     8,
@@ -821,8 +819,8 @@ async fn a_registered_stream_routing_policy_delivers_along_its_chain() {
   }
 }
 
-/// The default lane: with the default configuration — no
-/// `with_route_policy`, no registered next-hop policy anywhere — a routed
+/// The default lane: with the default configuration (no
+/// `with_route_policy`, no registered next-hop policy anywhere), a routed
 /// packet to a non-adjacent destination still relays. The builder
 /// registers the built-in `DefaultNextHop` under its well-known tag and
 /// the node resolves that tag by default, so multi-hop relay works out
@@ -931,10 +929,10 @@ async fn a_body_above_the_chunk_bound_crosses_three_hops_byte_exact() {
 }
 
 /// A mid-route relay leg death: while a gated
-/// body is in flight from A toward D across the A—B—C—D chain, the B—C
+/// body is in flight from A toward D across the A-B-C-D chain, the B-C
 /// leg dies. The relay at C must synthesize a typed *interrupted* end for
-/// D — D's consumer observes exactly one typed `StreamInterrupted` and
-/// never a complete body — while the origin's route ends explicitly.
+/// D. D's consumer observes exactly one typed `StreamInterrupted` and
+/// no complete body, while the origin's route ends explicitly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn relay_leg_death_surfaces_typed_interruption_at_the_destination() {
   init_tracing();
@@ -944,7 +942,7 @@ async fn relay_leg_death_surfaces_typed_interruption_at_the_destination() {
   // origin, the way toward a later member is its right-hand neighbour.
   // The default policy ranks peers by a per-trace hash, so the route (and
   // with it which leg is mid-route) would be random per stream; the
-  // linear policy pins A→B→C→D deterministically for this scenario.
+  // linear policy pins A->B->C->D deterministically for this scenario.
   {
     let mut guard = table.lock().unwrap();
     for origin in 0..4_usize {
@@ -978,10 +976,10 @@ async fn relay_leg_death_surfaces_typed_interruption_at_the_destination() {
     .unwrap();
   let route_handle = packet.send_async(body).unwrap();
 
-  // Wait until the stream is observably streaming — the admission ack
-  // from D resolved — so the relay at C is a pure relay before the middle
+  // Wait until the stream is observably streaming (the admission ack
+  // from D resolved), so the relay at C is a pure relay before the middle
   // leg dies; breaking earlier would exercise the pre-admission branch
-  // search instead of the mid-stream interruption.
+  // search.
   let inflight_deadline = std::time::Instant::now() + Duration::from_secs(15);
   loop {
     let view = match nodes[0].handle.routes().get(&route_handle) {
@@ -1010,7 +1008,7 @@ async fn relay_leg_death_surfaces_typed_interruption_at_the_destination() {
     tokio::time::sleep(Duration::from_millis(5)).await;
   }
 
-  // Break the middle leg B—C from both sides: the relay at C observes its
+  // Break the middle leg B-C from both sides: the relay at C observes its
   // feeding session die mid-stream and synthesizes the typed interrupted
   // end for D.
   nodes[1]
@@ -1030,8 +1028,8 @@ async fn relay_leg_death_surfaces_typed_interruption_at_the_destination() {
     .await
     .unwrap();
 
-  // D's consumer observes the typed interruption — never a normal end, so
-  // the truncated body cannot masquerade as a complete one.
+  // D's consumer observes the typed interruption, so the truncated body
+  // cannot masquerade as a complete one.
   wait_for(
     || !nodes[3].collector.interruptions.lock().unwrap().is_empty(),
     Duration::from_secs(30),
@@ -1064,8 +1062,8 @@ async fn relay_leg_death_surfaces_typed_interruption_at_the_destination() {
 /// writers on one record, and the route table's monotonic terminal machine must
 /// converge them to one deterministic final answer. The realistic ordering is
 /// pinned here: a post-admission failure is only reported upstream when the
-/// surviving relay's chunk relay fails (`forward::relay_chunk` → `fail_hop`),
-/// so the pump's tail lands first and the failure report arrives late — and
+/// surviving relay's chunk relay fails (`forward::relay_chunk` -> `fail_hop`),
+/// so the pump's tail lands first and the failure report arrives late, and
 /// must still override the recorded `Delivered`. The opposite ordering
 /// (failure first) is exercised by the pump-side lib tests in
 /// `src/routing/outbound.rs`.
@@ -1109,9 +1107,9 @@ async fn relay_leg_death_leaves_the_origin_record_failed_regardless_of_ordering(
     .unwrap();
   let route_handle = packet.send_async(body).unwrap();
 
-  // Wait until the stream is observably streaming — the admission ack
-  // from D resolved — so the mid-leg death below is a mid-flight failure
-  // report, not a pre-admission branch search.
+  // Wait until the stream is observably streaming (the admission ack
+  // from D resolved), so the mid-leg death below is a mid-flight failure
+  // report.
   let inflight_deadline = std::time::Instant::now() + Duration::from_secs(15);
   loop {
     let view = match nodes[0].handle.routes().get(&route_handle) {
@@ -1140,7 +1138,7 @@ async fn relay_leg_death_leaves_the_origin_record_failed_regardless_of_ordering(
     tokio::time::sleep(Duration::from_millis(5)).await;
   }
 
-  // Break the middle leg B—C from both sides: the relay chain reports the
+  // Break the middle leg B-C from both sides: the relay chain reports the
   // mid-flight failure upstream while the origin pump stays parked here.
   nodes[1]
     .handle
@@ -1159,7 +1157,7 @@ async fn relay_leg_death_leaves_the_origin_record_failed_regardless_of_ordering(
     .await
     .unwrap();
 
-  // D's consumer observes the typed interruption — the consumer-side
+  // D's consumer observes the typed interruption: the consumer-side
   // semantics of the same death.
   wait_for(
     || !nodes[3].collector.interruptions.lock().unwrap().is_empty(),
@@ -1180,7 +1178,7 @@ async fn relay_leg_death_leaves_the_origin_record_failed_regardless_of_ordering(
   // Release the body: the pump finishes its tail (chunk and end frame
   // leave this node onto the still-alive origin leg) into a route whose
   // downstream legs are already dead. The chunk relay failure at the
-  // surviving relay is what triggers the typed failure report upstream —
+  // surviving relay is what triggers the typed failure report upstream:
   // the pump's `Delivered` therefore lands first, the late failure second.
   open_flag.store(true, std::sync::atomic::Ordering::SeqCst);
   notify.notify_waiters();
@@ -1222,7 +1220,7 @@ async fn relay_leg_death_leaves_the_origin_record_failed_regardless_of_ordering(
 
   // The failure terminal must stay final: sample past the acknowledgement
   // window (loopback latency is milliseconds; the window is seconds) and
-  // require `Failed(StreamInterrupted)` as the final answer throughout —
+  // require `Failed(StreamInterrupted)` as the final answer throughout:
   // any `Delivered` here would resurrect the ordering race.
   let settle_deadline = std::time::Instant::now() + Duration::from_secs(2);
   while std::time::Instant::now() < settle_deadline {

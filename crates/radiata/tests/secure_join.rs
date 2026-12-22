@@ -62,7 +62,7 @@ fn retry_backoff(attempts: u32) -> Duration {
 async fn rotate_with_retry(issuer: &NodeHandle) -> radiata::IssuedMergeCredential {
   let deadline = std::time::Instant::now() + Duration::from_secs(30);
   loop {
-    // The ladder covers both halves of the migrated rotation: the
+    // The ladder covers both halves of the rotation: the
     // admission and the once-only secret's wait (the effect's store
     // race refusal re-admits here).
     let rotated = match issuer.credentials().rotate().await {
@@ -81,7 +81,7 @@ async fn rotate_with_retry(issuer: &NodeHandle) -> radiata::IssuedMergeCredentia
 
 /// One merge with bounded retries: a transient refusal consumes no
 /// credential, so each attempt reuses the same secret. The ladder covers
-/// both halves of the migrated join — the admission and the dial/merge
+/// both halves of the join: the admission and the dial/merge
 /// effect observed through the task's `wait`.
 async fn merge_with_retry(
   node: &NodeHandle, endpoint: &Endpoint, secret: &str,
@@ -183,7 +183,7 @@ async fn secure_join_completes_exporter_bound_merge_and_persists_binding() {
   assert_eq!(local.node_id(), merge.node());
 
   // The receiver observes the merged peer in its own identity state: its
-  // local node view shows the merge peer, not the merging node.
+  // local node view resolves to the merge peer.
   let receiver_local = receiver.handle.local_node().await.unwrap();
   assert_eq!(receiver_local.node_id(), merge.peer());
 
@@ -191,8 +191,8 @@ async fn secure_join_completes_exporter_bound_merge_and_persists_binding() {
   joiner.handle.shutdown().await.unwrap();
 }
 
-/// Born-with-cluster: a freshly started node — no creation ceremony at
-/// all — immediately resolves its local view, pages itself as the
+/// Born-with-cluster: a freshly started node (no creation ceremony at
+/// all) immediately resolves its local view, pages itself as the
 /// singleton cluster member, issues a merge credential, and admits a
 /// merger over it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -211,7 +211,7 @@ async fn born_with_cluster_serves_immediately_without_ceremony() {
   // No creation ceremony exists: the local view resolves from the first
   // instant, and the singleton membership page is exactly the self node.
   // (The listenerless self-descriptor publication is scheduled
-  // asynchronously now, so poll briefly until the self row lands.)
+  // asynchronously, so poll briefly until the self row lands.)
   let local = node.handle.local_node().await.unwrap();
   assert!(local.node_id().as_str().starts_with("node-"));
   let mut members = node
@@ -398,8 +398,8 @@ async fn start_with_protocol(
 
 /// Restarts a node over a just-shut-down storage directory: under CI load
 /// the previous handle's exclusive lock can linger briefly past the
-/// shutdown reply, so the reopen retries with a bound instead of failing
-/// the sample (same pattern as the merge retries).
+/// shutdown reply, so the reopen retries with a bound (same pattern as
+/// the merge retries).
 async fn restart_with_protocol(
   storage: Arc<MemoryStorageFactory>, keys: Arc<ScriptedKeys>, tag: &str, consumer: Arc<Collector>,
 ) -> NodeHandle {
@@ -557,7 +557,7 @@ async fn secure_join_packet_rejects_unknown_target_and_unregistered_protocol() {
   };
 
   // No session to any node: routing to an unknown exact node fails before
-  // any delivery work — the default route policy finds no live peer to
+  // any delivery work: the default route policy finds no live peer to
   // relay through, and the dispatch reports the typed route failure.
   let unknown = radiata::NodeId::parse("node-999999999999999999999").unwrap();
   let packet = receiver
@@ -1081,8 +1081,8 @@ async fn secure_join_derived_return_stream_reuses_trace_id() {
 /// admission within a bounded budget. On a saturated runner the
 /// post-merge anti-entropy traffic transiently occupies admission
 /// slots, and a slot freed by a released stream becomes observable at
-/// the next open, not at the consumer's recording of the packet — both
-/// are the designed transient backpressure, and the caller contract is
+/// the next open, not at the consumer's recording of the packet (both
+/// are the designed transient backpressure); the caller contract is
 /// bounded admission retry. Every retried attempt reopens the stream,
 /// because a send refused with `Overloaded` fails closed.
 async fn send_sync_with_admission_retry<S>(
@@ -1411,7 +1411,7 @@ async fn secure_join_copied_credential_shares_generation_until_rotated() {
 
 /// Real-world lane: when the receiving peer shuts
 /// down, an in-flight outbound stream ends with an explicit typed
-/// `StreamInterrupted` on the sender's route — core never reports the
+/// `StreamInterrupted` on the sender's route: core never reports the
 /// stream as delivered after the peer closes, and never hangs the sender.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn secure_join_peer_shutdown_interrupts_inflight_stream_explicitly() {
@@ -1480,7 +1480,7 @@ async fn secure_join_peer_shutdown_interrupts_inflight_stream_explicitly() {
 
   // Wait until the stream is admitted and streaming (the ack resolves
   // before the body finishes), so the peer shutdown below is guaranteed to
-  // interrupt an in-flight stream rather than a queued request.
+  // interrupt an in-flight stream.
   let mut streaming = false;
   let deadline = std::time::Instant::now() + Duration::from_secs(15);
   while !streaming {
@@ -1562,7 +1562,7 @@ async fn secure_join_peer_shutdown_interrupts_inflight_stream_explicitly() {
 }
 
 /// Real-world lane: after the receiver stops listening, a late merge attempt
-/// fails closed with a typed error instead of hanging or merging.
+/// fails closed with a typed error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn secure_join_merge_after_listener_stop_fails_closed() {
   let receiver = start(
@@ -1768,8 +1768,7 @@ async fn secure_join_shutdown_rejects_new_work_after_drain() {
   merge_ok(&joiner.handle, listener.endpoint(), &secret).await;
 
   receiver.handle.shutdown().await.unwrap();
-  // New work after shutdown is rejected with a typed shutdown error, not
-  // accepted or hung.
+  // New work after shutdown is rejected with a typed shutdown error.
   let error = receiver.handle.credentials().rotate().await.unwrap_err();
   assert_eq!(error.kind(), ErrorKind::ShuttingDown);
 
@@ -1895,7 +1894,7 @@ async fn secure_join_sixteen_node_membership_merges_and_views() {
   // The issuer's topology view exposes all fifteen authenticated edges.
   // The fifteenth member's descriptor reaches the issuer through the
   // sync plane, so under load the edge count can lag the last merge by
-  // a tick; poll instead of asserting a single snapshot.
+  // a tick; poll for the settled count.
   let topology_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
   let connected_edges = loop {
     let topology = issuer
@@ -2021,8 +2020,7 @@ async fn probe_round_trip(
 /// Both nodes register the same caller-defined extension feature plus a
 /// protocol owned by it, and the joiner (the handshake caller)
 /// additionally requires the feature. The merged caller registry must
-/// enter every handshake: the join succeeds
-/// where a builtin-only rebuild fails as an unknown required label, the
+/// enter every handshake: the join succeeds, the
 /// feature survives into both sides' signed selections, the
 /// feature-owned protocol admits packets both ways, and a
 /// credential-free member reconnect negotiates the same surface.

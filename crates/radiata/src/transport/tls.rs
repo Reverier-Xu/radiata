@@ -58,7 +58,7 @@ pub(crate) fn server_config(certificate: &EphemeralCertificate) -> Result<Arc<Se
 /// Builds the dial-side client configuration: chain and hostname trust are
 /// relaxed, while the TLS 1.3 `CertificateVerify` signature remains fully
 /// validated. Every official TLS dial carries this configuration
-/// unconditionally — there is no dial-time trust selection — so peer
+/// unconditionally (there is no dial-time trust selection), so peer
 /// identity is authenticated by the application-layer session handshake
 /// over the exporter channel binding, never by the WebPKI chain verifier.
 pub(crate) fn merge_client_config() -> Result<Arc<ClientConfig>> {
@@ -119,7 +119,7 @@ mod tests {
     assert!(server.alpn_protocols.is_empty());
     // Session storage is `NoServerSessionStorage` by construction; rustls
     // exposes no downcast on the trait object, so the assignment is asserted
-    // by construction review and the resumption tests instead of a type id.
+    // by construction review and the resumption tests.
     assert_eq!(server.send_tls13_tickets, 0);
 
     // Client: no early data and no ALPN offer. The resumption store is

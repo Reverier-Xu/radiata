@@ -7,7 +7,7 @@
 //! it (the register's own stance), so no writer descriptor is resolved and
 //! no row is deferred behind one. The retention deadline is the reclaim
 //! basis the sweep itself enforces: an expired removal whose key the store
-//! no longer holds is reclaimed knowledge, while a fresh deletion stays
+//! does not hold is reclaimed knowledge, while a fresh deletion stays
 //! legitimate evidence on a node that never held the resource.
 
 use std::sync::Arc;
@@ -35,7 +35,7 @@ use crate::{
 pub(crate) struct ResourcesLane;
 
 impl ResourcesLane {
-  /// The lane's store namespaces: the lane↔namespace map (the lane
+  /// The lane's store namespaces: the lane<->namespace map (the lane
   /// registry projects it).
   pub(crate) const NAMESPACES: [&str; 1] = [RESOURCE_RECORD_NAMESPACE];
 
@@ -80,11 +80,11 @@ impl Lane for ResourcesLane {
     Box::pin(async move {
       // The retention-reclaimed receive filter, the tombstone mirror: a
       // removal row past its retention deadline whose subject the local
-      // store no longer holds never enters an engine. The predicate is
+      // store does not hold never enters an engine. The predicate is
       // the scan side's own (`retention::reclaimed`) judged against the
       // context's one instant, so the prune and this filter cannot
       // disagree on what reclaimed evidence is. The deadline is the
-      // sweep's own contract — the real basis a gone key needs before it
+      // sweep's own contract: the real basis a gone key needs before it
       // reads as reclaimed knowledge. A fresh deletion is legitimate
       // evidence even on a node that never held the resource (an older
       // live value may still arrive later and must lose to it), so key

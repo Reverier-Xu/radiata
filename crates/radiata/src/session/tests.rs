@@ -318,8 +318,8 @@ async fn session_merge_precommit_abort_releases_generation_for_same_credential_r
   assert_eq!(error.kind(), ErrorKind::AuthenticationFailed);
   assert!(first_responder.await.unwrap().is_err());
 
-  // The generation was released, not consumed: the same credential is
-  // still valid for exactly one later attempt.
+  // The generation was released: the same credential is still valid for
+  // exactly one later attempt.
   let (address, second_responder) = listen(&receiver, true).await;
   let mut connection = connect(address).await;
   let hint = connection.merge_hint().unwrap().clone();
@@ -399,9 +399,8 @@ async fn session_adoption_result_loss_recovers_via_member_reconnect() {
 }
 
 /// A credential-free member reconnect negotiates the exact
-/// same feature policy as the original merge — byte-identical feature
-/// selection, never a weakened offer — and never consults a merge
-/// credential.
+/// same feature policy as the original merge (byte-identical feature
+/// selection) and never consults a merge credential.
 #[tokio::test]
 async fn session_member_reconnect_preserves_exact_feature_selection() {
   let receiver = node().await;
@@ -460,16 +459,16 @@ async fn session_member_reconnect_preserves_exact_feature_selection() {
   assert_eq!(responder_side.selected_features(), &merge_features[..]);
 }
 
-// ---- mixed-binary feature intersection evidence ----
+// ---- restricted-offer feature intersection evidence ----
 
-/// The prior binary's offer: the four built-ins other than routed
-/// delivery, with the mandatory session features required.
+/// The prior offer: the four built-ins other than routed delivery, with
+/// the mandatory session features required.
 fn prior_offer() -> FeatureOffer {
   prior_family_offer(None)
 }
 
-/// The prior binary's offer requiring one prior-only feature that the
-/// current registry has never published (prior initiator).
+/// The prior offer requiring one extra feature that this registry never
+/// publishes (prior initiator).
 fn prior_only_offer() -> FeatureOffer {
   prior_family_offer(Some(("testing.example/features/prior-only", [0x5A; 32])))
 }
@@ -497,7 +496,7 @@ fn prior_family_offer(prior_only: Option<(&str, [u8; 32])>) -> FeatureOffer {
 }
 
 /// The current offer requiring routed delivery (current initiator): a
-/// known label the prior binary never supported.
+/// built-in the prior offer omits.
 fn current_routed_required_offer() -> FeatureOffer {
   let registry = FeatureRegistry::builtin().unwrap();
   let mut required = std::collections::BTreeSet::new();
@@ -514,8 +513,8 @@ async fn node_with_offer(offer: FeatureOffer) -> Node {
   node_from(keys, entropy, factory, offer).await
 }
 
-/// The exact mixed-pair intersection: every prior-supported built-in, in
-/// the canonical selection order.
+/// The exact mixed-pair intersection: every built-in the prior offer
+/// carries, in the canonical selection order.
 fn expected_mixed_selection() -> Vec<FeatureTag> {
   let mut tags: Vec<FeatureTag> = [
     AUTH_ED25519_SESSION,
@@ -530,8 +529,8 @@ fn expected_mixed_selection() -> Vec<FeatureTag> {
   tags
 }
 
-/// Merges `initiator` (prior) into `responder` (current) and asserts the
-/// exact intersection on both sides.
+/// Merges `initiator` (prior offer) into `responder` (current offer) and
+/// asserts the exact intersection on both sides.
 async fn merge_and_assert_mixed_selection(responder: &Node, initiator: &Node) -> MergeView {
   let issued = responder
     .issuer
@@ -565,9 +564,9 @@ async fn merge_and_assert_mixed_selection(responder: &Node, initiator: &Node) ->
   view
 }
 
-/// A prior-version initiator negotiates a current responder;
+/// A prior-offer initiator negotiates a current responder;
 /// both sides expose the identical signed optional-feature intersection
-/// and the never-supported routed-delivery label stays unselected.
+/// and the routed-delivery label outside the prior offer stays unselected.
 #[tokio::test]
 async fn mixed_prior_initiator_negotiates_current_responder() {
   let current = node().await;
@@ -575,8 +574,8 @@ async fn mixed_prior_initiator_negotiates_current_responder() {
   merge_and_assert_mixed_selection(&current, &prior).await;
 }
 
-/// A current initiator negotiates a prior responder with
-/// platform and feature parity — the identical intersection in the
+/// A current initiator negotiates a prior-offer responder with
+/// platform and feature parity: the identical intersection in the
 /// opposite initiator role.
 #[tokio::test]
 async fn mixed_current_initiator_negotiates_prior_responder() {
@@ -587,9 +586,9 @@ async fn mixed_current_initiator_negotiates_prior_responder() {
   merge_and_assert_mixed_selection(&prior, &current).await;
 }
 
-/// With the current initiator, a required label the prior binary
-/// never supported is rejected without retrying a weaker offer — both
-/// roles fail closed and no session exists.
+/// With the current initiator, a required label outside the prior offer
+/// is rejected without retrying a weaker offer: both roles fail closed and
+/// no session exists.
 #[tokio::test]
 async fn mixed_current_required_routed_delivery_is_refused() {
   let prior = node_with_offer(prior_offer()).await;
@@ -621,8 +620,8 @@ async fn mixed_current_required_routed_delivery_is_refused() {
   );
 }
 
-/// With the prior initiator, a required label the current registry
-/// has never published is rejected identically in the opposite role.
+/// With the prior initiator, a required label this registry never
+/// publishes is rejected identically in the opposite role.
 #[tokio::test]
 async fn mixed_prior_required_unknown_feature_is_refused() {
   let current = node().await;
@@ -656,7 +655,7 @@ async fn mixed_prior_required_unknown_feature_is_refused() {
 
 /// A mixed pair's member-mode reconnect reproduces the exact
 /// mixed selection, and the replaced session's pair-scoped feature state
-/// is gone — the selection never outlives its session.
+/// is gone: the selection never outlives its session.
 #[tokio::test]
 async fn mixed_member_reconnect_preserves_selection_and_replaces_state() {
   let current = node().await;

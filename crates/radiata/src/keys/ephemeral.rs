@@ -4,8 +4,8 @@
 //! The same operation-id discipline as the file-backed adapter, held
 //! entirely in memory: one handle per operation id, tri-state answers
 //! from the store's own state, and strict handle validation. There are
-//! no torn states to reconcile within a process lifetime — every
-//! mutation is atomic under the store lock — so the reconcile methods
+//! no torn states to reconcile within a process lifetime (every
+//! mutation is atomic under the store lock), so the reconcile methods
 //! never report `Unknown` here.
 //!
 //! Zeroization by construction: a seed exists in exactly one place, an

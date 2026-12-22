@@ -10,9 +10,9 @@
 #   1. quality gates       tombi, nightly rustfmt, check/clippy/test across
 #                          all targets and features, locked. This includes
 #                          tests/static_invariants.rs, which carries every
-#                          source-level invariant the per-family scripts
-#                          used to guard (namespace single-sourcing,
-#                          feature gating, residue, single-writer callers).
+#                          source-level invariant (namespace
+#                          single-sourcing, feature gating, residue,
+#                          single-writer callers).
 #   2. public ABI freeze   the approved 0.1 rendering, pinned to
 #                          cargo-public-api 0.52.0 and a nightly rustdoc
 #   3. evidence validator   sealed ledger negatives
@@ -26,7 +26,7 @@
 #
 # The SLO evidence is operator-run outside this launcher, and a green CI
 # run (this launcher's quality-gates stage included) is functional
-# evidence only — no CI workflow sets the strict profile flag. The
+# evidence only: no CI workflow sets the strict profile flag. The
 # in-process lanes (tests/membership_sync.rs sixteen-node SLO and trend,
 # sync_scale_benchmark, soak) plus the examples e2e
 # (examples/cluster/test_slo.py, examples/chat/test_chat.py) measure and

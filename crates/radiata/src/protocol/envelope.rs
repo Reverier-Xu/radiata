@@ -82,10 +82,10 @@ impl Prelude {
 
 /// The declared/flags/message-limit validation shared by the encode
 /// (transport `encode_frame`) and decode (`split_message`) directions, so
-/// a local bug fails fast instead of emitting bytes the peer must reject.
-/// The send side deliberately skips `receive_limit`: that bound protects
+/// a local bug fails fast. The send side deliberately skips
+/// `receive_limit`: that bound protects
 /// the receiving peer's body allocation, so only `split_message` applies
-/// it on arrival — never the sender.
+/// it on arrival.
 pub(crate) fn check_frame<IsDeclared>(
   prelude: Prelude, allowed_flags: u16, message_limit: u32, is_declared: IsDeclared,
 ) -> Result<()>

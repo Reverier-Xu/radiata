@@ -28,7 +28,7 @@ use crate::{
 pub(crate) struct DescriptorsLane;
 
 impl DescriptorsLane {
-  /// The lane's store namespaces: the lane↔namespace map (the lane
+  /// The lane's store namespaces: the lane<->namespace map (the lane
   /// registry projects it).
   pub(crate) const NAMESPACES: [&str; 1] = [NODE_DESCRIPTOR_NAMESPACE];
 
@@ -64,9 +64,9 @@ impl Lane for DescriptorsLane {
     Box::pin(async move {
       let store = ctx.context.store();
       // Row-level fault tolerance, the scan side's corrupt-row policy:
-      // one undecodable or misattributed row skips with a typed reason
-      // instead of failing the batch — a whole-batch error would wedge
-      // the derived-view repair on the same poison row forever (the
+      // one undecodable or misattributed row skips with a typed reason,
+      // because a whole-batch error would wedge the derived-view repair
+      // on the same poison row forever (the engines hold it, so the
       // engines hold it, so the fingerprints look converged while the
       // store never receives the good rows behind it). Store failures
       // below still propagate: they are real write faults, not corrupt
@@ -79,8 +79,8 @@ impl Lane for DescriptorsLane {
         });
       // The same-key page-order contest, single-sourced with the
       // register's page batch (`contest_descriptors`): the decided
-      // contest losers — stale-or-equal by construction, the same
-      // refusal the store would make — join the refused list in their
+      // contest losers (stale-or-equal by construction, the same
+      // refusal the store would make) join the refused list in their
       // original wire shape, and the winners apply in first-seen order.
       let records: Vec<&NodeDescriptor> =
         decoded.iter().map(|(_, descriptor)| descriptor).collect();

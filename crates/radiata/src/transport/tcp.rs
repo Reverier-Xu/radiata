@@ -26,8 +26,8 @@ pub(crate) async fn dial(
   let tcp = tokio::net::TcpStream::connect(authority)
     .await
     .map_err(|error| {
-      // The typed failure stays coarse, but the OS reason (refused, dns,
-      // timeout) reaches diagnostics instead of vanishing.
+      // The typed failure stays coarse, and the OS reason (refused, dns,
+      // timeout) reaches diagnostics.
       tracing::debug!(endpoint = %endpoint.as_str(), error = %error, "transport dial failed");
       Error::provider(ProviderErrorKind::Io, context)
     })?;
@@ -63,9 +63,9 @@ pub(crate) async fn accept(
 /// the advertised attachment point, not a bind constraint: the name
 /// re-resolves as the machine moves networks, so the listener binds a
 /// wildcard socket and keeps accepting on whatever address the name
-/// points at later. Binding the name's startup address instead
-/// orphans the listener on every address change and silently cuts the
-/// node off from all inbound dials.
+/// points at later. Binding the name's startup address would orphan the
+/// listener on every address change and silently cut the node off from
+/// all inbound dials.
 ///
 /// The named wildcard prefers the dual-stack IPv6 socket with
 /// `IPV6_V6ONLY` explicitly cleared: picking one family from the first
@@ -86,8 +86,8 @@ pub(crate) async fn bind(
     None => match bind_dual_stack(port).await {
       Ok(tcp) => tcp,
       Err(error) => {
-        // The host has no IPv6: fall back to the ipv4 wildcard, but
-        // say so — an operator debugging inbound reachability needs
+        // The host has no IPv6: fall back to the ipv4 wildcard, and say
+        // so, because an operator debugging inbound reachability needs
         // to know which family the listener actually took.
         tracing::debug!(
           error = %error,

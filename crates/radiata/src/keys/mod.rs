@@ -3,8 +3,8 @@
 //! provider is injected.
 //!
 //! All adapters share one operation-id discipline: one
-//! [`KeyOperationId`] maps to exactly one [`KeyHandle`] — the operation
-//! id's own UTF-8 bytes — so every durable or in-memory artifact is
+//! [`KeyOperationId`] maps to exactly one [`KeyHandle`] (the operation
+//! id's own UTF-8 bytes), so every durable or in-memory artifact is
 //! self-describing after a restart and a retried operation resolves to
 //! the same key forever.
 
@@ -68,7 +68,7 @@ pub(crate) fn operation_from_handle(handle: &KeyHandle) -> Result<KeyOperationId
 
 /// Asserts the delete/reconcile-delete pairing: the runtime hands back
 /// the operation and handle it recorded together, so a mismatch is an
-/// input error instead of a deletion against some other id's key.
+/// input error.
 pub(crate) fn validate_delete_pair(operation: &KeyOperationId, handle: &KeyHandle) -> Result<()> {
   if operation_from_handle(handle)?.as_str() != operation.as_str() {
     return Err(Error::invalid_input("key handle"));

@@ -3,9 +3,9 @@
 //! Pure observation over the signed descriptor stores and the session
 //! table. One deliberate nuance: a member query SCHEDULES the local
 //! descriptor's lazy publication (single flight, off the supervisor's
-//! select loop) instead of awaiting
-//! it, so a slow descriptor commit can never park the control plane
-//! behind a member read. The query answers from committed state only:
+//! select loop) and does not await it, so a slow descriptor commit can
+//! never park the control plane behind a member read. The query answers
+//! from committed state only:
 //! the single kicking read on a node that never bound a listener may
 //! not yet include the local node, while the scheduled publication
 //! lands with its paired [`crate::MemberChanged`] event and revision
@@ -57,9 +57,9 @@ fn connected_peers(sessions: &SessionTable) -> Result<BTreeSet<NodeId>> {
 impl Supervisor {
   /// Schedules the local descriptor's lazy publication without awaiting
   /// it: the member read views stay
-  /// pure reads, and the publication's storage IO — which
-  /// awaited inline in this loop would park every control-plane operation
-  /// behind a slow descriptor commit — runs in the single-flight task
+  /// pure reads, and the publication's storage IO (which awaited inline
+  /// in this loop would park every control-plane operation behind a slow
+  /// descriptor commit) runs in the single-flight task
   /// the kick schedules (at most one alive; none in steady state). The
   /// listener transition publishes synchronously in the listen effect,
   /// so a read that follows a bound listener observes the local node
@@ -106,7 +106,7 @@ impl Supervisor {
     // The removal state comes from the terminal-record stores, collected
     // once per page: the descriptor store deliberately retains left and
     // cleaned members as verification evidence, so the page annotates
-    // their status instead of filtering them.
+    // their status.
     let context = self.context()?;
     let store = context.store();
     let departed = self.departed_exclusions(store).await?;
@@ -161,8 +161,7 @@ impl Supervisor {
   /// Creates one watch over the durable resource change feed from the
   /// caller's options: a resume version and an optional subscription
   /// predicate pushed down into the replay. The watch holds the
-  /// store, so it reads the persisted feed rather than a process-local
-  /// buffer and survives a restart.
+  /// store, so it reads the persisted feed and survives a restart.
   pub(super) async fn watch_resources(
     &mut self, options: ResourceWatchOptions,
   ) -> Result<ResourceWatch> {
@@ -454,8 +453,8 @@ mod shared_table_poison_tests {
   use crate::{ErrorKind, NodeConfig, runtime::supervisor::test_support::supervisor_over};
 
   /// A poisoned connection-task list reports the list's named internal
-  /// error instead of a generic one: the lock-poison diagnostic stays
-  /// uniform with the other shared tables.
+  /// error, so the lock-poison diagnostic stays uniform with the other
+  /// shared tables.
   #[tokio::test]
   async fn observability_snapshot_reports_the_named_connection_tasks_error_on_a_poisoned_list() {
     let reference = Arc::new(crate::storage::contract::ReferenceFactory::new(

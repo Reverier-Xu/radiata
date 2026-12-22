@@ -1,17 +1,15 @@
 //! Public-API integration test for the sync-delivered half of the
 //! revocation/publication authorization boundary.
 //!
-//! The local revoke effect already serializes its [commit → retire]
-//! against session publication through the shared boundary. A revocation
-//! tombstone that a peer applies from the reconciliation plane used to
-//! bypass that boundary: it persisted the row and retired the subject's
-//! current sessions while a handshake admitted before the tombstone was
-//! still completing — and that handshake then published a fresh session
-//! for the revoked identity. The interleave is made deterministic the
-//! same way the local-path suite makes it: the peer's responder is
-//! parked exactly at its identity-proof signature — strictly after the
-//! binding checks that admitted the handshake — and the issuer's
-//! revocation tombstone lands on the peer through ordinary sync while
+//! The local revoke effect serializes its [commit -> retire] against
+//! session publication through the shared authorization boundary, and a
+//! revocation tombstone a peer applies from the reconciliation plane
+//! serializes on the same boundary: the tombstone lane and session
+//! publication never interleave. The interleave is made deterministic
+//! the same way the local-path suite makes it: the peer's responder is
+//! parked exactly at its identity-proof signature, strictly after the
+//! binding checks that admitted the handshake, and the issuer's
+//! revocation tombstone arrives on the peer through ordinary sync while
 //! it is parked.
 
 use std::{
@@ -228,8 +226,8 @@ fn drain_session_changes(events: &mut radiata::EventSubscription<SessionChanged>
 /// The revocation/publication interleaving on the sync-delivered path, driven
 /// end to end: the member's handshake with the peer passes its binding checks,
 /// the issuer's revocation tombstone lands on the peer through ordinary
-/// sync while the handshake is mid-flight, the handshake then completes
-/// — and the session it would publish never survives under the revoked
+/// sync while the handshake is mid-flight, the handshake then completes,
+/// and the session it would publish never survives under the revoked
 /// identity (the tombstone lane and session publication serialize on the
 /// same authorization boundary as the local revoke effect).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -293,10 +291,9 @@ async fn sync_delivered_revocation_landing_mid_handshake_refuses_session_publica
   };
 
   // The interleave: arm the one-shot sign gate, then start the member's
-  // dial. The peer's responder parks at its identity-proof signature —
-  // strictly after the binding checks admitted the handshake — so at the
-  // observed park the handshake is authorized and mid-flight exactly as
-  // the finding describes.
+  // dial. The peer's responder parks at its identity-proof signature,
+  // strictly after the binding checks admitted the handshake, so at the
+  // observed park the handshake is authorized and mid-flight.
   let mut peer_sessions = peer
     .handle
     .watch::<SessionChanged>(EventOptions::new())
@@ -325,7 +322,7 @@ async fn sync_delivered_revocation_landing_mid_handshake_refuses_session_publica
   }
 
   // The revocation commits on the issuer (the local lane), then its
-  // tombstone lands on the peer through ordinary sync — durable
+  // tombstone lands on the peer through ordinary sync: durable
   // revocation observed while the handshake is still parked.
   let outcome = issuer
     .handle
@@ -355,8 +352,8 @@ async fn sync_delivered_revocation_landing_mid_handshake_refuses_session_publica
   drain_session_changes(&mut peer_sessions);
 
   // Release the parked handshake: it completes on both sides (the member
-  // publishes its own half), and the peer's publication must be refused
-  // — the revoked identity never survives as a fresh session.
+  // publishes its own half), and the peer's publication must be refused:
+  // the revoked identity never survives as a fresh session.
   peer_keys.open();
   let authenticated = tokio::time::timeout(Duration::from_secs(10), dial)
     .await

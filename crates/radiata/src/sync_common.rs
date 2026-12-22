@@ -55,10 +55,9 @@ pub(crate) async fn drain_body(
 
 /// Splits one encoded payload into pump-legal chunks: each chunk stays
 /// within the packet chunk bound, so the pump forwards a payload between
-/// the 32 KiB chunk bound and the 64 KiB control-page bound instead of
-/// terminating the stream as oversize (the size-ladder note in
-/// `crate::paging`). The receiver's [`drain_body`] reassembles the chunk
-/// stream into one body.
+/// the 32 KiB chunk bound and the 64 KiB control-page bound (the
+/// size-ladder note in `crate::paging`). The receiver's [`drain_body`]
+/// reassembles the chunk stream into one body.
 pub(crate) fn chunk_payload(encoded: &[u8]) -> impl Iterator<Item = Arc<[u8]>> + '_ {
   encoded.chunks(MAX_CHUNK_BYTES).map(Arc::from)
 }
@@ -158,12 +157,12 @@ pub(crate) fn alive_peers(sessions: &SessionTable) -> Result<Vec<NodeId>> {
 /// channel is drained by the runtime loop, so saturation lasts one
 /// scheduling window, not forever. Without the retry, one transient
 /// saturation window fails the whole dispatch and the round's verdict
-/// aggregator rewinds every affected peer to the page start — a full
+/// aggregator rewinds every affected peer to the page start, a full
 /// resend-cadence wait (anti-entropy ticks) to re-deliver pages that were
 /// never lost. Starting at [`DISPATCH_RETRY_BACKOFF`] and doubling up to
 /// [`DISPATCH_RETRY_MAX_BACKOFF`], the budget rides out scheduler
 /// starvation windows at high fan-out while a persistently saturated
-/// channel still fails closed within roughly a second, exactly as before.
+/// channel still fails closed within roughly a second.
 const DISPATCH_RETRY_BACKOFF: Duration = Duration::from_millis(25);
 const DISPATCH_RETRY_MAX_BACKOFF: Duration = Duration::from_millis(200);
 const DISPATCH_RETRY_ATTEMPTS: u32 = 7;
@@ -206,7 +205,7 @@ pub(crate) async fn send_payload(
 }
 
 /// The one constructor for a sync lane's internal outbound request:
-/// exact-peer target, single hop, no metadata, admission ack channel —
+/// exact-peer target, single hop, no metadata, admission ack channel:
 /// the shape every session-carried payload shares.
 fn outbound_request(
   peer: &NodeId, protocol: &ProtocolTag, trace_id: TraceId, body: BodyStream,
@@ -241,7 +240,7 @@ pub(crate) struct PumpContext<'a> {
 
 /// The leave lane's dispatch: the same bounded request as
 /// [`send_payload`], but the session pump is spawned here and its
-/// handle returned — the leaver must hold the pump's lifetime so the
+/// handle returned: the leaver must hold the pump's lifetime so the
 /// record body flushes before the session teardown the lane drives.
 pub(crate) fn send_pumped_payload(
   context: PumpContext<'_>, entropy: &Arc<dyn Entropy>, peer: &NodeId, protocol: &ProtocolTag,
@@ -276,11 +275,11 @@ pub(crate) fn send_pumped_payload(
 /// (the acknowledgement channel dropped) resolves immediately as
 /// `false`; a rejecting one resolves its typed failure as `false`; a
 /// half-dead one (the session still queues but nothing crosses) surfaces
-/// as the timeout. The verdict carries admission semantics only — the
+/// as the timeout. The verdict carries admission semantics only: the
 /// reconcile plane feeds it to the session link profile's EWMA knobs
 /// (round-trip and loss samples, which in turn drive the cadence
 /// multiplier and the bounded hint retry) and the leave lane logs an
-/// unadmitted receipt — because convergence is receiver-evidenced and
+/// unadmitted receipt, because convergence is receiver-evidenced and
 /// nothing commits sender-side delivery state on it.
 pub(crate) async fn delivered_within_bound(
   ack: tokio::sync::oneshot::Receiver<RoutedAckOutcome>,
@@ -298,19 +297,17 @@ pub(crate) async fn delivered_within_bound(
 
 /// The bounded wait for one sync payload's admission acknowledgement:
 /// long enough to cover a legitimate admission on the slowest supported
-/// deployment — the receiver's admission is a durable commit, and a
+/// deployment. The receiver's admission is a durable commit, and a
 /// single-core sixty-four-peer reference mesh pushes that latency past
 /// a couple of seconds, where a shorter bound fails the same page's
 /// verdict every round and strands its range.
 ///
-/// The original two-second value existed to keep the anti-entropy tick
-/// from stalling on one unreachable peer; the rounds now settle their
-/// verdicts off the tick path and gate dispatch through bounded
-/// windows, so the bound only decides how long an affected plane stays
-/// in flight before its retry — it can cover starved-runner commits
-/// without stalling anything. If admission latency ever grows with
-/// scale, the structural answer is receiver-side cursor evidence (a
-/// pull-based repair), not a larger timer.
+/// The rounds settle their verdicts off the tick path and gate dispatch
+/// through bounded windows, so the bound only decides how long an
+/// affected plane stays in flight before its retry. It can cover
+/// starved-runner commits without stalling anything. If admission
+/// latency ever grows with scale, the structural answer is receiver-side
+/// cursor evidence (a pull-based repair).
 pub(crate) const SEND_ACK_WAIT: Duration = Duration::from_secs(5);
 
 /// The fair rotation window over one canonical peer list: at most `cap`
@@ -529,8 +526,8 @@ mod tests {
     tx.send(filler).await.expect("fill the channel");
     // Drain one request after a delay longer than the first backoff
     // step, then keep receiving so the receiver never drops (a dropped
-    // receiver would close the channel and fail the retry as
-    // `ShuttingDown` instead of queuing it).
+    // receiver would close the channel and the retry would fail as
+    // `ShuttingDown`).
     tokio::spawn(async move {
       tokio::time::sleep(std::time::Duration::from_millis(60)).await;
       while rx.recv().await.is_some() {}

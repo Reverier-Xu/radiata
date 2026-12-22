@@ -2,8 +2,8 @@
 //!
 //! Every test drives the facade only: `node.revoke` durably revokes one
 //! exact binding, closes its sessions, and denies its new sessions,
-//! admissions, and dials — while stored metadata stays eligible for
-//! ordinary sync and unrelated members are untouched.
+//! admissions, and dials; stored metadata stays eligible for ordinary sync
+//! and unrelated members are untouched.
 
 use std::{sync::Arc, time::Duration};
 
@@ -69,7 +69,7 @@ async fn trusted_key(issuer: &NodeHandle, member: &NodeId) -> radiata::PublicKey
   let deadline = std::time::Instant::now() + Duration::from_secs(30);
   loop {
     // Schedule the next convergence observation: one deterministic
-    // anti-entropy round on the observer instead of the wall-clock tick.
+    // anti-entropy round on the observer.
     issuer.sync().await.unwrap();
     let page = issuer
       .trust()
@@ -258,7 +258,7 @@ async fn revoke_closes_sessions_denies_reconnect_and_preserves_metadata() {
   );
 
   // The revoked member's committed resource stays selectable: revoke is
-  // an authorization boundary, not content erasure.
+  // an authorization boundary that leaves the content in place.
   assert!(
     selected_names(&issuer.handle)
       .await
@@ -290,7 +290,7 @@ async fn revoke_closes_sessions_denies_reconnect_and_preserves_metadata() {
   }
 }
 
-/// Revocation is exact and idempotent — an unknown subject is not found,
+/// Revocation is exact and idempotent: an unknown subject is not found,
 /// a substituted key conflicts, and a repeated exact revoke reports no
 /// new transition and emits no second event.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -392,9 +392,9 @@ async fn revoke_is_exact_and_idempotent() {
   }
 }
 
-/// Metadata signed before the revoke stays eligible — a member that
+/// Metadata signed before the revoke stays eligible: a member that
 /// joins after the revoke still converges on the revoked writer's
-/// historical resource through ordinary sync.
+/// earlier resource through ordinary sync.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn delayed_content_converges_after_revoke() {
   let issuer = start_node(0).await;
@@ -429,7 +429,7 @@ async fn delayed_content_converges_after_revoke() {
   }
 
   // Revoke the member on the issuer, then join a third node: the revoked
-  // writer's historical record converges to the new member through
+  // writer's earlier record converges to the new member through
   // ordinary anti-entropy.
   let member_key = trusted_key(&issuer.handle, &member_id).await;
   issuer
@@ -457,7 +457,7 @@ async fn delayed_content_converges_after_revoke() {
     tokio::time::sleep(Duration::from_millis(10)).await;
   }
 
-  // The revoked writer's binding also converges to the third member —
+  // The revoked writer's binding also converges to the third member,
   // and so does the revocation tombstone (revocation is a convergent
   // permanent removal tombstone, so the expulsion is cluster-wide):
   // content converges, the binding converges, and every member treats
@@ -466,7 +466,7 @@ async fn delayed_content_converges_after_revoke() {
     // The tombstone trails its binding (the tombstones lane delivers
     // the row whenever it arrives), so under a loaded runner the binding
     // can converge as still-Trusted first. Poll past every intermediate
-    // status until the revoked status lands or the deadline expires.
+    // status until the revoked status arrives or the deadline expires.
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
       let Some(status) = trust_status(&third.handle, &member_id).await else {

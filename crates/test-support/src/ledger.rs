@@ -271,7 +271,7 @@ pub fn validate_attestation(
 ///
 /// Rules: every non-first attempt must name its predecessor's
 /// digest; only an `Infrastructure` classification may follow a failed
-/// attempt; a failed product attempt can never be superseded — the
+/// attempt; a failed product attempt can never be superseded: the
 /// lineage fails if any failure is followed by a successful attempt
 /// without an infrastructure classification, and the failed attempts stay
 /// in the ledger regardless.

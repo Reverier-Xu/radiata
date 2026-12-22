@@ -25,7 +25,7 @@ use crate::{
 /// reconciliation plane (priming, epoch-driven local changes, the
 /// cadence root exchange, and the backlog drain across every reconciled
 /// lane). The plane's dispatches are fire-and-forget under the
-/// admission-ack discipline, so a failure is diagnostics only — the next
+/// admission-ack discipline, so a failure is diagnostics only: the next
 /// root exchange re-drives.
 ///
 /// The cadence is the caller's `sched` expression (forwarded as

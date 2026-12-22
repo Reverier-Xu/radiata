@@ -1,13 +1,13 @@
 //! The row envelope: the one persisted shape of a metadata row.
 //!
-//! Every migrated family persists one envelope: name, labels, version,
-//! and payload. The name is the namespace-qualified row key (the family's
-//! existing key discipline, unchanged); the labels are the row's label
-//! vocabulary (identity families store the empty set, and the declared
-//! cleanup policy is stamped on the rows whose sweep consumes policy per
-//! row); the version is the family's monotonic ordering element typed
-//! once at the envelope; the payload is the opaque canonical record bytes
-//! — user-domain payloads stay opaque, core-domain payloads stay typed
+//! Every family persists one envelope: name, labels, version, and
+//! payload. The name is the namespace-qualified row key (the family's key
+//! discipline); the labels are the row's label vocabulary (identity
+//! families store the empty set, and the declared cleanup policy is
+//! stamped on the rows whose sweep consumes policy per row); the version
+//! is the family's monotonic ordering element typed
+//! once at the envelope; the payload is the opaque canonical record bytes:
+//! user-domain payloads stay opaque, core-domain payloads stay typed
 //! through their own record codecs at the domain boundary.
 //!
 //! The envelope is the stored `StoreValue` bytes; the reconcile plane's
@@ -80,9 +80,9 @@ pub(crate) enum RowVersion {
   RecordRevision(u64),
   /// The resource register's ordering element: the record's own
   /// writer-timestamp tuple (wall-clock millis, canonical writer,
-  /// removal rank, record digest — the exact tuple `wins_over` orders
-  /// by), content-derived so a converged register row is byte-identical
-  /// on every replica.
+  /// removal rank, record digest, the exact tuple `wins_over` orders by),
+  /// content-derived so a converged register row is byte-identical on
+  /// every replica.
   RegisterTuple(RegisterTuple),
 }
 
@@ -162,10 +162,10 @@ struct RowEnvelopeWire {
   payload: ByteVec,
 }
 
-/// The wire form of one row version: a type-disjoint union — the CAS
+/// The wire form of one row version: a type-disjoint union. The CAS
 /// revision is a byte string, the descriptor register's record revision
 /// an unsigned integer, and the resource register's writer-timestamp
-/// tuple a four-element array — so the three families' rows keep distinct
+/// tuple a four-element array, so the three families' rows keep distinct
 /// element shapes and the variants cannot be confused.
 enum RowVersionWire {
   Revision(ByteVec),
@@ -240,8 +240,8 @@ impl RowEnvelope {
   /// other family's cleanup policy is fully declared at registration and
   /// consulted through the catalog, so a per-row label there would have
   /// no consumer while spending envelope bytes and the bounded label
-  /// budget. A caller-supplied policy label — a core verb's encapsulated
-  /// policy mutation — overrides the declaration stamp after passing the
+  /// budget. A caller-supplied policy label (a core verb's encapsulated
+  /// policy mutation) overrides the declaration stamp after passing the
   /// same vocabulary validation: an unknown value fails closed at seal.
   fn resolved_labels(namespace: &StoreNamespace, labels: &LabelSet) -> Result<LabelSet> {
     let mut resolved = LabelSet::new();
@@ -250,8 +250,8 @@ impl RowEnvelope {
         super::families::validate_cleanup_policy_label(value.as_str())?;
       }
       // The source set is already canonical (unique keys, bounded), so
-      // the rebuild cannot collide or overflow; the typed error keeps
-      // the invariant local instead of an unreachable path.
+      // the rebuild cannot collide or overflow and the typed error keeps
+      // the invariant local.
       resolved = resolved
         .insert(key.clone(), value.clone())
         .map_err(|_| Error::invalid_input("row envelope labels"))?;

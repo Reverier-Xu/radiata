@@ -1,5 +1,5 @@
 //! The chat message store: the customer-side source of truth for
-//! everything that is NOT radiata metadata. Inbox messages, outbound
+//! everything outside radiata metadata. Inbox messages, outbound
 //! messages, and their read states live in one JSON document under the
 //! node's data directory, so a restarted node keeps its history and can
 //! still emit (and receive) read receipts across restarts.
@@ -19,8 +19,8 @@ pub struct InboxMessage {
   pub from_node: String,
   pub body: String,
   pub received_at_millis: u64,
-  /// Set when the local user VIEWED the message (a `list` command), not
-  /// when the node received it — the read receipt is user-driven.
+  /// Set when the local user VIEWED the message (a `list` command).
+  /// The read receipt is user-driven.
   pub seen: bool,
   pub seen_at_millis: Option<u64>,
 }

@@ -18,7 +18,7 @@ use crate::{
 /// The maximum byte length of one label value. The bound keeps one
 /// descriptor record (and therefore every anti-entropy page) finite and
 /// independent of caller payloads; values above it are rejected before
-/// persistence instead of being truncated.
+/// persistence.
 pub(crate) const LABEL_VALUE_MAX_BYTES: usize = 256;
 
 /// The shared bounded-value rule: non-empty, at most
@@ -50,9 +50,8 @@ impl LabelKey {
   ///
   /// The domain folds to lowercase before the tag grammar runs, so a
   /// case variant of a reserved or custom key parses onto the canonical
-  /// identity instead of a distinct spelling; the grammar itself
-  /// validates the folded text and rejects every non-canonical spelling
-  /// it does not normalize.
+  /// identity; the grammar itself validates the folded text and rejects
+  /// every non-canonical spelling it does not normalize.
   pub fn parse(value: &str) -> Result<Self> {
     let tag = QualifiedTag::parse(&fold_tag_domain(value))?;
     if tag.category() != CATEGORY_LABELS {

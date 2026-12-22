@@ -86,9 +86,8 @@ fn boundary_values_construct_parse_and_round_trip() {
   assert_eq!(version.digest().as_bytes(), &[7; 32]);
 
   // The typed caller-error construction: extension callbacks build it
-  // directly instead of misusing the provider constructor, and its
-  // Display/Error behavior is pinned semantically (the derive-generated
-  // trait impls no longer appear in the public-api rendering).
+  // directly, and its Display/Error behavior is pinned semantically (the
+  // public-api rendering omits the derive-generated trait impls).
   let caller_error = radiata::Error::caller("extension callback failed");
   assert_eq!(caller_error.kind(), radiata::ErrorKind::CallerError);
   assert_eq!(caller_error.context(), "extension callback failed");
@@ -1184,7 +1183,7 @@ async fn every_typed_facade_signature_drives_a_real_cluster() {
   // conflict retries with a bound (the harness precedent).
   let deadline = std::time::Instant::now() + Duration::from_secs(30);
   let outcome: LeaveOutcome = loop {
-    // The ladder covers both halves of the migrated leave: the
+    // The ladder covers both halves of the leave: the
     // admission (a leave already in flight conflicts) and the effect
     // (a store race refuses typed and is re-admitted).
     let left = match issuer

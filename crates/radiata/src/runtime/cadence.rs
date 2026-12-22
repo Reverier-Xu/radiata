@@ -8,9 +8,8 @@
 //!
 //! The worker body runs inline in the driver loop: a slow pass delays the
 //! next tick, and a tick that is already stale at dispatch time is
-//! skipped, never replayed — the same
-//! policy the user time triggers get. The first pass is the next
-//! scheduled tick, never an extra startup run.
+//! skipped, never replayed, the same policy the user time triggers get.
+//! The first pass is the next scheduled tick, never an extra startup run.
 
 use std::{future::Future, time::Duration};
 
@@ -53,9 +52,9 @@ where
           continue;
         };
         let started_at = trigger::timestamp_now();
-        // Run the body inline: the old interval workers serialized the
-        // pass with their loop, and a slow pass must delay (and let
-        // `sched` skip) the next tick, never overlap it.
+        // Run the body inline so the pass serializes with the driver
+        // loop: a slow pass delays the next tick, which `sched` skips,
+        // and passes never overlap.
         for run in trigger.fire_due(scheduled_at, started_at) {
           run.await;
         }

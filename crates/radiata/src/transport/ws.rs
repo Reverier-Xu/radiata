@@ -116,8 +116,8 @@ fn check_path(
   if request.uri().path() == WS_PATH {
     if let Some(hint) = hint {
       // The hint value is canonical ASCII by construction; a failure to
-      // encode it is an internal bug and rejects the upgrade outright
-      // rather than emitting a partial hint.
+      // encode it is an internal bug and rejects the upgrade outright, so
+      // no partial hint is emitted.
       let Ok(generation) = HeaderValue::from_str(&hex::encode(hint.generation())) else {
         let mut rejection = ErrorResponse::new(Some("invalid merge hint".to_owned()));
         *rejection.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;

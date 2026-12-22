@@ -4,8 +4,8 @@
 //! second/millisecond conversions that every subsystem needs, so the
 //! clock seam and the conversion semantics cannot drift between
 //! modules. The `to_*`/`from_*` functions are pure conversions over a
-//! [`SystemTime`] value. The reading functions — [`now_seconds`],
-//! [`now_millis`], and [`now`] — are the only authority for a host wall
+//! [`SystemTime`] value. The reading functions [`now_seconds`],
+//! [`now_millis`], and [`now`] are the only authority for a host wall
 //! clock read in production code: protocol-visible liveness and expiry
 //! boundaries take their readings through them, and production modules
 //! never call `SystemTime::now` directly. They are deliberately not
@@ -17,11 +17,10 @@
 //!
 //! - Milliseconds are the stored-and-ordered wall-time scale (resource stamps,
 //!   identity stamps, trace records). `to_millis` is signed and lossless down
-//!   to the millisecond: a pre-epoch reading reports a negative value instead
-//!   of collapsing onto the epoch, so timestamp-tuple ordering survives a
-//!   wall-clock rollback below the epoch. Sub-millisecond remainders truncate
-//!   toward negative infinity, so `from_millis(to_millis(t))` never lands after
-//!   `t`.
+//!   to the millisecond: a pre-epoch reading reports a negative value, so
+//!   timestamp-tuple ordering survives a wall-clock rollback below the epoch.
+//!   Sub-millisecond remainders truncate toward negative infinity, so
+//!   `from_millis(to_millis(t))` never lands after `t`.
 //! - Seconds feed liveness and deadline arithmetic only (session idle-timeout,
 //!   recovery scheduling) and are never stored as absolute instants;
 //!   `to_seconds` saturates at the epoch, which only makes a pre-epoch reading
@@ -38,9 +37,9 @@ use std::{
 };
 
 /// The injected wall-clock seam: production wires
-/// [`HostWallClock`], tests freeze or script readings. L0 by content —
-/// every layer reads time through this trait, so it lives beside the
-/// conversions instead of inside one consumer domain.
+/// [`HostWallClock`], tests freeze or script readings. L0 by content:
+/// every layer reads time through this trait, so the trait lives beside
+/// the conversions and outside any one consumer domain.
 pub(crate) trait WallClock: fmt::Debug + Send + Sync + 'static {
   fn now(&self) -> SystemTime;
 }
@@ -57,14 +56,14 @@ impl WallClock for HostWallClock {
 
 /// The current host wall-clock reading, for sites that need the instant
 /// itself: `SystemTime`-typed stamps, tick arithmetic, and monotonic
-/// elapsed comparisons. The one production home for a direct host read —
+/// elapsed comparisons. The one production home for a direct host read:
 /// production modules never call `SystemTime::now` directly.
 pub(crate) fn now() -> SystemTime {
   SystemTime::now()
 }
 
 /// UNIX seconds of `time`, saturating at the epoch (a pre-epoch reading
-/// reports zero rather than failing bounded work).
+/// reports zero and bounded work gets a value).
 pub(crate) fn to_seconds(time: SystemTime) -> u64 {
   time
     .duration_since(UNIX_EPOCH)
@@ -80,10 +79,10 @@ pub(crate) fn now_seconds() -> u64 {
 }
 
 /// UNIX milliseconds of `time`, signed and floor-truncated: a pre-epoch
-/// reading reports a negative value instead of collapsing onto the epoch,
-/// so timestamp-tuple ordering and stored stamps survive a wall-clock
-/// rollback below the epoch. Readings beyond the `i64` millisecond range
-/// (roughly ±292 million years) saturate at the nearest boundary.
+/// reading reports a negative value, so timestamp-tuple ordering and
+/// stored stamps survive a wall-clock rollback below the epoch. Readings
+/// beyond the `i64` millisecond range
+/// (roughly +/-292 million years) saturate at the nearest boundary.
 pub(crate) fn to_millis(time: SystemTime) -> i64 {
   match time.duration_since(UNIX_EPOCH) {
     Ok(after) => i64::try_from(after.as_millis()).unwrap_or(i64::MAX),
@@ -123,8 +122,7 @@ mod tests {
 
   // Host `SystemTime` is the only ordering authority. Milliseconds are
   // the stored-and-ordered scale: the conversion is signed, so a
-  // wall-clock rollback below the epoch keeps its identity instead of
-  // collapsing onto the epoch.
+  // wall-clock rollback below the epoch keeps its own value.
   #[test]
   fn millis_conversions_are_signed_across_the_epoch() {
     assert_eq!(to_millis(UNIX_EPOCH), 0);

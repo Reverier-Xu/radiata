@@ -192,7 +192,7 @@ fn self_signed() -> (
   (cert, key)
 }
 
-/// Lane B: bare TLS — the same paced 1 KiB chunks length-prefixed over a
+/// Lane B: bare TLS, the same paced 1 KiB chunks length-prefixed over a
 /// raw tokio-rustls TCP connection. No CBOR, no packet frames, no session
 /// layer, no WebSocket.
 async fn lane_bare_tls() -> (u64, Duration, usize) {
@@ -268,7 +268,7 @@ async fn lane_bare_tls() -> (u64, Duration, usize) {
 /// The benchmark's tracing init, matching the repo's test convention
 /// (`with_test_writer`, `RUST_LOG` honored). The default filter keeps the
 /// library quiet (`radiata=warn`) while leaving this file's own `info!`
-/// report lines visible — without it an unset `RUST_LOG` hides the report
+/// report lines visible: without it an unset `RUST_LOG` hides the report
 /// the benchmark exists to produce.
 fn init_tracing() {
   use std::sync::Once;

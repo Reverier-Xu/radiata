@@ -10,9 +10,9 @@
 //!
 //! Security identity matches the WebSocket class exactly: the same
 //! ephemeral listener certificate, the same verifier trust relaxation, the
-//! same RFC 9266 exporter channel binding — only the message layer
+//! same RFC 9266 exporter channel binding; only the message layer
 //! differs. The join hint travels as the framing layer's single hint
-//! frame instead of WebSocket upgrade headers.
+//! frame.
 
 use std::{fmt, sync::Arc};
 

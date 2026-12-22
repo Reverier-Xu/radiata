@@ -20,7 +20,7 @@ fn trace(seed: u32) -> TraceId {
 /// Builds one read-loop packet context from the collaborators the suites
 /// share: the session-owned defaults (the bounded queue policy, the
 /// routing-only runtime client, the sequence entropy, the empty tracked
-/// task vec) and the caller's overrides — the registry under test, the
+/// task vec) and the caller's overrides: the registry under test, the
 /// injected clock, the route table, and the durable trace sink. The
 /// routing plane keeps the built-in default next-hop policy tag and the
 /// capacities the production context derives from the trace metadata
@@ -465,7 +465,7 @@ mod read_loop_liveness_tests {
     );
   }
 
-  /// The orderly exit registers exactly one drain — never two — so the
+  /// The orderly exit registers exactly one drain, never two, so the
   /// guard covers both paths without double-registering.
   #[tokio::test]
   async fn orderly_read_loop_registers_exactly_one_consumer_drain() {
@@ -499,7 +499,7 @@ mod read_loop_liveness_tests {
   }
 
   /// The long-lived read loop reaps completed consumer entries on its
-  /// receive wakes instead of accumulating finished `JoinSet` entries for
+  /// receive wakes, so finished `JoinSet` entries never accumulate for
   /// the whole session's life. Several short-lived
   /// consumers plus one still in flight are driven through the real frame
   /// loop with a test-owned guard (the admission path itself cannot run
@@ -507,7 +507,7 @@ mod read_loop_liveness_tests {
   /// the task shape `admit_open` spawns): after the loop's in-life reap
   /// point, exactly the still-running entry remains, the reap registered no
   /// drain, and the guard's drop still hands that remainder to the
-  /// node-scoped drain exactly once — teardown semantics unchanged.
+  /// node-scoped drain exactly once.
   #[tokio::test]
   async fn read_loop_reaps_completed_consumer_entries_before_teardown() {
     let clock = Arc::new(ManualClock::new(UNIX_EPOCH + Duration::from_secs(1_000)));
@@ -575,9 +575,9 @@ mod read_loop_liveness_tests {
       "the in-life reap must not register a teardown drain"
     );
 
-    // Teardown semantics unchanged: the drop hands the remaining set to the
-    // node-scoped drain exactly once, and that drain owns the in-flight
-    // consumer until it finishes.
+    // Teardown: the drop hands the remaining set to the node-scoped drain
+    // exactly once, and that drain owns the in-flight consumer until it
+    // finishes.
     drop(consumers);
     assert_eq!(
       context.task_drains.lock().unwrap().len(),
@@ -822,8 +822,7 @@ mod ack_attribution_tests {
   /// stream belongs to the hop that owns it, even though its one-shot
   /// admission waiter was consumed by the admission acknowledgement: the
   /// admitted phase carries the ownership, so the report still travels
-  /// upstream instead of being dropped as a superseded branch's
-  /// latecomer.
+  /// upstream and no superseded branch drops it as a latecomer.
   #[tokio::test]
   async fn post_admission_failure_from_the_bound_session_relays_upstream() {
     let trace_id = trace(9);
@@ -882,10 +881,10 @@ mod ack_attribution_tests {
     assert!(frames_rx.recv().now_or_never().is_none());
   }
 
-  /// The admitted hop's ownership is the exact downstream incarnation, not
-  /// the peer: a post-admission failure from a replacement session of the
-  /// same peer is another generation's traffic and is dropped rather than
-  /// steered through the live stream.
+  /// The admitted hop's ownership is the exact downstream incarnation:
+  /// a post-admission failure from a replacement session of the same peer
+  /// is another generation's traffic and is dropped, never steered
+  /// through the live stream.
   #[tokio::test]
   async fn post_admission_failure_from_another_incarnation_is_dropped() {
     let trace_id = trace(9);
@@ -1112,13 +1111,13 @@ mod durable_mirror_tests {
     let records = deliver_failed_ack(&sink, &routes, &trace_id).await;
 
     // The in-memory flip still happens (routing correctness is identical
-    // for internal traffic)…
+    // for internal traffic).
     let memory = routes.lock().unwrap().get(&trace_id).cloned().unwrap();
     assert_eq!(
       memory.state,
       RouteState::Failed(ErrorKind::StreamInterrupted)
     );
-    // …but the durable twin stays untouched: no row, no revision.
+    // The durable twin stays untouched: no row, no revision.
     assert!(
       records.is_empty(),
       "internal traffic must never persist a durable trace row"
@@ -1128,9 +1127,9 @@ mod durable_mirror_tests {
   /// The durable twin's mirror of the in-memory flip: a late failed
   /// acknowledgement that flips the origin's in-memory record to
   /// `Failed(StreamInterrupted)` also revises the durable terminal that already
-  /// recorded `Delivered` — the realistic ordering, since the failure report
-  /// trails the pump tail — so the durable trace ends failed exactly like the
-  /// in-memory record instead of keeping `Delivered` for the whole retention
+  /// recorded `Delivered` (the realistic ordering, since the failure report
+  /// trails the pump tail), so the durable trace ends failed exactly like the
+  /// in-memory record, and `Delivered` never holds for the whole retention
   /// window.
   #[tokio::test]
   async fn late_failure_revises_the_durable_delivered_twin() {
@@ -1138,7 +1137,7 @@ mod durable_mirror_tests {
     let trace_id = trace(41);
     let routes: crate::routing::RouteTable = Arc::new(Mutex::new(BTreeMap::new()));
     crate::routing::insert_route(&routes, 8, RouteRecord::new(trace_id.clone(), node(9))).unwrap();
-    // The pump tail already landed on both planes.
+    // Both planes already carry the pump tail's `Delivered` outcome.
     crate::routing::table::update_route(&routes, &trace_id, |record| {
       record.update(RouteState::Delivered);
     });
@@ -1151,7 +1150,7 @@ mod durable_mirror_tests {
 
     let records = deliver_failed_ack(&sink, &routes, &trace_id).await;
 
-    // The in-memory record ends failed (the terminal contract, unchanged).
+    // The in-memory record ends failed (the terminal contract).
     let memory = routes.lock().unwrap().get(&trace_id).cloned().unwrap();
     assert_eq!(
       memory.state,
@@ -1206,7 +1205,7 @@ mod durable_mirror_tests {
   /// Containment: the revision fires only for a record this node's route
   /// table actually flipped. A failed acknowledgement for an untracked
   /// trace (this node is a relay hop, or the record was evicted) leaves
-  /// the durable store untouched — no fabricated origin-side identity,
+  /// the durable store untouched: no fabricated origin-side identity,
   /// no `StreamInterrupted` row for a route this node never pumped.
   #[tokio::test]
   async fn untracked_failure_leaves_the_durable_twin_untouched() {
@@ -1368,9 +1367,9 @@ mod slow_consumer_tests {
   /// for a completed body or the typed interruption kind.
   type RecordedTerminals = Arc<Mutex<Vec<(TraceId, Option<crate::ErrorKind>)>>>;
 
-  /// A consumer that drains immediately — the healthy side of a burst —
+  /// A consumer that drains immediately (the healthy side of a burst)
   /// and records each body and its terminal. The trace it is told to stall
-  /// is instead held forever without a single read: a consumer whose task
+  /// is held forever without a single read: a consumer whose task
   /// and admission slot are alive but that never frees its window.
   #[derive(Debug)]
   struct DrainingConsumer {
@@ -1478,11 +1477,10 @@ mod slow_consumer_tests {
   /// body channel is completely full. The pump is the channel's only
   /// sender and its chunk sends respect the channel's full capacity
   /// (`INCOMING_STREAM_CHUNKS` plus the terminal slot), so every slot can
-  /// hold a chunk when the end arrives — a `try_send` terminal would race
+  /// hold a chunk when the end arrives: a `try_send` terminal would race
   /// the consumer's drain and drop the completion, surfacing a delivered
-  /// body as a typed interruption (the failure the Windows runner caught
-  /// on a ten-chunk body). The terminal therefore awaits the window like
-  /// a chunk.
+  /// body as a typed interruption on a ten-chunk body. The terminal
+  /// therefore awaits the window like a chunk.
   #[tokio::test]
   async fn the_local_terminal_reaches_a_consumer_with_a_full_window() {
     let consumer = Arc::new(DrainingConsumer::new(None));
@@ -1536,9 +1534,9 @@ mod slow_consumer_tests {
   /// window must not stall the session's shared read loop. The window
   /// (`INCOMING_STREAM_CHUNKS`) fills, the overflowing chunk spends the
   /// stream's single drain grace, the grace expires, and the explicit
-  /// overload policy terminates the stream — the origin learns it through
+  /// overload policy terminates the stream (the origin learns it through
   /// a typed failed acknowledgement, the consumer later observes exactly
-  /// one typed interruption — and the reader keeps processing frames after
+  /// one typed interruption) and the reader keeps processing frames after
   /// the overload until the orderly end. A reader parked
   /// on the full channel would leave the session mute.
   #[tokio::test]
@@ -1573,7 +1571,7 @@ mod slow_consumer_tests {
       messages.push(chunk_frame(9, sequence));
     }
     // Frames after the overload still get processed: the terminal end for
-    // the terminated trace (now unknown — dropped with a warning) and the
+    // the terminated trace (now unknown, dropped with a warning) and the
     // orderly session end both prove the loop kept running.
     messages.push(Message {
       schema_id: BASE_SCHEMA_ID,
@@ -1618,7 +1616,7 @@ mod slow_consumer_tests {
 
     // Opening the gate surfaces exactly one typed interruption: the
     // buffered chunks drain, then the dropped sender ends the prefix as
-    // interrupted — never a silent truncation.
+    // interrupted, with no silent truncation.
     gate_tx.send(true).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
@@ -1716,7 +1714,7 @@ mod slow_consumer_tests {
 
   /// Regression: a burst of wire slices above the
   /// window can reach the shared reader before the consumer task is first
-  /// scheduled — the transport already buffered every slice. The bounded
+  /// scheduled, because the transport already buffered every slice. The bounded
   /// drain grace keeps that legitimate burst from being misread as
   /// overload: the live consumer frees slots inside its patience, the body
   /// arrives byte-exact, and the stream keeps its clean completed terminal.
@@ -1784,7 +1782,7 @@ mod slow_consumer_tests {
   /// grace is still terminated. The shared reader spends one bounded
   /// patience per stalled stream, surfaces the typed failed acknowledgement
   /// and the consumer's single typed interruption, and keeps serving the
-  /// session — a second stream opened after the overload completes
+  /// session: a second stream opened after the overload completes
   /// byte-exact.
   #[tokio::test]
   async fn a_stalled_consumer_overloads_after_its_grace_without_holding_the_session() {
@@ -1864,12 +1862,12 @@ mod slow_consumer_tests {
     );
   }
 
-  /// The drain grace is per stall, not per stream: a consumer that
+  /// The drain grace is per stall: a consumer that
   /// pauses briefly before every read, so that every chunk past the
   /// window finds it full and spends a grace, still receives the whole
-  /// body byte-exact. Under a per-stream grace the second full window
-  /// would terminate the stream; here each queued chunk re-arms the
-  /// grace for the next stall.
+  /// body byte-exact. A per-stream grace would terminate the stream at the
+  /// second full window; here each queued chunk re-arms the grace for the
+  /// next stall.
   #[tokio::test]
   async fn repeated_short_stalls_each_get_their_own_grace() {
     const PAUSE: Duration = Duration::from_millis(20);
@@ -2042,8 +2040,8 @@ mod consumer_lifecycle_tests {
     )
   }
 
-  /// A consumer that waits for its level-triggered gate before finishing —
-  /// the post-wire-EOF work the lifecycle budget must carry — and records
+  /// A consumer that waits for its level-triggered gate before finishing
+  /// (the post-wire-EOF work the lifecycle budget must carry) and records
   /// every trace it accepted.
   #[derive(Debug)]
   struct GatedConsumer {
@@ -2061,7 +2059,7 @@ mod consumer_lifecycle_tests {
           let _ = gate.changed().await;
         }
         // Drain whatever terminal the body carries; the lifecycle budget
-        // observes the accept future, not the body itself.
+        // observes the accept future.
         let mut body = packet.body();
         while body.next().await.is_some() {}
         accepted.lock().unwrap().push(trace_id);
@@ -2157,7 +2155,7 @@ mod consumer_lifecycle_tests {
 
   /// Regression: the wire stream's end frees the per-session
   /// table slot, but the consumer's lifecycle slot is held until the accept
-  /// future finishes — the post-EOF work is legitimate and is never
+  /// future finishes: the post-EOF work is legitimate and is never
   /// cancelled at the wire end. Repeated complete streams accumulate their
   /// reservations, and the budget releases each one exactly when its
   /// consumer terminates.
@@ -2175,8 +2173,8 @@ mod consumer_lifecycle_tests {
     let last_activity = Arc::new(std::sync::atomic::AtomicU64::new(1));
 
     // Four complete wire streams: every End frees the table entry, so the
-    // per-session bound would admit a fifth — the node budget must still
-    // see the four live consumers.
+    // per-session bound would admit a fifth, while the node budget must
+    // still see the four live consumers.
     let mut messages = Vec::new();
     for seed in 1_u32..=4 {
       messages.push(open_message(seed, 2));
@@ -2216,8 +2214,8 @@ mod consumer_lifecycle_tests {
   }
 
   /// Regression: past the node-wide budget, a new open is
-  /// refused with the typed `Overloaded` backpressure — never admitted
-  /// beyond the running-consumer bound — and no consumer runs for the
+  /// refused with the typed `Overloaded` backpressure, never admitted
+  /// beyond the running-consumer bound, and no consumer runs for the
   /// refused stream. The slots return once the stalled consumers finish.
   #[tokio::test]
   async fn an_exhausted_consumer_budget_refuses_new_opens_with_typed_overload() {
@@ -2262,7 +2260,7 @@ mod consumer_lifecycle_tests {
 
     // Every outcome is on the wire: dropping the session queue's last
     // sender ends the ack stream so the statuses collect exhaustively
-    // instead of waiting on a channel that never closes.
+    // with no wait on a channel that never closes.
     drop(frames);
     let mut statuses = Vec::new();
     while let Some(frame) = frames_rx.recv().await {
@@ -2287,9 +2285,9 @@ mod consumer_lifecycle_tests {
 
   /// Regression: a retired session hands its consumers to the
   /// node-scoped drain, and their lifecycle reservations survive that
-  /// transfer — and across sessions: the next session's admissions count
-  /// against the same node-wide budget, and every reservation returns when
-  /// the drained consumers finish.
+  /// transfer and carry across sessions: the next session's admissions
+  /// count against the same node-wide budget, and every reservation
+  /// returns when the drained consumers finish.
   #[tokio::test]
   async fn retired_sessions_keep_their_reservations_through_the_node_drain() {
     let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
@@ -2301,7 +2299,7 @@ mod consumer_lifecycle_tests {
     let pending_acks = PendingAdmissions::new(crate::session::stream::MAX_PENDING_ADMISSIONS);
     let last_activity = Arc::new(std::sync::atomic::AtomicU64::new(1));
 
-    // Session A: one complete stream, then the session ends orderly — the
+    // Session A: one complete stream, then the session ends orderly and the
     // consumer keeps running under the node drain.
     let (frames_a, _frames_a_rx) = test_queue(16, 1 << 20);
     let mut source = FramesSource {

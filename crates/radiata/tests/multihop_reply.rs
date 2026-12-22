@@ -1,6 +1,6 @@
 //! Convenience routed replies over a relay chain.
 //!
-//! Four merged members form the linear topology A — B — C — D with
+//! Four merged members form the linear topology A-B-C-D with
 //! sessions only between adjacent members, so the origin of an admitted
 //! stream is more than one relay away from the node that receives it.
 //! The reply variants of `IncomingStream` are the regression surface:
@@ -9,7 +9,7 @@
 //!   returns a reply that crosses both relays back to the origin;
 //! - `derive_return_stream` keeps its single-hop budget, so on the same
 //!   two-relay return path its budget runs out and the reply fails observably
-//!   at the reply sender instead of reaching the origin.
+//!   at the reply sender and never reaches the origin.
 
 use std::{
   collections::BTreeSet,
@@ -290,8 +290,7 @@ async fn boot_four() -> Vec<Node> {
       std::time::Instant::now() < deadline,
       "every member must hold all four trust bindings"
     );
-    // One deterministic anti-entropy round per node instead of the
-    // wall-clock tick.
+    // One deterministic anti-entropy round per node.
     for node in &nodes {
       node.handle.sync().await.unwrap();
     }
@@ -301,9 +300,9 @@ async fn boot_four() -> Vec<Node> {
   nodes
 }
 
-/// Cuts every non-adjacent session and wires B—C and C—D, so A reaches D
+/// Cuts every non-adjacent session and wires B-C and C-D, so A reaches D
 /// (and D reaches A) only through the two relays. Waits until the live
-/// topology settles to exactly {A—B, B—C, C—D} and stays stable before
+/// topology settles to exactly {A-B, B-C, C-D} and stays stable before
 /// any packet moves. An intentional disconnect is never re-healed by
 /// recovery.
 async fn settle_chain(nodes: &[Node]) {
@@ -456,7 +455,7 @@ async fn a_budgeted_reply_crosses_two_relays_back_to_the_origin() {
 
 /// The single-hop convenience variant is unchanged: a reply whose origin
 /// is two relays away runs out of budget and ends with a typed failure at
-/// the reply sender — observable to the application — and never reaches
+/// the reply sender (observable to the application) and never reaches
 /// the origin.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_single_hop_reply_fails_observably_when_its_budget_runs_out() {

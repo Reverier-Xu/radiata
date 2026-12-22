@@ -4,8 +4,8 @@
 //! fact, and that fact is an observation about the path the attempt took:
 //! either the path carried the stream to its destination, or it did not.
 //! The graph keeps those observations per destination as directed edge
-//! statistics — `(destination, from, to) -> (successes, failures,
-//! last_seen)` — and answers one question: the cheapest known path from
+//! statistics, `(destination, from, to) -> (successes, failures,
+//! last_seen)`, and answers one question: the cheapest known path from
 //! this node to a destination, where an edge costs
 //! `(failures + 1) / (successes + 1)`. An edge never observed costs one,
 //! a reliably succeeding edge costs less, and an edge that keeps failing
@@ -20,12 +20,11 @@
 //! the origin computes loop-free: every hop of a planned path moves
 //! strictly forward along it.
 //!
-//! The graph is deliberately not a reachability oracle: it only knows
-//! paths some earlier attempt actually walked, and only from this node's
-//! point of view. A destination it has never reached falls back to the
-//! caller policy's own heuristic (for the built-in policy, the
-//! trace-keyed single relay), so delivery works before anything has been
-//! learned.
+//! The graph knows only paths some earlier attempt actually walked, and
+//! only from this node's point of view. A destination it has never
+//! reached falls back to the caller policy's own heuristic (for the
+//! built-in policy, the trace-keyed single relay), so delivery works
+//! before anything has been learned.
 
 use std::{
   collections::{BTreeMap, BTreeSet},
@@ -42,7 +41,7 @@ use crate::{NodeId, time::now};
 pub(crate) const TOPOLOGY_MAX_ENTRIES: usize = 1_024;
 
 /// How long one observation stays usable. Older edges are dropped so a
-/// healed topology is re-learned instead of being avoided forever.
+/// healed topology is re-learned.
 pub(crate) const TOPOLOGY_EDGE_TTL: Duration = Duration::from_secs(600);
 
 /// The observed outcome of one routed delivery attempt.
@@ -145,7 +144,7 @@ impl TopologyGraph {
   /// excludes `origin`, ends at `destination`, and is simple; its first
   /// hop is always one of the live `peers` (a plan may only leave this
   /// node along a session it actually holds) and its length never exceeds
-  /// `remaining_hops + 1` entries — the relays the budget pays for plus
+  /// `remaining_hops + 1` entries: the relays the budget pays for plus
   /// the destination, which the walk reaches before the budget is
   /// checked.
   pub(crate) fn path(
@@ -342,7 +341,7 @@ mod tests {
     );
 
     // Once the failing path starts working and the good one starts
-    // failing, the plan follows the evidence instead of the history.
+    // failing, the plan follows the current evidence.
     for _ in 0..4 {
       graph.record(&node(9), &node(1), &path(&[2, 9]), RouteOutcome::Failed);
       graph.record(&node(9), &node(1), &path(&[3, 9]), RouteOutcome::Delivered);
@@ -355,10 +354,10 @@ mod tests {
   }
 
   /// A learned multi-hop path is returned whole, and one longer than the
-  /// remaining budget can carry is refused instead of dispatched into a
-  /// doomed walk. The budget counts relays: a path of `relays + 1` entries
-  /// (the relays plus the destination) fits a `relays` budget, because the
-  /// origin's dispatch consumes none and arrival is checked before it.
+  /// remaining budget can carry is refused. The budget counts relays: a
+  /// path of `relays + 1` entries (the relays plus the destination) fits
+  /// a `relays` budget, because the origin's dispatch consumes none and
+  /// arrival is checked before it.
   #[test]
   fn a_learned_path_is_returned_whole_and_respects_the_budget() {
     let graph = TopologyGraph::new();

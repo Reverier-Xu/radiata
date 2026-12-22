@@ -23,9 +23,9 @@
 //! peer adopts the maximum watermark it has seen, so the operator must
 //! ensure every node is online and reachable and that node wall clocks agree
 //! within one second before issuing one. The crate uses UNIX timestamps
-//! exclusively — there is no timezone or local-time semantics anywhere — so
-//! clock agreement, not timezone configuration, is the deployment
-//! obligation. A node whose clock lags the watermark has its own leave and
+//! exclusively: there is no timezone or local-time semantics anywhere, so
+//! clock agreement is the deployment obligation. A node whose clock lags
+//! the watermark has its own leave and
 //! cleanup tombstones treated as already collected; that is the documented
 //! cost of the watermark contract, not a recoverable state.
 
@@ -168,9 +168,9 @@ pub(crate) fn cleanup_key(subject: &NodeId) -> StoreKey {
 
 /// The cleanup family's deterministic merge decision: two verified
 /// records compete for the single subject slot only over the same pinned
-/// binding — a stored record for a different subject key never competes,
-/// it fails closed — and the canonical winner is the earliest signed
-/// removal stamp, the canonical encoding breaking exact-stamp ties, so
+/// binding (a stored record for a different subject key never competes, it
+/// fails closed), and the canonical winner is the earliest signed removal
+/// stamp, the canonical encoding breaking exact-stamp ties, so
 /// every holder of either record converges on the same winner after
 /// reconnect. The issuer difference is legitimate evidence by
 /// construction: both records passed strict issuer-signature
@@ -222,8 +222,8 @@ pub(crate) async fn sign_cleanup_record(
 
 /// Persists one verified cleanup tombstone: idempotent for the exact
 /// record, merged deterministically with a divergent verified record for
-/// the same binding (the canonical winner — earliest signed stamp, then
-/// canonical encoding — replaces the loser, so partitioned cleanups
+/// the same binding (the canonical winner, earliest signed stamp then
+/// canonical encoding, replaces the loser, so partitioned cleanups
 /// converge), and failing closed for a record over a different binding.
 /// The returned verdict says whether the call changed the family's slot;
 /// notification callers act only on [`TerminalInstall::Installed`].
@@ -294,7 +294,7 @@ canonical_record! {
       /// tombstones stamped at or before this watermark are collected.
       #[n(2)] watermark_millis = watermark_millis: i64 => stamp()
       /// The member that issued the epoch (hygiene provenance only; the
-      /// record is unsigned by design — violations degrade to metadata
+      /// record is unsigned by design, and violations degrade to metadata
       /// hygiene issues, never security failures).
       #[n(3)] issuer = issuer: String => node()
     }
@@ -305,7 +305,7 @@ canonical_record! {
 /// sync plane and declares one wall-clock watermark.
 /// It is hygiene knowledge, not authorization: it never gates live
 /// entries or revocation records directly. The GC epoch it declares is
-/// the one place a watermark removes trust evidence — collecting a
+/// the one place a watermark removes trust evidence: collecting a
 /// leave/cleanup tombstone retires the binding it pins with it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CleanupCheckpoint {
@@ -341,7 +341,7 @@ fn checkpoint_namespace() -> Result<StoreNamespace> {
 /// a lower request is a no-op returning the stored watermark.
 ///
 /// There is deliberately no acknowledgement protocol: the checkpoint is
-/// one max-wins row — issuing and persisting are complete at the local
+/// one max-wins row: issuing and persisting are complete at the local
 /// commit alone (a stale watermark arriving later is a silent no-op by
 /// design, and no peer receipt is ever owed or tracked).
 pub(crate) async fn issue_checkpoint_ctx(
@@ -942,7 +942,7 @@ mod tests {
   }
 
   /// The GC pass collects only the tombstones at or before the checkpoint
-  /// watermark — newer tombstones and revocation records stay, and the
+  /// watermark: newer tombstones and revocation records stay, and the
   /// subject's binding stays as the permanent anchor. The checkpoint is
   /// max-wins by watermark.
   #[tokio::test]
@@ -1046,8 +1046,8 @@ mod tests {
     // The sweep collects exactly the two watermark-eligible tombstones;
     // the fresh tombstone and the revocation stay. The coupled
     // retirement retires the collected subject's pinned binding, while
-    // the revoked subject keeps its binding — permanent exclusion
-    // outranks collection, so a fresh-key merge for it still conflicts.
+    // the revoked subject keeps its binding: permanent exclusion outranks
+    // collection, so a fresh-key merge for it still conflicts.
     let collected = collect_checkpoint_watermark(context.store(), entropy.as_ref()).await;
     assert_eq!(collected, 2);
     assert!(
@@ -1102,7 +1102,7 @@ mod tests {
   /// The GC batch bound counts collectible records, not scanned ones:
   /// with `TOMBSTONE_GC_BATCH` tombstones stamped after the watermark
   /// occupying the lexicographically smallest subject keys, the stale
-  /// tail record behind them is still collected — a scanned-records cap
+  /// tail record behind them is still collected; a scanned-records cap
   /// would study the same fresh head every pass and never reach it.
   #[tokio::test]
   async fn checkpoint_gc_collects_the_stale_tail_behind_a_fresh_head() {
@@ -1185,7 +1185,7 @@ mod tests {
   /// evidence while it lives, its collection retires the pinned binding
   /// (the old key no longer resolves to any binding), the node id
   /// revives through a fresh merge under a new key (the join path), and
-  /// a late tombstone for the old key is unverifiable evidence — the
+  /// a late tombstone for the old key is unverifiable evidence: the
   /// re-bound subject refuses it without resurrecting the old identity.
   #[tokio::test]
   async fn gc_retires_the_cleaned_binding_and_a_fresh_merge_rebinds_the_node() {
@@ -1255,8 +1255,8 @@ mod tests {
     );
 
     // The revival path: a fresh merge (the join credential's durable
-    // commit) installs the new binding and the node authenticates
-    // under it — the only resurrection the contract allows.
+    // commit) installs the new binding and the node authenticates under
+    // it: the only resurrection the contract allows.
     let new_key = PublicKey::from_bytes(scripted_signing(79).verifying_key().to_bytes());
     let rebind = MergeProposal::new(
       subject.clone(),
@@ -1291,7 +1291,7 @@ mod tests {
 
   /// The GC's atomicity pin: with the collection pass and the
   /// admission-time binding resolution racing each other, no
-  /// observation ever resolves a collected subject's old key — the
+  /// observation ever resolves a collected subject's old key: the
   /// tombstone delete and the binding retirement commit as one
   /// transaction, so the mid-state (tombstone gone, binding still
   /// usable) is never visible to authentication.
@@ -1358,10 +1358,10 @@ mod tests {
     install_checkpoint(&context, entropy.as_ref(), 5_000).await;
 
     // Interleave the pass with concurrent admission-time reads. Every
-    // observation must be a rejection — NotTrusted while the tombstone
-    // lives, NotFound once the collection committed — and never a
-    // resolved key, which is exactly what the un-coupled mid-state
-    // (tombstone deleted, binding still usable) would return.
+    // observation must be a rejection (NotTrusted while the tombstone
+    // lives, NotFound once the collection committed), and never a resolved
+    // key, which is exactly what the un-coupled mid-state (tombstone
+    // deleted, binding still usable) would return.
     let store = context.store();
     let mut resolved = Vec::new();
     let mut kinds = Vec::new();

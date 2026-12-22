@@ -12,11 +12,11 @@
 //! Byte stability is the hard contract: the generated paths must produce
 //! byte-stable canonical encodings. Generated wire structs hold byte
 //! strings as
-//! [`::minicbor::bytes::ByteVec`], which encodes and decodes identically
-//! to the previous `#[cbor(with = "minicbor::bytes")] Vec<u8>` shape.
+//! [`::minicbor::bytes::ByteVec`], which encodes and decodes byte strings
+//! identically to a `Vec<u8>` field holding the same bytes.
 //!
 //! Coverage note: every identity record family uses the macro. The
-//! trust surface has no record of its own — a binding is an
+//! trust surface has no record of its own: a binding is an
 //! [`crate::identity::records::IdentityBinding`] in the
 //! identity-binding family, encoded through this macro like every other
 //! identity record.
@@ -55,18 +55,18 @@
 /// - `limits`: the record's [`crate::protocol::CborLimits`] value.
 /// - `decode`: one of three flavors, preserving each family's exact error
 ///   contexts:
-///   - `canonical $ctx, schema_err $e, version_err $e` — strict canonical
+///   - `canonical $ctx, schema_err $e, version_err $e` - strict canonical
 ///     decode keeping its own error context, then separate
 ///     schema/version(/algorithm) checks (the identity journal records).
-///   - `strict remap $label, canonical $ctx, header_err $e` — strict canonical
+///   - `strict remap $label, canonical $ctx, header_err $e` - strict canonical
 ///     decode with every decode failure remapped to `$label`, then one combined
 ///     schema/version check (the tombstone records).
-///   - `lenient remap $label, header_err $e` — canonical decode without the
+///   - `lenient remap $label, header_err $e` - canonical decode without the
 ///     re-encode byte comparison (the leave intent, whose integrity comes from
 ///     the store's digest-checked transactions).
-/// - `construct new`: decode assembles through `Self::new` (in field order)
-///   instead of the struct literal, so constructor validation (the purpose
-///   grammar) keeps applying to decoded values.
+/// - `construct new`: decode assembles through `Self::new` (in field order), so
+///   constructor validation (the purpose grammar) keeps applying to decoded
+///   values.
 /// - `fields`: one element per wire field after the header, in wire order with
 ///   its explicit `#[n(index)]`. The wire type token (`String`, `ByteVec`,
 ///   `u64`, ...) must match the field kind; a mismatch is a compile error,

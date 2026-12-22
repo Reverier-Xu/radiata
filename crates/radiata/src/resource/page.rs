@@ -3,10 +3,10 @@
 //! One page carries a bounded list of whole records plus a continuation
 //! cursor, so population-sized catalogs stream without ever materializing
 //! the full catalog. The test emit pages the local store from a cursor;
-//! application validates each record's digest at decode — the row is
+//! application validates each record's digest at decode (the row is
 //! trusted through the authenticated session that delivered it, exactly
 //! as member descriptors are, so there is no per-record signature to
-//! check — and then installs it through the conditional register commit:
+//! check) and then installs it through the conditional register commit:
 //! losing permutations stay harmless and duplicates are idempotent, so
 //! duplicate, reordered, truncated, and changing pages all converge to one
 //! stable winner set.
@@ -86,7 +86,7 @@ pub(crate) mod sync {
 
   /// The unfiltered page emit for the page round-trip tests: one page
   /// over the store's current records after `cursor`. A **test
-  /// fixture** — production pages come from the reconcile plane, which
+  /// fixture**: production pages come from the reconcile plane, which
   /// packs rows under its own byte budget. A catalog shorter than the
   /// limit yields a page whose cursor is `None` (pass complete).
   #[cfg(test)]
@@ -114,7 +114,7 @@ pub(crate) mod sync {
   }
 
   /// The outcome of one received page's apply: the committed records, in
-  /// commit order — the caller reports each one as a peer-converged
+  /// commit order. The caller reports each one as a peer-converged
   /// resource change.
   pub(crate) struct PageApply {
     /// The committed records, in commit order.
@@ -122,7 +122,7 @@ pub(crate) mod sync {
   }
 
   /// Applies one received page over the running node's metadata store
-  /// and reports only the committed count — the form the test harnesses
+  /// and reports only the committed count, the form the test harnesses
   /// and offline pagers consume (the production caller is the
   /// reconciliation plane, which takes the reported form below).
   ///
@@ -149,9 +149,8 @@ pub(crate) mod sync {
     store: &MetadataStore, entropy: &dyn Entropy, page: &ResourcePage,
   ) -> Result<PageApply> {
     // One batched register commit for the whole page: it lands in a
-    // single durable transaction instead of one per record (the
-    // per-record commit queue at join fan-out was the minutes-long
-    // roster-convergence tail).
+    // single durable transaction, so the page commits under one permit
+    // hold and one fsync-bound commit.
     let records: Vec<&ResourceRecord> = page.records().iter().collect();
     let installed = super::super::store::commit_page_batch_ctx(store, entropy, &records).await?;
     Ok(PageApply { installed })
@@ -216,7 +215,7 @@ mod tests {
     (factory, store)
   }
 
-  /// Pages enforce record, byte, and schema capacities — an
+  /// Pages enforce record, byte, and schema capacities: an
   /// oversized page, a wrong schema, and a truncated record all fail
   /// closed at decode.
   #[test]
@@ -249,7 +248,7 @@ mod tests {
   /// pages converge to one stable winner set; a second completed pass
   /// installs no authoritative change while re-transferring the full
   /// winner pages byte-for-byte (the emit side pages its whole catalog
-  /// with no receiver knowledge — the test measures those bytes).
+  /// with no receiver knowledge; the test measures those bytes).
   #[tokio::test]
   async fn permuted_pages_converge_to_one_winner_set() {
     let (_source_factory, source) = open_store().await;
@@ -314,7 +313,7 @@ mod tests {
       assert_eq!(got_b, expected);
     }
 
-    // A second completed pass installs no authoritative change — but the
+    // A second completed pass installs no authoritative change, and the
     // emit side pages its whole catalog with no knowledge of the
     // receiver, so "zero install" is not "zero transfer": measure the
     // bytes the pass actually re-sends and pin the real cost shape.
@@ -366,7 +365,7 @@ mod tests {
   /// authenticated session is accepted with no per-record signature and
   /// no local descriptor for its writer, exactly as member descriptors
   /// are. The register's tuple order still decides the winner, and a row
-  /// whose digest does not match its fields never reaches it — the page
+  /// whose digest does not match its fields never reaches it: the page
   /// decode refuses the whole page.
   #[tokio::test]
   async fn rows_are_accepted_through_the_session_without_a_writer_descriptor() {
@@ -385,7 +384,7 @@ mod tests {
     );
     assert_eq!(read_current(&receiver, &name(9)).await, Some(delivered));
     // A mutated row is still rejected: flipping a byte inside the record
-    // body leaves a digest that no longer matches the fields, so the
+    // body leaves a digest that does not match the fields, so the
     // page fails to decode and nothing is compared or stored.
     let mut tampered = page.encode().unwrap();
     let position = tampered

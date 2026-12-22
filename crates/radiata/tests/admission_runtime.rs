@@ -35,7 +35,7 @@ async fn start_configured(
   // un-retried: the trace sink holds its identity context weakly, so no
   // detached trace-persistence tail
   // can hold the factory's exclusive-open flag past the shutdown
-  // barrier — a `StorageLocked` here is a regression, not a retry.
+  // barrier: a `StorageLocked` here is a regression.
   let handle = NodeBuilder::new(factory.clone())
     .keys(keys.clone())
     .config(config.clone())
@@ -49,8 +49,8 @@ async fn start_configured(
 }
 
 /// Bounds a node shutdown so a stuck teardown fails the lane with a
-/// name instead of hanging the job past its budget (the windows-runner
-/// hang shape).
+/// name before the job exceeds its budget (the windows-runner hang
+/// shape).
 async fn stop(node: &Node, what: &'static str) {
   tokio::time::timeout(std::time::Duration::from_secs(120), node.handle.shutdown())
     .await
@@ -90,11 +90,11 @@ async fn merge(
 
 /// Issues one merge credential with bounded retries: merge-sensitive
 /// operations refuse while a concurrent metadata commit or reconciliation
-/// holds the store, so a rotation is retried instead of failing the lane.
+/// holds the store, so a rotation is retried.
 async fn rotate_with_retry(issuer: &Node) -> radiata::IssuedMergeCredential {
   let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
   loop {
-    // The retry ladder covers both halves of the migrated rotation: the
+    // The retry ladder covers both halves of the rotation: the
     // admission (a stopping node refuses admission typed) and the effect
     // (the store race, observed through the once-only secret's wait).
     let rotated = match issuer.handle.credentials().rotate().await {
@@ -168,7 +168,7 @@ async fn admission_runtime_indeterminate_blocks_rotation_reuse_and_listening() {
     .listeners()
     .create(Endpoint::parse("wss://127.0.0.1:0").unwrap())
     .await
-    // The frozen-store gate is effect-time now: the typed NotReady
+    // The frozen-store gate is effect-time: the typed NotReady
     // surfaces on the admitted task's wait.
     .unwrap()
     .wait()
@@ -225,7 +225,7 @@ async fn admission_runtime_indeterminate_blocks_rotation_reuse_and_listening() {
   receiver.handle.shutdown().await.unwrap();
 }
 
-/// The permanent-contradiction freeze: the journaled adoption landed but
+/// The permanent-contradiction freeze: the journaled adoption committed but
 /// the provider's receipt is gone, so every reopen re-derives the same
 /// contradiction and the store stays blocked. The acknowledged
 /// `resolve_frozen_journal` declaration resolves the frozen journal as
@@ -305,14 +305,13 @@ async fn admission_runtime_declared_uncommitted_resolution_unfreezes_permanent_c
   // The resolution is durable: a restart on the same storage finds no
   // pending journal and starts unblocked.
   //
-  // The restart goes through the graceful shutdown reply — the contract
+  // The restart goes through the graceful shutdown reply, the contract
   // the un-retried reopen in `start_configured` relies on: the reply
   // returns only once the storage execution barrier released the store,
   // and the trace sink's weak identity context cannot re-pin it behind
   // that barrier. A bare handle drop
   // tears the runtime down asynchronously instead, which races any
-  // immediate reopen with a `StorageLocked` that is this drop path's,
-  // not the trace tail's.
+  // immediate reopen with a `StorageLocked` owned by this drop path.
   let receiver_keys = receiver.keys.clone();
   receiver.handle.shutdown().await.unwrap();
   drop(receiver);
@@ -389,8 +388,8 @@ async fn admission_runtime_definite_abort_unblocks_and_allows_later_merge() {
 
 /// Slow-flash commit injection (the starvation gate's slow-storage
 /// dimension and the deadline-calibration acceptance): the join-mode
-/// admission path performs two serialized device writes — the journaled
-/// admission (binding, credential use, grant) and its receipt cleanup —
+/// admission path performs two serialized device writes (the journaled
+/// admission: binding, credential use, grant; and its receipt cleanup),
 /// so a join pays both inside the authentication deadline. A 12 s
 /// injected write is one flash burst in that regime: the two writes cost
 /// 24 s, beyond the 10 s-shaped deadlines that starved join bursts,
@@ -403,7 +402,7 @@ async fn admission_runtime_slow_flash_commits_admit_under_the_calibrated_deadlin
   let commit_delay = std::time::Duration::from_secs(12);
 
   // Phase A: a tightened deadline expires while its commit is still on
-  // the slow device — the persistent-failure shape the calibration
+  // the slow device: the persistent-failure shape the calibration
   // removes.
   let slow_a = Arc::new(DelayingFactory::new(Arc::new(MemoryStorageFactory::new(
     required_capabilities(),
@@ -453,7 +452,7 @@ async fn admission_runtime_slow_flash_commits_admit_under_the_calibrated_deadlin
   stop(&joiner_a, "phase a joiner").await;
   stop(&issuer_a, "phase a issuer").await;
 
-  // Phase B: the same injected write under the recalibrated default —
+  // Phase B: the same injected write under the recalibrated default:
   // the two-write admission path (24 s) that expires 10 s-shaped
   // deadlines admits at 30 s.
   let slow_b = Arc::new(DelayingFactory::new(Arc::new(MemoryStorageFactory::new(

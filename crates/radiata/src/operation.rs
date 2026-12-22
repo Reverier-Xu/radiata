@@ -250,7 +250,7 @@ impl Event for ResourceChanged {}
 ///
 /// Transient like every node event, and the streaming view of the task
 /// surface: a lagging subscriber re-reads through
-/// [`NodeHandle::tasks`](crate::NodeHandle::tasks) instead of polling.
+/// [`NodeHandle::tasks`](crate::NodeHandle::tasks).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TaskChanged {
   task: TaskId,

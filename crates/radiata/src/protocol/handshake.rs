@@ -24,7 +24,7 @@
 //! 1. `InitiatorHello` (initiator): mode, merge-mode credential generation ID,
 //!    node ID, Ed25519 public key, 32-byte nonce, full offer.
 //! 2. `ResponderHello` (responder): node ID, public key, nonce, full offer.
-//!    Both sides can now assemble the transcript and compute the deterministic
+//!    Both sides can then assemble the transcript and compute the deterministic
 //!    feature selection.
 //! 3. `ResponderProof` (responder): merge-mode credential proof plus the
 //!    responder identity signature over the transcript.
@@ -504,11 +504,11 @@ impl Handshake {
       }
       HandshakeKind::SelectionConfirmation => self.receive_confirmation(bytes)?,
       // Unreachable in the current control flow: the divert above (after
-      // the role check) routes every `MergeGrantDelivery` message —
+      // the role check) routes every `MergeGrantDelivery` message,
       // including hostile decoded input, whose probed kind id resolves to
-      // this variant — into `receive_grant_delivery`, which fails closed
+      // this variant, into `receive_grant_delivery`, which fails closed
       // with typed errors (wrong mode, pre-authentication, duplicate,
-      // empty grant). Fail closed here too instead of panicking, so no
+      // empty grant). Fail closed here too, so no
       // input path can ever reach a panic even if a future refactor
       // moves the divert.
       HandshakeKind::MergeGrantDelivery => {
@@ -528,7 +528,7 @@ impl Handshake {
       });
     }
     // Compare against the lockstep position, not the raw wire kind id: the
-    // two coincide today only by definition of the kind registry.
+    // two coincide only by definition of the kind registry.
     if u64::from(self.completed) + 1 != u64::from(kind.position()) {
       return Err(HandshakeError::State {
         context: "handshake send order",
@@ -1690,9 +1690,9 @@ mod tests {
     assert!(early.selection_confirmation().is_err());
 
     // Second layer: transcript binding. The responder advances along its
-    // own legitimate message flow — session B's initiator hello, then
+    // own legitimate message flow (session B's initiator hello, then
     // session B's responder hello and responder proof, both delivered to
-    // session B's initiator — until the initiator proof is exactly the
+    // session B's initiator) until the initiator proof is exactly the
     // next legal position. Session B's wire hello is byte-identical to
     // session A's; only the locally supplied channel binding differs, so
     // the transcripts diverge through the fresh exporter value alone.

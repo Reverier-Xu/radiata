@@ -98,7 +98,7 @@ pub fn persisted_decode(input: &[u8]) {
 /// The reconcile-wire target (`reconcile_decode`): the six reconcile v1
 /// message shapes under the frozen canonical contract. Every input runs
 /// the exact fail-closed production decode; an input that decodes must
-/// re-encode byte-exactly and re-decode to the identical message — the
+/// re-encode byte-exactly and re-decode to the identical message: the
 /// canonical round-trip invariant, asserted here over arbitrary bytes.
 /// Any panic is a finding; every
 /// malformed shape (unknown kinds and lanes, over-bound lists, inverted
@@ -368,7 +368,7 @@ pub fn admission(input: &[u8]) {
           AdmissionOp::DoubleBook => {
             if let Some((proposal, grant)) = &last {
               // Re-admission: same (generation, subject) pair, fresh
-              // merge id — the committed grant returns idempotently.
+              // merge id. The committed grant returns idempotently.
               let Some(merge_id) = MergeId::generate(entropy.as_ref()).ok() else {
                 return Ok(());
               };
@@ -469,7 +469,7 @@ pub fn routing(input: &[u8]) -> Option<()> {
   );
   // The envelope as the first hop receives it: the origin's dispatch takes
   // the plan's head as the first hop and carries the tail. An empty plan
-  // stays as it is — the unlearned fallback envelope the next holder plans
+  // stays as it is: the unlearned fallback envelope the next holder plans
   // from.
   if let Ok((_, dispatched)) = context.clone().dispatch() {
     context = dispatched;

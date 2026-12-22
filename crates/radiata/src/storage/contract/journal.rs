@@ -788,8 +788,8 @@ async fn identity_records_journaled_cleanup_unknown_stays_exact_and_restart_retr
 /// The concurrent same-generation merge defect, at the storage layer:
 /// a same-purpose journal residue
 /// resolved by one flow must stay resolvable for every later flow on the
-/// same ready store — the resolution reads durable evidence idempotently
-/// instead of parking on the ready-state refusal and failing with
+/// same ready store: the resolution reads durable evidence idempotently,
+/// so later flows never park on the ready-state refusal and fail with
 /// NotReady after the full entry-wait bound.
 #[tokio::test]
 async fn identity_records_same_purpose_journal_residue_resolves_twice_from_evidence() {
@@ -855,8 +855,7 @@ async fn identity_records_same_purpose_journal_residue_resolves_twice_from_evide
 }
 
 /// A ready store has no in-doubt commit: the reconcile refusal is
-/// semantic and must surface immediately instead of parking for the
-/// full entry-wait bound.
+/// semantic and surfaces immediately.
 #[tokio::test]
 async fn reconcile_on_a_ready_store_fails_immediately() {
   let reference = Arc::new(ReferenceFactory::new(required_capabilities()));
@@ -876,7 +875,7 @@ async fn reconcile_on_a_ready_store_fails_immediately() {
 /// aborted while the journal proves committed and the store fails
 /// closed. The operator-confirmed uncommitted declaration deletes the
 /// journal in one atomic transaction and unfreezes the store; the
-/// resolution is durable — a reopen on the same storage (the crash
+/// resolution is durable: a reopen on the same storage (the crash
 /// simulation) finds no pending journal and starts ready.
 #[tokio::test]
 async fn identity_records_declared_uncommitted_resolution_is_durable() {
@@ -1014,7 +1013,7 @@ async fn identity_records_declared_uncommitted_resolution_is_durable() {
   ));
 
   // Crash simulation: the resolution survived a restart on the same
-  // storage — no pending journal, no freeze.
+  // storage: no pending journal, no freeze.
   drop(store);
   let (store, recovered) = open_pending(&plain_factory, 982).await;
   assert!(recovered.is_none());

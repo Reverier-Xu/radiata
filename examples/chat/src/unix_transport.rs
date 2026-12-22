@@ -9,16 +9,16 @@
 //! caller-owned scheme name `unix`. Peers address the transport with
 //! the canonical custom endpoint form `unix:///path/to/socket`, where
 //! the opaque remainder is the socket filesystem path interpreted by
-//! this module alone — the library never looks inside it.
+//! this module alone: the library never looks inside it.
 //!
 //! Division of labor (what the library takes care of so the medium
 //! does not have to): framing, message boundaries, receive limits,
 //! keepalive, and the join hint all ride the library's framing layer;
 //! the session handshake authenticates every peer. This module only
-//! has to hand the library ordered, reliable, complete byte streams —
+//! has to hand the library ordered, reliable, complete byte streams:
 //! exactly what the kernel gives a Unix socket. The channel is
-//! plaintext-class: same-host socket permissions (not the transport)
-//! are the confidentiality boundary, the same trade `tcp://` makes.
+//! plaintext-class: same-host socket permissions are the
+//! confidentiality boundary, the same trade `tcp://` makes.
 
 use std::{os::unix::fs::FileTypeExt, path::PathBuf};
 
@@ -48,7 +48,7 @@ fn socket_path(endpoint: &Endpoint) -> Result<PathBuf> {
 /// The stream half: one established Unix socket connection. The newtype
 /// exists because `TransportStream` is a foreign trait over a foreign
 /// type; forwarding keeps the kernel's ordering and reliability
-/// guarantees intact — the entire stream contract a transport provider
+/// guarantees intact: the entire stream contract a transport provider
 /// must satisfy.
 #[derive(Debug)]
 struct IpcStream(tokio::net::UnixStream);
@@ -85,7 +85,7 @@ impl tokio::io::AsyncWrite for IpcStream {
 }
 
 /// The transport itself: stateless, because the kernel routes by socket
-/// path — every node instance can share one registration.
+/// path, so every node instance can share one registration.
 #[derive(Debug, Default)]
 pub struct UnixTransport;
 
@@ -138,8 +138,7 @@ struct IpcListener {
   path: PathBuf,
   listener: tokio::net::UnixListener,
   /// Wakes a pending accept when the listener is closed, so the
-  /// runtime's accept loop observes shutdown promptly instead of
-  /// blocking on the socket forever.
+  /// runtime's accept loop observes shutdown promptly.
   shutdown: std::sync::Arc<tokio::sync::Notify>,
 }
 
@@ -152,8 +151,7 @@ impl ProviderListener for IpcListener {
     Box::pin(async move {
       loop {
         let accepted = tokio::select! {
-          // Close signals the pending accept instead of leaving it
-          // blocked on a socket that will never produce a peer.
+          // Close signals the pending accept, waking the select branch.
           _ = self.shutdown.notified() => {
             return Err(Error::caller("unix listener closed"));
           }

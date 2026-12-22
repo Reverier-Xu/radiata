@@ -45,15 +45,14 @@ use crate::{
 ///
 /// Runs inside the caller's writer section (the leave pipeline holds it
 /// across its whole phase sequence) and receives the permit; the
-/// section's inner steps get the same permit instead of acquiring again.
+/// section's inner steps share it.
 pub(crate) async fn delete_unreferenced_key(
   permit: &WriterPermit<'_>, store: &MetadataStore, keys: &Arc<dyn KeyProvider>,
   entropy: &dyn Entropy, operation: &KeyOperationId, handle: &KeyHandle,
 ) -> Result<()> {
   let purpose = deletion_purpose(handle);
   // The deletion path reconciles a frozen store after journal recovery
-  // too (a cheap no-op on a non-frozen store), matching its historical
-  // unconditional reconcile.
+  // too (a cheap no-op on a non-frozen store).
   recover_journal_prologue(
     permit,
     store,
@@ -216,8 +215,8 @@ async fn delete_provider_step(
   // The recovery re-supplies the install's local-identity guard source:
   // the digest matches exactly while the identity record is the one the
   // install pinned, and a swapped identity refuses the forget with a
-  // conflict instead of mis-conditioning the intent receipt's
-  // retention.
+  // conflict, keeping the intent receipt's retention correctly
+  // conditioned.
   let local_identity = discover_local_identity(snapshot.as_ref()).await?;
   let target = intent.recovery_identity(
     local_identity

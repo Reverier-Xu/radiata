@@ -1,4 +1,4 @@
-//! The declarative operation surface: task lifecycle phases, retries,
+//! The operation surface: task lifecycle phases, retries,
 //! coalescing, shutdown cancellation, the `tasks()` accessor semantics,
 //! `TaskChanged` events, custom kinds with a registered reconciler, the
 //! resource-hook seam (ordering, error semantics, panic isolation), and
@@ -166,8 +166,8 @@ fn probe_extensions(
 
 /// Receives the next event of exactly `id` with a bound, failing the
 /// test on lag or a miss (the subscriptions are sized for the pinned
-/// sequences). Other tasks' events — the core's controller passes now
-/// share the stream by design — are skipped, so the pinned per-task
+/// sequences). Other tasks' events (the core's controller passes share
+/// the stream by design) are skipped, so the pinned per-task
 /// sequence stays exact.
 async fn next_changed_for(
   events: &mut radiata::EventSubscription<TaskChanged>, id: &radiata::TaskId,
@@ -202,7 +202,7 @@ async fn lifecycle_phases_and_value_based_waits() {
   assert_eq!(task.kind(), &TaskKind::parse(PROBE_KIND).unwrap());
 
   // Admission then the first spawn: exactly one event per transition
-  // for this task (other tasks' events — the core's controller passes —
+  // for this task (other tasks' events, the core's controller passes,
   // are skipped by the scoped receive).
   let pending = next_changed_for(&mut events, task.id()).await;
   assert_eq!(pending.task(), task.id());
@@ -343,7 +343,7 @@ async fn explicit_retry_decisions_republish_running_with_the_last_error() {
   let task = node.tasks().submit(probe_spec()).await.unwrap();
   task.clone().wait().await.unwrap();
 
-  // Pending, three running wakes (one per attempt), then the terminal —
+  // Pending, three running wakes (one per attempt), then the terminal:
   // this task's events only (the core's controller passes share the
   // stream by design and are skipped by the scoped receive).
   let phases = [
@@ -420,7 +420,7 @@ async fn a_reconciler_error_terminalizes_without_retry() {
 }
 
 /// The explicit `Failed` decision terminalizes the task carrying its
-/// error — the typed, non-exceptional form of a business-level terminal
+/// error: the typed, non-exceptional form of a business-level terminal
 /// failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_decision_carries_the_error() {
@@ -485,8 +485,8 @@ impl TaskReconciler for NestedSubmitReconciler {
 /// The nested-submit refusal: a reconciler awaiting another task of its
 /// own slot class would self-deadlock on the extension channel's bounded
 /// budget, so the admission refuses the same-class nested submission
-/// typed instead. The reconciler observes the conflict and completes —
-/// which only the refusal (never a deadlock, never an admission) allows.
+/// typed. The reconciler observes the conflict and completes,
+/// which only that refusal allows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_same_class_nested_submit_is_refused_typed() {
   common::init_tracing();
@@ -608,7 +608,7 @@ async fn terminal_history_eviction_shapes_get_wait_and_status() {
 
 /// The issued credential secret is delivered exactly once: the typed
 /// handle is the only carrier of the secret (a credential task is
-/// deliberately not cloneable — the amendment's once-only slot), the
+/// deliberately not cloneable: the secret slot is once-only), the
 /// accessor's wait and views observe only the non-secret payload, and
 /// the handle's local snapshot stays readable after the delivery. A
 /// second handle cannot exist for this kind, so the once-only slot is
@@ -672,13 +672,13 @@ async fn connect_coalesces_identical_in_flight_submissions() {
   assert_eq!(joined.id(), first.id());
   assert_eq!(joined.kind(), &TaskKind::CONNECT);
   // A distinct endpoint is a different intent for the same subject:
-  // admission refuses it instead of smuggling it onto the dial.
+  // admission refuses it.
   let other = Endpoint::parse(&format!("wss://127.0.0.1:{}", silent.port + 1)).unwrap();
   let conflict = node.connect(other, peer).await.unwrap_err();
   assert_eq!(conflict.kind(), ErrorKind::Conflict);
   assert_eq!(conflict.context(), "task in flight");
 
-  // Shutdown cancels the wedged dial instead of waiting it out.
+  // Shutdown cancels the wedged dial.
   node.shutdown().await.unwrap();
   silent.holder.abort();
 }
@@ -836,8 +836,8 @@ fn resource_write(seed: u8) -> ResourceWrite {
   )
 }
 
-/// Hooks compose at admission in canonical tag order — every `validate`
-/// before any `mutate` — and `observed` fires after the local commit,
+/// Hooks compose at admission in canonical tag order (every `validate`
+/// before any `mutate`), and `observed` fires after the local commit,
 /// in the same order, from its own spawned observation task (so the
 /// recorded observations are polled to their final shape: the task's
 /// terminal publication deliberately precedes them).
@@ -892,8 +892,8 @@ async fn resource_hooks_compose_in_tag_order_and_observe_after_commit() {
   node.shutdown().await.unwrap();
 }
 
-/// A hook rejection fails the verb at admission — synchronously, before
-/// any task exists — and nothing reaches the catalog.
+/// A hook rejection fails the verb at admission (synchronously, before
+/// any task exists), and nothing reaches the catalog.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn resource_hook_rejection_fails_admission_typed() {
   common::init_tracing();
@@ -1278,8 +1278,7 @@ async fn a_wedged_action_hook_holds_no_slot_and_never_delays_leave_shutdown() {
   let node = start_node_with_keys(Arc::new(LeaveCapableKeys::default()), extensions, config).await;
 
   // The first task completes while its first transition observation
-  // wedges forever — the boxed wait fails fast on a regression instead
-  // of hanging the harness.
+  // wedges forever: the boxed wait fails fast on a regression.
   let first = node.tasks().submit(probe_spec()).await.unwrap();
   tokio::time::timeout(Duration::from_secs(5), first.clone().wait())
     .await
@@ -1287,7 +1286,7 @@ async fn a_wedged_action_hook_holds_no_slot_and_never_delays_leave_shutdown() {
     .unwrap();
 
   // The one local slot is free: the next task runs to completion inside
-  // the box instead of queueing behind the wedged observer.
+  // the box.
   let second = node.tasks().submit(probe_spec()).await.unwrap();
   tokio::time::timeout(Duration::from_secs(5), second.wait())
     .await

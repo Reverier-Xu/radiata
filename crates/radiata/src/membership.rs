@@ -11,13 +11,13 @@
 //!
 //! The two write paths heal, the read path refuses. An undecodable stored
 //! descriptor is non-evidence for [`store::store_descriptor_ctx`] and
-//! [`store::apply_descriptor_batch_ctx`] — the verified incoming
-//! descriptor installs over it through the normal exact-CAS Put — while
-//! [`store::read_descriptor_ctx`] reports it as an error, never as an
-//! absent descriptor, because the register's content is genuinely unknown
-//! there. The accepted residual of healing: a corrupt descriptor row is
-//! replaced by the verified incoming descriptor, so a row written by a
-//! newer record version this binary cannot read is discarded.
+//! [`store::apply_descriptor_batch_ctx`]: the verified incoming descriptor
+//! installs over it through the normal exact-CAS Put.
+//! [`store::read_descriptor_ctx`] reports it as an error, because the
+//! register's content is genuinely unknown there. The accepted residual of
+//! healing: a corrupt descriptor row is replaced by the verified incoming
+//! descriptor, so a row written by a newer record version this binary
+//! cannot read is discarded.
 
 use minicbor::{Decode, Encode, bytes::ByteVec};
 
@@ -43,8 +43,8 @@ pub(crate) fn descriptor_namespace() -> Result<StoreNamespace> {
 /// One owner-marked node descriptor.
 ///
 /// The record carries the owning node's capability labels (record
-/// version 2); version 1 records without labels remain decodable
-/// as the previous fixture shape and always decode to an empty label set.
+/// version 2); version 1 records omit labels and decode to an empty label
+/// set.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct NodeDescriptor {
   node: NodeId,
@@ -127,8 +127,8 @@ impl NodeDescriptor {
   fn wire(&self) -> DescriptorWire {
     DescriptorWire {
       schema: NODE_DESCRIPTOR_SCHEMA.to_owned(),
-      // Version 2 records carry capability labels; the decoder still
-      // accepts version 1 (the previous fixture shape, no labels).
+      // Version 2 records carry capability labels; version 1 records omit
+      // labels and decode to an empty label set.
       record_version: 2,
       node: self.node.as_str().to_owned(),
       public_key: ByteVec::from(self.public_key.as_bytes().to_vec()),
@@ -148,8 +148,7 @@ impl NodeDescriptor {
   }
 }
 
-/// The previous-fixture wire shape (record version 1): identical to the
-/// current shape minus the capability-label map.
+/// A record-version-1 descriptor wire shape with no capability-label map.
 #[derive(Encode, Decode)]
 #[cbor(array)]
 struct PreviousDescriptorWire {
@@ -178,17 +177,16 @@ pub(crate) fn node_descriptor_digest(descriptor: &NodeDescriptor) -> Result<Dige
 /// descriptor at the next revision (owner records): endpoint adds
 /// must be new, endpoint removals must exist, label set/insert flows
 /// through the label namespace rules, and label removals must exist.
-/// Single-sourced here — next to the descriptor type it mutates — so any
-/// future writer (sync, recovery) merges identically instead of
-/// re-implementing the rules in the runtime supervisor.
+/// Single-sourced here, next to the descriptor type it mutates, so every
+/// writer (sync, recovery) merges with the same rules.
 ///
 /// Endpoint edits are advisory until a listener publishes them: the
 /// membership maintenance rewrite (`ensure_local_descriptor`) keeps the
 /// descriptor's endpoint set equal to the bound listeners' published
 /// endpoints, so an endpoint added here without a bound listener is
 /// rolled back by that rewrite, and an endpoint removed here while its
-/// listener stays bound is restored. Labels have no such interplay —
-/// the rewrite always carries the labels this patch installed.
+/// listener stays bound is restored. Labels have no such interplay: the
+/// rewrite always carries the labels this patch installed.
 pub(crate) fn apply_metadata_patch(
   descriptor: &NodeDescriptor, patch: NodeMetadataPatch,
 ) -> Result<NodeDescriptor> {
@@ -234,7 +232,7 @@ pub(crate) fn apply_metadata_patch(
   )
 }
 
-/// The single terminal-record → member-status rule: a cleaned node's
+/// The single terminal-record -> member-status rule: a cleaned node's
 /// tombstone wins over a leave, and anything else is active. The view
 /// mapper and the recovery plane's departed exclusions both flow
 /// through here so the precedence cannot drift.
@@ -248,7 +246,7 @@ pub(crate) fn member_status(cleaned: bool, left: bool) -> MemberStatus {
   }
 }
 
-/// The single session-table → connectivity rule for member views: an
+/// The single session-table -> connectivity rule for member views: an
 /// authenticated session is `Connected`, and every other observed
 /// member is at least `Reachable`. The exact lookup and the paged
 /// population read both flow through here so the decision cannot drift.
@@ -260,7 +258,7 @@ pub(crate) fn member_connectivity(connected: bool) -> ConnectivityStatus {
   }
 }
 
-/// The single descriptor → public member view mapper: annotates the
+/// The single descriptor -> public member view mapper: annotates the
 /// owner-revision descriptor with the session-table connectivity decision.
 /// Every public member view (exact lookup, paged population read, and
 /// routed candidate reads) flows through here so the view shape cannot
@@ -344,18 +342,17 @@ pub(crate) mod store {
   /// Stores one descriptor over the running node's metadata store. A
   /// record is replaced only by a strictly higher revision; the first
   /// record starts at revision 1. Same-revision and stale (lower)
-  /// revisions are rejected, while a skipped intermediate revision still
-  /// replaces the record so anti-entropy heals a lost delivery instead of
-  /// diverging forever — including a first install at a higher revision
-  /// for a node whose trusted binding already exists (the member updated
-  /// its labels before its first descriptor page ever arrived here).
+  /// revisions are rejected. A skipped intermediate revision replaces the
+  /// record, so anti-entropy heals a lost delivery; this includes a first
+  /// install at a higher revision for a node whose trusted binding already
+  /// exists (the member updated its labels before its first descriptor
+  /// page arrived here).
   ///
   /// A stored row this binary cannot decode is non-evidence, exactly as
   /// it is for the page batch: the verified incoming descriptor installs
-  /// over it, so a register corrupted under a binary that can no longer
-  /// read it heals instead of staying unwritable. The overwrite stays
-  /// atomic — the CAS expectation is the raw stored value's digest, not
-  /// the decoded record.
+  /// over it, so a register whose stored bytes this binary cannot read
+  /// stays writable. The overwrite stays atomic: the CAS expectation is the
+  /// raw stored value's digest.
   pub(crate) async fn store_descriptor_ctx(
     store: &MetadataStore, entropy: &dyn Entropy, descriptor: &NodeDescriptor,
   ) -> Result<()> {
@@ -410,7 +407,7 @@ pub(crate) mod store {
     // A discarded commit outcome would silently drop the descriptor: a
     // Conflict (the register moved under the CAS) or an Aborted commit
     // (definitively not applied) must surface so the anti-entropy page
-    // applies on a later tick instead of vanishing.
+    // applies on a later tick.
     commit_verdict(store.commit(transaction).await?, "node descriptor revision")?;
     // The committed descriptor belongs in some peer's diff: the write
     // epoch turns it into a next-tick push.
@@ -421,8 +418,8 @@ pub(crate) mod store {
   /// Why a page apply skips one descriptor. The reason strings are the
   /// single-record conflict contexts, so both apply paths report
   /// identical refusals: the single-record path maps `Some` to its typed
-  /// conflict, the page batch maps it to a skip — the RULES live here
-  /// and only here.
+  /// conflict, the page batch maps it to a skip: the rules live here and
+  /// only here.
   ///
   /// - an equal or higher stored revision wins (the register accepts only a
   ///   strictly greater revision, so skipped revisions heal);
@@ -452,9 +449,9 @@ pub(crate) mod store {
   /// an unchanged set is a no-op; a change rewrites at the next revision
   /// carrying the descriptor's existing capability labels), stores
   /// through [`store_descriptor_ctx`], and recovers the raced writer's
-  /// conflict in one place. The single owner of the ensure semantics —
-  /// the maintenance tick, the listener transition, and the read views'
-  /// lazy publication all drive their rewrites through here, so the
+  /// conflict in one place. The single owner of the ensure semantics: the
+  /// maintenance tick, the listener transition, and the read views' lazy
+  /// publication all drive their rewrites through here, so the
   /// endpoint-set rules and the race classification cannot drift from
   /// the register they act on. Returns whether the member set genuinely
   /// changed (a first install or an endpoint-set move): the caller fires
@@ -502,7 +499,7 @@ pub(crate) mod store {
     // Endpoint-set semantics: the bound listeners' published endpoints
     // are the descriptor's endpoint truth. An endpoint patched in without
     // a bound listener is advisory and this rewrite rolls it back on the
-    // next maintenance tick — from `(existing, published)` alone there is
+    // next maintenance tick: from `(existing, published)` alone there is
     // no way to distinguish an owner-added unlistened endpoint from one
     // whose listener stopped, and resurrecting stopped listeners would
     // break the unpublish contract of `stop_listener`.
@@ -522,7 +519,7 @@ pub(crate) mod store {
       // the read and the commit (every public operation ensures the local
       // descriptor first). The ensure is idempotent: the conflict is
       // acceptable only when the descriptor now exists at revision >= ours
-      // for this exact node and key — another writer won the race, and the
+      // for this exact node and key: another writer won the race, and the
       // next maintenance tick rewrites the endpoint set.
       let Some(current) = read_descriptor_ctx(store, node).await? else {
         return Err(error);
@@ -548,8 +545,8 @@ pub(crate) mod store {
 
   /// The same-key page-order contest over one descriptor batch: per
   /// node, only a strictly greater revision displaces the incumbent and
-  /// the first among equals stays — the exact ordering the sequential
-  /// single-record apply committed. Single-sourced here so the
+  /// the first among equals stays: the exact ordering the single-record
+  /// apply produces. Single-sourced here so the
   /// register's page batch and the reconcile plane's row apply cannot
   /// drift apart. Returns the winner positions in first-seen order and
   /// the loser positions in decision order (an arriving stale-or-equal
@@ -581,26 +578,25 @@ pub(crate) mod store {
   /// per-descriptor decisions mirror [`store_descriptor_ctx`] exactly
   /// (older revisions, illegal first revisions, and
   /// unadopted skipped-revision installs skip; everything else
-  /// installs), but the page costs one permit hold, one snapshot, and
-  /// one fsync-bound commit instead of one per descriptor. At join
-  /// fan-out a leaf applies hundreds of descriptors, and the
-  /// per-record commit queue — every commit a full durable transaction
-  /// serialized through the single-commit state machine — was the
-  /// minutes-long roster-convergence tail. Returns the installed node
-  /// ids and the refused node ids (the deterministic skips above — the
-  /// caller needs the split to gate its derived view: a row the store
-  /// refuses must not enter it, or the refusal re-delivers forever);
-  /// a raced register (a non-permit writer moved under one of the
-  /// batch's CAS expectations) landed nothing and retries once from a
-  /// fresh snapshot before failing the page to the anti-entropy cadence.
+  /// installs), and the page costs one permit hold, one snapshot, and one
+  /// fsync-bound commit. At join fan-out a leaf applies hundreds of
+  /// descriptors, so per-row commits through the single-commit state
+  /// machine stretch roster convergence into a minutes-long tail. Returns
+  /// the installed node ids and the refused node ids (the deterministic
+  /// skips above: the caller needs the split to gate its derived view,
+  /// because a row the store refuses must not enter it or the refusal
+  /// re-delivers forever); a raced register (a non-permit writer moved
+  /// under one of the batch's CAS expectations) landed nothing and retries
+  /// once from a fresh snapshot before failing the page to the anti-entropy
+  /// cadence.
   pub(crate) async fn apply_descriptor_batch_ctx(
     store: &MetadataStore, entropy: &dyn Entropy, page: &super::page::MembershipPage,
   ) -> Result<(Vec<NodeId>, Vec<NodeId>)> {
     let _permit = store.write_permit().await;
     let namespace = super::descriptor_namespace()?;
     // Page-order contest for repeated nodes: the highest revision wins,
-    // first among equals — exactly what the sequential single-record
-    // apply committed — and the transaction's keys stay distinct.
+    // first among equals, exactly the ordering the single-record apply
+    // produces, and the transaction's keys stay distinct.
     let page_rows: Vec<&NodeDescriptor> = page.descriptors().iter().collect();
     // The page invariant is one row per node (`MembershipPage::new`), so
     // the batch needs no page-order contest: the reconciliation plane
@@ -830,8 +826,8 @@ mod tests {
   }
 
   /// The member view defaults to the active removal state and the
-  /// observation layer's annotation overrides it: the status — not page
-  /// membership — is the authoritative liveness signal.
+  /// observation layer's annotation overrides it: the status is the
+  /// authoritative liveness signal.
   #[test]
   fn member_view_defaults_active_and_carries_the_annotated_status() {
     let descriptor = descriptor(1, 1, vec!["one.example"]);
@@ -870,7 +866,7 @@ mod tests {
 
   /// The shared page-order contest: per node the strictly greater
   /// revision displaces the incumbent, the first among equals stays,
-  /// and nodes keep their first-seen order — the ruleset both the
+  /// and nodes keep their first-seen order: the ruleset both the
   /// register's page batch and the reconcile plane's row apply commit.
   #[test]
   fn descriptor_contest_picks_first_seen_strictly_greater_winners() {
@@ -916,8 +912,8 @@ mod tests {
     let stale = descriptor(0, 1, vec!["stale.example"]);
     assert!(store::store_descriptor(&factory, &stale).await.is_err());
 
-    // A skipped intermediate revision heals the gap instead of diverging:
-    // anti-entropy must converge a peer that missed revision 2.
+    // A skipped intermediate revision heals the gap: anti-entropy must
+    // converge a peer that missed revision 2.
     store::store_descriptor(&factory, &descriptor(3, 1, vec!["three.example"]))
       .await
       .unwrap();
@@ -938,9 +934,9 @@ mod tests {
 
   /// A corrupt stored descriptor is non-evidence: the verified incoming
   /// descriptor installs over it through the normal exact CAS, so the
-  /// lane self-heals instead of reporting the row skipped (a skip would
-  /// leave the receiver's fingerprint without the key the sender keeps
-  /// re-offering — a permanent divergence loop).
+  /// lane self-heals (a skip would leave the receiver's fingerprint
+  /// without the key the sender keeps re-offering, a permanent divergence
+  /// loop).
   #[tokio::test]
   async fn undecodable_stored_descriptor_is_replaced_by_the_incoming_row() {
     let store = crate::storage::MetadataStore::open(&factory(), std::time::Duration::from_secs(10))
@@ -995,8 +991,8 @@ mod tests {
 
   /// The single-record twin of the page-batch case: the same corrupt
   /// stored descriptor is non-evidence for `store_descriptor_ctx`, so the
-  /// verified incoming descriptor installs over it instead of failing the
-  /// write — the two write paths agree on the corrupt-row policy.
+  /// verified incoming descriptor installs over it, and both write paths
+  /// agree on the corrupt-row policy.
   #[tokio::test]
   async fn undecodable_stored_descriptor_is_replaced_by_the_single_record_store() {
     let store = crate::storage::MetadataStore::open(&factory(), std::time::Duration::from_secs(10))
@@ -1051,10 +1047,10 @@ mod tests {
   }
 
   /// Two owner patches based on one observed revision (the
-  /// window: read → patch → commit) resolve to exactly one commit: the
+  /// window: read -> patch -> commit) resolve to exactly one commit: the
   /// descriptor register's commit boundary accepts only a strictly
   /// higher revision, so the second patch's same-next-revision record
-  /// conflicts instead of silently overwriting the first.
+  /// conflicts.
   #[tokio::test]
   async fn raced_metadata_patches_resolve_to_one_commit() {
     let factory = factory();
@@ -1140,9 +1136,8 @@ mod tests {
   }
 
   /// An aborted commit is definitively not applied: the descriptor store
-  /// must fail closed instead of reporting success while the write is
-  /// silently dropped (the anti-entropy page then applies on a later
-  /// tick through the normal error path).
+  /// fails closed (the anti-entropy page then applies on a later tick
+  /// through the normal error path).
   #[tokio::test]
   async fn descriptor_store_fails_closed_on_aborted_commit() {
     let factory: Arc<dyn StorageFactory> = Arc::new(AbortingOnceFactory {

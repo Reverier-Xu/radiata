@@ -66,21 +66,20 @@ impl NodeBuilder {
     // balancer, and the core feature definitions are installed explicitly.
     // The transports keep their own insertion rule (an explicit
     // registration survives the default pass); a caller claim on a core
-    // routing entry conflicts, so a caller names its own tag instead.
+    // routing entry conflicts, so a caller names its own tag.
     // Dial and listen resolve their transport from the endpoint's
     // selector through the registry at runtime.
     extensions.register_default()?;
     // The effective route policy resolves in the registration channel,
     // right after the default pass installs the built-in policy: the
     // caller's selection if configured, else the default's tag. A
-    // registry missing the default fails the start typed here instead of
-    // surfacing at the first routed frame.
+    // registry missing the default fails the start typed here, up front.
     let route_policy = extensions.effective_route_policy(self.config.route_policy())?;
     // The effective endpoint-selection policy resolves on the same
     // channel, the same way: the caller's selection (or preference-list
     // shape) if configured, else the built-in published-order rotation.
     // A registry missing the resolution target fails the start typed
-    // here instead of surfacing at the first member dial.
+    // here, up front.
     let endpoint_policy = extensions.effective_endpoint_policy(
       self.config.endpoint_policy(),
       self.config.endpoint_preference(),

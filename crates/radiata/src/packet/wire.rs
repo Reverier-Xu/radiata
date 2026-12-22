@@ -32,15 +32,15 @@ pub(crate) enum AckStatus {
   /// Rejected before admission: the bounded incoming queue is saturated.
   Overloaded,
   /// A hop along the route failed after the open was relayed (session
-  /// interruption); no admission claim is made either way. Additive code;
-  /// older peers fail closed on it.
+  /// interruption); no admission claim is made either way. A peer that
+  /// does not recognize this code fails closed on it.
   Failed,
 }
 
 impl AckStatus {
-  /// The single source of truth for `ErrorKind` → wire status: a relayed
+  /// The single source of truth for `ErrorKind` -> wire status: a relayed
   /// rejection keeps its precise kind while any other failure collapses to
-  /// the additive generic-failure code.
+  /// the generic-failure code.
   pub(crate) fn from_kind(kind: ErrorKind) -> Self {
     match kind {
       ErrorKind::Unsupported => Self::Unsupported,
@@ -128,7 +128,7 @@ pub(crate) enum EndReason {
   Completed,
   /// A relay's upstream feeding leg died mid-stream: the body is
   /// truncated and the destination surfaces it as a typed
-  /// `StreamInterrupted` body error instead of a normal end.
+  /// `StreamInterrupted` body error.
   Interrupted,
 }
 
@@ -247,8 +247,8 @@ pub(crate) fn encode_open(frame: &OpenFrame) -> Result<Vec<u8>> {
 
 /// Decodes one packet-open frame body, enforcing the single six-element
 /// shape (direct delivery carries a `None` route element), canonical
-/// encoding, canonical metadata ordering, the bounded metadata map, and —
-/// for routed frames — a duplicate-free visited chain and a duplicate-free
+/// encoding, canonical metadata ordering, the bounded metadata map, and,
+/// for routed frames, a duplicate-free visited chain and a duplicate-free
 /// remaining path. The caller-selected parser limits bound every decode
 /// allocation.
 pub(crate) fn decode_open(body: &[u8], limits: CborLimits) -> Result<OpenFrame> {
@@ -281,8 +281,8 @@ fn open_from_wire(wire: OpenWire) -> Result<OpenFrame> {
         path.push(node.parse()?);
       }
       // The path is structurally one route: duplicate-free. It may stop
-      // short of the destination — the holder of its last entry plans the
-      // remainder — so its end is not pinned here.
+      // short of the destination, where the holder of its last entry
+      // plans the remainder, so its end is not pinned here.
       if !path_duplicate_free(&path) {
         return Err(Error::invalid_input("packet route path"));
       }
@@ -540,7 +540,8 @@ mod tests {
   }
 
   /// The terminal reason is a closed discriminator: unknown codes fail
-  /// closed at the wire boundary instead of decoding as a normal end.
+  /// closed at the wire boundary. A normal end is the only code that
+  /// decodes as one.
   #[test]
   fn tls_transport_packet_end_rejects_unknown_reason() {
     let (trace_id, ..) = ids();
@@ -591,7 +592,7 @@ mod tests {
 
   #[test]
   fn tls_transport_decode_checked_rejects_wrong_type() {
-    // A chunk body is not a valid end frame even though both are arrays.
+    // A chunk body fails end-frame decoding even though both are arrays.
     let (trace_id, ..) = ids();
     let chunk = ChunkFrame {
       trace_id,
@@ -658,8 +659,8 @@ mod route_tests {
     assert_eq!(route.path, vec![destination]);
   }
 
-  /// A frame without a route decodes with `None` route state — direct
-  /// delivery — through the single six-field wire shape, and structurally
+  /// A frame without a route decodes with `None` route state (direct
+  /// delivery) through the single six-field wire shape. Structurally
   /// invalid bodies fail closed through that one path with the unified
   /// decode context, so every structurally invalid body reports through
   /// that one path.
@@ -687,7 +688,8 @@ mod route_tests {
     assert!(decode_open(&padded, PACKET_CBOR_LIMITS).is_err());
 
     // A structurally invalid open body fails closed through the single
-    // decode path, whose context is never the legacy "packet open decode".
+    // decode path, whose context is the unified decode context and never
+    // "packet open decode".
     let mut oversized = encode_open(&frame).unwrap();
     oversized[0] = 0x87;
     oversized.extend_from_slice(&[0x00]);

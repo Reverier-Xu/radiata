@@ -10,10 +10,9 @@
 //! [`crate::task::SlotClass::Controller`]), a bounded observable task record
 //! per pass, and the shutdown drain honors the declared policy (the controllers
 //! are idempotent observations, so they declare cancellable and the next tick
-//! retries). The engines themselves are unchanged — the same functions, the
-//! same gate, so the swept and retained sets are identical to the inline
-//! predecessor. A fixture-built supervisor without a manager runs the
-//! same bodies inline.
+//! retries). Both routes call the same engine function behind the same
+//! gate, so the swept and retained sets are identical. A fixture-built
+//! supervisor without a manager runs the same bodies inline.
 
 use std::{
   sync::{
@@ -45,8 +44,8 @@ pub(super) const TRIGGER_EVALUATION_SCHEDULE: &str = "{*}-{*}-{*}T{*}:{*}:{*}Z";
 
 /// Runs the trigger evaluation worker: one `sched`-driven task that
 /// refreshes the event-trigger cache and synchronizes the time-trigger
-/// table every second. The controller-task routing is the same
-/// `trigger_evaluation_sweep` body the recovery tick used to run.
+/// table every second. The body is the `trigger_evaluation_sweep` the
+/// recovery tick runs.
 pub(super) async fn run_trigger_evaluation_worker(state: Arc<TickState>) {
   let shutdown = state.shutdown.clone();
   let body_state = Arc::clone(&state);
@@ -58,9 +57,9 @@ pub(super) async fn run_trigger_evaluation_worker(state: Arc<TickState>) {
 }
 
 /// Runs one controller pass through the task machinery: skip while the
-/// previous pass of the kind still holds a slot (the overlap policy —
+/// previous pass of the kind still holds a slot (the overlap policy:
 /// skip, never queue), admit the controller task, and await its terminal
-/// phase so the tick's own sequencing matches the inline predecessor. A
+/// phase so the tick's own sequencing holds on both routes. A
 /// failed pass is a warn; the next tick retries.
 async fn run_controller_task(tasks: &super::task_manager::TaskClient, kind: TaskKind) {
   if tasks.observer.table.has_non_terminal(&kind) {
@@ -125,7 +124,7 @@ impl TickState {
   /// evidence: expired and excess signed removal records leave
   /// by exact conditional deletes that never dereference a resource URI
   /// or touch caller data; live resource metadata is never evicted. The
-  /// window and cap are the caller's configured policy — the same window
+  /// window and cap are the caller's configured policy, the same window
   /// the reconcile plane reads as its reclaimed-knowledge basis.
   pub(super) async fn resource_removal_sweep(&self) {
     if let Some(tasks) = self.tasks() {
@@ -164,9 +163,9 @@ impl TickState {
   /// leave and cleanup tombstones) at or before the local
   /// cleanup-checkpoint watermark leaves, together with the bindings it
   /// pins where the families declare the retirement. The checkpoint is
-  /// the pass's gate — a node that never issued or received one has no
-  /// eligible watermark, so the sweep stays off the tick entirely instead
-  /// of running empty scans. The pass itself is bounded by its record
+  /// the pass's gate: a node that never issued or received one has no
+  /// eligible watermark, so the sweep stays off the tick entirely. The
+  /// pass itself is bounded by its record
   /// batch; a failure (store outage, frozen slot) surfaces as a warning
   /// and the next tick retries.
   pub(super) async fn collected_tombstone_sweep(&self) {

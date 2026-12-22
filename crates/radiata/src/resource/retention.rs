@@ -2,8 +2,8 @@
 //!
 //! A removal is a resource record like any other: it stays the
 //! register's convergence-eligible winner until this exact-metadata policy
-//! evicts it. The policy cleans only `removed()` records — never live
-//! metadata — by conditional deletes whose expectation is the exact stored
+//! evicts it. The policy cleans only `removed()` records (never live
+//! metadata) by conditional deletes whose expectation is the exact stored
 //! value digest: a stale expectation (a concurrent writer already moved
 //! the register) conflicts without mutating anything, and an eviction is
 //! old-or-new at every crash boundary. The URI value carried by a record
@@ -30,7 +30,7 @@ use crate::{
 /// ordinary retention pass may drop it. Mirrors the trace-metadata
 /// default. The window is configurable
 /// ([`crate::NodeConfig::with_resource_removal_retention`]) because it is
-/// also the reconcile plane's reclaimed-knowledge basis — see that
+/// also the reconcile plane's reclaimed-knowledge basis; see that
 /// setter for the cluster-wide contract.
 pub(crate) const RESOURCE_REMOVAL_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
@@ -47,7 +47,7 @@ const REMOVAL_SWEEP_DOMAIN: &str = "radiata.woooo.tech/resource-removal/sweep/v1
 pub(crate) const RESOURCE_REGISTER_CAP: usize = 262_144;
 
 /// Whether one removal record's retention window has elapsed at `now`:
-/// the retention contract this sweep itself enforces — both read the
+/// the retention contract this sweep itself enforces. Both read the
 /// caller's configured window
 /// ([`crate::NodeConfig::with_resource_removal_retention`]), so an
 /// elapsed window is the real basis on which a gone store key reads as
@@ -73,15 +73,15 @@ pub(crate) fn removal_expired(content: &[u8], now: SystemTime, retention: Durati
 
 /// Whether one resources-lane row is retention-reclaimed evidence: a
 /// `removed()` record whose retention window has already elapsed while the
-/// local store no longer holds its key. The tombstone lane's collected-mode
+/// local store does not hold its key. The tombstone lane's collected-mode
 /// mirror, with the retention deadline as the reclaim basis: key absence
-/// alone is not a verdict — a node that never held the resource knows
-/// nothing either way, so a fresh deletion stays legitimate evidence
+/// alone is not a verdict (a node that never held the resource knows
+/// nothing either way), so a fresh deletion stays legitimate evidence
 /// (dropping it is what let a later, older live value resurrect), while a
 /// record past its retention deadline is reclaimed knowledge on any node.
-/// Swept rows leave the engines (the prune), never re-enter them (the
+/// Swept rows leave the engines (the prune) and never re-enter them (the
 /// receive filter), and a newly primed peer does not receive the expired
-/// historical removal set back.
+/// removed records back.
 pub(crate) fn reclaimed(
   key_present: bool, content: &[u8], now: SystemTime, retention: Duration,
 ) -> bool {
@@ -120,13 +120,13 @@ impl Ord for RemovalCandidate {
 /// `removed()` records expire at their retention deadline and the removal
 /// population stays within the cap, oldest-first. Every removal leaves by
 /// one conditional delete against the exact stored digest; a record whose
-/// expectation no longer matches is left untouched (a conflicting stale
+/// expectation does not match is left untouched (a conflicting stale
 /// expectation is never mutated away).
 ///
 /// The pass is bounded by construction: the scan streams records and a
 /// max-heap bounded by `cap` tracks the oldest fresh removals so the cap
-/// applies during the scan instead of after collecting everything. The
-/// expired removals and the cap overflow leave together in one
+/// applies during the scan. The expired removals and the cap overflow
+/// leave together in one
 /// conditional multi-delete transaction built on the scan's revision, so
 /// a single pass lands every due deletion; any conflict leaves the whole
 /// batch untouched for the next bounded pass. The cap itself applies only
@@ -146,16 +146,16 @@ pub(crate) async fn sweep_removed_ctx(
   // The due deletes collect during the scan and leave in one batch; the
   // batch is capped at the receipt sweep's bound so one host call stays
   // latency-bounded, and the next pass drains the rest (deleted records
-  // no longer scan, so the passes make progress).
+  // drop out of the scan, so the passes make progress).
   let mut due: Vec<StoreOperation> = Vec::new();
   let mut fresh_total = 0_usize;
   let mut oldest: BinaryHeap<RemovalCandidate> = BinaryHeap::new();
   while let Some(entry) = scan.next().await? {
     let record = match super::store::decode_stored_row(entry.value().as_bytes()) {
       Ok(record) => record,
-      // A stored row that no longer decodes must not fail the sweep:
+      // A stored row that does not decode must not fail the sweep:
       // that would permanently stall retention for the whole namespace.
-      // Skip the row with evidence — the recovery plane's scan policy —
+      // Skip the row with evidence (the recovery plane's scan policy)
       // and keep evicting the records that did decode.
       Err(error) => {
         tracing::warn!(
@@ -242,7 +242,7 @@ pub(crate) async fn sweep_removed_ctx(
     CommitOutcome::Committed(_) => {
       // The sweep's deletions are resources-lane writes the plane must
       // observe: without the note the engines keep holding the swept
-      // removal rows, and the derived-view repair re-applies them —
+      // removal rows, and the derived-view repair re-applies them,
       // the retention resurrection (the sweep and the repair loop
       // forever over the same rows).
       store.note_local_write_tag(super::store::RESOURCE_RECORD_NAMESPACE);
@@ -254,8 +254,8 @@ pub(crate) async fn sweep_removed_ctx(
     CommitOutcome::Conflict | CommitOutcome::Aborted => Ok(0),
     CommitOutcome::Unknown { .. } => {
       // The pending identity is discoverable through the store's
-      // recovery surface; leave the records in place rather than
-      // guessing, and let the next pass finish the job.
+      // recovery surface; leave the records in place and let the next
+      // pass finish the job.
       tracing::debug!("resource removal sweep ended indeterminate; retried next pass");
       Ok(0)
     }
@@ -438,7 +438,7 @@ mod tests {
     }
   }
 
-  /// A stored record that no longer decodes must not fail the sweep:
+  /// A stored record that does not decode must not fail the sweep:
   /// the corrupt row is skipped with a logged evidence trail, never
   /// mutated, and the eligible removals still leave.
   #[tokio::test]
@@ -533,7 +533,7 @@ mod tests {
   }
 
   /// Cleanup never dereferences or follows the resource
-  /// URI — the referenced file survives untouched while the core record
+  /// URI: the referenced file survives untouched while the core record
   /// is removed.
   #[tokio::test]
   async fn sweep_never_follows_the_resource_uri() {
@@ -561,8 +561,7 @@ mod tests {
   /// The sweep's commit is a resources-lane write the plane observes:
   /// the note lands the resource namespace in the incremental scan's
   /// dirty set, so the next epoch pass prunes the swept removal rows
-  /// out of the engines instead of leaving them for the derived-view
-  /// repair to resurrect.
+  /// out of the engines.
   #[tokio::test]
   async fn the_sweep_notes_the_resources_lane_write() {
     let (_factory, store, clock) = open_store().await;

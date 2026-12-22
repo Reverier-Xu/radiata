@@ -39,7 +39,7 @@ pub(super) struct QueueState {
   bytes: AtomicUsize,
   admit: Mutex<()>,
   /// Signalled by [`BoundedReceiver::recv`] after every reservation
-  /// release, so waiting relays wake on progress instead of spinning.
+  /// release, so waiting relays wake on progress.
   released: tokio::sync::Notify,
   /// Soak diagnostic: admissions granted and removals (drains
   /// plus error-path releases). reserved - removed = frames sitting in
@@ -73,9 +73,9 @@ struct Reservation {
 impl Reservation {
   /// The reservation transfers to the channel: disarms the drop-time
   /// release (the receiving half releases the accounting when the frame
-  /// drains) while the owned `Arc<QueueState>` clone drops normally —
-  /// the reservation is disarmed, never forgotten, so every commit
-  /// returns its strong reference.
+  /// drains) while the owned `Arc<QueueState>` clone drops normally: the
+  /// reservation is disarmed, never forgotten, so every commit returns
+  /// its strong reference.
   fn commit(mut self) {
     self.held = None;
   }
@@ -180,7 +180,7 @@ impl BoundedSender {
   }
 
   /// The non-blocking variant used for best-effort control frames (relay
-  /// acknowledgements): saturation drops the frame instead of awaiting.
+  /// acknowledgements): saturation drops the frame.
   pub(crate) fn try_send(&self, frame: SessionFrame) {
     let bytes = FRAME_OVERHEAD.saturating_add(frame.body.len());
     let Some(reserved) = self.try_reserve(bytes) else {
@@ -224,15 +224,15 @@ impl BoundedSender {
     self.reserve(bytes).ok().flatten()
   }
 
-  /// The forwarding variant: waits for downstream capacity instead of
-  /// rejecting, so a slow destination stops the relay's reads until it
-  /// progresses. Order is preserved by the FIFO queue.
+  /// The forwarding variant: waits for downstream capacity, so a slow
+  /// destination stops the relay's reads until it progresses. Order is
+  /// preserved by the FIFO queue.
   /// Wakeups come from [`BoundedReceiver::recv`] releases; the bounded
   /// backstop covers a closed queue that will never release again.
   /// A frame whose encoded size alone exceeds the byte bound can never be
   /// admitted, so it is rejected immediately with the dedicated
-  /// frame-too-large kind — permanently unqueueable, never backpressure —
-  /// instead of waiting on a release that cannot help. The waiting itself
+  /// frame-too-large kind: a permanent rejection, never backpressure.
+  /// Waiting on a release cannot help such a frame. The waiting itself
   /// is cancellation-safe: a dropped future releases any reservation it
   /// held, so a cancelled park leaves the accounting intact.
   pub(crate) async fn send_waiting(&self, frame: SessionFrame) -> Result<()> {
@@ -314,9 +314,9 @@ impl BoundedReceiver {
 impl Drop for BoundedReceiver {
   /// Frames still queued when the receiver goes away release their
   /// reservations exactly like a drain: the accounting must not outlive
-  /// the channel, or a later send would report permanent saturation
-  /// (`Overloaded`) instead of the closed queue (`ShuttingDown`).
-  /// Idempotent — a receiver the caller already drained finds nothing
+  /// the channel, so a later send reports the closed queue
+  /// (`ShuttingDown`) and never permanent saturation (`Overloaded`).
+  /// Idempotent: a receiver the caller already drained finds nothing
   /// left and subtracts nothing.
   fn drop(&mut self) {
     while let Ok(frame) = self.inner.try_recv() {
@@ -390,10 +390,10 @@ mod queue_tests {
   }
 
   /// A frame whose encoded size alone exceeds the byte bound can never be
-  /// admitted, so the waiting send must fail closed immediately — with the
-  /// dedicated frame-too-large kind, never the overload kind it shares
-  /// with temporary saturation — instead of blocking forever on releases
-  /// that cannot help.
+  /// admitted, so the waiting send fails closed immediately with the
+  /// dedicated frame-too-large kind, which stays distinct from the
+  /// overload kind of temporary saturation. No release can admit such a
+  /// frame.
   #[tokio::test]
   async fn waiting_send_fails_immediately_on_permanently_oversized_frame() {
     let (sender, mut receiver) = queue(8, FRAME_OVERHEAD + 32);
@@ -411,12 +411,12 @@ mod queue_tests {
   /// backpressure at the origin: a frame that fits waits out a saturated
   /// queue and lands as soon as the receiver drains, while the oversized
   /// frame fails closed with the frame-too-large kind from the same
-  /// saturated state — the two conditions never share a kind.
+  /// saturated state: the two conditions never share a kind.
   #[tokio::test(start_paused = true)]
   async fn permanent_oversize_is_distinguishable_from_temporary_saturation() {
     let (sender, mut receiver) = queue(1, 1_000);
     // Temporary saturation: the only slot fills, the next waiting send
-    // parks instead of failing.
+    // parks.
     sender.send(frame(10)).await.unwrap();
     let mut waiting = Box::pin(sender.send_waiting(frame(10)));
     for _ in 0..20 {
@@ -443,9 +443,8 @@ mod queue_tests {
   }
 
   /// Dropping the receiver with frames still queued releases their
-  /// reservations: the accounting must not outlive the channel, or the
-  /// sender would report permanent saturation instead of the closed
-  /// queue.
+  /// reservations: the accounting must not outlive the channel, so a
+  /// send after the receiver goes away still reports the closed queue.
   #[tokio::test]
   async fn dropping_a_receiver_with_queued_frames_releases_their_reservations() {
     let (sender, receiver) = queue(1, 1_000);
@@ -508,8 +507,8 @@ mod queue_tests {
   /// Every committed reservation transfers its accounting to the
   /// channel and returns its own strong reference: after the receiver
   /// drains and both halves drop, no committed clone may keep the
-  /// shared `QueueState` allocation alive (leak regression — a commit
-  /// disarms the drop-time release, it never forgets the guard).
+  /// shared `QueueState` allocation alive (leak regression: a commit
+  /// disarms the drop-time release and forgets nothing).
   #[tokio::test]
   async fn committed_reservations_do_not_leak_the_shared_queue_state() {
     let (sender, mut receiver) = queue(2, 1_000);

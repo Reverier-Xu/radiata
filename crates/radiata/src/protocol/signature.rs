@@ -1,5 +1,6 @@
 //! The shared signature-message discipline: every signed protocol or
-//! record body is authenticated over `domain ‖ SHA-256(canonical body)`.
+//! record body is authenticated over the concatenation of `domain` and
+//! `SHA-256(canonical body)`.
 //!
 //! One home for the body digest, the message construction, and strict
 //! Ed25519 verification, so the domain-boundary framing cannot drift
@@ -26,8 +27,8 @@ pub(crate) fn verify_strict(
   domain: &str, canonical_body: &[u8], public_key: &PublicKey, signature: &Signature,
   context: &'static str,
 ) -> Result<()> {
-  // The signature message is domain‖digest for callers that hold a digest
-  // already proven to bind the body.
+  // The signature message concatenates the domain and the digest, for
+  // callers that hold a digest already proven to bind the body.
   let key = ed25519_dalek::VerifyingKey::from_bytes(public_key.as_bytes())
     .map_err(|_| Error::authentication_failed(context))?;
   let signature = ed25519_dalek::Signature::from_bytes(signature.as_bytes());

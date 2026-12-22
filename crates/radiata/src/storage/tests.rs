@@ -592,8 +592,8 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
 /// A settled freeze (frozen with no provider call in flight) never clears
 /// on its own, so a commit against it parks the whole entry bound and then
 /// surfaces `NotReady`. The diagnostic names the pending transaction
-/// exactly once per commit attempt — not once per entry retry — so the
-/// field report says which transaction needs the reconcile.
+/// exactly once per commit attempt, so the field report says which
+/// transaction needs the reconcile.
 #[tokio::test]
 async fn settled_freeze_commit_entry_warns_once_and_surfaces_not_ready() {
   let (store, state) = scripted(vec![], vec![]).await;
@@ -728,11 +728,10 @@ async fn namespace_write_epochs_drive_the_incremental_scan() {
   );
 }
 
-/// The writer exclusion is a plain async mutex, not a task-identity
+/// The writer exclusion is a plain async mutex, with no task-identity
 /// reentrancy inference: two sibling futures of the same task (the legs
 /// of a `join!`) contend for it like any other callers, so the second
-/// parks instead of silently sharing the first's section and receives
-/// it only once the first releases.
+/// parks and receives it only once the first releases.
 #[tokio::test]
 async fn writer_permit_queues_sibling_futures_in_the_same_task() {
   let (store, _state) = scripted(vec![], vec![]).await;
@@ -794,8 +793,8 @@ async fn commit_inside_section(
 }
 
 /// The enforced family admission at the store's write seam: the plain
-/// (external-shape) prepare entry refuses every core-verb-gated family —
-/// and every namespace outside the closed catalog — with the typed
+/// (external-shape) prepare entry refuses every core-verb-gated family,
+/// and every namespace outside the closed catalog, with the typed
 /// admission denial, while the multiwriter register and the node-local
 /// feed go through, and the core-verb entry keeps its authority over
 /// every catalog family.

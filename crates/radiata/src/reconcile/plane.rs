@@ -1,36 +1,36 @@
-//! The session-carried reconciliation plane: the phase-3 lane migration
-//! plus the phase-4 trigger and adaptation layer.
+//! The session-carried reconciliation plane: the engine, the trigger
+//! paths, and the link adaptation layer.
 //!
 //! One [`Engine`] per session and per lane lives behind this plane, fed
-//! through the five attachment points of the engine's lane seam:
+//! through the attachment points of the engine's lane seam:
 //!
-//! 0. **the lane seam** — everything lane-specific (the store namespaces, the
+//! 0. **the lane seam** - everything lane-specific (the store namespaces, the
 //!    row projection, the reclaimed-evidence predicate, the receive filter, the
 //!    merge semantics, and the audit hooks) lives behind [`super::lane::Lane`],
 //!    implemented next to the module that owns the rows. This plane is
 //!    lane-agnostic: it plans, drives, applies, prunes, and audits through the
 //!    trait, so a lane change never edits it;
-//! 1. **local writes** — the driver's tick reads the store's namespace-granular
+//! 1. **local writes** - the driver's tick reads the store's namespace-granular
 //!    write epochs (the `note_local_write*` paths): only the lanes whose key
 //!    spaces actually changed are rescanned, every other lane is zero-scan in
-//!    the steady state (the incremental successor of the whole-catalog rescan;
-//!    an un-namespaced note degrades to the full rescan so no write can hide);
-//! 2. **session frames** — the [`ReconcileConsumer`] receives admitted streams
+//!    the steady state (an un-namespaced note degrades to the full rescan so no
+//!    write can hide);
+//! 2. **session frames** - the [`ReconcileConsumer`] receives admitted streams
 //!    on the reconcile v1 protocol, decodes one [`super::wire::Message`] per
 //!    frame, and drives the sender's engine with [`Drive::Message`];
-//! 3. **establishment and cadence** — a peer newly present in the alive set (or
+//! 3. **establishment and cadence** - a peer newly present in the alive set (or
 //!    one whose engines an inbound frame created before the driver saw the
 //!    session) is primed with the full lane row set and driven with
 //!    [`Drive::RootExchange`]; every
 //!    [`crate::sync_common::DETECTION_CADENCE_TICKS`] ticks (divided by the
 //!    link profile's cadence multiplier on weak links) a bounded rotation
-//!    window of the alive set exchanges ROOTs — the quiet fallback that heals
+//!    window of the alive set exchanges ROOTs, the quiet fallback that heals
 //!    any loss the message-driven exchange never observed;
-//! 4. **outbound** — every drive's returned messages encode through
+//! 4. **outbound** - every drive's returned messages encode through
 //!    [`super::wire`] onto the session as one bounded body each, carried by the
 //!    shared pump and admission-ack discipline
 //!    ([`crate::sync_common::send_payload`]);
-//! 5. **applied-rows fan-out** — rows a consumer applies propagate to every
+//! 5. **applied-rows fan-out** - rows a consumer applies propagate to every
 //!    sibling session's engine of the same lane with `insert_row` plus
 //!    [`Drive::LocalChange`] (the epidemic wave is hints between sessions;
 //!    payload crosses each edge once).
@@ -42,29 +42,29 @@
 //! pending-hint discipline instead), and the engine's root initiation
 //! is ordered (`root_precedes`: the data-poorer side of an edge
 //! initiates, so the richer side never pushes from a stale whole-lane
-//! claim). One node, one negotiation per lane — two
+//! claim). One node, one negotiation per lane: two
 //! parallel answerers can never race the same rows onto the wire
 //! twice. Responses are never held: a peer's initiation must always
 //! answer, or two nodes holding each other's hints would deadlock.
 //!
-//! The trigger layer rides the same five seams: a local write debounces
+//! The trigger layer rides the same seams: a local write debounces
 //! into the next tick's lane scan and leaves the engine as one coalesced
-//! HINT (plus, on a healthy link, the eager-delta row piggyback — the
+//! HINT (plus, on a healthy link, the eager-delta row piggyback, the
 //! originator's bounded push head); a received HINT that matches the
 //! local fingerprints is silence, and one that does not initiates the
 //! negotiation; the quiet ROOT cadence is the loss-recovery backstop.
 //! The per-session [`LinkProfile`] observes admission-ack latency and
-//! loss and drives exactly three knobs — the cadence multiplier, the
+//! loss and drives exactly three knobs: the cadence multiplier, the
 //! hint retry budget, and the eager-delta toggle. The payload path is
 //! untouched by all of them: rows cross a session only under
 //! receiver-evidenced lack (or the bounded 4 KiB eager piggyback), never
 //! as a loss premium.
 //!
 //! The engine set is append-only in *content* but not in *identity*: the
-//! epoch pass enforces the derived-view invariant in both directions —
-//! store rows flow into the engines (store → engine), and engine rows
-//! missing from the store re-apply through the lane's merge semantics
-//! (engine → store) — and the pass *prunes* engine rows the store scan
+//! epoch pass enforces the derived-view invariant in both directions,
+//! store rows flowing into the engines (store to engine) and engine rows
+//! missing from the store re-applying through the lane's merge semantics
+//! (engine to store), and the pass *prunes* engine rows the store scan
 //! superseded (a descriptor revision bump or a resource-tuple loser left
 //! an old `(key, content)` identity behind) or collected (a tombstone at
 //! or before the cleanup-checkpoint watermark). Without the prune the
@@ -76,24 +76,23 @@
 //! enforces: only a `removed()` record past its retention deadline whose key
 //! the store no longer holds is reclaimed knowledge (never re-admitted),
 //! while a fresh deletion is legitimate evidence even on a node that
-//! never held the resource — key absence alone was never a reclaim
-//! verdict, and dropping fresh deletions let older live values
-//! resurrect on the nodes that never saw the original record.
+//! never held the resource, so it outranks an older live value on the
+//! nodes that never saw the original record.
 //! The same receive-boundary discipline gates the rows the lane's
-//! apply *refuses* — a stale descriptor revision, a binding for a revoked
-//! subject, an unhealable first install: a refused row never enters an
-//! engine, because the store will refuse it again on every re-delivery
-//! while the peers whose stores list it keep answering the resulting
-//! fingerprint divergence with the same bytes — an unbounded
+//! apply *refuses*: a stale descriptor revision, a binding for a revoked
+//! subject, and an unhealable first install never enter an engine,
+//! because the store will refuse them again on every re-delivery while
+//! the peers whose stores list them keep answering the resulting
+//! fingerprint divergence with the same bytes, an unbounded
 //! re-negotiation loop (the leave/restart livelock the transport-chaos
 //! lane caught on a starved core). The apply still runs first and its
 //! outcome decides the gate, so the lane's merge semantics stay the one
 //! source of truth; the transient deferrals (a tombstone whose subject
 //! binding has not converged, a contended binding adoption) keep their
-//! engine rows — their retry is the cross-lane repair, exactly as before.
+//! engine rows, and their retry is the cross-lane repair.
 //!
 //! Rows carry each lane's merge state in their content and apply through
-//! the lane's existing semantics — descriptors batch into one
+//! the lane's merge semantics: descriptors batch into one
 //! [`crate::membership::page::MembershipPage`] commit, trust bindings
 //! adopt per record, resource records ride one
 //! [`crate::resource::page::ResourcePage`] (preserving the per-writer
@@ -101,7 +100,7 @@
 //! exactly as the announcement plane does. The cleanup checkpoint GC is
 //! untouched; collected tombstones fail open at the apply boundary
 //! (a record at or before the local checkpoint watermark was collected
-//! on purpose — re-persisting it would resurrect collected evidence).
+//! on purpose, and re-persisting it would resurrect collected evidence).
 
 use std::{
   collections::{BTreeMap, BTreeSet},
@@ -146,24 +145,22 @@ pub(crate) const RECONCILE_PROTOCOL: &str = "radiata.woooo.tech/protocols/v1/rec
 pub(crate) const RECONCILE_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/reconcile";
 
 /// The lanes this build carries on the engine: all four (descriptors,
-/// trust, resources, tombstones) migrated onto the plane, retiring the
-/// watermark walks entirely. Derived from [`LaneId::all`], the single
+/// trust, resources, tombstones), derived from [`LaneId::all`], the single
 /// closed lane set the lane registry lists.
 fn active_lanes() -> impl Iterator<Item = LaneId> {
   LaneId::all()
 }
 
 /// The peers one tick drives with a cadence ROOT exchange: the bounded
-/// fair window over the alive set — the old push-round bound repurposed
-/// for the only steady traffic the plane has. ROOT bodies are tens of
-/// bytes, so the bound is about per-tick dispatch discipline, not
-/// bandwidth. The sync-budget harness reads it, so the modeled rotation
+/// fair window over the alive set, the only steady traffic the plane has.
+/// ROOT bodies are tens of bytes, so the bound is a per-tick dispatch
+/// discipline. The sync-budget harness reads it, so the modeled rotation
 /// is the deployed one.
 pub(crate) const ROOT_EXCHANGE_WINDOW: usize = 2;
 
 /// The scan's derived view, both projections per lane: the exact row
-/// identities (identity → row for the repair index) and the lane keys
-/// under them (the prune's supersession oracle).
+/// identities (the repair index's identity key) and the lane keys under
+/// them (the prune's supersession oracle).
 type LaneListed = BTreeMap<LaneId, (BTreeSet<Vec<u8>>, BTreeSet<Vec<u8>>)>;
 
 /// The row identity for derived-view comparisons: the exact
@@ -182,15 +179,15 @@ type LaneScan = Vec<(LaneId, LaneRows)>;
 /// The repair set's index: row identity to row, per lane.
 type RepairIndex = BTreeMap<LaneId, BTreeMap<Vec<u8>, (Vec<u8>, Vec<u8>)>>;
 
-/// The messages one phase produced, each addressed to the peer it goes
-/// to.
+/// The messages one pass step produced, each addressed to the peer it
+/// goes to.
 type Outbound = Vec<(NodeId, Message)>;
 
 /// One peer's plane state: one engine per active lane, the cadence
 /// counter, the session's link profile, and the bounded hint-retry slot.
-/// An unprimed entry exists but holds no rows yet (an inbound frame
-/// created it before the driver saw the session); the next tick primes
-/// it and opens with a root exchange.
+/// An unprimed entry holds no rows (an inbound frame created it before
+/// the driver saw the session); the next tick primes it and opens with a
+/// root exchange.
 struct PeerState {
   engines: BTreeMap<LaneId, Engine>,
   primed: bool,
@@ -222,7 +219,8 @@ impl PeerState {
 /// One undelivered hint awaiting its backoff on a weak link: the
 /// message, the remaining retry budget, and the tick it may re-send at.
 /// The slot arms once: a session already holding a retry keeps its
-/// remaining attempts (a later undelivered hint does not replace it),
+/// remaining attempts (a later undelivered hint leaves the slot
+/// untouched),
 /// a recovered link drops its pending hint, and the budget's
 /// exhaustion drops it (the detection cadence is the backstop, and
 /// hints are advisory by contract).
@@ -234,7 +232,7 @@ struct PendingHint {
 
 /// The hint-retry budget on a weak link: four attempts with a doubling
 /// backoff (1, 2, 4, 8 ticks), after which the cadence ROOT exchange
-/// absorbs the loss — the hint is a summary, and its information never
+/// absorbs the loss: the hint is a summary, and its information never
 /// expires, only its urgency does.
 const HINT_RETRY_MAX: u8 = 4;
 
@@ -242,7 +240,7 @@ const HINT_RETRY_MAX: u8 = 4;
 /// session's observable round trip) and the EWMA dispatch-loss rate,
 /// observed on every message the plane sends the peer. The knobs the
 /// profile drives are deliberately exactly three, all on the summary
-/// side of the plane — the cadence multiplier, the hint retry budget,
+/// side of the plane: the cadence multiplier, the hint retry budget,
 /// and the eager-delta toggle. The payload path is never a knob: rows
 /// cross a session only under receiver-evidenced lack, whatever the
 /// link quality.
@@ -254,15 +252,15 @@ const HINT_RETRY_MAX: u8 = 4;
 /// the RTT EWMA is at least 1.5 s (a loopback or LAN session sits four
 /// orders of magnitude below both; a WAN session under churn crosses
 /// them), and healthy otherwise (including a fresh session with no
-/// samples yet — knobs default open so a quiet but healthy link pays no
-/// premium). The curve is a step, not a ramp, on purpose: two bands are
-/// enough for the two failure shapes in play (ack-starved
-/// saturation and lossy long links), and every extra band is another
-/// threshold to calibrate against the same evidence. The steps:
+/// samples yet: knobs default open so a quiet but healthy link pays no
+/// premium). The curve is a deliberate step: two bands cover the two
+/// failure shapes in play (ack-starved saturation and lossy long links),
+/// and every extra band is another threshold to calibrate against the
+/// same evidence. The steps:
 ///
 /// | knob | healthy | weak |
 /// | --- | --- | --- |
-/// | cadence multiplier | 1× (32 ticks) | 4× (8 ticks) |
+/// | cadence multiplier | 1x (32 ticks) | 4x (8 ticks) |
 /// | hint redundancy | one send, no retry | bounded backoff retry ([`HINT_RETRY_MAX`]) |
 /// | eager-delta | on | off (a lost 4 KiB piggyback buys nothing) |
 #[derive(Default)]
@@ -339,18 +337,17 @@ struct PlaneState {
   /// Lanes with an outstanding derived-view repair set at the last
   /// pass: a policy-skipped row (a tombstone whose subject binding has
   /// not converged yet) heals when *another* lane's write advances the
-  /// epoch, so these lanes rescan on every epoch advance — the
-  /// pre-incremental retry semantics — while a clean steady state
-  /// (empty repair set everywhere) still scans nothing.
+  /// epoch, so these lanes rescan on every epoch advance, while a clean
+  /// steady state (empty repair set everywhere) still scans nothing.
   repair_pending: BTreeSet<LaneId>,
   /// The per-lane pull serialization: hints held while any engine of
   /// the lane has an open round (their rows applied, their ranges
   /// waiting), and root-exchange drives (the prime and the cadence
   /// re-drive are initiations too) held under the same rule. One node
   /// never runs two negotiations of one lane at once, so two parallel
-  /// answerers can never race the same rows onto the wire twice — the
-  /// payload-once discipline of the proposal §8, extended from "one
-  /// round per session" to "one round per node". Responses are never
+  /// answerers can never race the same rows onto the wire twice: the
+  /// payload-once discipline of the proposal's section 8, one round per node
+  /// per lane. Responses are never
   /// held (a peer's initiation must always answer, or two nodes holding
   /// each other's hints would deadlock).
   held_hints: BTreeMap<LaneId, Vec<(NodeId, Vec<wire::RangeFingerprint>)>>,
@@ -372,8 +369,8 @@ pub(crate) const HELD_HINTS_PER_LANE: usize = 8;
 impl PlaneState {
   /// Whether any engine of one lane has an open round, optionally
   /// excluding one session's engine (a message from that session walks
-  /// the engine's own round discipline — its `pending_hints` — not the
-  /// node-level hold; a different session's round is what serializes).
+  /// the engine's own `pending_hints` discipline; the node-level hold
+  /// serializes on a different session's round).
   fn lane_in_round(&self, lane: LaneId, except: Option<&NodeId>) -> bool {
     self.peers.iter().any(|(peer, state)| {
       Some(peer) != except && state.engines.get(&lane).is_some_and(|e| e.round_open())
@@ -568,8 +565,8 @@ impl ReconcilePlane {
   /// set plus a root exchange), rescan the lane namespaces on every
   /// register-epoch advance and drive local changes, exchange ROOTs
   /// with the cadence window, and drain every engine's backlog. The
-  /// epoch pass also collects the derived-view repair set — engine rows
-  /// the store still lacks — and re-applies it outside the lock.
+  /// epoch pass also collects the derived-view repair set (engine rows
+  /// the store still lacks) and re-applies it outside the lock.
   pub(crate) async fn tick(&self, runtime: &RuntimeClient) -> Result<()> {
     let context = self.shared.context()?;
     let store = context.store();
@@ -581,7 +578,7 @@ impl ReconcilePlane {
     // The per-pass reclaim bases: the resources lane's swept predicate
     // reads one host-clock instant plus the configured retention window
     // (the sweep's own contract), and the tombstones lane's
-    // collected-row predicate reads the cleanup checkpoint watermark —
+    // collected-row predicate reads the cleanup checkpoint watermark,
     // fetched once per pass, and only when a planned lane reads it (the
     // same predicate the apply boundary fails open on). One read per
     // pass keeps every row judged against one instant.
@@ -641,10 +638,10 @@ impl ReconcilePlane {
     Ok(())
   }
 
-  /// The tick's gate: the quiescence probe the membership tick shares —
-  /// before any member is admitted the node's store writes are
+  /// The tick's gate: the quiescence probe the membership tick shares
+  /// (before any member is admitted the node's store writes are
   /// quiescent, keeping the admission commit sequence deterministic for
-  /// fault-injecting providers — and the alive set this tick drives.
+  /// fault-injecting providers) and the alive set this tick drives.
   /// `None` means the tick has nothing to do: either the probe has not
   /// cleared, or no session is live, and with nothing deliverable the
   /// per-peer engines are dropped so a returning peer is caught up in
@@ -666,18 +663,18 @@ impl ReconcilePlane {
   /// The scan plan: which lanes this tick rescans. Fresh peers need the
   /// full set (the prime fill), a forced lane needs itself (an apply
   /// fault retries its repair), and everything else is
-  /// namespace-granular — the store reports the families written past
+  /// namespace-granular: the store reports the families written past
   /// the plane's watermark, each maps to at most one lane, and an
-  /// untracked note degrades the plan to the full set (the
-  /// pre-incremental semantics, so a write path the namespaces do not
-  /// cover can never hide a change). The same pass retires the peers no
+  /// untracked note degrades the plan to the full set (so a write path
+  /// the namespaces do not cover can never hide a change). The same pass
+  /// retires the peers no
   /// live session carries any more and advances the tick clock.
   fn scan_plan(
     &self, store: &MetadataStore, epoch: u64, peers: &[NodeId],
   ) -> Result<BTreeSet<LaneId>> {
     let mut guard = self.shared.lock()?;
-    // One set-membership test per live peer, not a linear scan per
-    // peer (the retain was O(peers²) at connection-degree scale).
+    // One set-membership test per live peer keeps the retain linear at
+    // connection-degree scale.
     let alive: BTreeSet<&NodeId> = peers.iter().collect();
     guard.peers.retain(|peer, _| alive.contains(peer));
     guard.tick_count = guard.tick_count.saturating_add(1);
@@ -718,7 +715,7 @@ impl ReconcilePlane {
   /// through the lane's merge semantics. Row-level refusals never reach
   /// here (the arms skip them in-line), so the only error is a
   /// batch-level store fault, which leaves the rows pending and forces
-  /// the lane's next rescan — the retry must not wait for the lane to
+  /// the lane's next rescan: the retry must not wait for the lane to
   /// see another write.
   async fn apply_repair(&self, runtime: &RuntimeClient, repair: &LaneScan) {
     for (lane, lane_rows) in repair {
@@ -802,17 +799,17 @@ impl ReconcilePlane {
   /// The apply-boundary phase: the store decides before any engine
   /// does. Rows apply through the lane's merge semantics FIRST, and the
   /// rows the lane deterministically refused never reach the derived
-  /// view — the same receive-boundary discipline the
-  /// collected-tombstone and swept-resource filters enforce before.
+  /// view, the same receive-boundary discipline the
+  /// collected-tombstone and swept-resource filters enforce before it.
   /// Without this gate a refused row (a stale descriptor revision, a
   /// binding for a revoked subject) enters the engine anyway, the epoch
   /// pass prunes it as superseded, the prune's hint re-announces the
-  /// change, and the peers that still list the row re-deliver it — an
+  /// change, and the peers that still list the row re-deliver it: an
   /// unbounded re-negotiation loop between the refusing node and every
   /// fingerprint it exchanges (the leave/restart livelock: one starved
   /// core never drains it and the data plane starves). A batch-level
   /// store fault keeps every row in the message: the engines hold them
-  /// and the derived-view repair retries, exactly as before.
+  /// and the derived-view repair retries them.
   async fn apply_received(
     &self, lane: &LaneId, source: &NodeId, runtime: &RuntimeClient, rows: &mut LaneRows,
   ) {
@@ -839,7 +836,7 @@ impl ReconcilePlane {
       }
       Err(error) => {
         // Row-level refusals are skipped in-line by the arms; an error
-        // here is a batch-level store fault — the rows stay in the
+        // here is a batch-level store fault: the rows stay in the
         // engines and the derived-view repair retries them.
         tracing::warn!(
           lane = ?lane,
@@ -856,7 +853,7 @@ impl ReconcilePlane {
     // The lane schedules one confirmation scan: the apply may have
     // left rows the store cannot take yet (a tombstone whose
     // subject binding has not converged), and those rows' retry
-    // lives in the next repair pass — without the scan the pass
+    // lives in the next repair pass: without the scan the pass
     // never recomputes (a revocation arriving before its binding
     // would never retry).
     if let Ok(mut guard) = self.shared.lock() {
@@ -867,8 +864,8 @@ impl ReconcilePlane {
   /// The negotiation-drive phase, under one state borrow: the inbound
   /// root's staleness drop, the per-lane pull serialization (hold), the
   /// source engine's drive, and the release of whatever the delivery
-  /// just closed. `None` means the message dropped — a stale root's
-  /// claim is re-issued by the next exchange — and the delivery ends.
+  /// just closed. `None` means the message dropped (a stale root's
+  /// claim is re-issued by the next exchange) and the delivery ends.
   fn negotiate(
     &self, lane: &LaneId, source: &NodeId, message: Message, rows: &LaneRows,
   ) -> Result<Option<Outbound>> {
@@ -879,7 +876,7 @@ impl ReconcilePlane {
     // initiating from a stale claim re-delivers what the open round
     // is already bringing over the same edge. Roots are cheap and
     // cadence-refreshed, so the drop costs one quiet window of
-    // peer-view latency, never correctness — the fresh claim comes
+    // peer-view latency, never correctness: the fresh claim comes
     // back with the next exchange. A root from the round's own
     // session still processes (the engine suppresses its initiation
     // against its own open round; its agreement close must run).
@@ -888,7 +885,7 @@ impl ReconcilePlane {
     }
     // The per-lane pull serialization: a hint arriving while a
     // *different* session's engine of the lane still negotiates
-    // holds its ranges (the piggyback rows below still apply —
+    // holds its ranges (the piggyback rows below still apply, since
     // payload is never held) and releases when the lane goes quiet,
     // where a fingerprint comparison usually resolves it to silence.
     // A hint from the round's own session walks the engine's pending
@@ -910,7 +907,7 @@ impl ReconcilePlane {
         .or_default()
         .push((source.clone(), ranges));
       // The piggyback rows still enter the source engine: payload is
-      // never held, only the negotiation candidacy — and without
+      // never held, only the negotiation candidacy, and without
       // eager candidacy (a receive path is not the originator's
       // local write; its rows never ride a later piggyback).
       let engine = guard
@@ -947,7 +944,7 @@ impl ReconcilePlane {
       }
     }
     // A round the delivery just closed releases whatever it was
-    // holding — the released hint compares against the settled state
+    // holding: the released hint compares against the settled state
     // and stays silent when its divergence was the round's own.
     outbound.extend(guard.release_held_hints());
     Ok(Some(outbound))
@@ -1027,7 +1024,7 @@ fn retain_rows(message: Message, rows: &LaneRows) -> Message {
 /// The scan's derived view, both projections per lane: the exact row
 /// identities (the repair index's identity test) and the lane keys under
 /// them (the prune's supersession oracle). It also claims the scanned
-/// epoch as the plane's watermark — only a pass that actually scanned may
+/// epoch as the plane's watermark: only a pass that actually scanned may
 /// claim it, or the writes a narrow plan skipped would never dirty again.
 fn scan_view(
   install_epoch: &mut u64, plan: &BTreeSet<LaneId>, epoch: u64, rows: &LaneScan,
@@ -1056,7 +1053,7 @@ fn scan_view(
 /// One pass of the per-peer loop: the scanned rows enter every live
 /// peer's engines, a fresh peer is primed and opens its first negotiation
 /// over the full set (the lanes still negotiating elsewhere come back as
-/// holds instead of driving), and every primed peer drives its local
+/// holds), and every primed peer drives its local
 /// changes and prunes the engine rows the store scan superseded or
 /// collected. `basis` and `checkpoint` are the pass's reclaim bases (the
 /// swept predicate's clock and retention window, the tombstone watermark),
@@ -1093,7 +1090,7 @@ fn drive_peers(
     }
     if !state.primed {
       // Session establishment: the full row set is in, the root
-      // exchange opens the first negotiation — gated by the per-lane
+      // exchange opens the first negotiation, gated by the per-lane
       // serialization like every initiation.
       state.primed = true;
       state.ticks_since_exchange = 0;
@@ -1138,7 +1135,7 @@ fn drive_peers(
       }
     }
     // The prune pass over the scanned lanes: engine rows the store no
-    // longer lists leave the index — superseded identities (the key
+    // longer lists leave the index: superseded identities (the key
     // survived under new content: a revision bump, a tuple loser) and
     // the lane's reclaimed evidence (a collected tombstone, a
     // retention-swept removal). Rows whose key the store does not hold at
@@ -1183,7 +1180,7 @@ fn drive_peers(
 /// and the prune kept (their key is absent from the store entirely),
 /// deduplicated across peers, plus the outstanding-repair marks. A
 /// collected tombstone, a retention-swept resource row, and a row the
-/// store holds under other content are not repair work — the first two
+/// store holds under other content are not repair work: the first two
 /// would resurrect reclaimed evidence, the third is a decided loss.
 /// Lanes outside this pass's plan keep their marks: a narrow plan must
 /// not erase another lane's pending repair. `basis` and `checkpoint` are
@@ -1208,7 +1205,7 @@ fn repair_index(
         if known.contains(&identity) {
           continue;
         }
-        // The lane's reclaimed evidence is not repair work — re-applying
+        // The lane's reclaimed evidence is not repair work: re-applying
         // a collected tombstone or a swept removal is the resurrection.
         let key_present = keys.contains(key);
         if lane
@@ -1241,7 +1238,7 @@ fn repair_index(
 
 /// The cadence window: a bounded fair window of the primed peers due a
 /// ROOT exchange serves this tick, and each lane's initiation is gated
-/// like every other — a lane still negotiating elsewhere re-drives at the
+/// like every other: a lane still negotiating elsewhere re-drives at the
 /// release point with a fresh claim. The per-session cadence divisor is
 /// the weak-link knob: a lossy link exchanges roots four times as often,
 /// so a lost change heals in a quarter of the quiet window. Returns the
@@ -1280,8 +1277,8 @@ fn cadence_window(plane: &mut PlaneState) -> Outbound {
         match state.engine(lane).drive(Drive::RootExchange) {
           Ok(messages) => {
             // The lane's quiet-pass audit hook: it fires only on observed
-            // agreement — the peer's last-seen whole-lane fingerprint
-            // equals ours after the exchange — so a settled-pass event
+            // agreement (the peer's last-seen whole-lane fingerprint
+            // equals ours after the exchange), so a settled-pass event
             // never means a bare dispatch.
             if state.engine(lane).peer_agrees() {
               lane.policy().pass_settled(peer);
@@ -1328,11 +1325,11 @@ fn drain_engines(peers: &mut BTreeMap<NodeId, PeerState>, alive: &[NodeId]) -> O
 
 /// The hint-retry budget: an undelivered hint on a link the profile still
 /// reads as weak re-sends once its backoff expires, up to the bounded
-/// attempt count, and a recovered link drops its pending hint — the
+/// attempt count, and a recovered link drops its pending hint: the
 /// cadence is the backstop, and hints are advisory by contract. The slot
-/// is taken out and put back while the backoff has not expired: dropping
-/// an unexpired retry there lost the 2/4/8-tick legs of the schedule at
-/// their first not-due tick. Returns the messages to re-send.
+/// is taken out and put back while the backoff has not expired, so the
+/// 2/4/8-tick legs of the schedule all fire. Returns the messages to
+/// re-send.
 fn retry_hints(peers: &mut BTreeMap<NodeId, PeerState>, tick_now: u64) -> Outbound {
   let mut retries: Vec<(NodeId, Message)> = Vec::new();
   for (peer, state) in peers.iter_mut() {
@@ -1410,7 +1407,7 @@ fn reconcile_protocol_tag() -> Option<&'static ProtocolTag> {
 
 /// Sends one message to one peer: encode, envelope, one bounded body on
 /// the shared pump with the admission-ack discipline. A dispatch
-/// failure is diagnostics only — loss heals at the next root exchange
+/// failure is diagnostics only: loss heals at the next root exchange
 /// (or, on a link the profile reads as weak, the bounded hint retry).
 /// The dispatch outcome feeds the session's link profile: the
 /// admission latency is the session's observable round trip, and an
@@ -1429,10 +1426,9 @@ fn send_message(
     tracing::debug!(lane = ?lane, "reconcile message encode failed");
     return;
   };
-  // The lane's sent-side audit hook: the redundant-ledger stream's
-  // rows-to-installed ratio is the reconcile plane's equivalent of the
-  // page counter it replaces. The eager-delta piggyback is payload
-  // crossing a session, so it counts exactly like a ROWS message.
+  // The lane's sent-side audit hook: every row that crosses a session
+  // records here, so the eager-delta piggyback counts exactly like a
+  // ROWS message.
   if rows > 0 {
     lane.policy().rows_emitted(rows);
   }
@@ -1464,11 +1460,11 @@ fn send_message(
     // failure is a loss observation. The retry slot takes only plain
     // hints (a piggybacked hint re-sent blind would spend the eager
     // budget on a link the profile already distrusts) and only while
-    // the profile still reads weak — the knob, not the sender, decides.
+    // the profile still reads weak, so the profile's knobs decide the
+    // retry.
     // The budget arms once: a slot already holding a retry keeps its
     // remaining attempts, so a persistently failing session exhausts
-    // the bounded budget and the detection cadence absorbs the loss
-    // instead of the retry loop running forever.
+    // the bounded budget and the detection cadence absorbs the loss.
     if let Ok(mut guard) = shared.state.lock() {
       let tick_now = guard.tick_count;
       if let Some(state) = guard.peers.get_mut(&peer) {
@@ -1490,8 +1486,8 @@ fn send_message(
 }
 
 /// Maps one store namespace to the lane that reconciles it: the
-/// incremental scan's namespace→lane dictionary, derived from the single
-/// lane↔namespace map ([`LaneId::namespaces`]). A namespace outside every
+/// incremental scan's namespace->lane dictionary, derived from the single
+/// lane<->namespace map ([`LaneId::namespaces`]). A namespace outside every
 /// lane's key space maps to nothing (its writes cannot change any lane's
 /// row set, so no scan is armed for them).
 fn lane_of_namespace(namespace: &StoreNamespace) -> Option<LaneId> {
@@ -1519,7 +1515,7 @@ async fn scan_lanes(store: &MetadataStore, plan: &BTreeSet<LaneId>) -> Result<La
 /// Applies one message batch of rows through the lane's merge semantics.
 /// `source` is the sending peer when the rows arrived on the wire (the
 /// leave receipt addresses it); the derived-view repair path passes
-/// `None`. Returns the rows the lane **refused** — the deterministic
+/// `None`. Returns the rows the lane **refused**: the deterministic
 /// policy skips (a stale descriptor revision, an unhealable first
 /// install, a revoked or substituted binding, a corrupt or misattributed
 /// row) whose outcome no retry can change. The receive boundary gates
@@ -1527,10 +1523,9 @@ async fn scan_lanes(store: &MetadataStore, plan: &BTreeSet<LaneId>) -> Result<La
 /// derived view, because the row would then diverge every fingerprint
 /// exchange against the peers whose stores do list it, and the
 /// prune/hint/re-push cycle would re-deliver the refusal forever (the
-/// leave/restart livelock). Transient classes — the contention skips and
-/// not-yet-converged-binding skips — do NOT appear in the refused list:
-/// their retry lives in the engine (the cross-lane repair), exactly as
-/// before.
+/// leave/restart livelock). Transient classes (the contention skips and
+/// not-yet-converged-binding skips) do NOT appear in the refused list:
+/// their retry lives in the engine (the cross-lane repair).
 async fn apply_rows(
   shared: &PlaneShared, lane: &LaneId, rows: &LaneRows, source: Option<&NodeId>,
   runtime: Option<&RuntimeClient>,
@@ -1602,7 +1597,7 @@ mod tests {
   };
 
   /// The plane carries exactly the wire contract's lane set (the active
-  /// lanes derive from [`LaneId::all`]), and the namespace→lane dictionary
+  /// lanes derive from [`LaneId::all`]), and the namespace->lane dictionary
   /// is that same map: every lane's namespaces map back to it and nothing
   /// else claims a lane.
   #[test]
@@ -1656,7 +1651,7 @@ mod tests {
   }
 
   /// The trust lane's row projection: the binding namespace scans into
-  /// one row per binding, keyed by the node id — the append-only key
+  /// one row per binding, keyed by the node id, the append-only key
   /// space the plane reconciles.
   #[tokio::test]
   async fn the_trust_lane_scans_one_row_per_binding() {
@@ -1676,8 +1671,8 @@ mod tests {
 
   /// The resources lane trusts the authenticated session that delivered
   /// the row, exactly as the descriptors lane does: a row batch whose
-  /// writer has no local descriptor applies immediately — no bounded
-  /// writer wait, no per-record signature — and the register installs
+  /// writer has no local descriptor applies immediately (no bounded
+  /// writer wait, no per-record signature) and the register installs
   /// every row whose tuple wins.
   #[tokio::test]
   async fn the_resources_lane_applies_rows_without_a_writer_descriptor() {
@@ -1727,9 +1722,9 @@ mod tests {
 
   /// The poison-row contract, descriptors and trust arms: a batch
   /// carrying undecodable or key-misattributed rows applies its good
-  /// rows and skips the poison with a typed reason — and a second pass
-  /// over the same batch (the derived-view repair's shape) succeeds
-  /// instead of wedging on the same row forever.
+  /// rows and skips the poison with a typed reason, and a second pass
+  /// over the same batch (the derived-view repair's shape) applies the
+  /// same good rows again.
   #[tokio::test]
   async fn poison_rows_skip_and_good_rows_apply() {
     use super::super::wire::LaneId;
@@ -1812,7 +1807,7 @@ mod tests {
   }
 
   /// The poison-row contract, resources arm: the same skip policy with
-  /// the per-writer trust intact — a good record from a trusted writer
+  /// the per-writer trust intact: a good record from a trusted writer
   /// lands, poison rows skip, and the repair shape does not wedge.
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn poison_rows_skip_and_good_resource_rows_apply() {
@@ -1933,9 +1928,9 @@ mod tests {
 
   /// The revoked-subject ordering (the delayed-content mirror): a node
   /// that received the revocation tombstone first refuses the subject's
-  /// later binding row — the refusal skips the row instead of aborting
-  /// the batch, so good bindings behind it still land and the repair
-  /// shape re-applies without wedging.
+  /// later binding row: the refusal skips the row and the rest of the
+  /// batch still applies, so good bindings behind it land and the repair
+  /// shape re-applies.
   #[tokio::test]
   async fn a_revoked_subjects_binding_row_skips_without_wedging_the_batch() {
     let (reference, factory) = fresh_reference();
@@ -2021,7 +2016,7 @@ mod tests {
     // draws: a zero-based sequence would replay the identity receipts
     // the context's own (also zero-based) entropy already committed,
     // and the store's receipt-replay precheck answers a foreign digest
-    // with a Conflict — the same hazard `SequenceEntropy::starting_at`
+    // with a Conflict, the same hazard `SequenceEntropy::starting_at`
     // exists to prevent between test nodes.
     let entropy = Arc::new(SequenceEntropy::starting_at(9_000_000));
     let events = Arc::new(EventHub::new());
@@ -2079,7 +2074,7 @@ mod tests {
       .unwrap_or_default()
   }
 
-  /// B-P2: a narrow scan plan keeps the other lanes' repair marks.
+  /// A narrow scan plan keeps the other lanes' repair marks.
   /// The repair-pending set is what makes a policy-skipped row retry on
   /// any epoch advance (the cross-lane retry); a pass whose plan covers
   /// only one lane must not erase a different lane's mark, or that
@@ -2113,10 +2108,10 @@ mod tests {
     assert!(state.repair_pending.contains(&LaneId::Trust));
   }
 
-  /// B-P2: the hint-retry budget exhausts. A weak link's pending hint
+  /// The hint-retry budget exhausts. A weak link's pending hint
   /// spends its attempts one backoff at a time, the exhausted slot
   /// drops (the detection cadence is the backstop), and the budget
-  /// never re-arms while a retry is still pending — a persistently
+  /// never re-arms while a retry is still pending, so a persistently
   /// failing session cannot loop forever.
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn the_hint_retry_budget_exhausts_to_the_cadence() {
@@ -2156,9 +2151,9 @@ mod tests {
         "the due retry spent one attempt and kept its remaining budget"
       );
     }
-    // The unexpired 4-tick backoff holds the slot: ticks 2–4 neither
-    // spend nor drop it — an unexpired retry keeps its message and its
-    // remaining budget until the due tick.
+    // The unexpired 4-tick backoff holds the slot: ticks 2-4 neither
+    // spend nor drop it, and an unexpired retry keeps its message and
+    // its remaining budget until the due tick.
     plane.tick(&runtime).await.unwrap();
     plane.tick(&runtime).await.unwrap();
     plane.tick(&runtime).await.unwrap();
@@ -2210,16 +2205,16 @@ mod tests {
   /// Waits deterministically for the recording sink to hold `expected`
   /// cumulative hint re-sends and returns the count: the plane's
   /// dispatches are spawned fire-and-forget, so the tick's return does
-  /// not join them — and a fixed observation window can only conflate
+  /// not join them, and a fixed observation window can only conflate
   /// "the send happened" with "the send was observed inside the
-  /// window", which is how a loaded runner (CI job 122090153988)
-  /// handed tick 4's send to tick 5's window and read the schedule as
-  /// `[5, 7, 11]`. Waiting for the count itself makes the attribution
-  /// structural: a send dispatched at tick N is observed before the
+  /// window", so a loaded runner can read one tick's send into the next
+  /// tick's observation. Waiting for the count itself makes the
+  /// attribution structural: a send dispatched at tick N is observed
+  /// before the
   /// test advances to tick N+1, so a slow runtime can delay an
   /// observation, it cannot misattribute it. The generous bound only
   /// fails a genuinely missing send, with everything the sink did
-  /// record, and a count past `expected` fails at once — a stray send
+  /// record, and a count past `expected` fails at once: a stray send
   /// cannot hide behind the wait.
   async fn await_hint_count(recorded: &Mutex<Vec<&'static str>>, expected: usize) -> usize {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -2246,7 +2241,7 @@ mod tests {
   /// silent and asserts no hint re-send landed across it: the
   /// deterministic wait returns the moment the expected count is
   /// reached, so a stray send the last ticks spawned still needs a
-  /// time-bounded negative check to be seen — but only there, where
+  /// time-bounded negative check to be seen, and only there, where
   /// the schedule itself says the wire must stay quiet.
   async fn quiet_hint_window(recorded: &Mutex<Vec<&'static str>>, before: usize) {
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2260,14 +2255,12 @@ mod tests {
   }
 
   /// The unexpired hint retry keeps its slot until the backoff
-  /// expires, and the budget spends itself on the wire — asserted on the
-  /// packets the runtime received, not on the slot alone. Each re-send
+  /// expires, and the budget spends itself on the wire, asserted on the
+  /// packets the runtime received. Each re-send
   /// schedules its successor one, two, four, then eight ticks out (the
   /// doubling backoff), so the wire carries the sends at ticks 4, 5, 7,
-  /// and 11 while the final +8-tick leg is scheduled but never sent —
-  /// the budget is spent. The take-without-restore dropped every
-  /// unexpired retry at its first not-due tick, so only the first leg
-  /// of the schedule ever ran.
+  /// and 11 while the final +8-tick leg is scheduled but never sent, the
+  /// budget spent.
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn an_unexpired_hint_retry_keeps_its_full_backoff_schedule() {
     let context = context_with_bindings(&[101, 102]).await;
@@ -2340,11 +2333,11 @@ mod tests {
       });
     }
     // Thirteen ticks: the retry becomes due at tick 4, spends the whole
-    // budget by tick 11, and ticks 12–13 observe the exhausted slot.
+    // budget by tick 11, and ticks 12-13 observe the exhausted slot.
     // Each tick's wire read waits for the schedule's cumulative send
-    // count at that tick — deterministic, so a slow runner can only
+    // count at that tick, deterministic, so a slow runner can only
     // delay a send's observation, never hand it to the next tick's
-    // window — and ticks 12–13 additionally hold a quiet window: the
+    // window, and ticks 12-13 additionally hold a quiet window: the
     // budget spent, the wire stays silent.
     let schedule: [u64; 4] = [4, 5, 7, 11];
     let mut hint_ticks: Vec<u64> = Vec::new();
@@ -2378,7 +2371,7 @@ mod tests {
     );
     // The schedule's slot side, pinned at each send: the sends at ticks
     // 4, 5, 7, and 11 scheduled their successors at +1, +2, +4, and +8
-    // ticks — the last leg's +8 resume is the part the spent budget
+    // ticks: the last leg's +8 resume is the part the spent budget
     // leaves unsent.
     assert_eq!(
       resumes,
@@ -2453,8 +2446,8 @@ mod tests {
       .await
       .unwrap();
     assert_eq!(swept, 1, "the removal swept");
-    // The sweep-noted epoch pass prunes the row out of the engines
-    // instead of feeding it to the repair set.
+    // The sweep-noted epoch pass prunes the row out of the engines:
+    // the repair set never sees it.
     plane.tick(&runtime).await.unwrap();
     let pruned = engine_rows(&shared, &peer, LaneId::Resources);
     assert!(
@@ -2498,7 +2491,7 @@ mod tests {
     );
 
     // The re-prime contract: a returning session receives only the
-    // current row set — the historical removal is gone with the sweep.
+    // current row set: the historical removal is gone with the sweep.
     shared.sessions.lock().unwrap().clear();
     plane.tick(&runtime).await.unwrap();
     shared
@@ -2616,9 +2609,8 @@ mod tests {
   }
 
   /// The swept predicate's reclaim basis is the retention
-  /// deadline, never key absence alone — a fresh removal for a key the
-  /// store does not hold is unseen-key evidence, not reclaimed
-  /// knowledge, while the same shape past the deadline is exactly what
+  /// deadline: a fresh removal for a key the store does not hold is
+  /// unseen-key evidence, while the same shape past the deadline is what
   /// the sweep deletes and never re-admits.
   #[test]
   fn the_swept_predicate_needs_the_retention_deadline_not_key_absence() {
@@ -2656,12 +2648,11 @@ mod tests {
     );
   }
 
-  /// The reclaimed-knowledge window is the caller's configured policy,
-  /// not the shipped default: the same expired removal is admitted under
-  /// the default month-long window and dropped at the receive filter
-  /// under an hour-long one. A copy that read the constant instead of
-  /// [`super::PlaneShared::resource_removal_retention`] would pass the
-  /// first half and fail the second.
+  /// The reclaimed-knowledge window is the caller's configured policy:
+  /// the same expired removal is admitted under the default month-long
+  /// window and dropped at the receive filter under an hour-long one, so
+  /// the predicate reads
+  /// [`super::PlaneShared::resource_removal_retention`].
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn the_receive_filter_reads_the_configured_removal_window() {
     let name = ResourceName::parse("radiata.woooo.tech/resources/configured-window").unwrap();
@@ -2707,11 +2698,10 @@ mod tests {
   }
 
   /// A fresh deletion for a resource this node has never held
-  /// is legitimate evidence, not reclaimed knowledge. The receive
+  /// is legitimate evidence. The receive
   /// boundary keeps it (the store installs the tombstone), and the
   /// older live value arriving afterwards loses the register's tuple
-  /// contest instead of resurrecting — the ordering a key-absence
-  /// filter broke by dropping the deletion first.
+  /// contest.
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn a_fresh_removal_for_an_unseen_resource_beats_the_older_live_row() {
     let context = context_with_bindings(&[101, 102]).await;
@@ -2787,7 +2777,7 @@ mod tests {
   }
 
   /// The same convergence from the opposite delivery order,
-  /// plus the duplicate delivery — the live value arriving first
+  /// plus the duplicate delivery: the live value arriving first
   /// installs, the fresh removal arriving second (twice: duplicate and
   /// re-ordered redeliveries are the epidemic norm) wins the register,
   /// and the duplicate changes nothing.
@@ -2834,7 +2824,7 @@ mod tests {
       .expect("the live value installed");
     assert!(!stored.removed());
 
-    // The fresh removal wins the register — delivered twice.
+    // The fresh removal wins the register, delivered twice.
     deliver_row(removal.clone()).await;
     deliver_row(removal.clone()).await;
     let stored = read_record_ctx(context.store(), &name)
@@ -2852,7 +2842,7 @@ mod tests {
     assert_eq!(rows[0].1, removal, "the engine holds the removal row");
   }
 
-  /// The flip side of the deadline basis — an expired removal
+  /// The other side of the deadline basis: an expired removal
   /// for a key this node never held is reclaimed knowledge under the
   /// retention contract, so the receive boundary drops it exactly like
   /// a swept row: no tombstone materializes, no engine seat, and the
@@ -2896,8 +2886,8 @@ mod tests {
   }
 
   /// A superseded identity (a descriptor revision bump) leaves the
-  /// engine row set on the epoch pass — the engine tracks the store's
-  /// current row per key instead of growing monotonically — and a peer
+  /// engine row set on the epoch pass (the engine tracks the store's
+  /// current row per key) and a peer
   /// re-primed afterwards receives only the current identity (no
   /// historical rows).
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2950,7 +2940,7 @@ mod tests {
     assert_ne!(pruned[0], old_identity, "the superseded identity left");
 
     // The re-prime contract: the session drops and returns, the fresh
-    // engine fills with exactly the current row set — the historical
+    // engine fills with exactly the current row set: the historical
     // identity never re-crosses.
     shared.sessions.lock().unwrap().clear();
     plane.tick(&runtime).await.unwrap();
@@ -2970,11 +2960,11 @@ mod tests {
   }
 
   /// The leave/restart livelock: a descriptor row the store
-  /// deterministically refuses — a stale revision here — never enters
+  /// deterministically refuses (a stale revision here) never enters
   /// the engines at the receive boundary. Admitting it would make every
   /// fingerprint exchange re-detect the divergence: the epoch pass
   /// pruned the row, the prune's hint re-announced the change, and the
-  /// peers that still listed the stale revision pushed it back — an
+  /// peers that still listed the stale revision pushed it back, an
   /// unbounded re-negotiation loop that starved a single core's data
   /// plane (the transport-chaos relay wedges).
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3056,7 +3046,7 @@ mod tests {
 
   /// The leaver shape: a wiped store holds no binding for the row's
   /// subject, so a first descriptor install above revision 1 is refused
-  /// forever. The row must not sit in the engines as repair evidence —
+  /// forever. The row must not sit in the engines as repair evidence:
   /// the repair can never succeed, and every exchange would re-deliver
   /// the same refused bytes (the leave/rejoin livelock carrier).
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3112,7 +3102,7 @@ mod tests {
   }
 
   /// The trust-lane mirror of the same gate: a revoked subject's
-  /// binding row is refused evidence — it applies never, so it must not
+  /// binding row is refused evidence: it applies never, so it must not
   /// enter the engines and answer later exchanges with bytes the store
   /// will refuse again.
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3168,7 +3158,7 @@ mod tests {
   }
 
   /// Collected tombstone rows never enter the derived view on
-  /// either side — the scan filters them (so a prime cannot carry them)
+  /// either side: the scan filters them (so a prime cannot carry them)
   /// and the receive-side predicate is exactly the apply boundary's
   /// collected test.
   #[tokio::test]
@@ -3210,7 +3200,7 @@ mod tests {
     assert!(profile.eager_delta(), "eager-delta defaults on");
 
     // Sustained loss: twelve undelivered dispatches push the loss EWMA
-    // (≈ 1 − 0.875¹² ≈ 0.80) far past the 10% threshold.
+    // (1 - 0.875^12, near 0.80) far past the 10% threshold.
     for _ in 0..12 {
       profile.observe(None);
     }
@@ -3219,7 +3209,7 @@ mod tests {
     assert!(!profile.eager_delta(), "eager-delta off on a weak link");
 
     // Recovery: delivered traffic decays the loss EWMA below the
-    // threshold (0.8 × 0.875ⁿ < 0.10 needs n ≥ 15).
+    // threshold (0.8 * 0.875^n < 0.10 needs n >= 15).
     for _ in 0..16 {
       profile.observe(Some(Duration::from_micros(400)));
     }
@@ -3227,7 +3217,7 @@ mod tests {
     assert!(profile.eager_delta());
 
     // The RTT band: a delivered but slow session is weak on latency
-    // alone — a 3 s admission latency crosses the 1.5 s threshold even
+    // alone: a 3 s admission latency crosses the 1.5 s threshold even
     // with zero loss.
     let mut slow = super::LinkProfile::default();
     slow.observe(Some(Duration::from_secs(3)));

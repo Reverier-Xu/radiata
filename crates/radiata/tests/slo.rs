@@ -25,17 +25,17 @@
 //!   harness configures both explicitly, so the documented bound is derived
 //!   from the same values the nodes run.
 //!
-//! ## SLO 1 — revocation propagation
+//! ## SLO 1 - revocation propagation
 //!
 //! **Measured**: from the instant the issuer's `revoke` commit resolves
-//! until *every live node* observes the revocation — the issuer holds no
+//! until *every live node* observes the revocation: the issuer holds no
 //! session to the subject, every live node reports the subject's binding
 //! as `TrustStatus::Revoked`, and every live node refuses a dial to it
 //! with `ErrorKind::Revoked`. The revoked subject is not a live node: the
-//! revoke closes its sessions and it is no longer authorized in the
-//! cluster, so it never learns the tombstone (by design).
+//! revoke closes its sessions and leaves it unauthorized in the cluster,
+//! so it never learns the tombstone (by design).
 //!
-//! **Bound**: [`CONVERGENCE_BOUND`] = `DETECTION_CADENCE_TICKS ×
+//! **Bound**: [`CONVERGENCE_BOUND`] = `DETECTION_CADENCE_TICKS x
 //! SYNC_TICK + SEND_ACK_WAIT` (37 s at this harness's 1 s tick).
 //!
 //! **Why the bound is defensible**: the revocation tombstone is one row
@@ -44,13 +44,13 @@
 //! coalesced HINT carrying the row on the eager-delta piggyback; a peer
 //! that applies it is done in one tick plus one round trip. If the HINT
 //! or its payload is lost, the hint retry ladder (1, 2, 4, 8 ticks)
-//! re-sends it, and the quiet detection cadence — 32 ticks — is the
+//! re-sends it, and the quiet detection cadence (32 ticks) is the
 //! documented backstop for drift no message ever observed. One payload's
 //! admission is bounded by `SEND_ACK_WAIT`. No propagation can therefore
 //! exceed one cadence period plus one admission budget, whatever the loss
 //! pattern.
 //!
-//! ## SLO 2 — reconnect catch-up
+//! ## SLO 2 - reconnect catch-up
 //!
 //! **Measured**: a three-node cluster holds a converged catalog of
 //! [`CATALOG_SIZE`] (256) resources. One member is disconnected from the
@@ -70,17 +70,17 @@
 //! shipped defaults, configured explicitly here so the bound and the
 //! nodes agree). The rejoined session then opens with a whole-lane
 //! summary exchange that primes the peer with the lane's full row set, so
-//! the catalog catch-up is one reconciliation round rather than a
-//! per-record replay — bounded, exactly like SLO 1, by one quiet
-//! detection cadence plus one payload admission budget. The harness
+//! the catalog catch-up is one reconciliation round over the lane's full
+//! row set: bounded, exactly like SLO 1, by one quiet detection cadence
+//! plus one payload admission budget. The harness
 //! reports the two stages separately and asserts both bounds, so a
 //! regression in the convergence half cannot hide behind the transport
 //! half.
 //!
 //! [`CATALOG_SIZE`] is 256 because that is the smallest power-of-two
 //! catalog spanning five 64-record pages: the catch-up then exercises
-//! multi-page paging and a multi-round prime instead of the single-page
-//! special case, while the whole stratum still runs in seconds.
+//! multi-page paging and a multi-round prime, while the whole stratum
+//! still runs in seconds.
 
 use std::{
   collections::BTreeSet,
@@ -418,8 +418,8 @@ async fn revocation_propagates_to_every_live_node_within_the_detection_cadence()
   assert!(!outcome.was_already_revoked(), "the revoke must be new");
   let started = Instant::now();
 
-  // The observation poll reads local state only: no `sync()` nudge, so the
-  // sample measures the production cadence, not the harness.
+  // The observation poll reads local state only: the poll issues no
+  // `sync()` nudge, so the sample measures the production cadence.
   let deadline = started + CONVERGENCE_BOUND;
   loop {
     let hub_revoked = trust_status(&hub.handle, &member_b.id).await == Some(TrustStatus::Revoked);
@@ -440,7 +440,7 @@ async fn revocation_propagates_to_every_live_node_within_the_detection_cadence()
   let observed = started.elapsed();
 
   // The key is refused on every live node: the durable authorization
-  // boundary, not just the derived view.
+  // boundary that backs the derived view.
   for node in [&hub, &member_a] {
     let error = node
       .handle

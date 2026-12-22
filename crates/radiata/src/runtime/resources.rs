@@ -24,9 +24,9 @@ const RESOURCE_COMMIT_RACE_ATTEMPTS: u32 = 3;
 
 /// One resource-write attempt's outcome under the shared bounded retry:
 /// a lost register race is retried with a fresh attempt while the budget
-/// lasts (the conflict error surfaces once it is spent); anything else —
-/// success, the register rejecting the candidate, or any other error —
-/// is final.
+/// lasts (the conflict error surfaces once it is spent); anything else
+/// (success, the register rejecting the candidate, or any other error) is
+/// final.
 pub(super) enum CommitRace<T> {
   Raced(Error),
   Final(Result<T>),
@@ -39,7 +39,7 @@ pub(super) enum CommitRace<T> {
 /// refusal says nothing about the candidate itself, so the attempt
 /// closure re-runs (fresh stamp, fresh register read) while the race
 /// budget lasts; past the budget the surfaced conflict is the register's
-/// own rejection, not a lost bookkeeping race.
+/// own rejection.
 pub(super) async fn with_commit_race_retry<T, Fut>(
   context: &'static str, mut attempt: impl FnMut() -> Fut,
 ) -> Result<T>
@@ -114,8 +114,8 @@ pub(crate) type ResourceWriteClock = Arc<AtomicI64>;
 /// strictly greater than every stamp previously issued through this
 /// clock, and never below the observed wall clock. The issued stamp is
 /// folded back into the clock, so successive issues inside one
-/// millisecond keep advancing by one instead of colliding on
-/// `previous + 1` and falling to the register's digest tie-break.
+/// millisecond advance by one each, clear of the `previous + 1` collision
+/// that would fall to the register's digest tie-break.
 pub(super) fn issue_write_stamp(clock: &ResourceWriteClock) -> i64 {
   issue_write_stamp_since(clock, now_millis())
 }
@@ -175,8 +175,8 @@ mod resource_stamp_tests {
     assert!(clock.load(std::sync::atomic::Ordering::Relaxed) >= next);
   }
 
-  // The atomicity regression: two writers issuing inside one observed
-  // millisecond previously could both observe the same previous stamp
+  // The atomicity contract: two writers issuing inside one observed
+  // millisecond would otherwise both observe the same previous stamp
   // between the two fetch-max steps and both issue it. Every concurrent
   // issue must land on a distinct, gap-free stamp sequence.
   #[test]
@@ -215,7 +215,7 @@ mod resource_stamp_tests {
   }
 
   // The defined saturation behavior: a clock already at `i64::MAX`
-  // cannot advance, so issues saturate instead of wrapping.
+  // cannot advance, so issues saturate at `i64::MAX`.
   #[test]
   fn a_saturated_clock_issues_the_saturation_stamp() {
     let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(i64::MAX));

@@ -125,7 +125,7 @@ impl ExtensionRegistry {
   /// rule (an explicit registration survives the default pass); every
   /// core routing entry and the built-in load balancer are installed
   /// through the ordinary insertion-once registration, so a second
-  /// default pass over one registry conflicts instead of overriding.
+  /// default pass over one registry conflicts.
   pub fn register_default(&mut self) -> Result<&mut Self> {
     self.transports.register_default()?;
     self.routing.register_default()?;
@@ -238,7 +238,7 @@ impl ExtensionRegistry {
   /// other conflict is rejected before use. The official scheme names are
   /// ordinary registry names: a name claimed here before
   /// [`ExtensionRegistry::register_default`] runs occupies it, and the
-  /// default path skips that scheme — the claimant's implementation serves
+  /// default path skips that scheme: the claimant's implementation serves
   /// the official URL form with no specialization. After the default path
   /// has run the name is taken, so the same claim is a `Conflict`.
   ///
@@ -252,8 +252,7 @@ impl ExtensionRegistry {
   /// registered name becomes dialable through the canonical form
   /// `<name>://<opaque-address>`. The binding is node-local: endpoints
   /// exchanged across nodes assume both sides bound the name identically,
-  /// and a mismatch fails at the session handshake's identity proofs
-  /// rather than silently.
+  /// and a mismatch fails at the session handshake's identity proofs.
   pub fn register_transport(
     &mut self, name: TransportName, transport: Arc<dyn TransportProvider>,
   ) -> Result<&mut Self> {
@@ -275,8 +274,8 @@ impl ExtensionRegistry {
   /// Resolves one endpoint's scheme name through the map: the official
   /// transports and every caller-registered transport provider merge
   /// into one resolution namespace, and a name that resolves to nothing
-  /// fails typed here — at dial or listen time, never at parse time
-  /// (endpoint parsing is purely syntactic and registry-free).
+  /// fails typed here at dial or listen time (endpoint parsing is purely
+  /// syntactic and registry-free).
   pub(crate) fn resolve_transport(&self, name: &TransportName) -> Result<Arc<dyn Transport>> {
     self.transports.resolve_transport(name)
   }
@@ -294,8 +293,8 @@ impl ExtensionRegistry {
   }
 
   /// Registers one load-balancing policy under a canonical tag. The
-  /// built-in `radiata.woooo.tech` domain is reserved — the built-in
-  /// load balancer is installed there by the default path — so a caller
+  /// built-in `radiata.woooo.tech` domain is reserved: the built-in
+  /// load balancer is installed there by the default path, so a caller
   /// policy registers under a caller-owned domain. A duplicate tag is a
   /// conflict; registration never
   /// replaces an existing entry. Matching-node stream targets resolve
@@ -315,8 +314,7 @@ impl ExtensionRegistry {
   }
 
   /// The registered load-balancing policy for one tag, when present. A
-  /// poisoned registry lock surfaces as the typed registry error instead
-  /// of degrading to "no policy".
+  /// poisoned registry lock surfaces as the typed registry error.
   pub(crate) fn load_balancer(
     &self, tag: &QualifiedTag,
   ) -> Result<Option<Arc<dyn LoadBalancingPolicy>>> {
@@ -331,8 +329,7 @@ impl ExtensionRegistry {
   }
 
   /// Whether the load-balancer tag is registered locally. A poisoned
-  /// registry lock surfaces as the typed registry error instead of
-  /// reading as an unregistered tag.
+  /// registry lock surfaces as the typed registry error.
   pub(crate) fn has_load_balancer(&self, tag: &QualifiedTag) -> Result<bool> {
     Ok(
       self
@@ -344,8 +341,8 @@ impl ExtensionRegistry {
   }
 
   /// Registers one next-hop routing policy under a canonical tag. The
-  /// built-in `radiata.woooo.tech` domain is reserved — the default
-  /// next-hop policy is installed there by the default path — so a
+  /// built-in `radiata.woooo.tech` domain is reserved: the default
+  /// next-hop policy is installed there by the default path, so a
   /// caller policy registers under a caller-owned domain. A duplicate
   /// tag is a conflict; registration never
   /// replaces an existing entry. A node's configured route-policy tag
@@ -359,8 +356,8 @@ impl ExtensionRegistry {
   }
 
   /// The registered next-hop policy for one tag, when present. A
-  /// poisoned registry lock surfaces as the typed registry error instead
-  /// of degrading to "no policy". Test-only: production resolution goes
+  /// poisoned registry lock surfaces as the typed registry error.
+  /// Test-only: production resolution goes
   /// through [`Self::routing`].
   #[cfg(test)]
   pub(crate) fn next_hop_policy(
@@ -374,8 +371,8 @@ impl ExtensionRegistry {
   /// implementation plans the route for every stream carrying that
   /// policy. A duplicate tag is a conflict; registration never replaces
   /// an existing entry. The built-in `radiata.woooo.tech` domain is
-  /// reserved — the core direct policy is installed there by the default
-  /// path and cannot be shadowed — so a caller policy registers under a
+  /// reserved: the core direct policy is installed there by the default
+  /// path and cannot be shadowed, so a caller policy registers under a
   /// caller-owned domain.
   pub fn register_routing_policy(
     &mut self, tag: QualifiedTag, value: Arc<dyn RouteNextHop>,
@@ -387,19 +384,17 @@ impl ExtensionRegistry {
   /// The registered routing policy for one stream tag, when present. The
   /// admission plane resolves a stream's [`crate::RoutingPolicy`] here
   /// before the node-level route policy plans the route. A poisoned
-  /// registry lock surfaces as the typed registry error instead of
-  /// degrading to "no policy".
+  /// registry lock surfaces as the typed registry error.
   pub(crate) fn routing_policy(&self, tag: &QualifiedTag) -> Result<Option<Arc<dyn RouteNextHop>>> {
     self.routing.routing_policy(tag)
   }
 
   /// The node's effective next-hop route policy tag: the caller's
   /// selection when configured, else the built-in default policy's tag.
-  /// The builder resolves this once in the registration channel — right
-  /// after the default registry pass installs the default policy — and
+  /// The builder resolves this once in the registration channel, right
+  /// after the default registry pass installs the default policy, and
   /// the runtime reads only the resolved tag. Fail-closed: a registry
-  /// without the built-in default fails typed here instead of handing
-  /// the runtime a tag nothing resolves.
+  /// without the built-in default fails typed here.
   pub(crate) fn effective_route_policy(
     &self, configured: Option<&QualifiedTag>,
   ) -> Result<QualifiedTag> {
@@ -419,8 +414,8 @@ impl ExtensionRegistry {
   }
 
   /// Registers one endpoint-selection policy under a canonical tag. The
-  /// built-in `radiata.woooo.tech` domain is reserved — the three built-in
-  /// policies are installed there by the default path — so a caller
+  /// built-in `radiata.woooo.tech` domain is reserved: the three built-in
+  /// policies are installed there by the default path, so a caller
   /// policy registers under a caller-owned domain. A duplicate tag is a
   /// conflict; registration never replaces an existing entry. The node's
   /// configured policy tag (see
@@ -441,8 +436,7 @@ impl ExtensionRegistry {
   }
 
   /// The registered endpoint-selection policy for one tag, when present.
-  /// A poisoned registry lock surfaces as the typed registry error
-  /// instead of degrading to "no policy".
+  /// A poisoned registry lock surfaces as the typed registry error.
   pub(crate) fn endpoint_policy(
     &self, tag: &QualifiedTag,
   ) -> Result<Option<Arc<dyn EndpointSelectionPolicy>>> {
@@ -460,11 +454,10 @@ impl ExtensionRegistry {
   /// selection when configured, else the built-in preference-order
   /// policy carrying the caller's scheme preference list, else the
   /// built-in published-order rotation. The builder resolves this once
-  /// in the registration channel — right after the default registry
-  /// pass installs the built-ins — and the runtime reads only the
+  /// in the registration channel, right after the default registry
+  /// pass installs the built-ins, and the runtime reads only the
   /// resolved instance. Fail-closed: a registry without the built-in
-  /// default (or the explicitly selected tag) fails typed here instead
-  /// of handing the runtime a policy nothing resolves. A declared
+  /// default (or the explicitly selected tag) fails typed here. A declared
   /// preference list paired with an explicit non-preference tag is
   /// rejected: the list would silently do nothing under another policy.
   pub(crate) fn effective_endpoint_policy(
@@ -503,8 +496,8 @@ impl ExtensionRegistry {
   }
 
   /// Registers one resource-write hook under a canonical tag. The built-in
-  /// `radiata.woooo.tech` domain is reserved — the crate defines no built-in
-  /// resource hooks, and the namespace stays closed for them — so a caller
+  /// `radiata.woooo.tech` domain is reserved: the crate defines no built-in
+  /// resource hooks and keeps the namespace closed for them, so a caller
   /// hook registers under a caller-owned domain. All hooks
   /// registered here run in canonical tag order; a duplicate tag is a
   /// conflict and registration never replaces an existing entry.
@@ -523,9 +516,9 @@ impl ExtensionRegistry {
   }
 
   /// Registers one task phase-transition observer under a canonical tag.
-  /// The built-in `radiata.woooo.tech` domain is reserved — the crate
-  /// defines no built-in action hooks, and the namespace stays closed
-  /// for them — so a caller hook registers under a caller-owned domain.
+  /// The built-in `radiata.woooo.tech` domain is reserved: the crate
+  /// defines no built-in action hooks and keeps the namespace closed
+  /// for them, so a caller hook registers under a caller-owned domain.
   /// All hooks registered here run in canonical tag order; a duplicate
   /// tag is a conflict and registration never replaces an existing entry.
   pub fn register_action_hook(
@@ -552,7 +545,7 @@ impl ExtensionRegistry {
   /// The registration declares the kind's execution policy: a
   /// caller-registered kind always draws from the extension slot
   /// channel and is cancelled on shutdown
-  /// (`TaskReconcilePolicy::EXTENSION`) — the core verbs declare their
+  /// (`TaskReconcilePolicy::EXTENSION`). The core verbs declare their
   /// own policies through the same channel in
   /// [`ExtensionRegistry::register_default`](Self::register_default).
   pub fn register_task_reconciler(
@@ -579,9 +572,9 @@ impl ExtensionRegistry {
 
   /// Declares the core verbs' execution policies onto the reconciler
   /// registration channel (see
-  /// [`crate::task::core_task_policies`]): policy-only records — the
+  /// [`crate::task::core_task_policies`]): policy-only records (the
   /// core effects are the runtime's own closures, never registered
-  /// reconcilers — and never replacing an existing entry, like every
+  /// reconcilers), and never replacing an existing entry, like every
   /// other default.
   pub(crate) fn register_core_task_policies(&mut self) -> Result<()> {
     let mut reconcilers = self
@@ -650,9 +643,10 @@ impl ExtensionRegistry {
 
   /// Registers one packet protocol and its consumer. A duplicate protocol
   /// tag is a conflict; registration never replaces an existing entry. The
-  /// built-in `radiata.woooo.tech` domain is reserved — the core protocols
-  /// are installed there by the runtime — so a caller protocol registers
-  /// under a caller-owned domain instead of failing later at `start()`.
+  /// built-in `radiata.woooo.tech` domain is reserved: the core protocols
+  /// are installed there by the runtime, so a caller protocol registers
+  /// under a caller-owned domain; the reserved-domain check refuses the
+  /// registration up front.
   pub fn register_protocol(
     &mut self, value: ProtocolDefinition, consumer: Arc<dyn PacketConsumer>,
   ) -> Result<&mut Self> {
@@ -689,8 +683,7 @@ impl ExtensionRegistry {
   }
 
   /// The registration for one protocol tag, when present. A poisoned
-  /// registry lock surfaces as the typed registry error instead of
-  /// degrading to "no registration".
+  /// registry lock surfaces as the typed registry error.
   pub(crate) fn protocol(&self, tag: &ProtocolTag) -> Result<Option<Arc<ProtocolRegistration>>> {
     Ok(
       self
@@ -703,8 +696,7 @@ impl ExtensionRegistry {
   }
 
   /// Whether the protocol tag is registered locally. A poisoned registry
-  /// lock surfaces as the typed registry error instead of reading as an
-  /// unregistered protocol.
+  /// lock surfaces as the typed registry error.
   pub(crate) fn has_protocol(&self, tag: &ProtocolTag) -> Result<bool> {
     Ok(
       self
@@ -893,8 +885,8 @@ mod tests {
   }
 
   /// The built-in domain is reserved for the core registrations: a caller
-  /// protocol under it is refused at registration instead of failing later
-  /// at `start()` with a `Conflict`. The core path still installs the same
+  /// protocol under it is refused at registration, so it never reaches
+  /// `start()` as a `Conflict`. The core path still installs the same
   /// tag.
   #[test]
   fn caller_protocols_under_the_builtin_domain_are_refused() {
@@ -924,7 +916,7 @@ mod tests {
   /// The read-mostly maps guard lookups with a shared lock and only
   /// registration takes the exclusive lock: concurrent protocol,
   /// load-balancer, and next-hop lookups coexist with a thread exercising
-  /// the late `&self` core-registration path — duplicate registrations
+  /// the late `&self` core-registration path: duplicate registrations
   /// stay conflicts, the one new tag registers, and every lookup keeps
   /// resolving exactly the registered entries. Completion is the
   /// no-deadlock proof.
@@ -1116,8 +1108,8 @@ mod tests {
     assert!(!policy.drains_on_shutdown);
 
     // Core registration is insertion-once: a second default pass over
-    // the same registry conflicts instead of overriding or silently
-    // keeping a claim (the same rule the built-in next-hop follows).
+    // the same registry conflicts (the same rule the built-in next-hop
+    // follows).
     let second_pass = registry.register_default().unwrap_err();
     assert_eq!(second_pass.kind(), ErrorKind::Conflict);
     assert_eq!(
@@ -1301,7 +1293,7 @@ mod tests {
   /// The default next-hop policy is an ordinary registry entry the
   /// default path installs through insertion-once: a fresh registry
   /// resolves it after the default pass, and a second default pass
-  /// conflicts instead of overriding or silently keeping a claim.
+  /// conflicts.
   #[test]
   fn register_default_installs_the_default_next_hop_through_insertion_once() {
     let mut registry = ExtensionRegistry::new();
@@ -1318,8 +1310,8 @@ mod tests {
 
   /// Fail-closed: a registry that never ran the default pass holds no
   /// built-in default next-hop policy, so resolving the effective route
-  /// policy fails typed — internal error, context naming the missing
-  /// entry — instead of handing the runtime a tag nothing resolves.
+  /// policy fails typed (internal error, context naming the missing
+  /// entry).
   #[test]
   fn effective_route_policy_fails_closed_without_the_default_next_hop() {
     let registry = ExtensionRegistry::new();
@@ -1383,7 +1375,7 @@ mod tests {
 
   /// The effective endpoint policy resolves once in the registration
   /// channel: published order by default, preference-order when a
-  /// preference list is declared, the selected tag when configured — and
+  /// preference list is declared, the selected tag when configured, and
   /// every missing-registry path fails closed.
   #[test]
   fn effective_endpoint_policy_resolves_the_configured_shape_fail_closed() {

@@ -83,8 +83,7 @@ pub(crate) enum RawFrame {
 
 /// Writes one data frame: the tag byte followed by the rule-checked
 /// prelude and body, composed into a single buffer and therefore a
-/// single write — the tag is pushed ahead of the frame instead of the
-/// frame being encoded and then copied behind it.
+/// single write, with the tag pushed ahead of the frame in that buffer.
 pub(crate) async fn write_data<Write>(
   write: &mut Write, rules: FrameRules, schema_id: u16, kind_id: u16, flags: u16, body: &[u8],
 ) -> Result<()>
@@ -274,8 +273,8 @@ mod tests {
 
   /// A received keepalive ping is answered on the shared write half and
   /// the read CONTINUES to the next frame. The regression this guards is
-  /// the ping surfacing as `Ok(None)` — the orderly-close value every
-  /// caller maps to a peer close — which tore down every Raw-class
+  /// the ping surfacing as `Ok(None)` (the orderly-close value every
+  /// caller maps to a peer close), which would tear down every Raw-class
   /// session (tls, tcp, and custom media) on its first keepalive round.
   #[tokio::test]
   async fn a_ping_is_answered_and_the_read_continues_to_the_next_frame() -> Result<()> {
@@ -326,8 +325,8 @@ mod tests {
 
   /// The single-buffer data write is byte-identical to the tag byte
   /// prepended to the shared frame encoder's output: composing the tag
-  /// and the frame in one buffer is a write-path optimization, never a
-  /// wire change.
+  /// and the frame in one buffer is a write-path optimization and leaves
+  /// the wire bytes unchanged.
   #[tokio::test]
   async fn a_data_write_is_the_tag_byte_plus_the_encoded_frame() -> Result<()> {
     let mut wire = Vec::new();
@@ -347,8 +346,7 @@ mod tests {
 
   /// The hint frame carries exactly the present flag and the credential
   /// generation: a 17-byte payload with no leaf SPKI tail. The regression
-  /// this guards is the deleted member pin's SPKI field riding along with
-  /// every join hint.
+  /// this guards is a leaf SPKI tail riding along with every join hint.
   #[tokio::test]
   async fn a_hint_frame_carries_only_the_generation() -> Result<()> {
     let hint = MergeHint::new([0x5A; 16]);

@@ -25,8 +25,8 @@ const RECORD_VERSION: u64 = 1;
 /// The typed journal purpose of a durable intent or pending transaction.
 ///
 /// Purposes become persistent storage values, so every producer builds them
-/// through this single encoding instead of concatenating strings by hand; a
-/// typo here is caught once, at the enum definition.
+/// through this single encoding; a typo here is caught once, at the enum
+/// definition.
 /// The durable purpose text of the fixed variants, single-sourced so
 /// producers, wire code, and tests all reference one literal.
 pub(crate) const LOCAL_IDENTITY_PURPOSE_TEXT: &str = "local-identity";
@@ -251,7 +251,7 @@ pub(crate) async fn persist_terminal_record(
 /// The deterministic canonical-winner verdict of one terminal tombstone
 /// family's merge decision: which of two verified records over the same
 /// subject wins the family's single store slot. The family's decider owns
-/// the binding policy — records pinning different subject keys never
+/// the binding policy: records pinning different subject keys never
 /// compete, they fail closed through their own error.
 pub(crate) enum TerminalWinner {
   /// The stored record is the canonical winner: the fresh record is
@@ -281,8 +281,8 @@ pub(crate) enum TerminalInstall {
 /// admit divergent-but-valid evidence for one subject (`CleanupRecord`,
 /// `RevocationRecord`): a snapshot-identical record is a no-op, a fresh
 /// record installs through one conditional Absent put, and a divergent
-/// record competes through `decides` — the family's binding check plus
-/// canonical total order — so two partitioned members that legitimately
+/// record competes through `decides` (the family's binding check plus
+/// canonical total order), so two partitioned members that legitimately
 /// revoked or cleaned the same binding converge on the same winner after
 /// reconnect. The replacement is one conditional put pinning the stored
 /// record's exact digest; the caller holds the store's writer permit and
@@ -362,7 +362,7 @@ async fn install_terminal_record(
   )?;
   // A discarded commit outcome would silently drop the tombstone: a
   // Conflict or Aborted commit definitively did not land, and an Unknown
-  // leaves durability indeterminate — the caller must never report a
+  // leaves durability indeterminate; the caller must never report a
   // terminal record as persisted without a committed outcome.
   crate::provider::commit_verdict(store.commit(transaction).await?, label)?;
   // The register-write epoch is the reconciliation plane's local-write
@@ -446,7 +446,7 @@ pub(crate) trait IssuerSignedTombstone {
 /// The retained-binding admission check behind the cleanup and
 /// revocation persists: the issuer must hold a locally retained binding
 /// whose key verifies the record's signature, and a retained subject
-/// binding — when present — must equal the record's pinned subject key
+/// binding, when present, must equal the record's pinned subject key
 /// (a divergent retained binding is conflicting evidence and fails
 /// closed; an absent subject binding stays fail-open for the adoption
 /// case each family documents). The two error contexts keep the typed
@@ -761,9 +761,9 @@ impl KeyDeletionIntent {
   }
 
   /// Builds the caller operations of this intent's install transaction:
-  /// the local-identity transactional guard — pinning the exact record
-  /// the installing snapshot proved — ahead of the intent put, only when
-  /// that snapshot held a local identity. The install commit and the
+  /// the local-identity transactional guard (pinning the exact record the
+  /// installing snapshot proved) ahead of the intent put, only when that
+  /// snapshot held a local identity. The install commit and the
   /// receipt-identity recovery below share this construction, so the
   /// recovered operation digest always equals the committed receipt's.
   pub(crate) fn install_caller_operations(
@@ -790,14 +790,14 @@ impl KeyDeletionIntent {
 
   /// Reconstructs the exact storage receipt identity committed with this
   /// intent, mirroring the creation-intent recovery path: the original
-  /// commit paired the intent put — behind the same local-identity guard
-  /// [`Self::install_caller_operations`] builds — with an `AddSelf`
+  /// commit paired the intent put (behind the same local-identity guard
+  /// [`Self::install_caller_operations`] builds) with an `AddSelf`
   /// receipt reference carrying the intent record token. Recovery
   /// re-supplies the guard source, so a local identity whose record
   /// changed since the install (a leave swap across a crashed deletion)
   /// reconstructs a different digest and the finalize's receipt-forget
-  /// condition refuses with a conflict instead of silently
-  /// mis-conditioning the intent receipt's retention.
+  /// condition refuses with a conflict, keeping the intent receipt's
+  /// retention correctly conditioned.
   pub(crate) fn recovery_identity(
     &self, local_identity: Option<&StoreValue>, stored_value: &StoreValue,
   ) -> Result<ReceiptIdentity> {

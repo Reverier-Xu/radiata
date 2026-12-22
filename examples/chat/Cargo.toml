@@ -11,7 +11,7 @@ publish = false
 # groups are resources on the metadata plane, direct messages and group
 # messages travel over the routed data channel, and read receipts are a
 # user-driven business flow. This crate is intentionally OUTSIDE the
-# radiata workspace — a customer project depends on the published/path
+# radiata workspace: a customer project depends on the published/path
 # library and brings its own web stack.
 
 [dependencies]

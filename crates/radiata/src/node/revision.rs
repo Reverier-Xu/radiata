@@ -1,11 +1,9 @@
 //! The node's membership revision: a monotonically increasing counter
 //! that bumps exactly when the member set changes, in the same order as
-//! the [`crate::MemberChanged`] events. Unlike the transient event bus,
-//! the revision is state: a watcher that subscribes before acting can
-//! never miss a bump, and a late subscriber observes the current
-//! revision immediately. It exists so hosts and tests can await member
-//! changes deterministically instead of polling pages with wall-clock
-//! sleeps.
+//! the [`crate::MemberChanged`] events. The revision is state: a watcher
+//! that subscribes before acting can never miss a bump, and a late
+//! subscriber observes the current revision immediately. It exists so
+//! hosts and tests can await member changes deterministically.
 
 use tokio::sync::watch;
 
@@ -42,7 +40,7 @@ impl MemberRevisionSignal {
 
 /// The observer half handed out through
 /// [`crate::NodeHandle::member_revision`]: watch the member-set revision
-/// and await changes instead of polling the member pages.
+/// and await changes.
 #[derive(Clone, Debug)]
 pub struct MemberRevision {
   revision: watch::Receiver<u64>,

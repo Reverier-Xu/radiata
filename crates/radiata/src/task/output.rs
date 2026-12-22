@@ -5,14 +5,14 @@
 //! produced as. The encoding is the crate's one canonical CBOR form
 //! ([`crate::protocol::encode_canonical`] /
 //! [`crate::protocol::decode_canonical`]) over the private wire structs
-//! below — never a second format — so the payloads are self-delimiting,
+//! below, so the payloads are self-delimiting,
 //! canonically ordered, and validated against the same limits every
 //! other crate payload uses.
 //!
 //! The wire structs are private: no `minicbor` type or derive reaches
 //! the public surface. Each `encode_*` names the kind it produces and
-//! each `decode_*` names the type it rebuilds, so the one caller —
-//! [`TaskResult`](crate::task::TaskResult) — reads as a table of the
+//! each `decode_*` names the type it rebuilds, so the one caller
+//! [`TaskResult`](crate::task::TaskResult) reads as a table of the
 //! verb surface.
 
 use std::time::SystemTime;
@@ -39,11 +39,11 @@ const LABEL_ENTRY_BUDGET: usize = MAX_TAG_LEN + LABEL_VALUE_MAX_BYTES;
 /// node's own published endpoints) plus the CBOR framing itself.
 const FRAMING_HEADROOM: usize = 4 * 1024;
 
-/// The payload bounds, derived rather than hand-set: the body budget is
+/// The payload bounds, derived from the label limits: the body budget is
 /// the maximal label set a payload may carry
-/// ([`LABEL_SET_MAX_ENTRIES`] × ([`MAX_TAG_LEN`] + [`LABEL_VALUE_MAX_BYTES`]))
+/// ([`LABEL_SET_MAX_ENTRIES`] * ([`MAX_TAG_LEN`] + [`LABEL_VALUE_MAX_BYTES`]))
 /// plus the framing headroom, so a record that is legitimate under the
-/// label limits can never overflow its own task output — an overflow
+/// label limits can never overflow its own task output; an overflow
 /// would turn an already-landed write into an internal failure.
 const OUTPUT_LIMITS: CborLimits = CborLimits::new(
   8,
@@ -676,8 +676,7 @@ mod tests {
 
   /// The instant codec is the shared signed-millisecond representation:
   /// exact to the millisecond on both sides of the epoch, so a
-  /// pre-epoch stamp keeps its identity instead of collapsing onto the
-  /// epoch.
+  /// pre-epoch stamp keeps a distinct, negative reading.
   #[test]
   fn instants_round_trip_across_the_epoch() {
     let after = SystemTime::UNIX_EPOCH + Duration::from_millis(1_700_000_000_123);
@@ -690,12 +689,12 @@ mod tests {
     }
   }
 
-  /// The body bound is derived from the label limits, not hand-set: a
-  /// payload carrying the maximal label set — [`LABEL_SET_MAX_ENTRIES`]
-  /// entries at the full [`MAX_TAG_LEN`] key length and the maximal
-  /// 256-byte value length — encodes and round-trips. The label text
-  /// alone exceeds the previous hand-set 16 KiB budget, so this pins
-  /// that a legitimate record can never overflow its own task output.
+  /// The body bound is derived from the label limits: a payload carrying
+  /// the maximal label set ([`LABEL_SET_MAX_ENTRIES`] entries at the full
+  /// [`MAX_TAG_LEN`] key length and the maximal 256-byte value length)
+  /// encodes and round-trips. The label text alone exceeds 16 KiB, so
+  /// this pins that a legitimate record can never overflow its own task
+  /// output.
   #[test]
   fn a_maximal_label_set_round_trips_at_the_derived_bound() {
     // A full-length key: the 62-byte domain + `labels` + the 58-byte

@@ -504,8 +504,8 @@ async fn finalize_identity(
     created.handle().clone(),
   );
   let target = intent.recovery_identity(&stored_intent)?;
-  // The whole finalize section — snapshot, journaled commit, proven-abort
-  // classification, and the pending cleanup — runs under one permit.
+  // The whole finalize section (snapshot, journaled commit, proven-abort
+  // classification, and the pending cleanup) runs under one permit.
   let permit = store.write_permit().await;
   let snapshot = store.snapshot().await?;
   // A handle with a deletion intent or tombstone must never be referenced by
@@ -1155,7 +1155,7 @@ mod tests {
     // The hang lands after the finalize commit applied: the durable
     // local-identity record is the observable proof of that apply (the
     // finalize also forgets the intent receipt inline, so the receipt
-    // table alone no longer distinguishes the two committed steps).
+    // table alone does not distinguish the two committed steps).
     for _ in 0..10_000 {
       if stored_local(&reference).is_some() {
         break;

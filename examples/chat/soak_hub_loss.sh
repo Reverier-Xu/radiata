@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Soak loop for the hub-loss recovery scenario (C4b): fresh 5-node mesh,
-# full chat matrix, repeat. Catches rare races the single pass misses —
+# full chat matrix, repeat. Catches rare races the single pass misses,
 # e.g. a leaf whose trust bindings or member descriptors have not
 # converged when the hub dies (its leaf-leaf recovery dials are then
 # rejected for as long as the cluster stays split). Debug logs stay on

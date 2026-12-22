@@ -4,7 +4,7 @@
 //! through [`crate::adapters::redb_store`]. No concrete redb type appears in
 //! any unconditional public signature, error, factory, or persisted logical
 //! record. The redb database file holds the exclusive lifetime lock, so a
-//! second open of the same file fails typed instead of aliasing the store.
+//! second open of the same file fails typed and cannot alias the store.
 
 mod store;
 

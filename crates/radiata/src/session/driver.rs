@@ -20,8 +20,7 @@
 //! into errors or logs. The one deliberate exception is an exhausted
 //! authentication deadline: slow storage or scheduling can starve a
 //! handshake whose credential is still valid, so it maps to the retryable
-//! `NotReady` category instead of masquerading as a permanent identity
-//! rejection.
+//! `NotReady` category.
 
 use std::{
   sync::{Arc, Mutex},
@@ -122,8 +121,7 @@ pub(crate) struct SessionDriver {
   /// The merged negotiation registry (built-ins plus caller-registered
   /// features) that built this driver's offer. Every handshake role
   /// selects against it, so a caller-registered feature survives into
-  /// the session's feature intersection instead of being dropped by a
-  /// builtin-only rebuild.
+  /// the session's feature intersection.
   features: Arc<FeatureRegistry>,
   authentication_deadline: Duration,
   limiter: MergeLimiter,
@@ -168,9 +166,8 @@ impl SessionDriver {
         // publishes no hint and keeps accepting.
         None => return Ok(None),
       },
-      // A poisoned issuer lock is an internal fault, not a missing hint;
-      // surface it so it stays observable instead of masquerading as
-      // "no active generation".
+      // A poisoned issuer lock is an internal fault: surface it so it
+      // stays observable and never reads as "no active generation".
       Err(_) => {
         tracing::warn!("merge credential issuer lock poisoned");
         return Err(Error::poisoned("join credential issuer"));
@@ -182,7 +179,7 @@ impl SessionDriver {
   /// The negotiation registry for one handshake state machine.
   /// `Handshake` owns its registry by value, so the shared merged
   /// registry is rebuilt from the same immutable definitions per
-  /// handshake — deterministic validation over the set that built the
+  /// handshake: deterministic validation over the set that built the
   /// node offer, cheap next to the TLS round trips around it.
   fn handshake_registry(&self) -> Result<FeatureRegistry> {
     FeatureRegistry::build(
@@ -203,7 +200,7 @@ impl SessionDriver {
       .map_err(|_| authentication_deadline_elapsed())?;
     if result.is_err() {
       // A clean close lets the initiator observe a typed authentication
-      // failure instead of an undifferentiated transport error. Early
+      // failure. Early
       // rejections (rate window, frozen store) can race
       // the initiator's in-flight hello; draining one pending message
       // under a bounded grace keeps the close free of unread inbound bytes
@@ -221,7 +218,7 @@ impl SessionDriver {
   async fn respond_inner(&self, connection: &mut Connection) -> Result<EstablishedSession> {
     // The admission source is the accepted peer socket address,
     // normalized here because the identity domain owns merge-admission
-    // semantics — transport only carries the raw address. A medium that
+    // semantics and transport only carries the raw address. A medium that
     // attributes its connections to peers (every TCP class) fails closed
     // on a missing address: with no source there is no bucket to charge,
     // so admitting it would let an unattributable connection bypass the
@@ -265,7 +262,7 @@ impl SessionDriver {
 
     // Resolve the mode-specific inputs before the state machine exists. In
     // join mode the generation hint is checked against the single active
-    // generation and the credential is taken for proof verification — one
+    // generation and the credential is taken for proof verification: one
     // live generation admits any number of subjects concurrently (the
     // durable admission commit owns per-subject replay refusal). In member
     // mode the peer must already hold a trusted binding.
@@ -358,8 +355,8 @@ impl SessionDriver {
 
     if peek.mode == HandshakeMode::Merge {
       // The durable admission commit owns per-subject replay refusal; a
-      // failed commit needs no credential-side rollback — multi-admission
-      // generations stay live until rotation or expiry.
+      // failed commit needs no credential-side rollback, because
+      // multi-admission generations stay live until rotation or expiry.
       self
         .commit_and_deliver(&mut handshake, connection, generation)
         .await?;
@@ -464,7 +461,7 @@ impl SessionDriver {
   /// transcript. Returns the authenticated session.
   ///
   /// A binding that has not spread to this node yet fails with
-  /// [`ErrorKind::NotFound`](crate::ErrorKind::NotFound) — the retryable
+  /// [`ErrorKind::NotFound`](crate::ErrorKind::NotFound): the retryable
   /// convergence state, distinct from the non-retryable authentication
   /// failures (a contradicted or revoked binding). The healing planes
   /// (recovery, connection-degree maintenance) re-dial on their own
@@ -509,8 +506,8 @@ impl SessionDriver {
   }
 
   /// Drives the initiator's half of a built handshake: the hello, the
-  /// responder hello and proof, the local signature — produced only
-  /// after the responder proof verifies — and the feature-selection
+  /// responder hello and proof, the local signature (produced only after
+  /// the responder proof verifies), and the feature-selection
   /// confirmation. The merge flow continues with grant delivery
   /// afterwards; the member flow ends here.
   async fn initiate(
@@ -556,7 +553,7 @@ impl SessionDriver {
 /// The exhausted authentication deadline: a transient, retryable outcome.
 /// Slow storage or scheduling can consume the deadline for a handshake
 /// whose credential and identity proofs are still valid, so the failure
-/// must stay distinguishable from a permanent identity rejection — it is
+/// must stay distinguishable from a permanent identity rejection: it is
 /// the `NotReady` convergence category the retry schedules already
 /// absorb, never `AuthenticationFailed` (audit O4).
 fn authentication_deadline_elapsed() -> Error {
@@ -628,9 +625,9 @@ mod deadline_tests {
   };
 
   /// An exhausted authentication deadline is a transient scheduling/storage
-  /// outcome, not a permanent identity rejection: the responder whose peer
-  /// never sends its hello must surface the retryable `NotReady` category,
-  /// distinguishable from `AuthenticationFailed` (audit O4).
+  /// outcome: the responder whose peer never sends its hello surfaces the
+  /// retryable `NotReady` category, distinguishable from
+  /// `AuthenticationFailed` (audit O4).
   #[tokio::test]
   async fn authentication_deadline_exhaustion_is_retryable_not_a_permanent_rejection() {
     let (_reference, factory) = fresh_reference();

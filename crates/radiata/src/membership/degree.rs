@@ -1,24 +1,24 @@
-//! The connection-degree contract: the cluster-size → target-degree
+//! The connection-degree contract: the cluster-size -> target-degree
 //! formula, the maintenance plan, and the uniform dial selection.
 //!
-//! A connected node is no longer left at whatever topology chance gave
-//! it: while its authenticated session count sits below the target
-//! degree, a periodic maintenance tick dials uniformly random unconnected
-//! members until the target is reached. The formula is the exact
-//! Poisson/isolated-vertex threshold `k(n)` = smallest `k` with
-//! `n·(1 − k/(n−1))^(n−1) ≤ −ln 0.9 ≈ 0.10536`, clamped to `[1, n−1]`
+//! While a connected node's authenticated session count sits below its
+//! target degree, a periodic maintenance tick dials uniformly random
+//! unconnected members until the target is reached. The formula is the
+//! exact Poisson/isolated-vertex threshold `k(n)` = smallest `k` with
+//! `n*(1 - k/(n-1))^(n-1) <= -ln 0.9` (about `0.10536`), clamped to
+//! `[1, n-1]`
 //! (see `docs/connectivity-degree-design.md`): near the connectivity
 //! threshold, disconnection is dominated by isolated vertices, so
-//! holding the expected isolated-vertex count under `−ln(0.9)` keeps the
+//! holding the expected isolated-vertex count under `-ln(0.9)` keeps the
 //! one-vertex-loss probability at or below ten percent. The design doc's
-//! rationale records why the exact finite-`n` form ships instead of the
-//! `⌈ln n + 2.25⌉` asymptote: the exact form never over-provisions at
-//! small `n`.
+//! rationale records why the implementation uses the exact finite-`n`
+//! form: it never over-provisions at small `n`, where the
+//! `ln n + 2.25` asymptote does.
 //!
 //! Degree is a maintenance target, never a functional gate: below
 //! target with at least one session everything keeps working, and only
 //! a fully offline node (zero sessions, cluster size > 1) falls back to
-//! the recovery plane's high-frequency backoff — maintenance never
+//! the recovery plane's high-frequency backoff: maintenance never
 //! duplicates that plane's work.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,26 +26,26 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{ConnectionDegreeState, Endpoint, NodeId, Result, api::Entropy};
 
 /// The fixed-point scale of the degree formula's probability arithmetic:
-/// `−ln(0.9)` and the isolated-vertex product are represented as
+/// `-ln(0.9)` and the isolated-vertex product are represented as
 /// integers over 2^40, which resolves every `k(n)` decision for cluster
 /// sizes into the tens of thousands with five orders of magnitude of
 /// margin to the nearest decision boundary (pinned by
 /// `degree_table_matches_the_exact_formula`).
 const DEGREE_SCALE: u128 = 1 << 40;
 
-/// `−ln(0.9)` scaled by [`DEGREE_SCALE`], rounded down so the integer
+/// `-ln(0.9)` scaled by [`DEGREE_SCALE`], rounded down so the integer
 /// comparison can only make connectivity marginally *harder* to
 /// declare, never easier.
 const DEGREE_THRESHOLD_SCALED: u128 = 115_845_112_074;
 
 /// The target peer degree for a cluster of `n` nodes: the smallest `k`
-/// with `n·(1 − k/(n−1))^(n−1) ≤ −ln(0.9)` (integer fixed-point
-/// arithmetic over [`DEGREE_SCALE`]), clamped to `[1, n−1]`. A
-/// single-node cluster has no peers and reports `0` — always healthy.
+/// with `n*(1 - k/(n-1))^(n-1) <= -ln(0.9)` (integer fixed-point
+/// arithmetic over [`DEGREE_SCALE`]), clamped to `[1, n-1]`. A
+/// single-node cluster has no peers and reports `0` (always healthy).
 ///
-/// The iteration is exact arithmetic, so the table below is a contract,
-/// not documentation: the test lane asserts it against an independent
-/// floating-point evaluation of the same formula.
+/// The iteration is exact arithmetic, so the table below is a contract:
+/// the test lane asserts it against an independent floating-point
+/// evaluation of the same formula.
 ///
 /// | n    | 2 | 3 | 4 | 5 | 6 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 |
 /// |------|---|---|---|---|---|---|----|----|----|-----|-----|-----|------|------|------|
@@ -60,9 +60,9 @@ pub(crate) const fn degree_target(n: usize) -> usize {
   let peers = n - 1;
   let mut k: u128 = 1;
   loop {
-    // q = (1 − k/(n−1))^(n−1) in fixed point: one factor per node,
-    // each multiplication rounds down, so q only under-estimates —
-    // compensated by the threshold's outward rounding.
+    // q = (1 - k/(n-1))^(n-1) in fixed point: one factor per node,
+    // each multiplication rounds down, so q only under-estimates. The
+    // threshold's outward rounding compensates.
     let mut q: u128 = DEGREE_SCALE;
     let mut round: u128 = 0;
     while round < peers {
@@ -73,7 +73,7 @@ pub(crate) const fn degree_target(n: usize) -> usize {
       return k as usize;
     }
     k += 1;
-    // k = n−1 zeroes the product: the clamp terminates the loop.
+    // k = n-1 zeroes the product: the clamp terminates the loop.
     if k >= peers {
       return peers as usize;
     }
@@ -89,8 +89,8 @@ pub(crate) struct DegreePlan {
   pub(crate) target: usize,
   pub(crate) state: ConnectionDegreeState,
   /// The dial budget for this tick: the session deficit, except that a
-  /// fully offline node (zero sessions, cluster size > 1) dials nothing
-  /// — the recovery plane's high-frequency backoff owns that case.
+  /// fully offline node (zero sessions, cluster size > 1) dials nothing;
+  /// the recovery plane's high-frequency backoff owns that case.
   pub(crate) dial_budget: usize,
 }
 
@@ -126,16 +126,15 @@ pub(crate) const fn degree_plan(n: usize, override_target: usize, sessions: usiz
 
 /// Picks up to `dial_budget` distinct dial candidates: uniformly random
 /// members outside the connected set and never the local node, by
-/// partial Fisher–Yates over the eligible members with entropy-sourced
-/// indices. Every candidate carries ALL of its published endpoints —
-/// the caller rotates through them across attempts (endpoint-level
-/// failover aligned with the recovery plane) — so a multi-homed member's later
-/// endpoints stay dial candidates instead of being projected away at selection
-/// time. Returns fewer than the budget only when fewer members are
-/// eligible. The index draw reduces one entropy word modulo the
-/// remaining candidate count — the modulo bias is below `2^-32` for any
-/// real cluster size and is deliberately accepted over an unbounded
-/// rejection loop on the tick path.
+/// partial Fisher-Yates over the eligible members with entropy-sourced
+/// indices. Every candidate carries ALL of its published endpoints
+/// (endpoint-level failover aligned with the recovery plane), so the
+/// caller rotates through them across attempts and a multi-homed
+/// member's later endpoints stay dial candidates. Returns fewer than the
+/// budget only when fewer members are eligible. The index draw reduces
+/// one entropy word modulo the remaining candidate count: the modulo
+/// bias is below `2^-32` for any real cluster size and is deliberately
+/// accepted over an unbounded rejection loop on the tick path.
 pub(crate) fn select_degree_dials(
   dial_budget: usize, local: &NodeId, members: &BTreeMap<NodeId, Vec<Endpoint>>,
   connected: &BTreeSet<NodeId>, entropy: &dyn Entropy,
@@ -211,7 +210,7 @@ mod tests {
 
   /// The CI assertion binding the constant table to the formula: an
   /// independent f64 evaluation of
-  /// `n·(1 − k/(n−1))^(n−1) ≤ −ln(0.9)` must agree with the integer
+  /// `n*(1 - k/(n-1))^(n-1) <= -ln(0.9)` must agree with the integer
   /// implementation for every cluster size in the supported range.
   #[test]
   fn degree_table_matches_the_exact_formula() {
@@ -242,7 +241,7 @@ mod tests {
   /// recovery plane.
   #[test]
   fn degree_plan_derives_overrides_and_defers_to_recovery() {
-    // Derived: five nodes, one session, k(5) = 3 → unhealthy, budget 2.
+    // Derived: five nodes, one session, k(5) = 3 -> unhealthy, budget 2.
     let plan = degree_plan(5, 0, 1);
     assert_eq!(plan.target, 3);
     assert_eq!(plan.state, ConnectionDegreeState::Unhealthy);
@@ -401,8 +400,8 @@ mod tests {
     assert!(solo.iter().all(|(peer, _)| peer != &local));
   }
 
-  /// An entropy fault fails the tick's selection instead of silently
-  /// dialing a skewed subset (the tick logs and retries next round).
+  /// An entropy fault fails the tick's selection (the tick logs and
+  /// retries next round).
   #[test]
   fn selection_propagates_entropy_faults() {
     let local = node(0);

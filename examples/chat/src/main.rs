@@ -92,8 +92,8 @@ async fn main() {
     )
     .expect("register unix transport");
 
-  // Diagnostic switch for the acceptance bisect: restores the
-  // pre-recalibration timing defaults when set.
+  // Diagnostic switch: when `LEGACY_TIMING` is set, the node config
+  // pins this explicit schedule set.
   let mut node_config = radiata::NodeConfig::new();
   if std::env::var_os("LEGACY_TIMING").is_some() {
     use std::time::Duration;
@@ -159,10 +159,10 @@ async fn main() {
   tracing::info!(%addr, "chat http api up");
   axum::serve(listener, http::router(Arc::clone(&state)))
     .with_graceful_shutdown(async {
-      // SIGINT and SIGTERM must race, not queue: the operator's stop
-      // signal arrives as SIGTERM (docker/podman stop, systemd), and a
-      // sequential `ctrl_c().await` would never wake to subscribe for
-      // it — the stop would degenerate into the engine's SIGKILL.
+      // SIGINT and SIGTERM are awaited concurrently: the operator's
+      // stop signal arrives as SIGTERM (docker/podman stop, systemd),
+      // and a sequential `ctrl_c().await` would never wake to subscribe
+      // for it, so the stop would degenerate into the engine's SIGKILL.
       let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
       tokio::select! {
         _ = tokio::signal::ctrl_c() => {}

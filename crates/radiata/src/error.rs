@@ -36,8 +36,7 @@ pub enum ErrorKind {
   Io,
   CommitUnknown,
   /// Cancellation reported by a provider's own host runtime (see
-  /// [`ProviderErrorKind::Cancelled`]); core code does not originate it
-  /// today.
+  /// [`ProviderErrorKind::Cancelled`]); core code never originates it.
   Cancelled,
   ShuttingDown,
   /// A caller-originated failure from an extension callback
@@ -71,8 +70,8 @@ pub enum ProviderErrorKind {
   Io,
   /// Deliberately kept as provider vocabulary: a provider's own host
   /// runtime can cancel an in-flight operation, and core never
-  /// originates this category itself — the provider-side analog of the
-  /// caller-only [`ErrorKind::CallerError`].
+  /// originates this category itself. It is the provider-side analog of
+  /// the caller-only [`ErrorKind::CallerError`].
   Cancelled,
   Internal,
 }
@@ -106,8 +105,8 @@ pub enum ProviderErrorContext {
 /// The crate's typed error: a stable [`ErrorKind`] category plus a
 /// human-readable context string.
 ///
-/// The context carries full dynamic detail — owned text that may name
-/// the offending value (an unregistered scheme, tag, or kind) — because
+/// The context carries full dynamic detail: owned text that may name the
+/// offending value (an unregistered scheme, tag, or kind), because
 /// radiata is a bottom-layer component and must report what happened:
 /// redaction is an upper layer's policy, and log delivery is
 /// `tracing`'s job. This is not secret hygiene: cryptographic key and
@@ -130,9 +129,9 @@ impl Error {
 
   /// An extension callback's own failure: registered policies and
   /// consumers ([`PacketConsumer`](crate::PacketConsumer),
-  /// [`RouteNextHop`](crate::routing::RouteNextHop), …) return this when
-  /// their own machinery failed, instead of misusing [`Error::provider`]
-  /// (reserved for provider implementations). Consumer code integrating
+  /// [`RouteNextHop`](crate::routing::RouteNextHop), ...) return this when
+  /// their own machinery failed, leaving [`Error::provider`] reserved
+  /// for provider implementations. Consumer code integrating
   /// the crate's errors declares its own business error type and folds
   /// this type in via `#[from]` (thiserror on the consumer side).
   pub fn caller(context: impl Into<Cow<'static, str>>) -> Self {

@@ -10,7 +10,7 @@
 //! file holding a full seed always wins, and every reader proves the
 //! durability of the bytes it observed by fsyncing them before
 //! reporting; a partially written key file fails closed as
-//! [`KeyCreateState::Unknown`] — it is never overwritten.
+//! [`KeyCreateState::Unknown`] and is never overwritten.
 //!
 //! Ordering guarantees per operation:
 //!
@@ -21,7 +21,7 @@
 //!   concurrent creators of one operation id, the first seed to reach the name
 //!   wins.
 //! - delete: the `delete` intent marker before removal, key file removal,
-//!   marker removal — each step separated by fsync + directory barrier, so
+//!   marker removal, each step separated by fsync + directory barrier, so
 //!   `reconcile_delete` classifies from evidence alone.
 //!
 //! The seed material is zeroized after every load, and the in-memory
@@ -126,7 +126,7 @@ impl FileKeyStore {
   /// then the directory entry) before reporting the key as present.
   /// The handle is opened read+write because Windows FlushFileBuffers
   /// refuses a read-only handle with Access Denied; the bytes are never
-  /// modified — the call proves durability only.
+  /// modified, and the call proves durability only.
   fn seal(&self, key_path: &Path, context: ProviderErrorContext) -> Result<()> {
     let file = fs::OpenOptions::new()
       .read(true)
@@ -197,7 +197,7 @@ impl FileKeyStore {
   }
 
   /// Reads the intent marker: `None` when absent, and
-  /// [`IntentMarker::Mint`] for any content it cannot parse — an
+  /// [`IntentMarker::Mint`] for any content it cannot parse: an
   /// intent this store cannot classify must behave like the most
   /// conservative reading, an in-flight create.
   fn read_intent(
@@ -254,7 +254,7 @@ impl FileKeyStore {
       Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(Mint::Lost),
       Err(error) => {
         // Best effort: this seed never landed, so leave the operation
-        // restartable instead of bricking it behind a torn artifact.
+        // restartable.
         let _ = self.discard_artifact(path, ProviderErrorContext::KeyCreate);
         Err(io_error(&error, ProviderErrorContext::KeyCreate))
       }
@@ -289,7 +289,7 @@ impl FileKeyStore {
   /// only handles this provider issues (the UTF-8 bytes of a
   /// well-formed operation id) are ever looked up; anything else cannot
   /// be in this custody and fails as an input error. A missing or torn
-  /// artifact fails closed — no key state is ever fabricated.
+  /// artifact fails closed; no key state is ever fabricated.
   fn load_signing(&self, handle: &KeyHandle, context: ProviderErrorContext) -> Result<SigningKey> {
     operation_from_handle(handle)?;
     match self.load_artifact(&self.key_path(handle), context)? {
@@ -409,7 +409,7 @@ impl KeyProvider for FileKeyStore {
             restarts += 1;
             if restarts > CREATE_RESTART_LIMIT {
               // A pathological takeover loop is not decidable: fail
-              // closed rather than spin.
+              // closed.
               return Ok(KeyCreateState::Unknown);
             }
             self.discard_artifact(&intent_path, ProviderErrorContext::KeyCreate)?;
@@ -474,7 +474,7 @@ impl KeyProvider for FileKeyStore {
   /// Reports what is on disk without creating: `Present`
   /// from a full seed (whose durability this read then proves by
   /// sealing), [`KeyCreateState::Unknown`] from a torn artifact, and
-  /// `Absent` when no key file — or only an empty one — exists. A
+  /// `Absent` when no key file (or only an empty one) exists. A
   /// leftover intent marker never changes the answer: no full key file
   /// proves no secret ever landed, and a surviving create marker is
   /// consumed as journal hygiene.
@@ -513,7 +513,7 @@ impl KeyProvider for FileKeyStore {
     })
   }
 
-  /// The `delete` marker first, then key removal, then marker removal —
+  /// The `delete` marker first, then key removal, then marker removal:
   /// each step durable, so every interruption resolves by evidence: a
   /// surviving marker with no key file means the removal landed and
   /// only the cleanup was lost.
@@ -553,7 +553,7 @@ impl KeyProvider for FileKeyStore {
   }
 
   /// The three-state truth from durable evidence: the key file's
-  /// presence (full or torn — the artifact is the custody record)
+  /// presence (full or torn: the artifact is the custody record)
   /// proves the removal did not land; its absence proves it did.
   fn reconcile_delete<'a>(
     &'a self, operation: &'a KeyOperationId, handle: &'a KeyHandle,

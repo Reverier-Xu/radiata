@@ -26,11 +26,11 @@ static CLUSTER_GATE_PROCESS: std::sync::OnceLock<tokio::sync::Mutex<()>> =
 /// One held multi-cluster slot: serializes the
 /// heavy multi-cluster lanes against every other such lane, in this
 /// process (async mutex) and across processes (exclusive file lock
-/// under `target/`). The OS lock drops before the process mutex —
-/// declaration order — so the next lane of this process never holds
+/// under `target/`). The OS lock drops before the process mutex
+/// (declaration order), so the next lane of this process never holds
 /// the mutex while another process still sees this one locked. A
 /// machine that can host no lock file at all degrades to
-/// process-local serialization rather than hanging the lane.
+/// process-local serialization.
 pub struct ClusterGate {
   _file: Option<std::fs::File>,
   _process: tokio::sync::MutexGuard<'static, ()>,
@@ -40,7 +40,7 @@ pub struct ClusterGate {
 /// releases it on drop. Test files that run several-node clusters use
 /// one gate per lane so at most one oversubscribed cluster owns the
 /// machine at a time, regardless of which test file's process it runs
-/// in — a per-file `OnceLock` gate would serialize lanes
+/// in: a per-file `OnceLock` gate would serialize lanes
 /// only within their own binary and leave cross-file parallelism
 /// unbounded.
 pub async fn cluster_gate() -> ClusterGate {
@@ -65,12 +65,11 @@ async fn cluster_gate_with_lock_path(path: std::path::PathBuf) -> ClusterGate {
 /// The cross-process half: opens (or creates) the lock file and polls
 /// the kernel-managed exclusive lock (`std::fs::File::try_lock`, the
 /// cross-platform file lock stabilized in Rust 1.89) until this process
-/// owns it. The lock rides the returned file handle — closing it (drop
-/// or process exit) is the release — so there is no stale-lock state to
+/// owns it. The lock rides the returned file handle (closing it on drop
+/// or process exit is the release), so there is no stale-lock state to
 /// clean up. A location that cannot host the lock file, or a lock
 /// failure that is not plain contention, falls back to the temp dir
-/// once and then degrades to process-local serialization rather than
-/// hanging the lane.
+/// once and then degrades to process-local serialization.
 async fn lock_cluster_gate_file(path: std::path::PathBuf) -> Option<std::fs::File> {
   enum Slot {
     Acquired(std::fs::File),
@@ -116,7 +115,7 @@ async fn lock_cluster_gate_file(path: std::path::PathBuf) -> Option<std::fs::Fil
 
 /// Resolves the lock file's directory: an explicit `CARGO_TARGET_DIR`
 /// wins; otherwise the `target/` directory that contains this test
-/// binary (`…/target/<profile>/deps/…`, walked up from the executable
+/// binary (`.../target/<profile>/deps/...`, walked up from the executable
 /// so both cargo and nextest layouts resolve); a binary run from
 /// outside any target tree falls back to the temp dir.
 fn cluster_gate_lock_path() -> std::path::PathBuf {

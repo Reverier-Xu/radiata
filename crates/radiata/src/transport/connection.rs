@@ -7,10 +7,10 @@
 //! - the WebSocket class (`TransportIo::Ws`): TLS 1.3 with one binary WebSocket
 //!   message per wire message, tungstenite enforcing the aggregate message
 //!   bound and answering pings;
-//! - the raw class (`TransportIo::Raw`): any ordered reliable byte stream — the
+//! - the raw class (`TransportIo::Raw`): any ordered reliable byte stream (the
 //!   direct TLS stream, the plaintext TCP stream, or a caller-registered custom
-//!   transport stream — framed by the `framing` module's tag discipline with
-//!   the same message bounds and keepalive semantics.
+//!   transport stream) framed by the `framing` module's tag discipline with the
+//!   same message bounds and keepalive semantics.
 //!
 //! Encode and decode reuse the `protocol::envelope` prelude and
 //! [`split_message`] semantics on every class, so kind declaration,
@@ -30,7 +30,7 @@
 //! constant instead (see [`plaintext_channel_binding`] and the custom
 //! transport adapter): a distinct derivation salt per transport class,
 //! so a proof derived on one class never verifies on another. Such a
-//! constant provides no man-in-the-middle protection — on those classes
+//! constant provides no man-in-the-middle protection: on those classes
 //! the session handshake's identity proofs carry the authentication.
 
 use std::{net::SocketAddr, sync::Arc};
@@ -101,7 +101,7 @@ pub(crate) struct Message {
 
 impl Message {
   /// Builds one fully validated wire message, emitting the receive-side
-  /// trace event at the single seam both stream classes produce a
+  /// trace event at the single place both stream classes produce a
   /// `Message` through.
   pub(crate) fn from_parts(schema_id: u16, kind_id: u16, flags: u16, body: Vec<u8>) -> Self {
     tracing::trace!(
@@ -149,10 +149,10 @@ pub(crate) struct Connection {
   /// all. The transport declares this through
   /// [`TransportAdmission`](crate::transport::TransportAdmission): a
   /// peer-addressed medium (every official transport, and any provider
-  /// that declares the same state) always does — a kernel or medium
-  /// failure to report the address is a transport fault, not a property
-  /// of the medium — while an addressless medium attributes to its
-  /// shared class bucket. Admission semantics consume this distinction:
+  /// that declares the same state) always does: a kernel or medium
+  /// failure to report the address is a transport fault. An addressless
+  /// medium attributes to its shared class bucket. Admission semantics
+  /// consume this distinction:
   /// a missing address on an attributing medium fails closed.
   attributable: bool,
 }
@@ -183,8 +183,8 @@ impl Connection {
   /// Connects to one WebSocket-class listener: TLS 1.3 handshake,
   /// exporter derivation, then the WebSocket upgrade on the fixed
   /// `/mrly` path. The upgrade request names the canonical endpoint
-  /// authority the SNI extension already presented — never the resolved
-  /// peer address — so a reverse proxy that routes by Host forwards the
+  /// authority the SNI extension already presented (never the resolved
+  /// peer address), so a reverse proxy that routes by Host forwards the
   /// upgrade to the virtual host the endpoint addressed. The listener's
   /// non-secret join hint headers, when present, are retained for the
   /// session driver and are never trusted without the handshake and
@@ -216,7 +216,7 @@ impl Connection {
 
   /// Accepts one raw-class connection over an established stream (the
   /// TLS handshake, when any, already completed). Publishes the single
-  /// hint frame — empty when the listener cannot admit mergers — so the
+  /// hint frame (empty when the listener cannot admit mergers) so the
   /// dialer's connect-time read always completes.
   pub(crate) async fn accept_raw(
     read: Box<dyn AsyncRead + Unpin + Send>, write: SharedWrite,
@@ -274,8 +274,8 @@ impl Connection {
   }
 
   /// Sends one wire message. The message is checked against the local rules
-  /// before encoding so a local bug fails fast instead of emitting bytes
-  /// the peer must reject.
+  /// before encoding so a local bug fails fast and no bytes the peer must
+  /// reject reach the wire.
   pub(crate) async fn send(
     &mut self, schema_id: u16, kind_id: u16, flags: u16, body: &[u8],
   ) -> Result<()> {
@@ -466,8 +466,7 @@ impl ConnectionReader {
 
 /// What one receive wake observed: a wire message, or a keepalive pong
 /// the caller must reflect into its own activity mark. Surfacing pongs
-/// (instead of swallowing them) lets a frame-silent session stay alive
-/// on keepalive responses alone.
+/// lets a frame-silent session stay alive on keepalive responses alone.
 pub(crate) enum Received {
   Message(Message),
   Pong,
@@ -491,8 +490,8 @@ fn admission_parts(
 }
 
 /// Builds the canonical HTTP upgrade authority of one WebSocket dial:
-/// the endpoint's TLS server name — the exact name the SNI extension
-/// already presented — plus the dialed port. The kernel's peer address
+/// the endpoint's TLS server name (the exact name the SNI extension
+/// already presented) plus the dialed port. The kernel's peer address
 /// never names the upgrade: the dial resolved that name to the address,
 /// and a Host-routing reverse proxy must see the name, or it accepts the
 /// TLS handshake and then misroutes the HTTP upgrade to another virtual
@@ -574,8 +573,8 @@ where
 }
 
 /// Encodes one wire message after checking it against the local frame
-/// rules, so a local bug fails fast instead of emitting bytes the peer
-/// must reject. The single frame builder for both classes.
+/// rules, so a local bug fails fast and no bytes the peer must reject
+/// reach the wire. The single frame builder for both classes.
 pub(crate) fn encode_frame(
   rules: FrameRules, schema_id: u16, kind_id: u16, flags: u16, body: &[u8],
 ) -> Result<Vec<u8>> {
@@ -584,8 +583,8 @@ pub(crate) fn encode_frame(
   Ok(frame)
 }
 
-/// Appends one rule-checked frame — prelude then body, no intermediate
-/// allocation — to `buffer`, which the caller may already hold other
+/// Appends one rule-checked frame (prelude then body, in one allocation)
+/// to `buffer`, which the caller may already hold other
 /// bytes in (the byte-stream framing prepends its tag byte into the same
 /// buffer). [`encode_frame`] is the fresh-buffer form of the same
 /// builder, so both classes emit identical bytes.
@@ -628,7 +627,7 @@ pub(crate) fn exporter_channel_binding<Data>(
 /// fixed derivation over the transport class label. It salts the
 /// handshake proofs so a proof derived on this class never verifies on a
 /// TLS class (whose exporter bindings are unpredictable), and it must
-/// never be mistaken for man-in-the-middle protection — the plaintext
+/// never be mistaken for man-in-the-middle protection: the plaintext
 /// class has none; the handshake identity proofs carry authentication.
 pub(crate) fn plaintext_channel_binding() -> Result<[u8; CHANNEL_BINDING_LEN]> {
   class_channel_binding("tcp-plaintext:v1")
@@ -683,8 +682,8 @@ pub(crate) fn ws_io_error(
   }
 }
 
-/// Classifies one TLS handshake failure: a transport IO failure — the
-/// socket died, or rustls surfaced its own IO error — is the provider's
+/// Classifies one TLS handshake failure: a transport IO failure (the
+/// socket died, or rustls surfaced its own IO error) is the provider's
 /// `Io` kind under `context`, while every verification or protocol failure
 /// stays the typed authentication failure named by `auth_context`.
 ///

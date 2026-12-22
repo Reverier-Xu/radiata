@@ -149,8 +149,8 @@ def shape_topology() -> None:
     print(f"[topology] ring+chords dialed: {len(edges)} directed dials; sessions per node: {sessions}")
 
 
-    # Drop the join-phase legs through the bootstrap — but only the ones
-    # that are not part of the shaped graph: n1's ring/chord neighbors
+    # Drop the join-phase legs through the bootstrap that are not part of
+    # the shaped graph: n1's ring/chord neighbors
     # (2, 4, 7, 9) keep their sessions, so the sparse graph stays
     # connected while the partial star around n1 disappears.
     print("[topology] dropping join legs through the bootstrap")
@@ -200,11 +200,10 @@ def put_and_converge(writer: int, name: str, value: str) -> tuple[float, str, li
 
 
 def phase_same_writer_rapid_writes() -> None:
-    """One writer fires three puts at the same key back to back — inside
-    one wall-clock millisecond, usually. The LWW register's stamp issue
+    """One writer fires three puts at the same key back to back, inside
+    one wall-clock millisecond usually. The LWW register's stamp issue
     must be strictly monotonic per writer (folded-back issue clock), so
-    the LAST write wins on every node and the first two never resurface
-    (findings 8bee21f / 83eac04)."""
+    the LAST write wins on every node and the first two never resurface."""
     print("[correctness] rapid same-writer triple write must land the last value")
     name = "demo.org/resources/rapid-triple"
     digests = [

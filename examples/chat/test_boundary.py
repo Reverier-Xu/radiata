@@ -85,9 +85,9 @@ def wait_viewable(node: int, msg_id: str, deadline_s: float = 30):
     receiver's store write complete asynchronously afterwards. A large
     body spans many wire chunks, so it becomes viewable well after the
     sender's HTTP call returns. Viewability must therefore be waited
-    for, never asserted straight off the ack — and the body comparison
-    stays byte-exact, so a truncated or reordered chunk sequence still
-    fails (it either never decodes into the inbox, or decodes wrong).
+    for; the body comparison stays byte-exact, so a truncated or
+    reordered chunk sequence still fails (it either never decodes into
+    the inbox, or decodes wrong).
     """
     seen = {}
 
@@ -209,7 +209,8 @@ def b_self_dm():
 
 
 def b_receipt_plane_edges():
-    # Reading an unknown or already-seen message id is typed, not an error.
+    # Reading an unknown or already-seen message id is typed and succeeds
+    # without a receipt.
     status, payload = http_status("POST", 2, "/read", {"msg_id": "m-does-not-exist"})
     assert status == 200 and payload["receipt_sent"] is False, \
         f"unknown read must resolve without a receipt: {status} {payload}"

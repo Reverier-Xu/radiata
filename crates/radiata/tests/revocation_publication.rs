@@ -6,8 +6,8 @@
 //! commits inside that window must still decide the outcome: the
 //! finishing handshake either never publishes or is retired
 //! immediately. The interleave is made deterministic by parking the
-//! issuer's responder exactly at its identity-proof signature — strictly
-//! after the binding checks that admitted the handshake — and committing
+//! issuer's responder exactly at its identity-proof signature, strictly
+//! after the binding checks that admitted the handshake, and committing
 //! the revoke while it is parked.
 
 use std::{
@@ -215,7 +215,7 @@ async fn trust_status(issuer: &NodeHandle, member: &NodeId) -> Option<TrustStatu
 
 /// The revocation/publication interleaving, driven end to end: the handshake
 /// passes its binding checks, the revocation commits while the handshake is
-/// mid-flight, the handshake then completes — and the session it would
+/// mid-flight, the handshake then completes, and the session it would
 /// publish never survives under the revoked identity (publication is
 /// refused at the shared authorization boundary, and the durable state
 /// keeps denying every fresh dial).
@@ -242,9 +242,8 @@ async fn revocation_landing_mid_handshake_refuses_final_session_publication() {
 
   // The interleave: arm the one-shot sign gate, then start the member's
   // reconnect dial. The issuer's responder parks at its identity-proof
-  // signature — strictly after the binding checks admitted the handshake
-  // — so at the observed park the handshake is authorized and mid-flight
-  // exactly as the finding describes.
+  // signature, strictly after the binding checks admitted the handshake,
+  // so at the observed park the handshake is authorized and mid-flight.
   issuer_keys.arm();
   let dial = {
     let handle = member.handle.clone();
@@ -280,7 +279,7 @@ async fn revocation_landing_mid_handshake_refuses_final_session_publication() {
 
   // Release the parked handshake: it completes on both sides (the member
   // publishes its own half), and the issuer's publication must be
-  // refused — the revoked identity never survives as a fresh session.
+  // refused: the revoked identity never survives as a fresh session.
   issuer_keys.open();
   let authenticated = tokio::time::timeout(Duration::from_secs(10), dial)
     .await

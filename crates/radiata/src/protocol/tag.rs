@@ -82,9 +82,9 @@ impl QualifiedTag {
 
   /// Builds one of the crate's own fixed tags from its compile-time
   /// canonical text: the const-callable twin of [`QualifiedTag::parse`],
-  /// so a fixed tag can be an associated constant instead of a runtime
-  /// parse. The text is not re-validated here — the segment offsets are
-  /// computed by scanning for the separators — so every `from_static`
+  /// so a fixed tag can be an associated constant built at compile time.
+  /// The text is not re-validated here (the segment offsets are
+  /// computed by scanning for the separators), so every `from_static`
   /// constant is paired with a test that it parses to itself.
   pub(crate) const fn from_static(value: &'static str) -> Self {
     let bytes = value.as_bytes();
@@ -125,7 +125,7 @@ impl QualifiedTag {
     &self.value[self.domain_end + 1..self.category_end]
   }
 
-  /// The explicit record version segment (`v1`, `v2`, …) when the tag
+  /// The explicit record version segment (`v1`, `v2`, ...) when the tag
   /// carries one, `None` for the unversioned three-segment shape.
   pub fn version(&self) -> Option<&str> {
     self
@@ -176,8 +176,7 @@ macro_rules! category_tag {
         self.0.as_str()
       }
 
-      /// The canonical domain prefix, derived by the parser's offsets
-      /// rather than re-splitting the text.
+      /// The canonical domain prefix, derived from the parser's offsets.
       pub fn domain(&self) -> &str {
         self.0.domain()
       }
@@ -291,10 +290,10 @@ fn validate_tag(value: &str) -> Result<(String, usize, usize, Option<usize>)> {
 }
 
 /// Lowercases the domain segment of one `<domain>/<category>[/vN]/<name>`
-/// text before tag parsing, for callers whose contract is normalization
-/// rather than rejection: a case variant of a reserved domain must land
+/// text before tag parsing, for callers whose contract is normalization:
+/// a case variant of a reserved domain must land
 /// on the canonical reserved spelling, so lookups and reservations
-/// cannot be split across case forgeries. Only the domain folds — the
+/// cannot be split across case forgeries. Only the domain folds: the
 /// tag grammar accepts lowercase alone in the category, version, and
 /// name segments.
 pub(crate) fn fold_tag_domain(value: &str) -> String {
@@ -362,7 +361,7 @@ fn valid_name_component(component: &str) -> bool {
 
 /// One explicit version segment: a lowercase `v` followed by one or
 /// more ASCII digits, within the shared component-length cap. Leading
-/// zeros and multi-digit numbers are literal text identities — the tag
+/// zeros and multi-digit numbers are literal text identities: the tag
 /// grammar never normalizes them.
 fn valid_version_component(component: &str) -> bool {
   let bytes = component.as_bytes();

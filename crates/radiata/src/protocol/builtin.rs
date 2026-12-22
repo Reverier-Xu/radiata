@@ -19,29 +19,29 @@
 //! The versioned categories are the ones whose tag identifies a wire or
 //! durable contract that can change shape:
 //!
-//! - `schemas` — record and page shapes exchanged on the wire or stored
+//! - `schemas` - record and page shapes exchanged on the wire or stored
 //!   durably.
-//! - `crypto` — signature and key-derivation domain separators; the version is
+//! - `crypto` - signature and key-derivation domain separators; the version is
 //!   part of the signed preimage.
-//! - `metadata` — durable storage namespaces.
-//! - `protocols` — authenticated stream wire contracts.
+//! - `metadata` - durable storage namespaces.
+//! - `protocols` - authenticated stream wire contracts.
 //!
 //! The remaining categories are stable lookup keys, not contracts, and
 //! stay unversioned (`radiata.woooo.tech/<category>/<name>`):
 //!
-//! - `features` — negotiation labels whose immutable contract is the 32-byte
+//! - `features` - negotiation labels whose immutable contract is the 32-byte
 //!   fingerprint derived from the tag itself.
-//! - `tasks` — local admitted-verb names that never ride the wire.
-//! - `route-policies` — local algorithm-selection keys.
-//! - `transports` — scheme-like registry keys; the wire version is the
+//! - `tasks` - local admitted-verb names that never ride the wire.
+//! - `route-policies` - local algorithm-selection keys.
+//! - `transports` - scheme-like registry keys; the wire version is the
 //!   TLS/WebSocket protocol, not the key.
-//! - `status` — observability counter names.
-//! - `events` — caller-owned tag-keyed event-channel keys; the crate publishes
+//! - `status` - observability counter names.
+//! - `events` - caller-owned tag-keyed event-channel keys; the crate publishes
 //!   no tagged events of its own (the official events are the sealed event
 //!   types).
-//! - `resources` — reserved resource label keys (resource *names* are
+//! - `resources` - reserved resource label keys (resource *names* are
 //!   caller-chosen and never built in).
-//! - `labels` — caller-owned label keys; the crate defines none.
+//! - `labels` - caller-owned label keys; the crate defines none.
 //!
 //! ## Deliberate exceptions
 //!
@@ -60,8 +60,8 @@
 //! - `crypto/v1/feature-fingerprint/` is a domain-separation *prefix* (the full
 //!   seed appends a feature tag), not a complete tag.
 //! - Test-only tags under the built-in domain (`protocols/test-echo`,
-//!   `metadata/engine-test`, …) are fixtures, not built-in contracts; they are
-//!   out of the inventory by design.
+//!   `metadata/engine-test`, ...) are fixtures, not built-in contracts; they
+//!   are out of the inventory by design.
 //! - `limits/data-body-bytes` exists only as a decoder-rejection fixture: an
 //!   offer wire carrying a limits entry fails decode.
 
@@ -174,7 +174,7 @@ pub(crate) const BUILTIN_TAG_VERSION: &str = "v1";
 /// for the built-in namespace: the tests below pin it against the live
 /// registries, the owner modules, and the convention above.
 pub(crate) const BUILTIN_TAGS: &[&str] = &[
-  // schemas — durable/wire record shapes, referenced from their owner
+  // schemas - durable/wire record shapes, referenced from their owner
   // modules so a wire-shape change cannot drift from the inventory.
   CHECKPOINT_SCHEMA,
   CLEANUP_RECORD_SCHEMA,
@@ -201,7 +201,7 @@ pub(crate) const BUILTIN_TAGS: &[&str] = &[
   RESOURCE_RECORD_SCHEMA,
   REVOCATION_RECORD_SCHEMA,
   TRACE_SCHEMA,
-  // crypto — signature and key-derivation domain separators.
+  // crypto - signature and key-derivation domain separators.
   INITIATOR_KEY_INFO,
   RESPONDER_KEY_INFO,
   CLEANUP_RECORD_DOMAIN,
@@ -210,7 +210,7 @@ pub(crate) const BUILTIN_TAGS: &[&str] = &[
   REVOCATION_RECORD_DOMAIN,
   SESSION_INITIATOR_DOMAIN,
   SESSION_RESPONDER_DOMAIN,
-  // metadata — durable storage namespaces (single-sourced from the
+  // metadata - durable storage namespaces (single-sourced from the
   // families catalog, never repeated as literals here).
   CLEANUP_NAMESPACE,
   CHECKPOINT_NAMESPACE,
@@ -232,17 +232,17 @@ pub(crate) const BUILTIN_TAGS: &[&str] = &[
   TRACE_NAMESPACE,
   TRIGGER_NAMESPACE,
   SCHEMA_NAMESPACE,
-  // protocols — authenticated stream wire contracts.
+  // protocols - authenticated stream wire contracts.
   DIRECT_REQUEST_PROTOCOL,
   MEMBERSHIP_SYNC_PROTOCOL,
   RECONCILE_PROTOCOL,
-  // features — negotiation labels (fingerprint-pinned).
+  // features - negotiation labels (fingerprint-pinned).
   AUTH_ED25519_SESSION,
   DATA_MESSAGES,
   DIRECT_REQUEST,
   ROUTED_DELIVERY,
   SESSION_CORE,
-  // tasks — local admitted-verb names.
+  // tasks - local admitted-verb names.
   TASK_APPLY_RECEIPT_RETENTION_TAG,
   TASK_CLEANUP_TAG,
   TASK_CONNECT_TAG,
@@ -262,15 +262,15 @@ pub(crate) const BUILTIN_TAGS: &[&str] = &[
   TASK_START_RECOVERY_TAG,
   TASK_STOP_LISTENER_TAG,
   TASK_SYNC_ROUND_TAG,
-  // route-policies — local algorithm-selection keys.
+  // route-policies - local algorithm-selection keys.
   DefaultNextHop::TAG,
   DIRECT_POLICY_TAG,
   DefaultLoadBalancer::TAG,
-  // transports — scheme-like registry keys.
+  // transports - scheme-like registry keys.
   TransportScheme::Tcp.builtin_tag(),
   TransportScheme::Tls.builtin_tag(),
   TransportScheme::Wss.builtin_tag(),
-  // status — observability counter names.
+  // status - observability counter names.
   ObservabilitySnapshot::BACKGROUND_TASKS,
   ObservabilitySnapshot::LISTENERS,
   ObservabilitySnapshot::METADATA_STORE_AVAILABLE,
@@ -281,10 +281,10 @@ pub(crate) const BUILTIN_TAGS: &[&str] = &[
   ObservabilitySnapshot::SESSIONS,
   ObservabilitySnapshot::TRACE_RECORDS,
   ObservabilitySnapshot::TRACE_RECORDS_DROPPED,
-  // resources — reserved resource label keys.
+  // resources - reserved resource label keys.
   RESERVED_TYPE_LABEL_KEY,
   RESERVED_URI_LABEL_KEY,
-  // labels — no built-in keys: the category is caller-owned.
+  // labels - no built-in keys: the category is caller-owned.
 ];
 
 /// The version policy of one built-in category, or `None` for a category
@@ -588,8 +588,8 @@ mod tests {
     assert!(inventory(CATEGORY_EVENTS).is_empty());
   }
 
-  /// Every inventory tag appears in the source, so a rename that misses
-  /// the table fails here. The owner-module reverse scan then rejects an
+  /// Every inventory tag appears in the source, so the table and the owner
+  /// modules agree. The owner-module reverse scan then rejects an
   /// unversioned literal in a versioned category (outside the documented
   /// exceptions) and a versioned literal the table does not list.
   #[test]

@@ -26,8 +26,8 @@ use crate::{
 };
 
 /// The declarative subscription filter over resource-change events: an
-/// optional resource-domain set, an optional label selector, or both —
-/// absent options match every event, exactly like a watch opened without
+/// optional resource-domain set, an optional label selector, or both.
+/// Absent options match every event, exactly like a watch opened without
 /// a predicate.
 ///
 /// The event-trigger declarations embed this type: it is `Clone`,
@@ -39,7 +39,7 @@ use crate::{
 /// Matching is conjunctive: every present option must hold. A resource
 /// domain is the canonical lowercase prefix of the resource name's tag;
 /// a label selector is the existing bounded selector grammar evaluated
-/// against the record's full label space — the reserved type/URI labels
+/// against the record's full label space: the reserved type/URI labels
 /// resolve to their record fields, every other key to the custom labels.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SubscriptionPredicate {
@@ -170,8 +170,8 @@ mod tests {
     .unwrap()
   }
 
-  /// The empty predicate matches every resource: absent options are
-  /// exactly today's all-events behavior.
+  /// The empty predicate matches every resource: absent options admit
+  /// every event.
   #[test]
   fn an_empty_predicate_matches_every_resource() {
     let predicate = SubscriptionPredicate::new();
@@ -203,7 +203,7 @@ mod tests {
 
   /// The selector evaluates the record's full label space: reserved
   /// type/URI keys resolve to their record fields and custom keys to the
-  /// custom labels — selecting on reserved keys works without privilege.
+  /// custom labels: selecting on reserved keys works without privilege.
   #[test]
   fn the_selector_matches_reserved_and_custom_labels() {
     let reserved = SubscriptionPredicate::new()
@@ -274,8 +274,8 @@ mod tests {
         "domain {domain:?} must be refused"
       );
     }
-    // A case variant folds onto the canonical spelling instead of
-    // creating a second domain set entry.
+    // A case variant folds onto the canonical spelling, so no second
+    // domain set entry is created.
     let folded = SubscriptionPredicate::new()
       .domain("EXAMPLE.ORG")
       .unwrap()

@@ -1,6 +1,6 @@
 //! The task entity: the admitted-operation model behind the declarative
 //! verb surface. A task is the *observation* of one admitted mutating
-//! intent — a printable ordered id, a kind tag (a core verb's constant,
+//! intent: a printable ordered id, a kind tag (a core verb's constant,
 //! or a caller-registered tag under the caller's own domain), a phase
 //! machine with typed error and encoded output payloads, and the
 //! cloneable caller handle [`Task`] over the shared in-memory task
@@ -42,7 +42,7 @@ pub(crate) mod output;
 /// The tag identifying one admitted task's kind: a canonical qualified
 /// tag. The core verbs are the associated constants under the builtin
 /// domain; a caller-registered kind is any tag under a caller-owned
-/// domain — exactly the registration key of the caller's reconciler.
+/// domain, exactly the registration key of the caller's reconciler.
 /// The tag *is* the identity, so a caller-defined kind needs no crate
 /// change to exist.
 pub(crate) const TASK_APPLY_RECEIPT_RETENTION_TAG: &str =
@@ -398,7 +398,7 @@ impl CoreTaskKind {
 
 /// The retry classification behind a kind's bounded schedule: which
 /// typed error categories may retry. The taxonomy is the crate's own
-/// verbatim — e.g. an unspread binding (`NotFound`) is a retryable
+/// verbatim: e.g. an unspread binding (`NotFound`) is a retryable
 /// convergence state for a network dial, while
 /// `AuthenticationFailed`/`Revoked` are the documented terminal dial
 /// contract. Declared per kind on the reconciler registration channel
@@ -410,7 +410,7 @@ pub(crate) enum RetryClass {
   Network,
   /// Caller-registered custom kinds: a returned `Err` never re-arms the
   /// schedule (the reconciler's explicit `Retry` decision is the only
-  /// re-arm path — see the manager's `EffectOutcome::Retry`), so the
+  /// re-arm path; see the manager's `EffectOutcome::Retry`), so the
   /// class itself treats every error as terminal.
   Extension,
   /// Everything else: one attempt, no retry.
@@ -474,7 +474,7 @@ pub(crate) enum SlotClass {
   Local,
   /// Caller-registered extension workflows: their own channel, because
   /// an extension reconciler is the one effect class that routinely
-  /// awaits *other* admitted tasks through its public handle — drawing
+  /// awaits *other* admitted tasks through its public handle: drawing
   /// from the local channel would let a workflow occupy the very
   /// capacity its child writes need (with one local slot, the first
   /// such workflow deadlocks on itself). Same-class recursive waiting
@@ -500,9 +500,9 @@ pub(crate) enum SlotClass {
 /// same channel in
 /// [`ExtensionRegistry::register_default`](crate::ExtensionRegistry::register_default),
 /// see [`core_task_policies`]); it is never derived from the tag being
-/// a core verb. Every per-kind behavior the manager dispatches on —
-/// slot routing, the shutdown drain, the retry schedule, and the
-/// coalescing shape/key — reads this one admission-resolved record.
+/// a core verb. Every per-kind behavior the manager dispatches on (slot
+/// routing, the shutdown drain, the retry schedule, and the coalescing
+/// shape/key) reads this one admission-resolved record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TaskReconcilePolicy {
   /// The execution-slot channel the kind's effect draws from (see
@@ -512,10 +512,10 @@ pub(crate) struct TaskReconcilePolicy {
   /// [`NodeConfig::with_task_reconcile_extension_slots`](crate::NodeConfig::with_task_reconcile_extension_slots).
   pub(crate) slot_class: SlotClass,
   /// Whether the kind's effect is awaited to its terminal phase during
-  /// node shutdown instead of being cancelled on the manager's cancel
-  /// watch: the journaled/store-atomic kinds whose outcome must settle
-  /// before teardown completes. Every other kind's effect may exit
-  /// mid-flight, leaving the task non-terminal for the process.
+  /// node shutdown: the journaled/store-atomic kinds whose outcome must
+  /// settle before teardown completes. Every other kind's effect is
+  /// cancelled on the manager's cancel watch and may exit mid-flight,
+  /// leaving the task non-terminal for the process.
   pub(crate) drains_on_shutdown: bool,
   /// The retry classification the kind's bounded schedule rides (see
   /// [`RetryClass`]).
@@ -540,7 +540,7 @@ impl TaskReconcilePolicy {
 /// Every core verb's declared execution policy: the single source of
 /// the core kinds' slot class and shutdown drain, installed onto the
 /// reconciler registration channel by `register_default`. A caller
-/// kind never appears here — its registration declares
+/// kind never appears here: its registration declares
 /// [`TaskReconcilePolicy::EXTENSION`].
 pub(crate) fn core_task_policies() -> impl Iterator<Item = (TaskKind, TaskReconcilePolicy)> {
   CORE_TASK_KINDS
@@ -591,9 +591,9 @@ impl TaskError {
   }
 
   /// The error context: the same dynamic surface the crate's [`Error`]
-  /// carries. It may name the offending value — the crate reports full
+  /// carries. It may name the offending value: the crate reports full
   /// detail, and redaction is an upper layer's policy (cryptographic
-  /// secret hygiene is a separate, untouched rule).
+  /// secret hygiene is a separate rule).
   pub fn as_str(&self) -> &str {
     &self.context
   }
@@ -606,9 +606,8 @@ impl TaskError {
 /// The non-secret observation of one issued credential generation: the
 /// expiry instant of the generation the task issued or rotated. The
 /// credential secret itself is delivered exactly once, to the first
-/// [`Task::wait`] caller — an issued credential is a value to hand out
-/// once, not an observation to keep re-reading, so it never resides in
-/// the repeatedly readable table.
+/// [`Task::wait`] caller: an issued credential is a value to hand out
+/// once, so it never resides in the repeatedly readable table.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CredentialIssued {
   expires_at: SystemTime,
@@ -635,7 +634,7 @@ impl CredentialIssued {
 /// through [`Task::wait`], which decodes the payload under the kind the
 /// handle was admitted for; the repeatedly readable view exposes the
 /// bytes. The credential kinds' payload carries the
-/// [`CredentialIssued`] observation only — the secret is collected once
+/// [`CredentialIssued`] observation only, and the secret is collected once
 /// through the typed handle (see [`CredentialIssued`]).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TaskOutput {
@@ -764,8 +763,8 @@ impl TaskTable {
 
   /// Inserts one admitted task's `Pending` entry, carrying the
   /// execution policy admission resolved from the kind's registration
-  /// (the single resolution point: every later consumer — the slot
-  /// channel, the shutdown drain, the wait arbitration — reads the
+  /// (the single resolution point: every later consumer (the slot
+  /// channel, the shutdown drain, the wait arbitration) reads the
   /// entry, never the registry). `false` when the id already exists (an
   /// admission invariant violation, never a caller path).
   pub(crate) fn insert_pending(
@@ -872,8 +871,8 @@ impl TaskTable {
 
   /// Whether any non-terminal (admitted, unsettled) task of `kind` is
   /// live: the controller submissions' overlap check, so a cadence owner
-  /// whose previous pass still holds a slot skips the new pass instead
-  /// of stacking it behind the old one. Terminal entries never count.
+  /// whose previous pass still holds a slot skips the new pass. Terminal
+  /// entries never count.
   pub(crate) fn has_non_terminal(&self, kind: &TaskKind) -> bool {
     self.lock().is_ok_and(|entries| {
       entries
@@ -947,7 +946,7 @@ impl TaskTable {
   /// manager's admission bound counts these (a class whose non-terminal
   /// count reaches its bound refuses further admissions typed), so slow
   /// effects plus a stream of distinct intents can never accumulate
-  /// unbounded admitted work — entries, captured effects, and waiting
+  /// unbounded admitted work: entries, captured effects, and waiting
   /// workers are each bounded by it. Terminal entries (the bounded
   /// history) never count: they are observations, not work.
   pub(crate) fn non_terminal_count(&self, class: SlotClass) -> usize {
@@ -975,14 +974,14 @@ pub(crate) struct TaskObserver {
 }
 
 impl TaskObserver {
-  /// The watch/shutdown arbitration every wait composes — the typed
-  /// [`Task::wait`] and the node api's id-based wait: resolves with the
+  /// The watch/shutdown arbitration every wait composes (the typed
+  /// [`Task::wait`] and the node api's id-based wait): resolves with the
   /// terminal status record once the id terminalizes (value-based: an
   /// already-terminal id resolves immediately, so there is no
   /// missed-transition race), and with the typed shutdown failure
   /// once the manager's terminal publication can no longer arrive
   /// (the status watch closed, or the stop signal reached a kind the
-  /// shutdown drain does not await — read off the admission-resolved
+  /// shutdown drain does not await: read off the admission-resolved
   /// registration policy). A kind the drain awaits to
   /// terminality (the journaled leave and frozen-journal resolution)
   /// still resolves with its real outcome: the manager publishes it
@@ -1131,7 +1130,7 @@ impl private::Sealed for IssuedMergeCredential {}
 /// fails with [`ErrorKind::ShuttingDown`] once the node stops before
 /// the effect settles. For the credential kinds the *first* `wait()`
 /// collects the issued secret; later waits (and the status views)
-/// observe only the expiry — an issued credential is handed out once.
+/// observe only the expiry, so an issued credential is handed out once.
 #[derive(Clone, Debug)]
 pub struct Task<T> {
   id: TaskId,
@@ -1166,8 +1165,8 @@ impl<T: TaskResult> Task<T> {
   ///
   /// `None` means the id left the live table and the bounded terminal
   /// history: the task was evicted long after it terminalized, so the
-  /// runtime no longer observes it. An evicted task has no status at all —
-  /// it is never reported as a fresh `Pending` admission — and the typed
+  /// runtime no longer observes it. An evicted task has no status at all
+  /// (it is never reported as a fresh `Pending` admission), and the typed
   /// surfaces ([`crate::Tasks::get`], [`crate::Tasks::wait`]) report the
   /// same absence as `None` and a typed not-found error.
   pub fn status(&self) -> Option<TaskStatus> {
@@ -1269,7 +1268,7 @@ pub trait ResourceHook: Debug + Send + Sync + 'static {
 /// Hooks registered through
 /// [`ExtensionRegistry::register_action_hook`](crate::ExtensionRegistry::register_action_hook)
 /// observe each transition sequentially in canonical tag order, in the
-/// task's own spawned observation task — never on the manager task and
+/// task's own spawned observation task, never on the manager task and
 /// never on one of the manager's execution slots. One task's
 /// observations run in transition order (each awaits its predecessor);
 /// different tasks never observe through each other. They observe only:
@@ -1331,7 +1330,7 @@ impl Debug for TaskTransition {
 /// order (the registry's own order). Called from one of the node's
 /// [`ObservationLanes`] runners, never on the manager task and never on
 /// an execution slot: a hook error is a warn diagnostic, and a hook
-/// panic is contained right here (also a warn diagnostic) — an observer
+/// panic is contained right here (also a warn diagnostic). An observer
 /// can never fail, retry, wedge, or delay the task it observes.
 pub(crate) async fn notify_action_hooks(
   hooks: &[Arc<dyn ActionHook>], transition: &TaskTransition,
@@ -1354,14 +1353,14 @@ pub(crate) async fn notify_action_hooks(
 /// How many observations may run their hooks concurrently: one
 /// spawned runner task per lane. Observations are diagnostics-grade
 /// caller code that must never delay a task, so the budget is the
-/// facility's own — deliberately small, independent of the execution
-/// slot budgets — and a wedged hook parks at most one lane.
+/// facility's own (deliberately small, independent of the execution
+/// slot budgets), and a wedged hook parks at most one lane.
 pub(crate) const TASK_OBSERVATION_LANES: usize = 4;
 
 /// Each lane's inbox depth: the queued-observation bound. A lane whose
 /// runner is wedged accumulates at most this many queued observations;
 /// the next one is dropped with a warn (the explicit overload
-/// behavior — observations are best-effort diagnostics, never
+/// behavior: observations are best-effort diagnostics that are never
 /// load-bearing work), so caller hook code can never accumulate
 /// unbounded parked tasks.
 pub(crate) const TASK_OBSERVATION_INBOX: usize = 32;
@@ -1375,12 +1374,12 @@ struct Observation {
   observation: BoxFuture<'static, ()>,
 }
 
-/// The node's bounded facility for running observer code — the action
+/// The node's bounded facility for running observer code (the action
 /// hooks behind task transitions and the resource hooks behind
-/// committed writes. The manager owns one `ObservationLanes` per
+/// committed writes). The manager owns one `ObservationLanes` per
 /// incarnation: a fixed set of lanes, each one spawned runner task over
 /// a bounded inbox, and dropping it aborts every runner, so a wedged
-/// observation is cancelled at shutdown instead of surviving the
+/// observation is cancelled at shutdown and never outlives the
 /// incarnation as detached work. The shareable half is the
 /// [`ObservationScheduler`] clone the manager hands to the operation
 /// deps, so the resource-write effects schedule onto the same lanes.
@@ -1449,7 +1448,7 @@ impl ObservationLanes {
 
 impl Drop for ObservationLanes {
   /// The shutdown cancellation: abort every runner, so an observation
-  /// wedged mid-hook is dropped — wedged observer code never outlives
+  /// wedged mid-hook is dropped and wedged observer code never outlives
   /// the incarnation that scheduled it.
   fn drop(&mut self) {
     for runner in &self.runners {
@@ -1470,8 +1469,8 @@ pub(crate) struct ObservationScheduler {
 impl ObservationScheduler {
   /// Schedules one observation on its subject's pinned lane.
   /// Scheduling never blocks and never fails the caller: a full inbox
-  /// drops the observation with a warn (the explicit overload behavior
-  /// — the observation is diagnostics, and the task it belongs to has
+  /// drops the observation with a warn (the explicit overload behavior:
+  /// the observation is diagnostics, and the task it belongs to has
   /// already moved on), and a closed inbox only means the lanes are
   /// already shutting down.
   pub(crate) fn schedule(
@@ -1499,8 +1498,8 @@ impl ObservationScheduler {
 
 /// The lane one subject's observations run on: a deterministic function
 /// of the pin string (the task id, or the resource name), so every
-/// observation of one subject lands on the same lane's FIFO in order —
-/// no per-subject assignment map, no predecessor chains.
+/// observation of one subject lands on the same lane's FIFO in order,
+/// with no per-subject assignment map and no predecessor chains.
 fn lane_of(pin: &str) -> usize {
   let mut hasher = DefaultHasher::new();
   pin.hash(&mut hasher);
@@ -1511,7 +1510,7 @@ fn lane_of(pin: &str) -> usize {
 /// tag order: every `validate` runs first (the first rejection wins and
 /// fails the verb with that error), then the `mutate`s compose
 /// left-to-right, so the composed result is the intent the effect signs.
-/// A panic in a hook aborts the caller's future only — the node is
+/// A panic in a hook aborts the caller's future only: the node is
 /// unaffected (the same isolation class as any panicking caller code).
 pub(crate) fn apply_resource_hooks(
   hooks: &[Arc<dyn ResourceHook>], mut write: ResourceWrite,
@@ -1532,7 +1531,7 @@ pub(crate) fn apply_resource_hooks(
 /// write task's execution slot. Awaiting the call only performs the
 /// scheduling, so the write task never waits on observer code: an
 /// error or a panic in an observer is a `tracing` diagnostic that
-/// never fails, delays, or blocks anything — and a wedged observer
+/// never fails, delays, or blocks anything. A wedged observer
 /// parks its lane, further observations drop with a warn once the
 /// inbox fills, and the runners are aborted at shutdown with the
 /// lanes' owner.
@@ -1575,14 +1574,14 @@ pub(crate) async fn notify_resource_observers(
 ///
 /// A reconciler runs on the extension slot channel: it may freely await
 /// core verbs (the local and network classes) through its handle, but
-/// never another extension-kind task — the extension channel's bounded
+/// never another extension-kind task: the extension channel's bounded
 /// budget is not reentrant, and same-class recursive waiting can
-/// self-deadlock. The refusal is enforced, not documented: a submission
+/// self-deadlock. The refusal is enforced: a submission
 /// made from inside an effect of the same slot class fails admission
-/// with a typed conflict error instead of deadlocking (see `SlotClass`).
+/// with a typed conflict error (see `SlotClass`).
 ///
 /// One reconciler registration record: the reconciler itself (the core
-/// verbs declare policy-only records — their effects are the runtime's
+/// verbs declare policy-only records: their effects are the runtime's
 /// own closures, never registered reconcilers) plus the execution
 /// policy the registration declares.
 pub(crate) struct TaskReconcilerRegistration {
@@ -1595,7 +1594,7 @@ pub trait TaskReconciler: Debug + Send + Sync + 'static {
   /// task with an empty output payload, `Ok(SucceededWithOutput)`
   /// completes it with the caller's opaque bytes, `Ok(Retry)` re-arms
   /// the bounded retry schedule without progress, and `Ok(Failed)` or
-  /// `Err` terminalizes the task as failed with that error — the crate
+  /// `Err` terminalizes the task as failed with that error. The crate
   /// never re-runs a failed attempt on its own; retrying a failed
   /// effect is the caller's logic to re-submit.
   fn reconcile<'a>(&'a self, ctx: ReconcileContext) -> BoxFuture<'a, Result<ReconcileDecision>>;
@@ -1613,19 +1612,19 @@ pub enum ReconcileDecision {
   /// through [`TaskView::output`](crate::TaskView::output).
   SucceededWithOutput(Vec<u8>),
   /// The effect made no progress: re-arm the bounded retry schedule.
-  /// The only decision that retries an attempt — an error or a `Failed`
+  /// The only decision that retries an attempt: an error or a `Failed`
   /// decision terminalizes the task.
   Retry,
   /// The effect decided to fail: the task terminalizes `Failed` with
-  /// the carried error, exactly like a returned `Err`, but as an
-  /// explicit terminal decision rather than an exceptional one.
+  /// the carried error, exactly like a returned `Err`, as an explicit
+  /// terminal decision.
   Failed(TaskError),
 }
 
 /// The owned context of one reconcile attempt.
 ///
-/// The handle is the ordinary public node surface — reads, watches,
-/// `send`, `open_stream`: a custom kind is a caller workflow over the
+/// The handle is the ordinary public node surface: reads, watches,
+/// `send`, `open_stream`. A custom kind is a caller workflow over the
 /// crate's public contract, never privileged core access (no store, no
 /// sessions, no supervisor internals).
 #[derive(Clone)]
@@ -1723,8 +1722,8 @@ mod tests {
 
   /// The core kind set is one table: every constant parses to itself
   /// (the const constructor computes the same offsets the parser does),
-  /// maps back onto its `CoreTaskKind`, and its declared policy — the
-  /// one `core_task_policies` installs onto the registration channel —
+  /// maps back onto its `CoreTaskKind`, and its declared policy (the
+  /// one `core_task_policies` installs onto the registration channel)
   /// agrees with the verb's class and drain.
   #[test]
   fn every_core_kind_constant_parses_maps_and_declares_its_policy() {
@@ -1828,8 +1827,8 @@ mod tests {
   /// observation parks its lane's runner, the lane's inbox bounds how much
   /// further work may queue behind it, the next observation is dropped with the
   /// overload diagnostic, and dropping the lanes aborts the parked
-  /// runner — wedged observer code is cancelled at shutdown instead of
-  /// surviving as detached work.
+  /// runner, so wedged observer code is cancelled at shutdown and never
+  /// survives as detached work.
   #[tokio::test]
   async fn observation_lanes_bound_a_parked_lane_drop_on_overflow_and_abort_on_drop() {
     // Two ids pinned to the same lane: with 64 ids over the lane count
@@ -1894,7 +1893,7 @@ mod tests {
     }
     // The next observation is the explicit overload behavior: the
     // runner is parked, the inbox is full, so the observation is
-    // dropped with a warn instead of accumulating.
+    // dropped with a warn.
     let overflow_ran = Arc::new(AtomicBool::new(false));
     let overflow = Arc::clone(&overflow_ran);
     lanes.schedule(
@@ -1932,8 +1931,8 @@ mod tests {
   }
 
   /// The resource-observer half: awaiting
-  /// [`notify_resource_observers`] only schedules onto the lanes — the
-  /// write task never waits on observer code — and one resource's
+  /// [`notify_resource_observers`] only schedules onto the lanes (the
+  /// write task never waits on observer code), and one resource's
   /// observations keep their commit order on the resource's pinned
   /// lane.
   #[tokio::test]
@@ -1984,7 +1983,7 @@ mod tests {
     notify_resource_observers(&lanes.scheduler(), &[Arc::clone(&hook)], &second).await;
     // Awaiting the call performed only the scheduling: on this test's
     // single-threaded runtime the lane runners have not been polled,
-    // so neither observation has run — the write task moved on.
+    // so neither observation has run: the write task moved on.
     assert!(
       calls.lock().expect("hook calls").is_empty(),
       "scheduling awaited an observer"
@@ -2009,9 +2008,8 @@ mod tests {
     );
   }
 
-  /// A table whose lock was poisoned reports the typed internal error
-  /// instead of posing as an empty page: the read never invents "no
-  /// tasks" out of a broken table.
+  /// A table whose lock was poisoned reports the typed internal error:
+  /// the read never invents "no tasks" out of a broken table.
   #[test]
   fn page_views_reports_a_poisoned_table_instead_of_an_empty_page() {
     let mut harness = Harness::new();

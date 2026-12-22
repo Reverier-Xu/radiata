@@ -1,10 +1,9 @@
 //! Public ABI freeze proof.
 //!
-//! The `scripts/verify-*.sh` ABI lanes were consolidated here: one test
-//! renders the crate's public API with the pinned `cargo-public-api`
-//! release and compares it byte-for-byte against the approved 0.1 baseline,
-//! then asserts the stable semantic anchors and the forbidden
-//! implementation types.
+//! One test renders the crate's public API with the pinned
+//! `cargo-public-api` release and compares it byte-for-byte against the
+//! approved 0.1 baseline, then asserts the stable semantic anchors and the
+//! forbidden implementation types.
 //!
 //! The check is `#[ignore]`d because it needs `cargo-public-api 0.52.0` and
 //! a nightly rustdoc, which the ordinary test matrix does not carry. The
@@ -20,7 +19,7 @@ use std::{path::Path, process::Command};
 /// The approved freeze rendering; regenerated deliberately, never by drift.
 const BASELINE: &str = "tests/fixtures/public-api/baseline-0.1.txt";
 
-/// Exported names the facade must never re-introduce.
+/// Exported names the public ABI must never carry.
 const SUPERSEDED_EXPORTS: &[&str] = &[
   "radiata::NeighborPolicy",
   "radiata::NeighborPlan",

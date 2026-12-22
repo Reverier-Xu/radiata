@@ -1,26 +1,26 @@
-//! The sync-budget lane: the R4 acceptance harness.
+//! The sync-budget harness.
 //!
-//! A deterministic engine-level mesh that mirrors the plane's five
+//! A deterministic engine-level mesh that mirrors the plane's
 //! attachment points (prime, debounced local change, fan-out, cadence
 //! ROOT rotation, drain) over one lane and measures the three budget
-//! invariants the proposal §9 V1 gate names:
+//! invariants the proposal's section 9 names:
 //!
-//! 1. **payload delivery redundancy** — row bytes that actually crossed an edge
-//!    over the row bytes a full-convergence run strictly needed (each row ×
-//!    each node that lacked it, exactly once): ≤ 1.05× on the no-loss
+//! 1. **payload delivery redundancy**: row bytes that actually crossed an edge
+//!    over the row bytes a full-convergence run strictly needed (each row at
+//!    each node that lacked it, exactly once): <= 1.05x on the no-loss
 //!    steady-state matrices;
-//! 2. **hint traffic** — the summary bytes of HINT messages (the piggyback's
-//!    row bytes are payload, so they count on the ledger above, not here)
-//!    within `changes × degree × HINT_BUDGET_BYTES`;
-//! 3. **loss convergence** — with a deterministic 20% message drop, the full
-//!    trigger layer converges no slower than the baseline with the eager-delta
-//!    knob off (the pre-R4 engine behavior).
+//! 2. **hint traffic**: the summary bytes of HINT messages (the piggyback's row
+//!    bytes are payload, so they count on the ledger above, not here) within
+//!    `changes * degree * HINT_BUDGET_BYTES`;
+//! 3. **loss convergence**: with a deterministic 20% message drop, the full
+//!    trigger layer converges no slower than the same mesh with the eager-delta
+//!    knob off.
 //!
 //! The harness is engine-level on purpose: the redundancy and hint
 //! budgets are properties of the negotiation discipline itself, and the
 //! full-suite equivalence lanes (membership, chaos, scale) carry the
 //! plane/session/store layers above it. n = 256 is one matrix cell
-//! here, not a forty-minute lane.
+//! here.
 
 #![cfg(test)]
 
@@ -39,7 +39,7 @@ use crate::{
   sync_common::DETECTION_CADENCE_TICKS,
 };
 
-/// The mesh degree k: a ring plus the half-turn chord — every node
+/// The mesh degree k: a ring plus the half-turn chord, so every node
 /// reaches the whole mesh in at most two hops, the shape the
 /// connection-degree plane maintains at small n.
 const DEGREE: usize = 2;
@@ -48,7 +48,7 @@ const DEGREE: usize = 2;
 /// at most this many summary bytes. A single-range hint is ~40 bytes on
 /// the wire; the bound allows a coalesced multi-range hint (~17 bytes
 /// per range) with generous headroom while still catching the failure
-/// this gate exists for — a hint per row (or per tick per edge of an
+/// this gate exists for: a hint per row (or per tick per edge of an
 /// unchanged catalog) blows it by an order of magnitude.
 const HINT_BUDGET_BYTES: usize = 200;
 
@@ -91,9 +91,9 @@ struct Frame {
 #[derive(Default)]
 struct Ledger {
   /// Row bytes that actually crossed an edge and landed (ROWS payloads
-  /// plus eager-delta piggybacks): counted at delivery only — a frame
+  /// plus eager-delta piggybacks): counted at delivery only: a frame
   /// a dead session swallowed (the reconnect partition window) is
-  /// emission, not delivery, and the redundancy numerator counts what
+  /// emission, and the redundancy numerator counts what
   /// the receiver took.
   row_bytes_delivered: usize,
   /// The summary bytes of hint messages (message size minus the
@@ -109,8 +109,8 @@ struct Ledger {
   rows_bytes: usize,
   rows_messages: usize,
   eager_hints: usize,
-  /// The duplicate-delivery oracle: each delivered row's sender→receiver
-  /// edge, counted per (row, edge) — a count above one is redundant
+  /// The duplicate-delivery oracle: each delivered row's sender->receiver
+  /// edge, counted per (row, edge): a count above one is redundant
   /// delivery the redundancy bound must absorb or the design must fix.
   row_deliveries: BTreeMap<(usize, usize, Vec<u8>), usize>,
 }
@@ -168,7 +168,7 @@ impl Ledger {
       .copied()
       .sum();
     let unique = self.row_deliveries.len();
-    // One exemplar row's full delivery trace (edges as from→to).
+    // One exemplar row's full delivery trace (edges as from->to).
     let exemplar = self
       .row_deliveries
       .keys()
@@ -198,7 +198,7 @@ impl Ledger {
 
 /// One simulated node: its applied store, one engine per directed
 /// session, and the per-lane held sets (the pull-serialization
-/// discipline the plane enforces — one negotiation per lane per node:
+/// discipline the plane enforces: one negotiation per lane per node, so
 /// held hints and held root-exchange drives release when the lane goes
 /// quiet).
 struct Node {
@@ -250,8 +250,8 @@ struct Mesh {
   frames: VecDeque<Frame>,
   dropped: u64,
   ledger: Ledger,
-  /// The R4 trigger knobs: eager-delta on (the full layer) or off (the
-  /// pre-R4 baseline the loss matrix compares against).
+  /// The eager-delta knob: on (the full trigger layer) or off (the
+  /// baseline the loss matrix compares against).
   eager: bool,
   tick: u64,
   /// The diagnostic label of the cell (mesh size and shape).
@@ -261,8 +261,8 @@ struct Mesh {
 impl Mesh {
   fn new(nodes: usize, eager: bool) -> Self {
     // The symmetric degree-2 ring: an undirected edge set (both ring
-    // directions), so every session the mesh simulates is mutual —
-    // a directed edge list would leave the receiver's engine-for-peer
+    // directions), so every session the mesh simulates is mutual: a
+    // directed edge list would leave the receiver's engine-for-peer
     // empty and it would pull the row back from its own propagation.
     let edges: Vec<Vec<usize>> = (0..nodes)
       .map(|index| {
@@ -405,7 +405,7 @@ impl Mesh {
       // already delivered (the reconnect double-pull). Roots are cheap
       // and cadence-refreshed, so the drop costs one quiet window of
       // peer-view latency, never correctness. Responses (offer, need,
-      // rows, done) always process — a peer's negotiation must never
+      // rows, done) always process: a peer's negotiation must never
       // wait on ours, or two nodes holding each other deadlock.
       let hold = match &message {
         Message::Hint { lane, ranges, .. }
@@ -529,8 +529,8 @@ impl Mesh {
   }
 
   /// Brings one node back: the next tick's prime fills both directions'
-  /// engines with the full row sets and opens with gated ROOT exchanges
-  /// — the session-establishment contract under the per-lane
+  /// engines with the full row sets and opens with gated ROOT exchanges:
+  /// the session-establishment contract under the per-lane
   /// serialization.
   fn heal(&mut self, index: usize) {
     for peer in self.edges[index].clone() {
@@ -624,9 +624,9 @@ fn steady_cell(nodes: usize, batch: usize, ticks: usize, reconnect: bool) -> (f6
   let necessary = mesh.necessary_row_bytes(written, row_bytes);
   let redundancy = mesh.ledger.row_bytes_delivered as f64 / necessary as f64;
   // The hint budget normalizes per change per session edge (the
-  // proposal's O(changes × k × ~40 B): an epidemic change crosses every
-  // node's k sessions once, so the denominator is changes × nodes ×
-  // degree, not the writer's degree alone).
+  // proposal's O(changes * k * ~40 B): an epidemic change crosses every
+  // node's k sessions once, so the denominator is changes * nodes *
+  // degree).
   let hint_per_change_edge =
     mesh.ledger.hint_summary_bytes as f64 / (changes * nodes * DEGREE) as f64;
   (redundancy, hint_per_change_edge, mesh.ledger.breakdown())
@@ -657,14 +657,13 @@ fn loss_cell(nodes: usize, batch: usize) -> (u64, u64) {
   (run(true), run(false))
 }
 
-/// The budget matrix: six of the nine cells in the n ∈ {8, 64, 256} ×
-/// single-row / batch16 / reconnect cross product. Covered: n=8 in all
-/// three shapes, n=64 single-row and batch16, and n=256 single-row. The
-/// three remaining cells — n=64 reconnect, n=256 batch16, and n=256
-/// reconnect — stay uncovered as a deliberate duration trade-off, the
-/// same stance the module header takes by keeping n=256 to a single
-/// matrix cell. The redundancy and hint budgets hold on every covered
-/// cell.
+/// The budget matrix: six of the nine cells of the cross product of
+/// n = {8, 64, 256} with the single-row / batch16 / reconnect shapes.
+/// Covered: n=8 in all three shapes, n=64 single-row and batch16, and
+/// n=256 single-row. The three remaining cells (n=64 reconnect, n=256
+/// batch16, and n=256 reconnect) stay uncovered as a deliberate duration
+/// trade-off, and the module header keeps n=256 to a single matrix cell.
+/// The redundancy and hint budgets hold on every covered cell.
 #[test]
 fn sync_budget_matrix_payload_redundancy_and_hint_traffic() {
   // (nodes, batch per tick, ticks, reconnect)
@@ -708,9 +707,8 @@ fn sync_budget_matrix_payload_redundancy_and_hint_traffic() {
 }
 
 /// The loss matrix: under a deterministic 20% drop the full trigger
-/// layer converges no slower than the eager-off baseline (the pre-R4
-/// engine behavior) — eager-delta only ever adds a delivery
-/// opportunity, never a dependency.
+/// layer converges no slower than the eager-off baseline; eager-delta
+/// only ever adds a delivery opportunity, never a dependency.
 #[test]
 fn sync_budget_loss_convergence_not_worse_than_baseline() {
   for (nodes, batch) in [(8_usize, 4_usize), (64, 16)] {
@@ -729,13 +727,12 @@ fn sync_budget_loss_convergence_not_worse_than_baseline() {
   }
 }
 
-/// The harness's rotation schedule is the plane's, not a private copy:
-/// the cadence boundary, the held-hint cap, and the ROOT window are the
-/// owner constants, so a change to any of them moves the harness with
-/// the plane instead of leaving it to measure a discipline the plane no
-/// longer runs. The boundary and the window are also observed on a
-/// quiet mesh: no ROOT crosses before the cadence tick, and the boundary
-/// tick opens exactly one bounded window per node.
+/// The harness reads the plane's own rotation schedule: the cadence
+/// boundary, the held-hint cap, and the ROOT window are the owner
+/// constants, so a change to any of them moves the harness with the
+/// plane. The boundary and the window are also observed on a quiet
+/// mesh: no ROOT crosses before the cadence tick, and the boundary tick
+/// opens exactly one bounded window per node.
 #[test]
 fn the_budget_rotation_reads_the_plane_owners() {
   assert_eq!(DETECTION_CADENCE_TICKS, 32, "the ROOT rotation boundary");

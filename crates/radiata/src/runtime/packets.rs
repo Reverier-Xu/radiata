@@ -1,7 +1,7 @@
 //! The outbound packet plane: the admission state that resolves one
 //! request's destination and first hop, records the route, and records
 //! bounded terminal route failures so asynchronous senders can observe
-//! them — all off the supervisor's control loop. A request whose resolved
+//! them, all off the supervisor's control loop. A request whose resolved
 //! destination is the local node resolves to the pump's local delivery
 //! leg: the node admits it through the same body an inbound open uses and
 //! consumes it in-process, with no session and no first hop.
@@ -31,35 +31,35 @@ use crate::{
 
 /// One admitted route handed back to the control loop: the loop owns the
 /// outbound pump `JoinSet`, so the admission task that resolved and
-/// recorded the route returns the ready request instead of spawning the
-/// pump itself. The route record already landed when the handoff exists,
+/// recorded the route returns the ready request and the loop spawns the
+/// pump. The route record already landed when the handoff exists,
 /// which is what preserves record-before-pump ordering across the
 /// handoff.
 /// One admitted route handed back to the control loop: the loop owns the
 /// outbound pump `JoinSet`, so the admission task that resolved and
-/// recorded the route returns the ready request instead of spawning the
-/// pump itself. The route record already landed when the handoff exists,
+/// recorded the route returns the ready request and the loop spawns the
+/// pump. The route record already landed when the handoff exists,
 /// which is what preserves record-before-pump ordering across the
 /// handoff.
 pub(super) struct PumpHandoff {
   /// The resolved delivery leg: the stream's next hop. A session leg
   /// rides the resolved first-hop session's frame queue; the local leg
-  /// admits and consumes the stream in-process — no session, no first
+  /// admits and consumes the stream in-process: no session, no first
   /// hop, and no route envelope.
   pub(super) leg: DeliveryLeg,
   pub(super) request: OutboundRequest,
-  /// The decided route — the planned path and the topology graph that
-  /// observes its outcome — or `None` for a direct delivery (a local
+  /// The decided route (the planned path and the topology graph that
+  /// observes its outcome), or `None` for a direct delivery (a local
   /// destination, or a remote one over its own session).
   pub(super) route: Option<PlannedRoute>,
 }
 
 /// The admission plane's collaborators, cloned off the supervisor so one
 /// request's target resolution, descriptor validation, first-hop
-/// selection, and route record run in a spawned admission task instead
-/// of the control loop: a caller-supplied policy that never resolves parks
-/// one bounded admission slot — never a
-/// control read, another packet's admission, or shutdown.
+/// selection, and route record run in a spawned admission task, keeping
+/// the control loop free: a caller-supplied policy that never resolves
+/// parks one bounded admission slot while control reads, other packets'
+/// admission, and shutdown keep flowing.
 ///
 /// The node's identity context deliberately does not live here: it
 /// carries the store handle, and a long-lived clone would outlast the
@@ -152,8 +152,8 @@ impl PacketAdmission {
     }
     // The stream's routing policy resolves here, before the node-level
     // route policy plans a path: an unregistered tag fails typed at
-    // admission instead of silently routing direct. A poisoned registry
-    // lock is an internal fault, not a routing refusal, so it propagates.
+    // admission. A poisoned registry lock is an internal fault, not a
+    // routing refusal, so it propagates.
     let stream_policy = match self.extensions.routing_policy(request.routing_policy.tag()) {
       Ok(Some(policy)) => policy,
       Ok(None) => {
@@ -169,8 +169,8 @@ impl PacketAdmission {
         trace_id.clone(),
       )));
     // The local node is both endpoints: the stream rides the pump's local
-    // leg — admitted through the same body an inbound open uses and
-    // consumed in-process — so no session lookup, first-hop selection, or
+    // leg (admitted through the same body an inbound open uses and
+    // consumed in-process), so no session lookup, first-hop selection, or
     // route envelope applies. A local target therefore works on an
     // isolated node with no sessions at all.
     if destination == self.local {
@@ -319,8 +319,7 @@ impl PacketAdmission {
 
   /// Terminates a handoff the control loop can no longer start because
   /// it is going away: the recorded route becomes the typed shutdown
-  /// failure and the awaiting sender observes the same kind instead of a
-  /// dangling admission decision.
+  /// failure and the awaiting sender observes the same kind.
   pub(super) fn reject_shutdown(&self, handoff: PumpHandoff) {
     let request = handoff.request;
     self.record_route_failure(&request.trace_id, ErrorKind::ShuttingDown);
@@ -328,8 +327,8 @@ impl PacketAdmission {
   }
 
   /// The loop is alive but too busy to take the handoff inside the
-  /// bounded wait: the request observes typed backpressure instead of
-  /// parking its admission slot behind a stalled loop.
+  /// bounded wait: the request observes typed backpressure so the
+  /// admission slot never parks behind a stalled loop.
   pub(super) fn reject_overloaded(&self, handoff: PumpHandoff) {
     let request = handoff.request;
     self.record_route_failure(&request.trace_id, ErrorKind::Overloaded);
@@ -339,7 +338,7 @@ impl PacketAdmission {
   /// Records one bounded terminal route failure for an outbound trace so
   /// asynchronous senders can observe it through `GetRoute`: identity and
   /// typed failure only, never a body or a fabricated selected node. An
-  /// already-tracked route keeps its real selected node — only the state
+  /// already-tracked route keeps its real selected node: only the state
   /// moves to the typed failure.
   fn record_route_failure(&self, trace_id: &TraceId, kind: ErrorKind) {
     record_terminal_failure(&self.routes, self.route_capacity, trace_id, kind);
@@ -351,7 +350,7 @@ impl PacketAdmission {
   }
 
   /// Resolves one route plan for a routed first hop. The stream's own
-  /// routing policy plans it; a policy that defers (`Ok(None)` — the
+  /// routing policy plans it; a policy that defers (`Ok(None)`, the
   /// built-in direct policy's whole behavior) hands the plan back to the
   /// node-level route policy. The returned path is validated at this
   /// boundary: non-empty, duplicate-free, inside the hop budget, ending
@@ -375,7 +374,7 @@ impl PacketAdmission {
     {
       Some(path) => path,
       // The stream's policy deferred: the node-level route policy keeps
-      // planning (the direct policy's lane — no tag is special-cased).
+      // planning (the direct policy's lane: no tag is special-cased).
       None => {
         let tag = self.route_policy.clone();
         match resolve_plan(
@@ -411,7 +410,7 @@ impl PacketAdmission {
   /// Resolves one matching-node target to exactly one eligible
   /// destination: the registered load-balancing policy selects among the
   /// incrementally streamed candidates, and core independently validates
-  /// the pick against the authoritative descriptors — an unknown or
+  /// the pick against the authoritative descriptors: an unknown or
   /// nonmatching node fails closed before any frame moves.
   async fn select_matching_destination(
     &self, context: &Arc<LocalIdentityContext>, selector: &Selector,

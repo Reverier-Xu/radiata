@@ -1,7 +1,8 @@
 //! Opaque directed packet streams.
 //!
-//! The data-plane unit is an opaque packet stream, not an application
-//! request or response. [`crate::NodeHandle::open_stream`] allocates the
+//! The data-plane unit is an opaque packet stream; core carries no
+//! application request or response semantics for it.
+//! [`crate::NodeHandle::open_stream`] allocates the
 //! core-generated [`TraceId`] synchronously and performs no body delivery;
 //! [`OutboundStream::send_sync`] waits only for the destination's
 //! current-process admission acknowledgement, while
@@ -45,15 +46,15 @@ use crate::{
 /// The caller-selected routing policy for one stream: the canonical tag
 /// of a policy registered in the node's
 /// [`ExtensionRegistry`](crate::ExtensionRegistry). The tag resolves at
-/// admission, so an unregistered policy fails typed there instead of
-/// silently falling back.
+/// admission, so an unregistered policy fails there with its typed
+/// error.
 ///
 /// The built-in [`RoutingPolicy::DIRECT`] policy never relays: a stream
 /// under it is delivered over the authenticated session to the exact
 /// destination node, and the node's configured route policy plans the
-/// route when the destination is not directly connected (the pre-policy
-/// behavior). Any other registered policy plans the route for its stream
-/// itself, and its plan is carried in the packet's route envelope.
+/// route when the destination is not directly connected. Any other
+/// registered policy plans the route for its stream itself, and its plan
+/// is carried in the packet's route envelope.
 /// Selection among label-matching members is a separate concern:
 /// [`StreamTarget::MatchingNodes`] with the registered load balancer.
 #[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -70,7 +71,7 @@ impl RoutingPolicy {
   /// Parses one routing-policy tag: any canonical qualified tag. The
   /// built-in policies live under the built-in domain's
   /// `route-policies` category; a caller-defined policy is any tag under
-  /// a caller-owned domain — exactly the registration key of the
+  /// a caller-owned domain: exactly the registration key of the
   /// caller's [`crate::RouteNextHop`] implementation.
   pub fn parse(value: &str) -> Result<Self> {
     Ok(Self(QualifiedTag::parse(value)?))
@@ -149,11 +150,11 @@ pub enum StreamTarget {
 
 /// Validates the caller-named path shape before any delivery work: it
 /// must be non-empty, duplicate-free, end at the destination, and carry at
-/// most `max_hops` relays — that is, at most `max_hops + 1` entries, since
+/// most `max_hops` relays, which is at most `max_hops + 1` entries, since
 /// the origin's dispatch consumes no budget and arrival is checked before
-/// it — inside the core path bound. Admission then validates reachability:
-/// every hop must be a known member, and the first hop a live session this
-/// node can send over.
+/// it; the core path bound also applies. Admission then validates
+/// reachability: every hop must be a known member, and the first hop a
+/// live session this node can send over.
 pub(crate) fn validate_caller_path(
   destination: &NodeId, path: &[NodeId], max_hops: u32,
 ) -> Result<()> {
@@ -179,7 +180,7 @@ pub struct StreamPolicy {
 impl StreamPolicy {
   /// Selects a routing policy and a nonzero hop budget. The policy tag is
   /// resolved against the extension registry at admission, so a tag no
-  /// registration names fails there instead of silently routing direct.
+  /// registration names is rejected there.
   pub fn new(routing_policy: RoutingPolicy, max_hops: u32) -> Result<Self> {
     if max_hops == 0 {
       return Err(Error::invalid_input("stream hop budget"));
@@ -435,8 +436,8 @@ impl PacketReplyContext {
 /// An admitted incoming packet stream handed to the registered
 /// [`crate::PacketConsumer`]. `source` is the origin the frame claims and
 /// `destination` is this node; each hop authenticates its immediate
-/// predecessor, so the origin identity is hop-attested, not end-to-end.
-/// The body preserves wire order.
+/// predecessor, so the origin identity is hop-attested and unverified end
+/// to end. The body preserves wire order.
 pub struct IncomingStream {
   source: NodeId,
   destination: NodeId,
@@ -518,7 +519,7 @@ impl IncomingStream {
   /// Derives a caller-owned return stream to the authenticated source
   /// under an explicit relay budget: the endpoints are swapped, the
   /// incoming `TraceId` is reused, and exactly like
-  /// [`Self::derive_return_stream`] the caller owns every reply meaning —
+  /// [`Self::derive_return_stream`] the caller owns every reply meaning:
   /// the protocol, the body, and any correlation between the two
   /// directions.
   ///
@@ -529,10 +530,10 @@ impl IncomingStream {
   /// destination that is not, so the same call is correct on direct and
   /// relayed return paths. Use
   /// this variant when the source of the incoming stream is not a direct
-  /// peer — a request that arrived over a relay chain must be answered
-  /// over one — and keep [`Self::derive_return_stream`] when the source
-  /// is directly connected or a single relay away, where the implicit
-  /// one-hop budget already covers the return path.
+  /// peer, since a request that arrived over a relay chain must be
+  /// answered over one. Keep [`Self::derive_return_stream`] when the
+  /// source is directly connected or a single relay away, where the
+  /// implicit one-hop budget already covers the return path.
   ///
   /// An exhausted budget ends the reply with a typed delivery failure at
   /// this node; core never continues a reply past the caller's budget.
@@ -541,8 +542,8 @@ impl IncomingStream {
   /// exactly-once or guaranteed: a forwarding hop heals a mid-route
   /// dead end through its bounded branch search, but a first hop that
   /// walks into a dead-end subtree fails the reply at this node, so a
-  /// reply that must arrive is retried by the caller — a fresh trace
-  /// per attempt walks a different relay path. The routing chapter of
+  /// reply that must arrive is retried by the caller: a fresh trace per
+  /// attempt walks a different relay path. The routing chapter of
   /// the [`guide`](crate::guide) states the full delivery contract.
   ///
   /// ```
@@ -687,7 +688,7 @@ impl RouteStatusView {
   }
 
   /// The route trace id; the handle already carries the same identity, so
-  /// this accessor derives from it instead of duplicating the field.
+  /// this accessor derives from it and keeps no duplicate field.
   pub fn trace_id(&self) -> &TraceId {
     self.handle.trace_id()
   }
@@ -755,8 +756,8 @@ pub(crate) enum StreamItem {
   End,
   /// A relay-synthesized truncated terminal: the sending leg died
   /// mid-stream. Ends the body prefix without the completed sentinel,
-  /// so the body stream surfaces exactly one typed `StreamInterrupted`
-  /// — the same shape as a dropped channel.
+  /// so the body stream surfaces exactly one typed `StreamInterrupted`,
+  /// the same shape as a dropped channel.
   Interrupted,
 }
 
@@ -798,7 +799,7 @@ pub(crate) struct RouteRecord {
   pub(crate) bytes_forwarded: u64,
   pub(crate) updated_at: SystemTime,
   /// Core-internal control traffic (membership sync): routed
-  /// identically, but kept out of durable trace persistence — the pump
+  /// identically, but kept out of durable trace persistence: the pump
   /// receives no trace sink for it, and the read loop's late-failure
   /// revision must not write one either.
   pub(crate) internal: bool,
@@ -865,7 +866,7 @@ impl RouteRecord {
 /// reports before any frame moves (route-unavailable, shutting-down, and
 /// a selector or policy's own kind). The four kinds mapped explicitly
 /// keep their typed error; every other kind fails closed as an internal
-/// error instead of silently reading as a stream interruption.
+/// error and never reads as a stream interruption.
 pub(crate) fn ack_error(kind: ErrorKind) -> Error {
   match kind {
     ErrorKind::Unsupported => Error::unsupported("packet protocol"),
@@ -892,10 +893,10 @@ mod tests {
     crate::NodeId::parse(&format!("node-{value:021}")).unwrap()
   }
 
-  /// One admitted stream stand-in for the reply-derivation seam: the
-  /// derivation only reads the authenticated endpoints, the trace, and
-  /// the protocol registry, so the body channel and the routing-only
-  /// runtime client stay unused.
+  /// One admitted stream stand-in for reply derivation: the derivation
+  /// only reads the authenticated endpoints, the trace, and the protocol
+  /// registry, so the body channel and the routing-only runtime client
+  /// stay unused.
   fn incoming(
     source: &crate::NodeId, destination: &crate::NodeId, protocol: &crate::ProtocolTag,
   ) -> IncomingStream {
@@ -960,8 +961,7 @@ mod tests {
   }
 
   /// A zero-hop budget is not a routable reply: the explicit variant
-  /// rejects it at the derivation gate instead of building a stream that
-  /// could never be delivered.
+  /// rejects it at the derivation gate.
   #[test]
   fn derive_return_stream_with_hops_rejects_a_zero_budget() {
     let protocol = crate::ProtocolTag::parse("example.org/protocols/reply-test").unwrap();
@@ -975,7 +975,7 @@ mod tests {
   /// The admission-outcome mapping is pinned for every kind the delivery
   /// path produces: the wire ack kinds and the local pre-admission
   /// rejections keep their typed error, and any other kind fails closed
-  /// as an internal error instead of reading as a stream interruption.
+  /// as an internal error.
   #[test]
   fn ack_error_maps_every_reachable_admission_kind() {
     for (kind, expected) in [
@@ -1113,9 +1113,9 @@ mod tests {
   }
 
   /// A relay-synthesized interrupted terminal (a mid-stream death on the
-  /// sending leg) truncates the body with exactly one typed error — the
-  /// same shape as the dropped channel above — instead of completing it
-  /// normally.
+  /// sending leg) truncates the body with exactly one typed error, the
+  /// same shape as the dropped channel above, and emits no completed
+  /// sentinel.
   #[tokio::test]
   async fn channel_body_interrupted_terminal_is_one_typed_interruption() {
     let (sender, receiver) = tokio::sync::mpsc::channel(4);

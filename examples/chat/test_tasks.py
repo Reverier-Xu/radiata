@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Async-task scenarios for the chat example, driven from the user seat
 (HTTP) over the real mesh, after the scenario matrix: the declarative
-async operation model — every mutating verb admits a task that walks the
-phase machine inside the task manager — is made observable and stressed.
+async operation model, where every mutating verb admits a task that
+walks the phase machine inside the task manager, is made observable and
+stressed.
 
 S1 join storm    - 3 extra nodes spawn and join simultaneously; every
                    join-chat succeeds, the roster and the degree mesh
@@ -58,7 +59,7 @@ EXPECTED_KINDS = {
     "StopListener", "PutResource", "DeleteResource", "PatchNodeMetadata",
     "IssueCredential", "RotateCredential", "StartRecovery",
     "ApplyReceiptRetention", "SyncRound",
-    # Phase D core-owned controllers, visible as bounded task records:
+    # Core-owned controllers, visible as bounded task records:
     "TraceRetention", "ResourceRemovalRetention", "ReceiptRetention",
     "TombstoneCollection", "TriggerEvaluation", "RegisterTrigger",
     "RemoveTrigger",
@@ -161,7 +162,7 @@ def remove_chat_node(index: int):
 
 
 def dm_in_slo_box(sender: int, recipient: int, body: str) -> float:
-    """One DM end to end — send, view, user-driven receipt — asserted
+    """One DM end to end (send, view, user-driven receipt) asserted
     inside the per-sample latency box (mirrors the matrix's C3)."""
     started = time.monotonic()
     result = http("POST", sender, "/dm", {"to": f"u{recipient}", "body": body})
@@ -285,7 +286,7 @@ def s2_wedged_join_does_not_block_data_plane() -> None:
 def s3_task_observability() -> None:
     print("=== S3 task observability ===")
     # The task table is per process incarnation: task ids do not outlive
-    # a restart, and the matrix restarts c1, c2, c3, and c4 mid-run —
+    # a restart, and the matrix restarts c1, c2, c3, and c4 mid-run:
     # their original join tasks are legitimately gone (the recovery plane
     # re-connected them without an operator join). c5 is the one node
     # whose process survived every phase, so its own join task must still

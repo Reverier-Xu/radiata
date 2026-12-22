@@ -3,9 +3,9 @@
 //! identity-binding family.
 //!
 //! [`TrustBinding`] is the read view of one binding.
-//! `store::trusted_bindings` resolves the whole set — the verification
+//! `store::trusted_bindings` resolves the whole set as the verification
 //! basis for membership pages, cleanup tombstones, and session
-//! establishment — `store::paged_trust_ctx` pages it for the trust view,
+//! establishment; `store::paged_trust_ctx` pages it for the trust view,
 //! and `store::adopt_binding_ctx` commits one verified binding. There is
 //! no whole-set snapshot record: the bindings are the record, and a
 //! leave wipes them with the old identity.
@@ -57,7 +57,7 @@ mod tests {
   /// The paged trust view serves the adopted bindings in canonical node
   /// order across an offline restart: each store call opens and drops its
   /// own storage handle, so the second page reads a fresh open of the same
-  /// provider — the adopted bindings are the durable record, nothing else.
+  /// provider: the adopted bindings are the durable record, nothing else.
   #[tokio::test]
   async fn paged_trust_pages_the_adopted_bindings_after_restart() {
     use super::store;
@@ -96,13 +96,13 @@ pub(crate) mod store {
     storage::{MetadataStore, RowEnvelope},
   };
 
-  /// Whether the node carries terminal departure evidence — an
+  /// Whether the node carries terminal departure evidence: an
   /// owner-signed leave record or an issuer-signed cleanup tombstone.
   /// Terminal members are excluded from session establishment, and every
   /// admission-sensitive read shares this one gate. The evidence is
   /// operational, not permanent: the checkpoint GC reclaims a collected
   /// tombstone together with the pinned binding, and after that the
-  /// subject is simply unknown here — a fresh merge (the join-credential
+  /// subject is simply unknown here, and a fresh merge (the join-credential
   /// path) under a new key is the only revival.
   pub(crate) async fn peer_is_terminal(store: &MetadataStore, node: &NodeId) -> Result<bool> {
     Ok(
@@ -116,19 +116,19 @@ pub(crate) mod store {
   /// work (a locally revoked binding fails the same way, after the
   /// decode), the single authoritative binding decodes once, and the
   /// revocation gate has the final word. The one admission-time binding
-  /// resolution — session establishment signs against exactly this key.
+  /// resolution: session establishment signs against exactly this key.
   /// Reads the trusted member-mode binding for `peer` from durable
   /// storage.
   ///
   /// The typed contract distinguishes the two failure modes a dialer
   /// must not conflate: an **absent** binding is
-  /// [`ErrorKind::NotFound`](crate::ErrorKind::NotFound) — the peer is not
-  /// (yet) known here, which is a retryable convergence state while bindings
-  /// spread over sync, and the healing planes (recovery, connection-degree
-  /// maintenance) and caller retry policies treat it exactly that way — while
-  /// a binding that exists but fails to decode, contradicts the presented
-  /// key, or is revoked stays an authentication or revocation failure, which
-  /// is never retryable.
+  /// [`ErrorKind::NotFound`](crate::ErrorKind::NotFound), meaning the peer
+  /// is not (yet) known here. That is a retryable convergence state while
+  /// bindings spread over sync, and the healing planes (recovery,
+  /// connection-degree maintenance) and caller retry policies treat it
+  /// exactly that way. A binding that exists but fails to decode,
+  /// contradicts the presented key, or is revoked stays an authentication
+  /// or revocation failure, which is never retryable.
   pub(crate) async fn trusted_binding(store: &MetadataStore, peer: &NodeId) -> Result<PublicKey> {
     if peer_is_terminal(store, peer).await? {
       return Err(crate::Error::not_trusted("peer left"));
@@ -152,8 +152,8 @@ pub(crate) mod store {
   }
 
   /// Paged trust observations over the running node's metadata store:
-  /// distinct bindings from the authoritative identity-binding family —
-  /// the one durable binding representation — keyset-paginated in the
+  /// distinct bindings from the authoritative identity-binding family (the
+  /// one durable binding representation), keyset-paginated in the
   /// canonical node-text key order through the shared
   /// [`crate::paging::scan_paged`] loop: the continuation cursor is the
   /// page's last raw key, resumed strictly past it (one end-of-stream
@@ -187,7 +187,7 @@ pub(crate) mod store {
   /// The durable trusted bindings from the authoritative identity-binding
   /// family (`identity_binding_namespace`): every binding this node has
   /// committed from a verified grant or a binding adoption. This is the
-  /// single trusted-keys representation — it feeds membership page
+  /// single trusted-keys representation: it feeds membership page
   /// verification, the recovery online set, and the paged trust view
   /// alike.
   pub(crate) async fn trusted_bindings(
@@ -209,8 +209,8 @@ pub(crate) mod store {
   }
 
   /// Whether the store holds more than `count` trusted bindings, resolved
-  /// with an early-exit bounded read instead of a whole-population map
-  /// (the anti-entropy tick only needs to know whether membership exists).
+  /// with an early-exit bounded read (the anti-entropy tick only needs to
+  /// know whether membership exists).
   pub(crate) async fn has_more_than_bindings(store: &MetadataStore, count: usize) -> Result<bool> {
     let namespace = crate::identity::records::identity_binding_namespace()?;
     let snapshot = store.snapshot().await?;
@@ -231,7 +231,7 @@ pub(crate) mod store {
   }
 
   /// Commits one verified binding into the authoritative identity-binding
-  /// family — the single durable binding representation — so member-mode
+  /// family (the single durable binding representation), so member-mode
   /// dialing, page verification, and the trust view can all use it (the
   /// grant-carrying reconnect path). A node already bound to a different
   /// key is a key-substitution conflict and fails closed. A locally
@@ -282,8 +282,8 @@ pub(crate) mod store {
     // A discarded commit outcome would report the binding as adopted
     // without a committed outcome behind it: Conflict/Aborted
     // definitively did not land, and Unknown leaves durability
-    // indeterminate — the reconcile trust lane treats a surfaced
-    // conflict as skippable and everything else as evidence failure.
+    // indeterminate; the reconcile trust lane treats a surfaced conflict
+    // as skippable and everything else as evidence failure.
     crate::provider::commit_verdict(store.commit(transaction).await?, "trust binding adoption")?;
     // The adopted binding changes what every plane sends (descriptors
     // of the bound node become healable, the grant set grew): the write

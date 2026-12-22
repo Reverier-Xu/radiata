@@ -17,8 +17,8 @@ use crate::{
 };
 
 /// The bounded wait for the single commit slot: internal committers are
-/// short, so an entry wait queues a concurrent caller instead of surfacing
-/// the transient refusal. Keep it well under any caller-facing deadline.
+/// short, so an entry wait queues a concurrent caller. Keep it well under
+/// any caller-facing deadline.
 const ENTRY_WAIT_BOUND: Duration = Duration::from_secs(5);
 /// The commit-slot wait backstop: finish paths notify parked waiters
 /// directly, so the backoff only bounds a lost-wakeup path.
@@ -31,9 +31,9 @@ const ENTRY_WAIT_BACKOFF: Duration = Duration::from_millis(10);
 ///
 /// The exclusion is a plain fair async mutex, and the guard *is* the
 /// permit. It is deliberately not reentrant: a second acquisition by the
-/// same task — including the sibling leg of a `join!` — queues behind the
-/// holder instead of silently sharing the section. A flow that spans
-/// helper calls owns exactly one permit and passes it down as
+/// same task (including the sibling leg of a `join!`) queues behind the
+/// holder. A flow that spans helper calls owns exactly one permit and
+/// passes it down as
 /// `&WriterPermit<'_>`, so every read-decide-commit section has one
 /// explicit owner.
 #[derive(Debug)]
@@ -65,21 +65,21 @@ pub(crate) struct MetadataStore {
   /// behind one permit (see [`WriterPermit`]).
   writer: tokio::sync::Mutex<()>,
   /// Wakes commit-slot waiters when the state returns to Ready (or an
-  /// awaitable frozen outcome lands), so entry waits park instead of
-  /// polling. The backoff sleep stays as a lost-wakeup backstop.
+  /// awaitable frozen outcome lands), so entry waits park. The backoff
+  /// sleep stays as a lost-wakeup backstop.
   ready_notify: tokio::sync::Notify,
   clock: Arc<dyn WallClock>,
   receipt_retention: Duration,
   /// The retention pass' in-memory resumption cursor (see
   /// `receipt::RetentionScanCursor`): each bounded pass resumes after
   /// the last key it examined in either eligibility scan (anchor or
-  /// retention candidate) instead of rescanning the same retained
-  /// prefix forever.
+  /// retention candidate), so each pass starts after the retained prefix
+  /// it already examined.
   retention_scan_cursor: receipt::RetentionScanCursor,
   /// The metadata change signal: one `notify_waiters` per committed
   /// metadata change a durable watcher follows, so a parked watcher waits
-  /// between commits instead of polling the durable rows. The signal is a
-  /// wake-up only — the durable rows stay the source of truth — so a
+  /// between commits. The signal is a wake-up only: the durable rows stay
+  /// the source of truth, so a
   /// missed wake-up costs one extra read, never a lost change, and the
   /// commit path never blocks on a consumer. The signal is deliberately
   /// domain-neutral: the store knows nothing about which domain's watcher
@@ -88,20 +88,20 @@ pub(crate) struct MetadataStore {
   /// The register-install epoch: one monotonic bump per installed
   /// resource record commit (see [`Self::note_local_write`]), so
   /// the sync driver observes local catalog changes with one atomic
-  /// load per tick instead of a catalog scan.
+  /// load per tick.
   register_epoch: std::sync::atomic::AtomicU64,
-  /// The per-namespace write epochs: `namespace → the register epoch
-  /// of its latest noted write`. The reconciliation plane reads the
-  /// namespaces advanced past its per-lane watermark and rescans only
-  /// those lanes — the incremental successor of the whole-catalog
-  /// rescan the single counter used to force. Un-namespaced notes
-  /// (see [`Self::note_local_write`]) are recorded separately so the
-  /// plane can fall back to a full rescan and never miss a change.
+  /// The per-namespace write epochs: one map from namespace to the
+  /// register epoch of its latest noted write. The reconciliation plane
+  /// reads the namespaces advanced past its per-lane watermark and
+  /// rescans only those lanes, so a tick's work follows the lanes that
+  /// moved. Un-namespaced notes (see [`Self::note_local_write`]) are
+  /// recorded separately so the plane can fall back to a full rescan and
+  /// never miss a change.
   namespace_epochs: std::sync::Mutex<std::collections::BTreeMap<crate::StoreNamespace, u64>>,
   /// The latest register epoch carrying an un-namespaced note: a
   /// change whose namespace is unknown degrades the plane's
-  /// incremental scan to the full rescan (the pre-incremental
-  /// semantics), so no write can hide behind an untracked bump.
+  /// incremental scan to the full rescan, so no write can hide behind
+  /// an untracked bump.
   untracked_epoch: std::sync::atomic::AtomicU64,
 }
 
@@ -143,8 +143,8 @@ impl Drop for ProviderCall<'_> {
 }
 
 impl MetadataStore {
-  /// Opens a fresh (or existing, plain-ready) metadata store. Test-only
-  /// today: production opens go through the journal-backed recovered and
+  /// Opens a fresh (or existing, plain-ready) metadata store. Test-only:
+  /// production opens go through the journal-backed recovered and
   /// pending-recovery paths instead.
   #[cfg(test)]
   pub(crate) async fn open(
@@ -236,10 +236,9 @@ impl MetadataStore {
   /// the sync drivers read the epoch once per tick
   /// ([`Self::register_epoch`]) and treat any advance as "some peer's
   /// diff may have changed", turning local writes into next-tick
-  /// pushes instead of one detection-cadence wait per hop. The note
+  /// pushes. The note
   /// carries no namespace, so the reconciliation plane's incremental
-  /// scan treats it as untracked and rescans every lane (the
-  /// pre-incremental semantics).
+  /// scan treats it as untracked and rescans every lane.
   pub(crate) fn note_local_write(&self) {
     use std::sync::atomic::Ordering;
     let epoch = self.register_epoch.fetch_add(1, Ordering::Relaxed) + 1;
@@ -249,7 +248,7 @@ impl MetadataStore {
   /// The namespaced variant of [`Self::note_local_write`]: the note
   /// names the store namespace the write landed in, so the
   /// reconciliation plane can rescan exactly the lane whose key space
-  /// changed instead of every lane.
+  /// changed.
   pub(crate) fn note_local_write_in(&self, namespace: &crate::StoreNamespace) {
     use std::sync::atomic::Ordering;
     let epoch = self.register_epoch.fetch_add(1, Ordering::Relaxed) + 1;
@@ -266,9 +265,9 @@ impl MetadataStore {
   /// The namespaces whose latest noted write carries an epoch past
   /// `since`, plus whether any untracked write landed past it. `None`
   /// for the second element means "nothing untracked advanced"; `Some`
-  /// means the caller must treat every namespace as dirty — the
+  /// means the caller must treat every namespace as dirty: the
   /// full-rescan fallback that keeps the incremental path from ever
-  /// missing a change the single counter would have caught.
+  /// missing a change.
   pub(crate) fn dirty_namespaces_since(
     &self, since: u64,
   ) -> (
@@ -296,8 +295,8 @@ impl MetadataStore {
   /// one family tag (the `storage::families` constants) and notes the
   /// write in its namespace. The tags are validated constants, so the
   /// resolution cannot fail in practice; the unreachable error path
-  /// falls back to the untracked full-rescan note rather than dropping
-  /// the write signal.
+  /// falls back to the untracked full-rescan note so the write signal
+  /// is never dropped.
   pub(crate) fn note_local_write_tag(&self, tag: &'static str) {
     match crate::storage::families::namespace(tag) {
       Ok(namespace) => self.note_local_write_in(&namespace),
@@ -339,8 +338,7 @@ impl MetadataStore {
   /// a read-decide-commit section on this store, so a snapshot taken
   /// under the permit stays authoritative until the caller's commit
   /// lands. The permit is owned explicitly: helpers that must run inside
-  /// the same section take `&WriterPermit<'_>` instead of acquiring
-  /// again; see [`WriterPermit`].
+  /// the same section take `&WriterPermit<'_>`; see [`WriterPermit`].
   pub(crate) async fn write_permit(&self) -> WriterPermit<'_> {
     WriterPermit {
       _section: self.writer.lock().await,
@@ -355,8 +353,8 @@ impl MetadataStore {
   /// `NotReady` refusal (a second in-flight state-machine entry) parks
   /// until a finish path notifies, with the short backoff as a
   /// lost-wakeup backstop; either way the entry is re-checked before
-  /// waiting again. Past the bound the refusal surfaces instead of
-  /// queueing forever, and any non-NotReady error is never retried.
+  /// waiting again. Past the bound the refusal surfaces, and any
+  /// non-NotReady error is never retried.
   async fn wait_for_entry<R>(
     &self, deadline: std::time::Instant,
     mut begin: impl FnMut() -> std::result::Result<R, crate::Error>,
@@ -386,7 +384,7 @@ impl MetadataStore {
     // with NotReady. Every internal committer (anti-entropy ticks,
     // descriptor ensures, key intents) is short and always restores the
     // Ready state, so a bounded entry wait turns the transient refusal
-    // into queueing instead of pushing retry policy onto every caller.
+    // into queueing for the caller.
     // A caller that truly cannot wait still observes NotReady after the
     // bound, and a user-visible Conflict/Aborted outcome is never masked:
     // only the entry refusal is retried, never the commit itself.
@@ -426,8 +424,8 @@ impl MetadataStore {
         if transaction != pending.transaction || operation_digest != pending.digest {
           // The slot still holds an indeterminate outcome (the provider
           // reported Unknown for some transaction), so it must go through
-          // the proper frozen-state finish instead of being dropped:
-          // dropping the call here would settle the freeze silently.
+          // the proper frozen-state finish: dropping the call here would
+          // settle the freeze silently.
           tracing::warn!(
             transaction = %pending.transaction,
             reported = %transaction,
@@ -464,11 +462,10 @@ impl MetadataStore {
 
   pub(crate) async fn reconcile(&self) -> Result<ReconcileOutcome> {
     // The same bounded entry wait as commit: a reconcile racing an
-    // in-flight commit waits for the frozen slot instead of surfacing
-    // the transient refusal to callers. A ready store, by contrast, has
-    // no in-doubt commit at all: the refusal is semantic and final (no
-    // state change can make this transaction reconcilable), so it
-    // surfaces immediately instead of parking for the full bound.
+    // in-flight commit waits for the frozen slot. A ready store, by
+    // contrast, has no in-doubt commit at all: the refusal is semantic
+    // and final (no state change can make this transaction reconcilable),
+    // so it surfaces immediately.
     if matches!(*self.lock_state()?, CommitState::Ready) {
       return Err(Error::not_ready("metadata storage reconcile"));
     }
@@ -536,7 +533,7 @@ impl MetadataStore {
   /// clears on its own, so the entry wait would park the whole bound with
   /// no diagnostic: name the pending transaction once per commit attempt
   /// (`settled_warned`), so the field report says which transaction needs
-  /// the reconcile. The in-flight case stays silent — it is a short
+  /// the reconcile. The in-flight case stays silent: it is a short
   /// internal commit the wait queues behind, and a line there would repeat
   /// on every entry retry.
   fn begin_commit(
@@ -670,24 +667,24 @@ impl MetadataStore {
   /// evidence and returns whether a journal was recovered.
   ///
   /// The journal record is committed atomically with its transaction, so
-  /// the provider's durable receipt — not this process's in-flight commit
-  /// slot — is the recovery authority. Reading the evidence deliberately
+  /// the provider's durable receipt is the recovery authority. Reading the
+  /// evidence deliberately
   /// bypasses the slot state machine: the slot exists to order this
   /// process's in-flight commits, while a journal residue is either a
   /// crash leftover or another flow's live residue, and both resolve from
   /// the same authoritative source on a ready store.
   ///
-  /// Outcomes: `Ok(true)` — the journal committed; the caller removes the
-  /// residue with `cleanup_pending_exact`. `Ok(false)` — nothing to
+  /// Outcomes: `Ok(true)`: the journal committed; the caller removes the
+  /// residue with `cleanup_pending_exact`. `Ok(false)`: nothing to
   /// recover (absent, or the owning flow cleaned it while the evidence
-  /// was being read). `Err` — the durable evidence contradicts the
+  /// was being read). `Err`: the durable evidence contradicts the
   /// atomic journal: the store stays frozen and fails closed (the
   /// `is_blocked` gate refuses admission-sensitive operations until an
   /// authoritative reopen reconciles it).
   ///
   /// Precondition: the journaled flow calling this holds the store's
   /// writer permit (every identity-side entry holds it for the whole
-  /// prologue→commit→cleanup flow). The unfreeze path mutates the commit
+  /// prologue, commit, and cleanup flow). The unfreeze path mutates the commit
   /// state outside the commit path, so two concurrent resolvers could
   /// otherwise interleave their evidence reads and verdicts.
   pub(crate) async fn resolve_pending_journal(&self, purpose: &str) -> Result<bool> {
@@ -712,7 +709,7 @@ impl MetadataStore {
       }
       Ok(_) => {
         // The evidence shows no committed receipt for the journaled
-        // identity — a contradiction with the atomic journal, unless the
+        // identity, a contradiction with the atomic journal, unless the
         // owning flow cleaned the residue while the evidence was being
         // read. Re-read the journal: gone means already resolved; still
         // present means the durable state contradicts the journal, and
@@ -771,12 +768,12 @@ impl MetadataStore {
   /// resolves.
   ///
   /// The resolution deletes the pending journal record for the frozen
-  /// purpose — paired, exactly as the normal pending cleanup pairs them,
+  /// purpose (paired, exactly as the normal pending cleanup pairs them,
   /// with removing the journal's receipt-reference token from the live
-  /// target receipt — in one atomic, never-journaled transaction and
+  /// target receipt) in one atomic, never-journaled transaction and
   /// only then unfreezes the store, so a crash at any point leaves the
   /// store either still frozen with its journal or cleanly unfrozen
-  /// without one — never half-cleared. A restart after the delete
+  /// without one, never half-cleared. A restart after the delete
   /// reopens ready with no pending journal. The unfreeze is conditioned
   /// on the slot still holding the exact frozen identity (see
   /// [`Self::finish_journal_recovery`]): a slot that moved on during the
@@ -835,11 +832,11 @@ impl MetadataStore {
       .verified_frozen_slot_journal(&pending, &purpose)
       .await?;
     let base_revision = snapshot.revision().clone();
-    // The delete is paired — in the same shape as the normal pending
-    // cleanup — with removing the journal's receipt-reference token from
+    // The delete is paired (in the same shape as the normal pending
+    // cleanup) with removing the journal's receipt-reference token from
     // the live target receipt, so a receipt touched by a
-    // declared-uncommitted transaction can anchor and be forgotten again
-    // instead of staying permanently referenced. A forgotten target
+    // declared-uncommitted transaction can anchor and be forgotten again.
+    // A forgotten target
     // receipt carries no reachable reference set, so the record delete
     // alone applies.
     let record_token = ReceiptReferenceToken::for_record(
@@ -910,12 +907,12 @@ impl MetadataStore {
 
   /// Commits the journal-record delete and classifies its outcome
   /// against the frozen premise: a committed delete is receipt-validated;
-  /// an unknown outcome is judged by the journal's presence — the same
-  /// evidence read the resolver classifies by — so gone means the delete
+  /// an unknown outcome is judged by the journal's presence (the same
+  /// evidence read the resolver classifies by), so gone means the delete
   /// landed, and still present means it did not and the contradiction
   /// stands (a retry re-enters the same resolution); a definitively
-  /// non-landed conditional delete means the record's expected digest no
-  /// longer matched, so the frozen premise broke.
+  /// non-landed conditional delete means the record's expected digest did
+  /// not match, so the frozen premise broke.
   async fn commit_frozen_journal_delete(
     &self, purpose: &str, delete: PreparedTransaction,
   ) -> Result<()> {
@@ -947,7 +944,7 @@ impl MetadataStore {
         Ok(())
       }
       // The conditional delete definitively did not land: the record's
-      // expected digest no longer matches, so the frozen premise broke.
+      // expected digest does not match, so the frozen premise broke.
       Ok(CommitOutcome::Aborted | CommitOutcome::Conflict) => {
         Err(Error::conflict("frozen journal resolution"))
       }

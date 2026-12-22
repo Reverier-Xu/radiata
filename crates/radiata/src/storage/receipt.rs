@@ -25,7 +25,7 @@ const ELIGIBILITY_ANCHOR_TAG: &[u8] = b"\x04eligibility-anchor";
 /// One marker is written by the interrupted-flow resolution that removes
 /// the target's last reference (see [`FinalRemovalAction`]), so the
 /// eligibility sweep can rebuild the full `ReceiptIdentity` from durable
-/// state alone — the digest otherwise lives only inside the provider's
+/// state alone: the digest otherwise lives only inside the provider's
 /// private receipt table.
 const RETENTION_CANDIDATE_TAG: &[u8] = b"\x05retention-candidate";
 const RECORD_REFERENCE_DOMAIN: &str = "radiata.woooo.tech/receipt-reference/metadata-record/v1";
@@ -34,7 +34,7 @@ const ELIGIBILITY_SWEEP_DOMAIN: &str = "radiata.woooo.tech/receipt-eligibility/s
 const ORPHANED_CANDIDATE_DOMAIN: &str =
   "radiata.woooo.tech/receipt-eligibility/orphaned-candidate/v1";
 /// The upper bound on entries each of a retention sweep's two scans
-/// examines — due or not — so one host call stays latency-bounded no
+/// examines (due or not), so one host call stays latency-bounded no
 /// matter how large the anchored or candidate population grows; the
 /// report says whether either scan stopped at the bound.
 pub(crate) const RETENTION_SWEEP_BOUND: usize = 4096;
@@ -74,11 +74,11 @@ struct RetentionCandidate {
 
 /// The in-memory resumption cursor of the bounded retention scans: for
 /// each scan family, the last key one pass examined, so the next pass
-/// resumes strictly after it instead of rescanning the same retained
-/// prefix forever. A pass whose scan runs to its natural end resets that
-/// scan's cursor, so the rotation keeps every receipt of both families
-/// reachable and a long not-yet-due prefix can never starve the due
-/// entries behind it. In-memory by design: a durable cursor would commit
+/// resumes strictly after it. A pass whose scan runs to its natural end
+/// resets that scan's cursor, so the rotation keeps every receipt of
+/// both families reachable and a long not-yet-due prefix can never
+/// starve the due entries behind it. In-memory by design: a durable
+/// cursor would commit
 /// one permanent used-ID receipt per pass, defeating the retention it
 /// drives.
 #[derive(Debug, Default)]
@@ -220,14 +220,14 @@ pub(crate) enum ReceiptReferenceChange {
 }
 
 /// What the transaction that removes a receipt's last reference does
-/// with the target receipt. Deterministic completion paths — the
-/// journaled finalize and the pending cleanup — pick
+/// with the target receipt. Deterministic completion paths (the
+/// journaled finalize and the pending cleanup) pick
 /// [`Self::ForgetInline`]: the same transaction drives the cleanup
 /// state machine's forget arm, so a normally completed flow leaves no
 /// background retention work and the node's first retention tick stays
 /// storage-quiet (the same discipline the reconcile tick's quiescence
-/// probe enforces). The interrupted-flow resolution — a frozen journal
-/// declared uncommitted, whose durable evidence is indeterminate —
+/// probe enforces). The interrupted-flow resolution (a frozen journal
+/// declared uncommitted, whose durable evidence is indeterminate)
 /// picks [`Self::RetentionCandidate`] and leaves the marker the
 /// eligibility sweep collects later (see [`RETENTION_CANDIDATE_TAG`]).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -271,8 +271,8 @@ impl MetadataStore {
   /// The external-shape write entry: prepares one transaction whose
   /// operations may touch only the families whose declared admission
   /// permits a non-core-verb writer (the multiwriter and node-local
-  /// families). Every core-verb-gated family — and every namespace
-  /// outside the closed family catalog — refuses with the typed
+  /// families). Every core-verb-gated family, and every namespace
+  /// outside the closed family catalog, refuses with the typed
   /// admission denial, fail-closed: an external write attempt on a core
   /// family changes nothing. Core flows (the crate's own verbs) enter
   /// through [`Self::prepare_core_verb_transaction`]; the receipt and
@@ -585,7 +585,7 @@ impl MetadataStore {
   /// candidate marker carrying the operation digest behind when it
   /// removes a receipt's last reference (see
   /// [`RETENTION_CANDIDATE_TAG`] and [`FinalRemovalAction`]), because
-  /// nothing else durable names that receipt's identity — deterministic
+  /// nothing else durable names that receipt's identity; deterministic
   /// completions forget their receipts inline instead, so this family
   /// only ever holds crash and interruption leftovers. This pass drives
   /// each candidate through the same cleanup state machine, which
@@ -595,8 +595,8 @@ impl MetadataStore {
   /// machine's own audit still refuses to anchor any receipt that
   /// carries an owner reference.
   ///
-  /// Each scan examines at most [`RETENTION_SWEEP_BOUND`] entries — due
-  /// or not — and resumes strictly after the last examined key (see
+  /// Each scan examines at most [`RETENTION_SWEEP_BOUND`] entries (due
+  /// or not) and resumes strictly after the last examined key (see
   /// [`RetentionScanCursor`]), so neither scan nor a long not-yet-due
   /// prefix can starve the entries behind it.
   pub(crate) async fn apply_receipt_retention(&self) -> crate::Result<ReceiptRetentionReport> {
@@ -630,7 +630,7 @@ impl MetadataStore {
   /// tracking, and advances the cursor only when the pass stopped at its
   /// bound. Per-entry semantics stay in `visit`, a synchronous callback
   /// (both scans decide per entry without further awaits) that either
-  /// collects one item or returns `None` — the established per-entry
+  /// collects one item or returns `None`: the established per-entry
   /// corruption skip: the cursor still advances past the key, so a bad
   /// entry is examined once per rotation, never forever. Callbacks use
   /// `?` over `scan_entry` to express the skip, and store faults from
@@ -700,7 +700,7 @@ impl MetadataStore {
           // Per-entry corruption skips (a `None` from the shared scan
           // decoder), never fails the scan: the skeleton still advances
           // the cursor past this key, so a bad entry is examined once per
-          // rotation instead of wedging every pass at the same position.
+          // rotation.
           let (transaction, (anchored_at, operation_digest)) = scan_entry(
             entry,
             EligibilityScan::Anchors.prefix(),
@@ -708,7 +708,7 @@ impl MetadataStore {
           )?;
           // The cleanup state machine retains an anchor whose deadline
           // overflows the clock domain; the scan reads the same verdict, so
-          // such an anchor is not-due rather than a storage fault.
+          // such an anchor is not-due.
           let Some(deadline) = retention_deadline(anchored_at, self.receipt_retention) else {
             tracing::debug!(
               transaction = transaction.as_str(),
@@ -753,7 +753,7 @@ impl MetadataStore {
   }
 
   /// Drives one retention candidate through the cleanup state machine
-  /// and consumes its marker once the receipt no longer needs it.
+  /// and consumes its marker once the receipt is forgotten.
   async fn drive_retention_candidate(&self, candidate: &RetentionCandidate) -> crate::Result<()> {
     let operation_id = eligibility_sweep_operation_id(candidate.target.transaction())?;
     let consume = match self
@@ -766,8 +766,8 @@ impl MetadataStore {
       ReceiptCleanupOutcome::Anchored(_) | ReceiptCleanupOutcome::Retained => true,
       // Forgotten: the receipt is gone.
       ReceiptCleanupOutcome::Forgotten(_) => true,
-      // Conflict is ambiguous — a concurrent commit only bumps the store
-      // revision — so only the used-ID marker says whether the receipt
+      // Conflict is ambiguous: a concurrent commit only bumps the store
+      // revision, so only the used-ID marker says whether the receipt
       // was already forgotten and the marker is stale.
       ReceiptCleanupOutcome::Conflict => self.receipt_forgotten(&candidate.target).await?,
       // References are still live (the state machine refuses to anchor a
@@ -872,7 +872,7 @@ fn scan_entry<T>(
 /// The retention deadline of one anchored receipt: `None` when the
 /// anchor's timestamp plus the retention window leaves the representable
 /// clock domain. Both the cleanup state machine and the eligibility scan
-/// read this one verdict — an overflowing anchor is retained (not due),
+/// read this one verdict: an overflowing anchor is retained (not due),
 /// never a storage fault; a fault verdict would wedge every sweep pass
 /// at the same cursor position.
 fn retention_deadline(anchored_at: SystemTime, retention: Duration) -> Option<SystemTime> {
@@ -892,9 +892,9 @@ fn retention_sweep_operation_id(target: &TransactionId) -> crate::Result<Transac
 
 /// The deterministic cleanup-transaction identity for one retention
 /// candidate: distinct from [`retention_sweep_operation_id`] because
-/// driving a candidate anchors a receipt instead of forgetting an
-/// already anchored one, so the two state-machine steps never collide
-/// on one transaction id.
+/// driving a candidate anchors a receipt and the sweep forgets an
+/// anchored one, so the two state-machine steps never collide on one
+/// transaction id.
 fn eligibility_sweep_operation_id(target: &TransactionId) -> crate::Result<TransactionId> {
   TransactionId::parse(&crate::identity::id::prefixed_id(
     "txn",
@@ -1097,7 +1097,7 @@ async fn build_receipt_change_operations(
     LiveMarker::Forgotten => return Err(Error::conflict("receipt reference target")),
   };
 
-  // The multi-token change group keeps its historical read order (head,
+  // The multi-token change group keeps its read order (head,
   // anchor, every edge, then the audit): the read sequence is observable
   // to fault-injecting providers and pinned by tests, and it differs from
   // the single-edge order inside `load_reference_state`, so this site
@@ -1171,8 +1171,8 @@ async fn build_receipt_change_operations(
           // reserved forever) and the provider receipt row is dropped,
           // leaving no retention work for the background sweep. The
           // reference audit already proved no anchor exists (a
-          // referenced receipt never carries one), so unlike the sweep's
-          // forget arm this needs no anchor step.
+          // referenced receipt never carries one), so this forget arm
+          // needs no anchor step.
           operations.push(StoreOperation::Put {
             namespace: namespace.clone(),
             key: used_id_key(target.transaction())?,
@@ -1316,13 +1316,13 @@ async fn build_self_reference_operations(
 }
 
 /// Builds the pending-record delete for one resolved frozen journal,
-/// paired — in the same shape as the pending cleanup pairs them — with
+/// paired (in the same shape as the pending cleanup pairs them) with
 /// the removal of the record's reference token from the live target
 /// receipt, so a receipt touched by a declared-uncommitted transaction
-/// can anchor and be forgotten again instead of staying permanently
-/// referenced. A forgotten target receipt carries no reachable reference
-/// set, so the record delete alone applies. A removal that takes the
-/// target's last reference leaves the retention candidate (see
+/// can anchor and be forgotten again. A forgotten target receipt carries
+/// no reachable reference set, so the record delete alone applies. A
+/// removal that takes the target's last reference leaves the retention
+/// candidate (see
 /// [`FinalRemovalAction::RetentionCandidate`]): the interrupted flow's
 /// durable evidence is indeterminate, which is exactly the population
 /// the eligibility sweep exists to collect.
@@ -1505,7 +1505,7 @@ pub(super) fn operation_uses_reserved_namespace(operation: &StoreOperation) -> b
 
 /// Whether one operation's namespace admits a non-core-verb writer: the
 /// family catalog's declared admission decides, and an unknown namespace
-/// denies (fail-closed — only catalog families carry rows).
+/// denies (fail-closed: only catalog families carry rows).
 fn operation_externally_admitted(operation: &StoreOperation) -> bool {
   match operation {
     StoreOperation::Check { namespace, .. }
@@ -1698,7 +1698,7 @@ pub(crate) mod retention_testing {
   use crate::{CommitReceipt, Result, api::Entropy};
 
   /// Anchors one committed receipt through the owning cleanup state
-  /// machine. Returns `false` when the receipt did not grow an anchor —
+  /// machine. Returns `false` when the receipt did not grow an anchor:
   /// after a retention pass forgot it, the forgotten marker wins and the
   /// state machine conflicts instead.
   pub(crate) async fn anchor_receipt(
@@ -1775,7 +1775,7 @@ mod receipt_retention_tests {
   /// A population past the sweep bound still drains: the pass that
   /// stops at the bound forgets the targets it already collected and
   /// reports `remaining`, and repeated passes reach a full, idempotent
-  /// drain instead of returning empty-handed forever (a bound guard that
+  /// drain (a bound guard that
   /// `return`s before the cleanup loop runs would do exactly that).
   #[tokio::test]
   async fn retention_sweep_drains_a_population_larger_than_the_bound() {
@@ -1848,7 +1848,7 @@ mod receipt_retention_tests {
 
   /// The anti-starvation property of the rotating scan: a retained
   /// (not-yet-due) prefix longer than the sweep bound must not pin
-  /// every pass to the same prefix — the cursor resumes after the last
+  /// every pass to the same prefix: the cursor resumes after the last
   /// examined key, so the due anchor behind the prefix is still reached
   /// (a bound counting only due targets would scan the whole retained
   /// prefix unbounded, and a prefix-first
@@ -1877,7 +1877,7 @@ mod receipt_retention_tests {
     );
 
     // The next pass resumes after the prefix and reaches the due
-    // anchor behind it instead of rescanning the same prefix forever.
+    // anchor behind it.
     let report = store.apply_receipt_retention().await.unwrap();
     assert_eq!(
       report.forgotten(),
@@ -1906,8 +1906,7 @@ mod receipt_retention_tests {
   /// domain must not wedge the sweep. The scan reads the same verdict as
   /// the cleanup state machine (retained, not due) and skips the entry
   /// while still advancing the cursor, so the good anchor behind it is
-  /// collected and a second pass resumes instead of failing forever at
-  /// the same position.
+  /// collected and a second pass resumes at that position.
   #[cfg(unix)]
   #[tokio::test]
   async fn retention_sweep_skips_an_overflowing_anchor_and_still_advances() {
@@ -2320,8 +2319,7 @@ mod receipt_retention_tests {
   }
 
   /// A candidate the anchor scan already forgot is stale: the pass
-  /// consumes it instead of retrying a cleanup that can only conflict,
-  /// so a marker whose consumption was lost never accumulates.
+  /// consumes it, so a marker whose consumption was lost never accumulates.
   #[tokio::test]
   async fn retention_sweep_consumes_a_candidate_whose_receipt_is_already_forgotten() {
     let factory = Arc::new(ReferenceFactory::new(required_capabilities()));
@@ -2368,8 +2366,7 @@ mod receipt_retention_tests {
 
   /// The anchoring invariant holds on the candidate path too: a receipt
   /// that still carries a reference never grows an anchor, so the sweep
-  /// keeps the marker and retries instead of anchoring a referenced
-  /// receipt.
+  /// keeps the marker and retries.
   #[tokio::test]
   async fn retention_sweep_never_anchors_a_candidate_that_still_carries_a_reference() {
     let factory = Arc::new(ReferenceFactory::new(required_capabilities()));

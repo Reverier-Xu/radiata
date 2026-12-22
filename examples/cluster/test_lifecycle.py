@@ -266,8 +266,8 @@ def main() -> None:
 
     # Federation correctness: BOTH pre-merge resources must now be
     # visible everywhere (alpha rode n4's local store into B; beta rode
-    # the merge sessions into what was A). Wait, not sample: propagation
-    # across the fresh merge edges takes a couple of sync rounds.
+    # the merge sessions into what was A). Propagation crosses the fresh
+    # merge edges in a couple of sync rounds, so wait for it.
     report["federation"] = {}
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
@@ -315,8 +315,8 @@ def main() -> None:
     replacement_id = left["replacement_identity"]
     print(f"[leave] n9: {left['former_identity']} -> {replacement_id}")
     report["leave"] = left
-    # Finding #9 is fixed: member pages annotate lifecycle status, so the
-    # left identity is distinguishable from live members. Assert it.
+    # Member pages annotate lifecycle status, so the left identity is
+    # distinguishable from live members. Assert it.
     wait(lambda node: members_of(node) == 9, "leave record propagated (left identity still counted)", [1, 2, 3, 4, 5, 6, 7, 8])
     wait_member_status(former_id, "left", [1, 2, 3, 4, 5, 6, 7, 8])
 
@@ -347,13 +347,13 @@ def main() -> None:
     split_digest_a = write_resource(1, "demo.org/resources/split-a", "side-a")
     split_digest_b = write_resource(6, "demo.org/resources/split-b", "side-b")
     converge([1, 2, 3, 4], "demo.org/resources/split-a", split_digest_a)
-    # Finding #10 is fixed: per-peer sync cursors are dropped when a
-    # session dies, so a re-formed session re-delivers the full catalog —
-    # intra-side convergence is guaranteed between sessioned members
+    # Per-peer sync cursors are dropped when a session dies, so a
+    # re-formed session re-delivers the full catalog: intra-side
+    # convergence is guaranteed between sessioned members
     # ({5,6,7,8} all sessioned n5 during the joins). n9 is excluded: its
     # replacement identity has only ever sessioned n1 (side A), and the
     # recovery contract never fabricates edges toward never-sessioned
-    # members — n9 catches up after the heal instead.
+    # members, so n9 catches up after the heal.
     converge([5, 6, 7, 8], "demo.org/resources/split-b", split_digest_b, deadline_s=45)
     print("[partition] side B internal convergence: ok (n9 excluded by the topology contract)")
     across = digest_of(5, "demo.org/resources/split-a")
@@ -386,7 +386,7 @@ def main() -> None:
     # Self-heal observation: recovery re-dials the other component, and
     # per-peer cursors re-deliver the full catalog on re-formed sessions,
     # so after the heal BOTH partition-time writes must be visible on
-    # every node — no operator action, no record left behind.
+    # every node, with no operator action and no record left behind.
     deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
         states = {node: digest_of(node, "demo.org/resources/conflict") for node in range(1, N + 1)}
@@ -422,21 +422,20 @@ def main() -> None:
          deadline_s=120)
 
     print("=== E8.5 disconnect is not a departure ===")
-    # Owner decisions: DisconnectPeer only tears the session down — it is
-    # not a removal from the cluster; and under the any-one-route
+    # Owner decisions: DisconnectPeer only tears the session down and
+    # leaves the peer a cluster member; and under the any-one-route
     # contract a node that keeps any authenticated path stays Connected
-    # and never re-expands its topology — only a fully isolated member
+    # and never re-expands its topology, so only a fully isolated member
     # re-dials. So after a one-sided teardown the edge returns only when
     # the drop isolated an endpoint; otherwise the cluster simply routes
-    # around it. Either way the drop is not a departure: both nodes stay
-    # members and converge. The n1-n2 edge provably exists (n2 joined
-    # through n1 in E2).
+    # around it. Either way both nodes stay members and converge. The
+    # n1-n2 edge provably exists (n2 joined through n1 in E2).
     ids = {node: node_id_of(node) for node in range(1, N + 1)}
     before = (sessions_of(1), sessions_of(2))
     http("POST", 1, "/disconnect", {"node_id": ids[2]})
     # The teardown lands before /disconnect returns, but a reconnecting
     # recovery plane could re-heal within seconds, so the drop is
-    # observed with a fast poll instead of a fixed sleep.
+    # observed with a fast poll.
     observed_drop = False
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
@@ -461,7 +460,7 @@ def main() -> None:
               f"{report['disconnect_self_heal_seconds']:.0f}s")
     else:
         # Both sides kept other routes: the any-one-route contract leaves
-        # the dropped edge down and the cluster routes around it — assert
+        # the dropped edge down and the cluster routes around it; assert
         # exactly that.
         report["disconnect_self_heal_seconds"] = None
         print(f"[heal] both endpoints stayed connected (sessions "

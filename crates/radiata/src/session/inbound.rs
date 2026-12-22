@@ -5,8 +5,8 @@
 //! ends terminate streams; acks resolve pending outbound admissions
 //! (the origin-side counterpart lives in `crate::routing::outbound`).
 //! The origin-side delivery legs live here too: [`DeliveryLeg`] is the
-//! outbound pump's next hop — a live session's frame queue, or the node
-//! itself admitting and consuming the stream in-process — so local
+//! outbound pump's next hop (a live session's frame queue, or the node
+//! itself admitting and consuming the stream in-process), so local
 //! self-delivery is one hop of the same pump, sharing the admission body
 //! and the pending-admission model, with only the `deliver_*` trio
 //! diverging.
@@ -49,13 +49,13 @@ use crate::{
 
 /// The number of body chunks buffered per admitted incoming stream: the
 /// stream's whole flow-control window. A consumer that lets it fill stalls
-/// nothing but its own stream — the session reader applies the explicit
-/// overload policy in [`deliver_chunk_local`] instead.
+/// nothing but its own stream; the session reader applies the explicit
+/// overload policy in [`deliver_chunk_local`].
 const INCOMING_STREAM_CHUNKS: usize = 8;
 
 /// The terminal slot reserved on top of the chunk window: a completed or
 /// interrupted end always queues without waiting for the consumer, so a
-/// body that fits its window always surfaces its exact terminal — and the
+/// body that fits its window always surfaces its exact terminal; the
 /// bounded channel still never grows beyond window plus terminal.
 const INCOMING_STREAM_TERMINAL_SLOTS: usize = 1;
 
@@ -108,11 +108,10 @@ struct AdmittedStream {
   context: Digest,
   admitted_at_millis: i64,
   /// Whether this stream is currently spending its bounded drain grace.
-  /// The grace is per stall, not per stream: every chunk the reader
-  /// queues after a stall proves the consumer is draining again and
-  /// re-arms the grace, so a consumer that pauses briefly many times
-  /// across a long body is never terminated — only one that stays
-  /// stalled past the patience is.
+  /// The grace is per stall: every chunk the reader queues after a stall
+  /// proves the consumer is draining again and re-arms the grace, so a
+  /// consumer that pauses briefly many times across a long body is never
+  /// terminated, and only one that stays stalled past the patience is.
   drain_grace_spent: bool,
 }
 
@@ -135,15 +134,15 @@ impl FrameSource for ConnectionReader {
 }
 
 /// Owns the read loop's consumer `JoinSet` and hands it to a node-scoped
-/// drain task when dropped — on the orderly exit AND the cancellation
+/// drain task when dropped, on the orderly exit AND the cancellation
 /// path. In this tokio version, dropping a `JoinSet` ABORTS its
 /// children, so a read loop dropped mid-frame (deterministic
 /// replacement, shutdown, liveness failure, writer death) would cut an
 /// in-flight apply short and leave the surviving consumer tasks with no
 /// owner: nothing would join them, shutdown would not wait for them,
 /// and the recovery tick's reaper could not see them. The guard instead
-/// MOVES the set into the drain task on every path — an ownership
-/// transfer, not a drop — so the children keep running until the drain
+/// MOVES the set into the drain task on every path (an ownership
+/// transfer, never a drop), so the children keep running until the drain
 /// task joins them. The guard drops inside the session task's runtime
 /// context, so the spawn is always legal.
 struct ConsumerDrainGuard {
@@ -200,7 +199,7 @@ pub(super) async fn read_loop(
   .await;
   // The guard drops here on the orderly exit: its `Drop` hands whatever
   // remains (in-life completed entries were already reaped) to the
-  // node-scoped drain task, unchanged from the pre-reap teardown contract.
+  // node-scoped drain task.
 }
 
 /// The frame loop proper, over a caller-owned consumer guard so liveness
@@ -363,8 +362,8 @@ async fn handle_end(
     let terminal = terminal_item(end.reason);
     // The terminal is queued without waiting for the consumer: a
     // consumer that never drains its window is the stream's own
-    // overload condition, not a reason to stall every other frame
-    // of the session (acks, pongs, other streams). The reserved
+    // overload condition, and every other frame of the session (acks,
+    // pongs, other streams) keeps moving. The reserved
     // terminal slot guarantees the queue succeeds for a live
     // consumer; a failure means the consumer is gone, and dropping
     // the sender still ends the body prefix with exactly one typed
@@ -411,11 +410,11 @@ async fn handle_ack(
   true
 }
 
-/// The typed terminal one wire end reason surfaces to a consumer — the
-/// single mapping both delivery paths (the session read loop and the
-/// local delivery leg) share: a completed end closes the body normally;
+/// The typed terminal one wire end reason surfaces to a consumer (the
+/// single mapping both delivery paths, the session read loop and the
+/// local delivery leg, share): a completed end closes the body normally;
 /// an interrupted end (the sending leg died mid-stream) surfaces exactly
-/// one typed `StreamInterrupted` instead of a silent truncation.
+/// one typed `StreamInterrupted`.
 fn terminal_item(reason: EndReason) -> StreamItem {
   match reason {
     EndReason::Completed => StreamItem::End,
@@ -439,8 +438,8 @@ struct StreamAdmission {
 /// session-authenticated peer before admission; any mutation, loop, or
 /// exhausted budget fails closed before a consumer runs. Frames addressed
 /// to another node belong to the route forwarder; an open that reaches
-/// this admission boundary addressed elsewhere is rejected as unsupported
-/// — fail-closed, with no consumer invocation.
+/// this admission boundary addressed elsewhere is rejected as unsupported:
+/// fail-closed, with no consumer invocation.
 async fn admit_open(
   open: OpenFrame, grant: &SessionGrant, context: &SessionPacketContext, frames: &BoundedSender,
   incoming: &mut HashMap<TraceId, AdmittedStream>, consumers: &mut JoinSet<()>,
@@ -503,9 +502,9 @@ async fn admit_open(
 /// self-delivery: the immutable opening context's duplicate handling, the
 /// protocol registration and owning-feature gate, the bounded incoming
 /// stream table, the consumer lifecycle permit, and the consumer spawn.
-/// `owns_feature` is the caller's gate — the negotiated session selection
+/// `owns_feature` is the caller's gate (the negotiated session selection
 /// for an inbound open, the node's own implemented features for a local
-/// stream — so the two admission paths cannot drift. The body awaits
+/// stream), so the two admission paths cannot drift. The body awaits
 /// nothing: the table lock the local delivery leg holds across it is
 /// never held across a suspension.
 fn admit_stream(
@@ -550,8 +549,8 @@ fn admit_stream(
         // The consumer's lifecycle slot is reserved BEFORE admission and
         // handed to the consumer task: a stream whose wire stream ends still
         // holds its slot until the accept future finishes, so the node-wide
-        // budget — not the per-session table — bounds the running consumer
-        // population.
+        // budget bounds the running consumer population, which the
+        // per-session table cannot see.
         let Some(permit) = context.live_consumers.reserve() else {
           debug!(
             trace_id = %trace_id,
@@ -585,9 +584,9 @@ fn admit_stream(
         let consumer_trace = trace_id.clone();
         debug!(trace_id = %consumer_trace, "incoming consumer spawned");
         consumers.spawn(async move {
-          // The admission slot is held for the consumer's whole life —
-          // including its post-wire-EOF work and the node-scoped drain that
-          // joins it after a session teardown — and released here.
+          // The admission slot is held for the consumer's whole life
+          // (including its post-wire-EOF work and the node-scoped drain
+          // that joins it after a session teardown) and released here.
           let _permit = permit;
           let result = consumer.accept(packet).await;
           if let Err(error) = &result {
@@ -630,10 +629,10 @@ fn admit_stream(
 }
 
 /// The node-level local-delivery plane: the admitted-stream table and the
-/// pending-admission map every local delivery leg of this node shares —
+/// pending-admission map every local delivery leg of this node shares,
 /// the local counterpart of one session's read loop (one table, one queue
-/// bound, one duplicate detector, one pending map). Because the table is
-/// shared instead of per-pump, duplicate detection and the session queue's
+/// bound, one duplicate detector, one pending map). Because one table is
+/// shared across pumps, duplicate detection and the session queue's
 /// message budget bound the local path exactly like the session path.
 pub(crate) struct LocalDelivery {
   incoming: Mutex<HashMap<TraceId, AdmittedStream>>,
@@ -652,8 +651,8 @@ impl LocalDelivery {
 }
 
 /// The local node as one delivery leg of the outbound pump: the stream is
-/// admitted through the node-level [`LocalDelivery`] table — the same
-/// admission body an inbound open runs — and consumed in-process. The leg
+/// admitted through the node-level [`LocalDelivery`] table (the same
+/// admission body an inbound open runs) and consumed in-process. The leg
 /// owns its delivery's consumer drain guard (its drop hands spawned
 /// consumers to the node-scoped drain) and removes its table entry on
 /// drop, so an interrupted pump cannot strand its admission in the shared
@@ -668,7 +667,7 @@ pub(crate) struct LocalLeg {
 impl LocalLeg {
   /// Builds one leg for one locally addressed stream. Born in the
   /// admission task, moved through the pump handoff, and dropped when the
-  /// pump task ends — every drop point runs inside a runtime context, so
+  /// pump task ends: every drop point runs inside a runtime context, so
   /// the guard's drain spawn is always legal.
   pub(crate) fn new(packet: &Arc<SessionPacketContext>, trace_id: TraceId) -> Self {
     Self {
@@ -684,7 +683,7 @@ impl LocalLeg {
 
   /// The local leg's open: the same admission body an inbound open runs,
   /// with the node's own registry as the owning-feature gate (the node
-  /// offer supports exactly its registry's features — the same gate the
+  /// offer supports exactly its registry's features: the same gate the
   /// negotiated session selection applies to an inbound open). The pump's
   /// pending waiter resolves on the spot with the admission outcome, the
   /// local counterpart of a destination's acknowledgement frame.
@@ -715,9 +714,9 @@ impl LocalLeg {
 
   /// The local leg's chunk: one `StreamItem` into the admitted stream's
   /// bounded body channel. This pump feeds one stream, so the consumer's
-  /// window is plain backpressure — the session reader's bounded overload
-  /// policy exists to keep a shared connection responsive, which does not
-  /// apply here. A closed channel means the consumer is gone. The wait is
+  /// window is plain backpressure: the session reader's bounded overload
+  /// policy exists to keep a shared connection responsive, and that does
+  /// not apply here. A closed channel means the consumer is gone. The wait is
   /// still bounded by the drain patience: a consumer that never drains
   /// its window must not park the pump forever.
   async fn deliver_chunk(&self, chunk: ChunkFrame) -> Result<(), ErrorKind> {
@@ -746,8 +745,8 @@ impl LocalLeg {
   }
 
   /// The local leg's typed terminal: awaits the consumer's window like a
-  /// chunk — the pump feeds one stream, so the window is plain
-  /// backpressure — and removes the table entry. `false` means the
+  /// chunk (the pump feeds one stream, so the window is plain
+  /// backpressure) and removes the table entry. `false` means the
   /// terminal did not reach a consumer: the consumer is gone.
   ///
   /// The terminal cannot rely on the reserved terminal slot the session
@@ -797,21 +796,21 @@ impl Drop for LocalLeg {
 /// other streams of the same session, so one stalled consumer cannot park
 /// the whole connection. The per-stream window is the
 /// flow-control bound. A full window first spends a bounded `patience`
-/// grace — a burst whose frames were already buffered by the transport
+/// grace: a burst whose frames were already buffered by the transport
 /// can reach the reader before the consumer task is first scheduled, and a
 /// live consumer frees a slot well inside that patience. A window still
 /// full on expiry is the stream's own overload: the stream is terminated
-/// — its consumer observes exactly one typed `StreamInterrupted` through
-/// the closed body channel — and the origin learns the interruption
+/// (its consumer observes exactly one typed `StreamInterrupted` through
+/// the closed body channel) and the origin learns the interruption
 /// through a best-effort failed acknowledgement, exactly the status a
 /// destination-side mid-stream failure reports. The terminal slot stays
 /// reserved for the typed end, so a body that fits its window still
 /// completes cleanly.
 ///
-/// The grace is per stall, not per stream: every chunk queued after a
-/// stall re-arms it, so a consumer that pauses briefly many times across a
-/// long body is never terminated. Only a consumer that stays stalled past
-/// the patience is.
+/// The grace is per stall: every chunk queued after a stall re-arms it,
+/// so a consumer that pauses briefly many times across a long body is
+/// never terminated. Only a consumer that stays stalled past the patience
+/// is.
 async fn deliver_chunk_local(
   chunk: ChunkFrame, incoming: &mut HashMap<TraceId, AdmittedStream>, frames: &BoundedSender,
   patience: Duration,
@@ -833,7 +832,7 @@ async fn deliver_chunk_local(
   let bytes: Arc<[u8]> = Arc::from(chunk.bytes.as_slice());
   // The chunk window is the flow-control bound: a chunk never takes the
   // reserved terminal slot. The read loop is the channel's only sender, so
-  // the check and the send are one decision — no racing sender can steal
+  // the check and the send are one decision: no racing sender can steal
   // the slot between them.
   let window_full = admitted.stream.capacity() <= INCOMING_STREAM_TERMINAL_SLOTS;
   let chunk_item = StreamItem::Chunk(bytes);
@@ -845,7 +844,7 @@ async fn deliver_chunk_local(
     admitted.drain_grace_spent = true;
     // Spend the grace on this stall: wait, bounded by the patience, until
     // the consumer frees a chunk slot *and* the terminal slot the window
-    // keeps in reserve. Reserving both is what keeps the policy honest —
+    // keeps in reserve. Reserving both is what keeps the policy honest:
     // waiting for one slot alone would spend the terminal reservation and
     // turn a live consumer's burst into a false overload.
     match tokio::time::timeout(
@@ -903,9 +902,9 @@ async fn deliver_chunk_local(
 /// protocol, canonical metadata): identical retransmissions produce the
 /// same digest; any mutation produces a different one. Metadata values
 /// are arbitrary wire bytes that may contain any separator byte, so the
-/// entry preimage is length-prefixed — the entry count, then a `u32`
-/// big-endian length before every key and value (the style of the
-/// receipt reference domain) — making the encoding injective: a
+/// entry preimage is length-prefixed (the entry count, then a `u32`
+/// big-endian length before every key and value, the style of the
+/// receipt reference domain), making the encoding injective: a
 /// crafted value can never impersonate an entry boundary. The digest is
 /// process-local (never serialized), so the preimage carries no
 /// compatibility weight.
@@ -933,8 +932,8 @@ fn opening_context_digest(
 /// hop. The session leg carries the wire frames over a live session's
 /// bounded frame queue; the local leg admits and consumes the stream
 /// in-process. The legs share the pending-admission map, the clock, and
-/// aliveness — the pump registers its admission wait and withdraws a
-/// never-queued open through either one — and only the `deliver_*` trio
+/// aliveness (the pump registers its admission wait and withdraws a
+/// never-queued open through either one) and only the `deliver_*` trio
 /// diverges: where the open, the chunks, and the typed terminal go.
 pub(crate) enum DeliveryLeg {
   Session(SessionEntry),
@@ -1026,9 +1025,9 @@ impl DeliveryLeg {
 
   /// Delivers the stream's typed terminal. Returns whether the terminal
   /// reached the leg: the session leg encodes it and waits for queue
-  /// capacity — the terminal is the last frame the stream contributes, so
+  /// capacity (the terminal is the last frame the stream contributes, so
   /// the writer either drains it or the connection dies and the queue
-  /// closes; the local leg likewise awaits the consumer's window, because
+  /// closes); the local leg likewise awaits the consumer's window, because
   /// its pump's chunk sends fill the channel's full capacity and no
   /// terminal slot stays reserved.
   pub(crate) async fn deliver_end(&self, trace_id: &TraceId, reason: EndReason) -> bool {

@@ -1,7 +1,7 @@
 //! External proof of the built-in file-backed key store: the same
 //! public constructor an embedder calls, driven over a real filesystem.
 //!
-//! The tests pin the on-disk artifact format deliberately — custody
+//! The tests pin the on-disk artifact format deliberately: custody
 //! data outlives the process, so the layout (`<handle-hex>.key` raw
 //! 32-byte seed, `<handle-hex>.intent` marker) is contract, and torn
 //! crash states are constructed out-of-band against it.
@@ -22,7 +22,7 @@ use radiata::{
 /// secret ever reached custody (no key file, or an empty one); a key
 /// file holding a full seed always wins, every reader seals the bytes
 /// it observed by fsyncing them before reporting, and a partially
-/// written key file fails closed as `Unknown` — never overwritten.
+/// written key file fails closed as `Unknown` and is never overwritten.
 const INTENT_MINT: &str = "radiata/key-intent/v1 mint\n";
 const INTENT_DELETE: &str = "radiata/key-intent/v1 delete\n";
 const SECRET_LEN: usize = 32;
@@ -160,7 +160,7 @@ async fn concurrent_creates_of_one_operation_yield_one_key() {
 
 /// Delete is three-state over the evidence, removes the seed, and a
 /// deleted handle can never sign again: the typed custody error fails
-/// closed instead of fabricating key material.
+/// closed.
 #[tokio::test]
 async fn delete_is_three_state_and_revokes_signing() {
   let dir = tempfile::tempdir().unwrap();
@@ -186,7 +186,7 @@ async fn delete_is_three_state_and_revokes_signing() {
     store.reconcile_delete(&operation, &handle).await.unwrap(),
     KeyDeleteState::Absent
   ));
-  // Re-delete is a no-op, not an error.
+  // Re-delete is a no-op.
   assert!(matches!(
     store.delete(&operation, &handle).await.unwrap(),
     KeyDeleteState::Absent
@@ -353,8 +353,7 @@ async fn key_artifact_mode_is_0600_from_creation() {
 
 /// The store tolerates being constructed over a directory that does
 /// not exist yet (lazy creation on the first mutating operation), and
-/// read paths over the empty directory answer Absent instead of
-/// erroring.
+/// read paths over the empty directory answer Absent.
 #[tokio::test]
 async fn missing_directory_reads_absent_and_creates_lazily() {
   let dir = tempfile::tempdir().unwrap();

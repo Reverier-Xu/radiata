@@ -4,12 +4,12 @@
 //!
 //! The plane stays lane-agnostic: it plans the scan, drives the engines,
 //! applies inbound rows, prunes the derived view, and emits the lane's
-//! audit events. Everything lane-specific lives behind this trait — the
+//! audit events. Everything lane-specific lives behind this trait: the
 //! store namespaces, the row projection, the reclaimed-evidence
-//! predicate, the receive filter, and the merge semantics — so a lane
+//! predicate, the receive filter, and the merge semantics, so a lane
 //! change never edits the plane.
 //!
-//! The lane↔namespace map is [`LaneId::namespaces`]: the incremental scan
+//! The lane<->namespace map is [`LaneId::namespaces`]: the incremental scan
 //! plan derives a dirty namespace's lane from it, and each lane's scan
 //! derives its namespaces from the same list.
 
@@ -37,7 +37,7 @@ use crate::{
 pub(crate) type LaneRows = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// The resources lane's swept-predicate basis: one host-clock instant per
-/// pass plus the configured removal-retention window — the sweep's own
+/// pass plus the configured removal-retention window, the sweep's own
 /// contract and the one basis on which a gone store key reads as
 /// reclaimed knowledge. One value per pass keeps every row the pass
 /// judges (the scan boundary, the receive filter, the prune, and the
@@ -49,7 +49,7 @@ pub(crate) struct SweptBasis {
   pub(crate) removal_retention: Duration,
 }
 
-/// One lane apply's outcome: the rows the store **refused** — decided
+/// One lane apply's outcome: the rows the store **refused**, decided
 /// evidence it will refuse on every re-delivery, so they never enter an
 /// engine.
 pub(crate) struct LaneOutcome {
@@ -83,15 +83,15 @@ pub(crate) trait Lane: Debug + Send + Sync + 'static {
   /// per-scan inputs are its own: the tombstones lane self-serves its
   /// collected-row watermark from the same snapshot (so the scan and its
   /// filter judge one store instant), and the lane's reclaimed evidence
-  /// is skipped at the scan boundary — it never primes a peer either.
+  /// is skipped at the scan boundary: it never primes a peer either.
   fn scan<'a>(&self, snapshot: &'a dyn StoreSnapshot) -> BoxFuture<'a, Result<LaneRows>>;
 
   /// Whether one engine row is reclaimed evidence the store will never
   /// hold again (a collected tombstone, a retention-swept removal): the
   /// prune and the derived-view repair both read it. `key_present` is
   /// whether the store scan listed the row's key at all. The two bases a
-  /// reclaim predicate can judge against ride the call — the swept
-  /// basis and the cleanup-checkpoint watermark — and each lane reads
+  /// reclaim predicate can judge against ride the call (the swept basis
+  /// and the cleanup-checkpoint watermark), and each lane reads
   /// only its own ([`SweptBasis`] is no union of per-lane inputs; the
   /// defaults ignore both).
   fn reclaimed(
@@ -141,7 +141,7 @@ pub(crate) trait Lane: Debug + Send + Sync + 'static {
 
 /// One lane registry row: the lane's policy object plus the wire code and
 /// store namespaces the lane's own module owns. The values are the lane's
-/// own constants — a row only projects them — so the single source of a
+/// own constants (a row only projects them), so the single source of a
 /// lane's identity stays in the lane's module and the registry stays the
 /// one listing place.
 pub(crate) struct LaneEntry {
@@ -155,7 +155,7 @@ pub(crate) struct LaneEntry {
 /// [`LaneId::from_code`], [`LaneId::policy`], [`LaneId::namespaces`])
 /// derives from these rows, so adding a lane is one row here plus the
 /// lane's own module. The rows are
-/// in [`LaneId`] variant order — the discriminant-indexed projections read
+/// in [`LaneId`] variant order: the discriminant-indexed projections read
 /// them through it, and the registry-alignment test pins the alignment.
 pub(crate) const LANES: [LaneEntry; 4] = [
   LaneEntry {
@@ -182,8 +182,8 @@ pub(crate) const LANES: [LaneEntry; 4] = [
 
 impl LaneId {
   /// The lane's registry row. The discriminant indexes the registry
-  /// directly, so the projections are total without fallibility — the
-  /// registry-alignment test pins the row↔variant order this relies on.
+  /// directly, so the projections are total without fallibility: the
+  /// registry-alignment test pins the row<->variant order this relies on.
   fn entry(self) -> &'static LaneEntry {
     &LANES[self as usize]
   }
@@ -215,8 +215,8 @@ impl LaneId {
     self.entry().policy
   }
 
-  /// The store namespaces this lane reconciles: the single lane↔namespace
-  /// map the incremental scan plan and every lane scan derive from — the
+  /// The store namespaces this lane reconciles: the single lane<->namespace
+  /// map the incremental scan plan and every lane scan derive from, the
   /// registry row's projection of the lane's own `NAMESPACES` constant.
   pub(crate) fn namespaces(self) -> &'static [&'static str] {
     self.entry().namespaces
@@ -224,12 +224,12 @@ impl LaneId {
 }
 
 /// Scans every namespace the lane owns into rows, keeping the raw store
-/// key and projecting each row's reconcile content through `project` —
-/// the lane's own row projection from the stored row bytes (the row
-/// envelope for the envelope-migrated families) to the content the lane
-/// carries on the wire. `None` skips the row: corrupt rows are skipped
-/// with a diagnostic — one bad row must not kill egress for every other
-/// row (the page lanes' corrupt-row policy).
+/// key and projecting each row's reconcile content through `project`,
+/// the lane's own row projection from the stored row bytes (the record
+/// envelope for the families that store one) to the content the lane
+/// carries on the wire. `None` skips the row, and corrupt rows skip with
+/// a diagnostic: one bad row must not kill egress for every other row
+/// (the page lanes' corrupt-row policy).
 pub(crate) async fn scan_namespaces(
   snapshot: &(dyn StoreSnapshot + '_), namespaces: &'static [&'static str],
   project: impl Fn(&[u8], &[u8]) -> Option<Vec<u8>>,
@@ -255,15 +255,15 @@ pub(crate) async fn scan_namespaces(
   Ok(rows)
 }
 
-/// The shared apply prologue: decodes each row and refuses — as decided
-/// evidence the receive boundary keeps out of the engines — every row
+/// The shared apply prologue: decodes each row and refuses every row
 /// that cannot decode or whose key does not equal the record's own
-/// identity. Returns the decoded records with their row positions, plus
+/// identity, as decided evidence the receive boundary keeps out of the
+/// engines. Returns the decoded records with their row positions, plus
 /// the refused rows in their original wire shape. One undecodable or
-/// misattributed row skips with a diagnostic instead of failing the
-/// batch: a whole-batch error would wedge the derived-view repair on the
-/// same poison row forever (the scan side's corrupt-row policy, applied
-/// at the apply boundary).
+/// misattributed row skips with a diagnostic, and the rest of the batch
+/// still applies: a whole-batch error would wedge the derived-view
+/// repair on the same poison row forever (the scan side's corrupt-row
+/// policy, applied at the apply boundary).
 pub(crate) fn decode_identified<T>(
   rows: &LaneRows, row_kind: &str, decode: impl Fn(&[u8]) -> Result<T>,
   identity: impl Fn(&T) -> &[u8],
@@ -299,7 +299,7 @@ mod tests {
   use super::{LANES, LaneId, SweptBasis};
 
   /// The lane registry rows align with the [`LaneId`] discriminants: the
-  /// row order is the variant order — the total-indexing contract the
+  /// row order is the variant order: the total-indexing contract the
   /// discriminant projections ([`LaneId::entry`]) rely on.
   #[test]
   fn the_lane_registry_rows_align_with_the_lane_discriminants() {
@@ -346,8 +346,8 @@ mod tests {
     assert_eq!(LaneId::Tombstones.namespaces(), expected.as_slice());
   }
 
-  /// The reclaim predicates are the owning modules' exports, not plane
-  /// copies: the resources lane reads the retention contract, the
+  /// The reclaim predicates are the owning modules' exports: the
+  /// resources lane reads the retention contract, the
   /// tombstones lane reads the collected-row watermark, and the two
   /// append-only lanes never reclaim a row.
   #[test]

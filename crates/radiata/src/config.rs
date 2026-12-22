@@ -10,16 +10,16 @@ use crate::{
 pub(crate) const DEFAULT_ANTI_ENTROPY_SCHEDULE: &str = "{*}-{*}-{*}T{*}:{*}:{*}Z";
 
 /// The default session keepalive cadence: seconds 0, 20, and 40 of every
-/// minute — one ping every twenty seconds.
+/// minute: one ping every twenty seconds.
 pub(crate) const DEFAULT_KEEPALIVE_SCHEDULE: &str = "{*}-{*}-{*}T{*}:{*}:{0,20,40}Z";
 
 /// The default recovery-observation cadence: seconds 0, 10, 20, 30, 40,
-/// and 50 of every minute — one tick every ten seconds. Recovery is an
+/// and 50 of every minute: one tick every ten seconds. Recovery is an
 /// observation of current state, not a deadline-bearing service.
 pub(crate) const DEFAULT_RECOVERY_SCHEDULE: &str = "{*}-{*}-{*}T{*}:{*}:{0,10,20,30,40,50}Z";
 
 /// The default degree-maintenance cadence: seconds 0 and 30 of every
-/// minute — one tick every thirty seconds.
+/// minute: one tick every thirty seconds.
 pub(crate) const DEFAULT_DEGREE_SCHEDULE: &str = "{*}-{*}-{*}T{*}:{*}:{0,30}Z";
 
 /// The zero-refusal contract for every configured bound: a zero value
@@ -96,7 +96,7 @@ pub struct NodeConfig {
   keepalive_timeout: Duration,
   // How long the shared session reader waits, once per consumer stall,
   // for a live consumer to free a slot in a full chunk window before it
-  // applies the overload policy. Local scheduling slack only — it never
+  // applies the overload policy. Local scheduling slack only: it never
   // crosses the wire, so per-device scaling is safe.
   stream_drain_patience: Duration,
   trace_metadata_limits: TraceMetadataLimits,
@@ -115,7 +115,7 @@ pub struct NodeConfig {
   // stored-removal population cap the sweep enforces oldest-first. Both
   // halves are one policy because the reconcile plane's "reclaimed
   // knowledge" predicate must read the same window the sweep deletes
-  // on — a window that drifted between them would either resurrect
+  // on: a window that drifted between them would either resurrect
   // swept rows or drop live evidence.
   resource_removal_retention: Duration,
   resource_removal_cap: usize,
@@ -147,7 +147,7 @@ impl NodeConfig {
   /// Sets the anti-entropy cadence as a `sched` expression. The
   /// expression is forwarded to `sched` as written (its frame resolves
   /// through the library's timezone handling); the canonical form is
-  /// stored. The tick's cost scales with the member table (N × cadence
+  /// stored. The tick's cost scales with the member table (N * cadence
   /// per round cluster-wide), so a cluster keeping one cadence keeps its
   /// load predictable.
   pub fn with_anti_entropy_schedule(mut self, expression: &str) -> Result<Self> {
@@ -190,7 +190,7 @@ impl NodeConfig {
 
   /// Sets the recovery policy: fan-out, initial backoff, and maximum
   /// backoff for the any-one-route healing plane. A purely self-side
-  /// cadence — peers observe dials, never the policy.
+  /// cadence: peers observe dials, never the policy.
   pub fn with_recovery_policy(mut self, value: RecoveryConfig) -> Result<Self> {
     self.recovery = value;
     Ok(self)
@@ -198,7 +198,7 @@ impl NodeConfig {
 
   /// Sets the session queue limits: the outbound frame queue's message
   /// count (also the per-session concurrent admission bound) and byte
-  /// budget. Local memory and backpressure only — it never crosses the
+  /// budget. Local memory and backpressure only: it never crosses the
   /// wire, so per-device scaling is safe (both nonzero).
   pub fn with_session_queue_limits(mut self, messages: usize, bytes: usize) -> Result<Self> {
     messages.zero_checked("session queue messages")?;
@@ -222,7 +222,7 @@ impl NodeConfig {
   /// be silently truncated. A nonzero value below one second truncates
   /// to zero and would close every session on the observer's first tick;
   /// a fractional value (1500 ms) would silently become a different
-  /// deadline. Both are rejected here instead of misbehaving later.
+  /// deadline. Both are rejected here at construction.
   /// A keepalive cadence sparser than `keepalive_timeout` is the
   /// caller's contract: it closes a silent peer before the next ping,
   /// so keep the expression's gap inside the timeout.
@@ -257,8 +257,8 @@ impl NodeConfig {
   /// Sets the inbound stream drain patience: how long the shared session
   /// reader waits, each time an admitted stream's chunk window is full,
   /// for its consumer to free a slot before the stream is terminated as
-  /// overloaded. The wait is local scheduling slack — it never crosses the
-  /// wire, so per-device scaling is safe — but it is also the longest a
+  /// overloaded. The wait is local scheduling slack: it never crosses
+  /// the wire, so per-device scaling is safe. It is also the longest a
   /// single stalled stream can hold up every other frame of its session
   /// (keepalive results, acknowledgements, other streams), so keep it well
   /// under the session liveness deadlines. The default (200 ms) covers
@@ -274,7 +274,7 @@ impl NodeConfig {
 
   /// Sets the trace metadata budget: the bounded population of in-flight
   /// route traces, terminal records, and their retention. Purely local
-  /// diagnostics — it never crosses the wire, so shrinking it per
+  /// diagnostics: it never crosses the wire, so shrinking it per
   /// device is safe (the cost is only diagnostic depth).
   pub fn with_trace_metadata_limits(mut self, value: TraceMetadataLimits) -> Result<Self> {
     self.trace_metadata_limits = value;
@@ -309,7 +309,7 @@ impl NodeConfig {
   /// before `tcp`) and selects the built-in preference-order policy for
   /// every dial plane: candidates on a preferred scheme dial first, by
   /// list position; candidates on unknown or unpreferred schemes keep
-  /// their published order behind the preferred ones — the per-candidate
+  /// their published order behind the preferred ones: the per-candidate
   /// fallback is the fail-safe, so an entry no member publishes is
   /// harmless (it simply never matches) and needs no registration
   /// knowledge here. The list must be nonempty and duplicate-free.
@@ -344,13 +344,13 @@ impl NodeConfig {
   /// live authenticated session count sits below this value, a periodic
   /// maintenance tick dials uniformly random unconnected members until
   /// the target is reached. This is a maintenance target, never a hard
-  /// limit — sessions above the target are never pruned by it, and
+  /// limit: sessions above the target are never pruned by it, and
   /// below-target operation never restricts functionality (the degree
   /// gates only the status query and the maintenance cadence).
   ///
   /// Zero (the default) derives the target from the cluster size with
   /// the exact isolated-vertex connectivity formula
-  /// `k(n)` = smallest `k` with `n·(1 − k/(n−1))^(n−1) ≤ −ln 0.9`,
+  /// `k(n)` = smallest `k` with `n*(1 - k/(n-1))^(n-1) <= -ln 0.9`,
   /// tracking the live member count as the cluster grows and shrinks.
   /// Set an explicit value for topologies the library cannot know: a
   /// single public-IP relay where one link is enough stays at `1`.
@@ -424,7 +424,7 @@ impl NodeConfig {
   /// longer than the window (an offline peer that misses a removal
   /// inside the window can still resurrect the older live record).
   /// The window must be nonzero: a zero window would drop every removal
-  /// on the first sweep. A zero `cap` means **no population cap** — the
+  /// on the first sweep. A zero `cap` means **no population cap**: the
   /// sweep keeps every removal until its own window expires.
   pub fn with_resource_removal_retention(
     mut self, retention: Duration, cap: usize,
@@ -437,8 +437,8 @@ impl NodeConfig {
 
   /// Sets the outbound dial deadline: the bound for one transport
   /// connect (TCP dial, TLS handshake, and WebSocket upgrade). The
-  /// dialed peer never observes it, so per-device tuning is safe — but
-  /// keep it above this device's worst-case connect plus handshake
+  /// dialed peer never observes it, so per-device tuning is safe. Keep
+  /// it above this device's worst-case connect plus handshake
   /// time, or every dial expires before it can succeed. Distinct from
   /// the authentication deadline, which starts only after the connect
   /// returns.
@@ -452,8 +452,8 @@ impl NodeConfig {
   /// session bootstrap exchange, including the join-mode admission
   /// commit and grant adoption (a durable fsync may cost hundreds of
   /// milliseconds on slow flash, and concurrent joins queue behind it).
-  /// This constant is peer-visible — it bounds the other side's
-  /// handshake too — so it is part of the cluster-wide timing contract:
+  /// This constant is peer-visible: it bounds the other side's
+  /// handshake too, so it is part of the cluster-wide timing contract:
   /// keep it uniform across a cluster and tighten it only for
   /// uniformly fast deployments.
   pub fn with_authentication_deadline(mut self, value: Duration) -> Result<Self> {
@@ -467,10 +467,10 @@ impl NodeConfig {
   /// locally (the branch search continues, or the typed `Failed`
   /// surfaces upstream). The same budget bounds the origin pump's wait
   /// for its own open's admission, so a peer that accepts the open but
-  /// never acknowledges it fails the stream typed instead of parking the
-  /// pump. Each hop bounds its own branch and the value never crosses the
-  /// wire, but uniform values keep a k-hop attempt's latency predictable
-  /// at `k ×` this budget. Without a budget at all a stuck hop would hang
+  /// never acknowledges it fails the stream typed. Each hop bounds its
+  /// own branch and the value never crosses the wire, but uniform values
+  /// keep a k-hop attempt's latency predictable
+  /// at `k *` this budget. Without a budget at all a stuck hop would hang
   /// to the transitive liveness bound of the sessions on the path.
   pub fn with_relay_hop_deadline(mut self, value: Duration) -> Result<Self> {
     value.zero_checked("relay hop deadline")?;
@@ -572,8 +572,8 @@ impl NodeConfig {
     &self.trace_metadata_limits
   }
   /// The caller-selected next-hop routing policy tag, if any. This is a
-  /// plain configuration read: the effective tag — this selection, or the
-  /// built-in default policy's tag when unset — resolves in the
+  /// plain configuration read: the effective tag (this selection, or
+  /// the built-in default policy's tag when unset) resolves in the
   /// registration channel (the node builder, right after the default
   /// registry pass) and the runtime reads only the resolved tag.
   pub(crate) const fn route_policy(&self) -> Option<&QualifiedTag> {
@@ -581,9 +581,9 @@ impl NodeConfig {
   }
 
   /// The caller-selected endpoint-selection policy tag, if any. This is a
-  /// plain configuration read: the effective policy — this selection, or
+  /// plain configuration read: the effective policy (this selection, or
   /// the built-in preference-order policy when a preference list is
-  /// declared, or the built-in published-order rotation otherwise —
+  /// declared, or the built-in published-order rotation otherwise)
   /// resolves in the registration channel (the node builder, right after
   /// the default registry pass) and the runtime reads only the resolved
   /// instance.
@@ -647,8 +647,8 @@ impl NodeConfig {
 }
 
 /// The default keepalive schedule, bound once. The expression is a
-/// constant; a parse/bind failure (impossible for this literal) disables
-/// keepalive rather than panicking.
+/// constant; a parse/bind failure (impossible for this literal) leaves
+/// keepalive disabled.
 fn default_keepalive_schedule() -> Option<Arc<sched::BoundSchedule>> {
   sched::Schedule::parse(DEFAULT_KEEPALIVE_SCHEDULE)
     .ok()
@@ -660,7 +660,7 @@ impl Default for NodeConfig {
   fn default() -> Self {
     Self {
       // One second, not 250 ms: the anti-entropy cadence is a fixed
-      // per-node cost paid N-wide every tick, and 64 nodes × 4 ticks/s
+      // per-node cost paid N-wide every tick, and 64 nodes * 4 ticks/s
       // saturated a two-vcpu runner until the data plane's relay acks
       // starved. Convergence at one tick/s stays far inside the sync
       // SLOs; fast deployments may tighten the expression.
@@ -670,24 +670,23 @@ impl Default for NodeConfig {
       dial_deadline: Duration::from_secs(10),
       // 30 s, not 10 s: the deadline covers the join-mode admission
       // commit, and on slow flash one commit costs hundreds of
-      // milliseconds — a few concurrent joins pushed the tail of a
+      // milliseconds: a few concurrent joins pushed the tail of a
       // burst past 10 s so joins failed persistently. The default must
       // be safe on the slowest supported device; fast deployments tighten
       // it, never the reverse.
       authentication_deadline: Duration::from_secs(30),
       // Five seconds per hop: long enough for a slow hop to answer,
       // short enough that a long relay attempt fails its stuck branch
-      // and moves on instead of hanging to the transitive liveness
-      // bound.
+      // and moves on well before the transitive liveness bound.
       relay_hop_deadline: Duration::from_secs(5),
       recovery: RecoveryConfig::default(),
       session_queue_messages: 256,
       session_queue_bytes: 8 * 1024 * 1024,
       // Enabled by default: a silently dead peer (lost partition, frozen
       // process, starved scheduler) must fail in-flight streams within a
-      // bounded window instead of hanging until TCP's own retransmit
-      // timeouts. A live peer's keepalive results keep both deadlines
-      // refreshing, so only real silence closes. The values are the
+      // bounded window, well before TCP's own retransmit timeouts. A live
+      // peer's keepalive results keep both deadlines refreshing, so only
+      // real silence closes. The values are the
       // cluster-wide liveness contract, calibrated for duty-cycled and
       // slow devices: a 90 s idle and a 20 s/60 s keepalive pair let a
       // deep-sleeping peer skip several pings without its sessions
@@ -715,7 +714,7 @@ impl Default for NodeConfig {
       connection_degree: 0,
       // Two plus two: one shared semaphore of four permits would let a
       // dial hold every slot, so the split keeps that total while giving each
-      // class its own channel — local work keeps a two-slot floor even while
+      // class its own channel: local work keeps a two-slot floor even while
       // every network slot sits inside a dial deadline. Deployments that dial
       // heavily may grow `network`; a deployment that never dials may shrink
       // it.
@@ -742,11 +741,11 @@ pub(crate) struct AdmissionPoolLimits {
 
 /// The merge admission limits: two pools of token buckets metering the
 /// authenticated session admission. **Joins** (untrusted strangers
-/// carrying a credential) keep the strictest budget — a burst of 16 per
+/// carrying a credential) keep the strictest budget: a burst of 16 per
 /// source per minute, 256 per node per minute. **Member reconnects**
-/// (holders of a trusted binding — the self-healing path) are budgeted
-/// by the cluster scale: `max(16, 4 × expected_members)` per source and
-/// `max(256, 4 × expected_members)` per node per minute, so a whole
+/// (holders of a trusted binding, the self-healing path) are budgeted
+/// by the cluster scale: `max(16, 4 * expected_members)` per source and
+/// `max(256, 4 * expected_members)` per node per minute, so a whole
 /// site reconnecting behind one address never starves its tail. Tokens
 /// refill continuously at `burst / window`
 /// per second.
@@ -886,15 +885,15 @@ impl Default for TraceMetadataLimits {
 
 /// The recovery policy: bounds and cadence for the any-one-route
 /// recovery plane. While fully isolated, a node retries members from its
-/// table with wall-clock backoff (initial → maximum, doubling); a
+/// table with wall-clock backoff (initial -> maximum, doubling); a
 /// connected node never dials. `fan_out` caps how many members one
 /// recovery round dials in parallel, and the backoff pair bounds the
 /// retry cadence.
 ///
 /// The backoff pair is **second-granular**: the controller's schedule is
 /// whole seconds, so a sub-second component would be silently truncated
-/// (500 ms → 1 s, 1.5 s → 1 s). A fractional value is rejected at
-/// construction instead of becoming a different cadence at runtime.
+/// (500 ms -> 1 s, 1.5 s -> 1 s). A fractional value is rejected at
+/// construction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RecoveryConfig {
   fan_out: usize,
@@ -952,7 +951,7 @@ impl Default for RecoveryConfig {
       // Two seconds, not one: with identical backoff sequences many
       // devices recovering from one shared event retry in lockstep and
       // slam the far end's admission limits together; the sampled jitter
-      // (±25%, seeded from the injected entropy) decorrelates them from
+      // (+/-25%, seeded from the injected entropy) decorrelates them from
       // the first doubling on.
       initial_backoff: Duration::from_secs(2),
       maximum_backoff: Duration::from_secs(5 * 60),
@@ -995,7 +994,7 @@ mod tests {
     // The default policy is enabled: a silently dead peer must be
     // detected within a bounded window, not TCP's own retransmit
     // timeouts. The values are the slow-device-safe liveness contract
-    // (90 s idle, every-20-s ping, 60 s timeout — see
+    // (90 s idle, every-20-s ping, 60 s timeout; see
     // `liveness_defaults_are_the_slow_device_calibration`).
     let default = NodeConfig::new();
     assert_eq!(default.session_idle_timeout(), Duration::from_secs(90));
@@ -1035,8 +1034,7 @@ mod tests {
   /// The liveness policy is second-granular: a sub-second value would
   /// truncate to zero in the observer and close every session on its
   /// first tick, and a fractional value would silently become a
-  /// different deadline. Both are rejected at the constructor instead of
-  /// misbehaving at runtime.
+  /// different deadline. Both are rejected at the constructor.
   #[test]
   fn session_liveness_rejects_sub_second_granularity() {
     for value in [
@@ -1159,8 +1157,8 @@ mod tests {
   }
 
   /// The three execution-slot channels ship the same two-slot default:
-  /// the historical four-permit total split across the core classes plus
-  /// the extension channel's own two lanes.
+  /// the four-permit core total split across local and network, plus the
+  /// extension channel's own two lanes.
   #[test]
   fn task_reconcile_slots_default_to_two_per_class() {
     let config = NodeConfig::new();
@@ -1184,10 +1182,10 @@ mod tests {
     );
   }
 
-  /// The library ships exactly one profile — the defaults — and it must
+  /// The library ships exactly one profile, the defaults, and it must
   /// be safe on the slowest supported device (the mixed-cluster rule:
   /// timing constants are peer-visible, so there is no second, named
-  /// low-power profile). Every recalibrated value traces to a
+  /// low-power profile). Every timing value traces to a
   /// transport-chaos scenario or a slow-device bound.
   #[test]
   fn liveness_defaults_are_the_slow_device_calibration() {
@@ -1262,7 +1260,7 @@ mod tests {
 
   /// The recovery backoff pair is second-granular: the controller's
   /// schedule is whole seconds, so a sub-second value would silently
-  /// truncate to a different cadence (500 ms → 1 s, 1.5 s → 1 s). Both
+  /// truncate to a different cadence (500 ms -> 1 s, 1.5 s -> 1 s). Both
   /// halves are rejected at the constructor; the smallest whole-second
   /// policy stays valid and reads back exactly.
   #[test]

@@ -6,7 +6,7 @@
 //! member in its table (bounded fan-out, caller-configured wall-clock
 //! backoff re-read from `SystemTime` after every wake, including
 //! rollback/freeze/forward-jump) until any one connects. Each taken step
-//! samples a ±25% uniform jitter around the base backoff from the
+//! samples a +/-25% uniform jitter around the base backoff from the
 //! injected entropy, so devices recovering from one shared event do not
 //! retry in lockstep. A `NodeId` is authenticated before a session is
 //! accepted, and the single controller re-arms after any later isolation
@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 use crate::{NodeId, api::Entropy};
 
 /// The jitter granularity: the sampled wait deviates from the base
-/// backoff by at most one quarter in either direction (±25% uniform).
+/// backoff by at most one quarter in either direction (+/-25% uniform).
 const JITTER_QUARTER: u64 = 4;
 
 /// The caller-configured recovery policy (wired from `NodeConfig`).
@@ -80,8 +80,7 @@ pub(crate) struct RecoveryController {
   /// The rotating candidate window: each step takes the next `fan_out`
   /// candidates starting at this offset (modulo the candidate count), so
   /// an isolated node sweeps its whole member table across successive
-  /// attempts instead of retrying the same dictionary-order prefix
-  /// forever.
+  /// attempts.
   cursor: usize,
 }
 
@@ -148,9 +147,8 @@ impl RecoveryController {
       return;
     }
     // At least one authenticated path exists: the "any one route"
-    // deployment contract is satisfied, so recovery quiesces instead of
-    // expanding the topology. The unreachable remainder stays visible as
-    // the pending diagnostic count.
+    // deployment contract is satisfied, so recovery quiesces. The
+    // unreachable remainder stays visible as the pending diagnostic count.
     self.pending = unreachable;
     if self.state != RecoveryState::Connected {
       self.state = RecoveryState::Connected;
@@ -160,8 +158,8 @@ impl RecoveryController {
   }
 
   /// Computes the next recovery step: a bounded set of targets within the
-  /// configured fan-out, plus the wall-clock wait this attempt schedules —
-  /// the next doubling's base with the sampled ±25% jitter applied
+  /// configured fan-out, plus the wall-clock wait this attempt schedules:
+  /// the next doubling's base with the sampled jitter applied
   /// (rollback/freeze delays it, a forward jump makes it due and the
   /// returned wait collapses to zero). The first attempt runs immediately
   /// upon activation, so the first retry waits the doubled initial.
@@ -169,8 +167,8 @@ impl RecoveryController {
   /// The target window ROTATES: each step starts at the cursor's offset
   /// in the deterministic candidate order and advances by the width
   /// taken, so consecutive steps cover disjoint members until the sweep
-  /// wraps — a prefix of permanently-down members can no longer starve
-  /// the rest of the table.
+  /// wraps and a prefix of permanently-down members cannot starve the
+  /// rest of the table.
   pub(crate) fn next_step(
     &mut self, now: u64, candidates: &BTreeSet<NodeId>, entropy: &dyn Entropy,
   ) -> RecoveryStep {
@@ -207,11 +205,11 @@ impl RecoveryController {
       .min(self.policy.maximum_backoff)
   }
 
-  /// Samples the ±25% uniform jitter around `base` from the injected
+  /// Samples the +/-25% uniform jitter around `base` from the injected
   /// entropy: devices recovering from one power or network event share
   /// identical base sequences and would otherwise slam the far end's
   /// admission limits in lockstep. An entropy fault degrades to the
-  /// unjittered base — recovery stays best-effort, and the fault is
+  /// unjittered base: recovery stays best-effort, and the fault is
   /// already visible wherever the entropy surfaces it.
   fn sample_jitter(&self, base: u64, entropy: &dyn Entropy) -> u64 {
     let spread = base / JITTER_QUARTER;
@@ -262,20 +260,17 @@ impl RecoveryController {
   /// Forces one immediate recovery cycle (the immediate-recovery
   /// command) without storms: only an active recovery is pulled forward.
   /// A connected node satisfies the "any one route" contract already, so
-  /// forcing a cycle there would expand the topology — exactly what
-  /// recovery must not do.
+  /// forcing a cycle there would expand the topology, which recovery must
+  /// never do.
   ///
-  /// The command is a fresh schedule, not just an earlier deadline: the
-  /// attempt exponent restarts at zero and the sampled wait is replaced
-  /// by zero, so the forced cycle is due on the very next due-check and
-  /// the cadence that follows doubles from the *initial* backoff instead
-  /// of resuming a partition-long exponent. Without both halves the
-  /// command is inert: `due` compares against
-  /// `last_attempt_at + backoff_seconds`, and moving `last_attempt_at`
-  /// back by one second still leaves a scheduled wait of seconds to
-  /// minutes in front of it — the cycle never runs, and the operator's
-  /// explicit retry silently waits out the full backoff it was meant to
-  /// bypass.
+  /// The command is a fresh schedule: the attempt exponent restarts at
+  /// zero and the sampled wait is replaced by zero, so the forced cycle is
+  /// due on the very next due-check and the cadence that follows doubles
+  /// from the *initial* backoff. Both halves are required: `due` compares
+  /// against `last_attempt_at + backoff_seconds`, and moving
+  /// `last_attempt_at` back by one second leaves a scheduled wait of
+  /// seconds to minutes in front of the cycle, so the operator's explicit
+  /// retry would wait out the full backoff.
   pub(crate) fn immediate(&mut self, now: u64) {
     if self.state != RecoveryState::Recovering {
       return;
@@ -304,7 +299,7 @@ impl Entropy for WordEntropy {
 }
 
 /// An entropy that fails like a faulty provider: the jitter must
-/// degrade to the unjittered base instead of failing recovery.
+/// degrade to the unjittered base.
 #[cfg(test)]
 #[derive(Debug)]
 struct FailingEntropy;
@@ -343,8 +338,8 @@ mod tests {
   }
 
   /// Recovery activates only on full isolation (no authenticated path
-  /// at all); partial unreachability stays connected — the "any one
-  /// route" contract — with the unreachable remainder as diagnostics.
+  /// at all); partial unreachability stays connected under the "any one
+  /// route" contract, with the unreachable remainder as diagnostics.
   #[test]
   fn recovery_activates_only_on_full_isolation() {
     let mut controller = RecoveryController::new(policy());
@@ -419,7 +414,7 @@ mod tests {
     assert!(controller.due(10_004));
   }
 
-  /// The sampled jitter stays inside ±25% of the base and decorrelates
+  /// The sampled jitter stays inside +/-25% of the base and decorrelates
   /// two devices that share one base sequence: different entropy words
   /// produce different waits for the same state.
   #[test]
@@ -454,8 +449,7 @@ mod tests {
     assert!(controller_low.due(low));
   }
 
-  /// An entropy fault degrades to the unjittered base instead of
-  /// failing the recovery step.
+  /// An entropy fault degrades to the unjittered base.
   #[test]
   fn an_entropy_fault_degrades_to_the_unjittered_base() {
     let mut controller = RecoveryController::new(RecoveryPolicy::new(4, 8, 8));
@@ -478,8 +472,7 @@ mod tests {
 
   /// The candidate window rotates: consecutive
   /// steps cover disjoint members until the sweep wraps, so an isolated
-  /// node dials its whole member table across successive attempts
-  /// instead of retrying the same dictionary-order prefix forever.
+  /// node dials its whole member table across successive attempts.
   #[test]
   fn recovery_rotates_the_candidate_window_across_steps() {
     let entropy = WordEntropy(0);
@@ -535,13 +528,8 @@ mod tests {
     assert!(!next.targets.is_empty());
   }
 
-  /// An immediate-recovery command forces one cycle without storms, and
-  /// it must do so from a *live* schedule: the earlier version of this
-  /// test only covered a controller that had never stepped
-  /// (`last_attempt_at == 0`), where every due-check passes anyway, so
-  /// the command's real failure mode — a scheduled wait of seconds to
-  /// minutes sitting in front of a deadline moved back by one second —
-  /// went unobserved.
+  /// An immediate-recovery command forces one cycle without storms: the
+  /// cycle is due right after the command, and one step consumes it.
   #[test]
   fn recovery_immediate_forces_one_cycle() {
     let entropy = WordEntropy(0);
@@ -572,8 +560,7 @@ mod tests {
     assert!(!controller.due(101), "the scheduled wait is still ahead");
     assert_eq!(controller.next_attempt_seconds(101), Some(104));
 
-    // The operator's command makes the cycle due on the next check
-    // instead of leaving the scheduled wait in front of it.
+    // The operator's command makes the cycle due on the next check.
     controller.immediate(101);
     assert!(controller.due(101));
     assert_eq!(controller.next_attempt_seconds(101), Some(101));
@@ -581,9 +568,8 @@ mod tests {
 
   /// The command restarts the cadence: the attempt exponent drops back
   /// to zero, so the step after a forced cycle schedules the doubled
-  /// *initial* backoff rather than resuming a partition-long exponent
-  /// (which would leave the operator's retry followed by a maximum-length
-  /// silence).
+  /// *initial* backoff (a resumed partition-long exponent would leave the
+  /// operator's retry followed by a maximum-length silence).
   #[test]
   fn recovery_immediate_restarts_the_backoff_exponent() {
     let entropy = WordEntropy(0xAAAA_AAAA_AAAA_AAAA);
@@ -591,7 +577,7 @@ mod tests {
     let online = set(&[1, 2]);
     controller.observe(&online, &set(&[]));
     // Five cycles peg the exponent: the next wait is the 64 s base
-    // (plus its ±25% jitter), not the initial backoff.
+    // (plus its +/-25% jitter), not the initial backoff.
     let mut now = 100;
     for _ in 0..5 {
       let _ = controller.next_step(now, &online, &entropy);
@@ -667,7 +653,7 @@ mod tests {
 
     /// Convergence bound 1 (backoff bound): whatever the valid policy and
     /// however many attempts have been taken, every wait a taken step
-    /// schedules — and every wait the controller then enforces — stays
+    /// schedules, and every wait the controller then enforces, stays
     /// within `maximum_backoff + maximum_backoff / 4`.
     #[test]
     fn recovery_wait_stays_within_the_sampled_ceiling(
@@ -703,8 +689,8 @@ mod tests {
     }
 
     /// Convergence bound 2 (no starvation): while the node stays isolated
-    /// the wall-clock gap between consecutive attempts — measured through
-    /// the deadline the controller itself advertises — never exceeds the
+    /// the wall-clock gap between consecutive attempts, measured through
+    /// the deadline the controller itself advertises, never exceeds the
     /// same ceiling, so recovery can never silently stop retrying.
     #[test]
     fn an_isolated_node_retries_within_the_sampled_ceiling(
@@ -749,13 +735,13 @@ mod tests {
         elapsed = elapsed.saturating_add(gap);
       }
       // The whole run of retries fits inside one ceiling per round, so the
-      // attempts kept coming at a bounded cadence instead of stalling.
+      // attempts kept coming at a bounded cadence.
       prop_assert!(elapsed <= ceiling.saturating_mul(rounds as u64));
     }
 
     /// Convergence bound 3 (sweep bound): with `n` candidates and fan-out
-    /// `f`, `ceil(n / f)` consecutive steps cover every candidate — the
-    /// rotating-cursor "any one route suffices" contract. The last window
+    /// `f`, `ceil(n / f)` consecutive steps cover every candidate through
+    /// the rotating-cursor "any one route suffices" contract. The last window
     /// wraps when `f` does not divide `n`, so it may re-dial a member the
     /// sweep already covered; the guarantee is coverage, not disjointness.
     #[test]
@@ -845,7 +831,7 @@ mod tests {
 
     /// Convergence bound 5 (monotonicity): `base_seconds` is non-decreasing
     /// in the attempt count and never exceeds `maximum_backoff`, so the
-    /// doubling cadence converges upward to the cap instead of oscillating.
+    /// doubling cadence converges upward to the cap.
     #[test]
     fn the_base_backoff_is_monotone_and_capped(
       policy in arb_policy(),

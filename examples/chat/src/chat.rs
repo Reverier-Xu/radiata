@@ -1,7 +1,7 @@
 //! The chat data plane: one JSON document per message over a
-//! direct-routed internal stream. Messages and read receipts are NOT
-//! metadata resources — they never touch the sync plane and live purely
-//! in the customer's own store and fan-out logic.
+//! direct-routed internal stream. Messages and read receipts live purely
+//! in the customer's own store and fan-out logic and never touch the
+//! sync plane.
 
 use std::sync::Arc;
 
@@ -37,7 +37,7 @@ pub struct WireMessage {
 /// The receiving end of the chat data channel: decodes one wire message
 /// per stream and stores it. Group messages and DMs land in the inbox;
 /// read receipts flip the matching outbox entry to `read`. Nothing here
-/// marks anything "read" — that is the local user's explicit act.
+/// marks anything "read": that is the local user's explicit act.
 #[derive(Debug)]
 pub struct ChatConsumer {
   store: Arc<ChatStore>,
@@ -62,8 +62,8 @@ impl radiata::PacketConsumer for ChatConsumer {
         bytes.extend_from_slice(&chunk);
       }
       // Business decision: an undecodable wire message is dropped with a
-      // trace, never escalated into a stream rejection — a chat node
-      // must keep receiving from a peer that one day sends garbage.
+      // trace and the stream completes, so a chat node keeps receiving
+      // from a peer that sends garbage.
       let Ok(message) = serde_json::from_slice::<WireMessage>(&bytes) else {
         tracing::warn!(from = %packet.source().as_str(), "dropped an undecodable chat message");
         return Ok(());
@@ -105,8 +105,7 @@ impl radiata::PacketConsumer for ChatConsumer {
 }
 
 /// Maps a store failure onto the typed stream error: the store is the
-/// customer's durability boundary, so a failed write rejects the stream
-/// instead of silently losing a message.
+/// customer's durability boundary, so a failed write rejects the stream.
 fn store_error(error: String) -> radiata::Error {
   tracing::error!(%error, "chat store write failed");
   radiata::Error::caller("chat store write failed")

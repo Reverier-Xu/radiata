@@ -14,14 +14,14 @@ pub(crate) mod builtin;
 
 /// The handshake/control body ceiling: one wire body never exceeds
 /// it, and every derived limit (parser defaults, aggregate WebSocket
-/// messages) derives from this constant instead of restating the number.
+/// messages) derives from this constant, so the number is stated once.
 pub(crate) const MAX_BODY_BYTES: usize = 65_536;
 
 /// The control-plane CBOR budget shared by every authenticated-phase body:
 /// handshake messages, feature offers and selections, trust snapshots,
 /// membership pages, and packet frames all live inside one wire-body
 /// envelope, so one limit constant covers them all. It lives at the
-/// protocol root — not under `offer` — because it bounds the whole
+/// protocol root, outside `offer`, because it bounds the whole
 /// control plane, not just feature offers.
 pub(crate) const CONTROL_CBOR_LIMITS: CborLimits = CborLimits::new(16, 1_024, MAX_BODY_BYTES);
 

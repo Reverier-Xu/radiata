@@ -1,7 +1,7 @@
 //! Local self-delivery: a packet addressed to the sending node itself is
 //! admitted through the same body an inbound open uses and consumed
-//! in-process — no session, no first hop, and no route envelope — while a
-//! non-local exact target keeps using the session/forward path.
+//! in-process with no session, no first hop, and no route envelope, while
+//! a non-local exact target keeps using the session/forward path.
 
 use std::{
   sync::{Arc, Mutex},
@@ -117,7 +117,7 @@ async fn wait_until_terminal(handle: &NodeHandle, route: &RouteHandle) -> RouteS
 
 /// An isolated node addressing itself delivers in-process: the registered
 /// consumer receives the body with the local node as both authenticated
-/// endpoints, and the route record reaches `Delivered` — with no session
+/// endpoints, and the route record reaches `Delivered` with no session
 /// anywhere on the node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_self_delivery_reaches_the_consumer_on_an_isolated_node() {

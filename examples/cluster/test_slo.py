@@ -201,7 +201,7 @@ def run_samples() -> list[dict]:
                     # The documented admission contract rate-limits merges
                     # (RATE_PER_SOURCE = 16 per 60s fixed window at the
                     # receiver); the harness paces its samples inside
-                    # that budget instead of measuring the limiter.
+                    # that budget.
                     time.sleep(8)
                 counter += 1
                 if stratum == "admission":

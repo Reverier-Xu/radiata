@@ -89,8 +89,8 @@ fn generation_revision(generation: u64) -> Result<StoreRevision> {
 }
 
 /// The shared-state lock mapper: a poisoned reference-state mutex is an
-/// implementation fault (the critical sections never panic), surfaced
-/// as one instead of panicking.
+/// implementation fault (the critical sections never panic) reported as
+/// a typed error.
 fn lock_state(state: &Mutex<ReferenceState>) -> Result<MutexGuard<'_, ReferenceState>> {
   state
     .lock()
@@ -227,7 +227,7 @@ impl StoreScan for ReferenceScan<'_> {
 // `crate::provider::commit_precheck`/`classify_receipt`/`condition_matches`:
 // those helpers are the single implementation
 // behind the redb/json adapters, so a reference provider that calls them
-// inherits every production drift and stops being an oracle — the
+// inherits every production drift and stops being an oracle: the
 // adapter contract lanes would compare the adapters against a copy of
 // themselves and a semantic drift would never surface as a divergence.
 // Each table below is re-derived from the contract prose documented on

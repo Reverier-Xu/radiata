@@ -68,9 +68,9 @@ async fn publish_reaches_the_tag_subscribers_with_the_payload() {
   node.shutdown().await.unwrap();
 }
 
-/// The bounded subscription: a subscriber whose channel is full lags
-/// (with the exact missed count) instead of blocking the publisher, and
-/// the delivered payload order is preserved.
+/// The bounded subscription: a subscriber whose channel is full lags with
+/// the exact missed count and the publisher proceeds, and the delivered
+/// payload order is preserved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_subscriber_lags_instead_of_blocking_the_publisher() {
   let node = start().await;

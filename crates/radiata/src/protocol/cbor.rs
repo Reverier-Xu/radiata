@@ -418,8 +418,8 @@ mod tests {
 
   /// The writer enforces the limit across multiple writes, returns
   /// exactly the written bytes, and rejects an over-budget write
-  /// atomically (nothing appended) — the encode hot path pays one
-  /// allocation, never a full-budget memset.
+  /// atomically (nothing appended), and the encode hot path pays one
+  /// allocation.
   #[test]
   fn limited_writer_enforces_the_limit_and_keeps_written_bytes() {
     let mut writer = LimitedWriter::new(8).unwrap();

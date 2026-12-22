@@ -6,7 +6,7 @@
 //! operation list, excluding the pending-record put and the permanent used-ID
 //! marker. Because the record is written atomically with the transaction it
 //! describes, a restarted store can reconstruct the exact frozen identity
-//! from durable state instead of trusting caller-supplied digests.
+//! from durable state alone.
 //!
 //! Discovery scans the pending namespace with the exact purpose key as
 //! prefix and fails closed on any ambiguity: extended keys, duplicate

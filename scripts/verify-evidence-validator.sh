@@ -17,9 +17,9 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
 # The validator suite: the sealed ledger validator
-# proves every negative fixture — interrupted targets, missing
+# proves every negative fixture (interrupted targets, missing
 # attestations, reduced counts, short durations, mismatched commit/lock
-# digests, masked attempt lineages, and invalid retry classifications —
+# digests, masked attempt lineages, and invalid retry classifications)
 # and passes exactly one complete synthetic ledger per lane.
 cargo test --locked --all-features -p radiata-test-support --lib ledger -- --list > "$TMP/ledger.list"
 require_lane() {

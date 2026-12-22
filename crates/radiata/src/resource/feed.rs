@@ -3,8 +3,8 @@
 //!
 //! The feed is a dedicated metadata namespace holding a single head
 //! counter plus one entry per committed change. The append is part of the
-//! register commit's own transaction — the record put and its feed entry
-//! (and the counter bump) land together or not at all — so no crash can
+//! register commit's own transaction (the record put, its feed entry, and
+//! the counter bump land together or not at all), so no crash can
 //! commit a record without its feed entry, and a losing, superseded, or
 //! aborted commit appends nothing. An indeterminate commit that later
 //! resolves to installed carries its entry with it, because the entry was
@@ -27,14 +27,14 @@
 //! live commits. It reads the durable feed (never an in-memory buffer), so
 //! a watch created after a restart resumes from the persisted head, and a
 //! slow consumer never applies backpressure to the commit path: the
-//! commit only wakes parked watches. The wake-up is an optimization, never
-//! the source of truth — a parked watch re-reads the durable feed on a
-//! bounded interval too, so a commit whose notification was lost (an
+//! commit only wakes parked watches. The wake-up is an optimization: the
+//! durable feed stays the source of truth, and a parked watch re-reads
+//! the durable feed on a bounded interval too, so a commit whose
+//! notification was lost (an
 //! indeterminate commit that resolves to installed outside the commit
 //! path) is still observed. A feed whose head
-//! moved behind the watch's cursor — a leave wipe, a store restored to an
-//! older state — is the typed [`ResourceFeedError::Reset`] instead of a
-//! silent park.
+//! moved behind the watch's cursor (a leave wipe, a store restored to an
+//! older state) is the typed [`ResourceFeedError::Reset`].
 
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
@@ -277,7 +277,7 @@ pub enum ResourceChangeKind {
   /// The record became the register's stored winner.
   Put(ResourceView),
   /// The removal record became the register's stored winner: the name is
-  /// no longer live.
+  /// not live.
   Removed,
 }
 
@@ -287,7 +287,7 @@ pub enum ResourceChangeKind {
 pub enum ResourceFeedError {
   /// The feed head moved behind the watch's cursor: the feed was wiped or
   /// reset (a leave wipe, a store restored to an older state), so the
-  /// cursor no longer names a version this feed assigned. Re-list the
+  /// cursor does not name a version this feed assigned. Re-list the
   /// register and resume from `head`.
   #[error("resource feed reset to head {head}")]
   Reset { head: u64 },
@@ -303,7 +303,7 @@ pub enum ResourceFeedError {
 /// The predicate filters deliveries, never the feed: skipped entries
 /// still consume their versions, and the resume position stays based on
 /// the record stream, not on matching. A consumer resumes by passing
-/// the last version it processed — the exact resume point — and
+/// the last version it processed (the exact resume point) and
 /// observes every later matching change even when non-matching entries
 /// sit between the processed versions.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -314,7 +314,7 @@ pub struct ResourceWatchOptions {
 
 impl ResourceWatchOptions {
   /// The default options: start at the feed's current head, no
-  /// predicate — every entry, exactly like a watch opened without
+  /// predicate, every entry, exactly like a watch opened without
   /// options.
   pub fn new() -> Self {
     Self::default()
@@ -329,7 +329,7 @@ impl ResourceWatchOptions {
 
   /// Pushes `predicate` down into the replay: entries whose committed
   /// record does not match are skipped during the replay scan and the
-  /// live follow instead of being delivered.
+  /// live follow.
   pub fn predicate(mut self, predicate: SubscriptionPredicate) -> Self {
     self.predicate = Some(predicate);
     self
@@ -352,8 +352,8 @@ impl ResourceWatchOptions {
 ///
 /// A slow consumer never blocks the commit path: the commit only wakes
 /// parked watches, and the durable feed keeps every entry until the
-/// operator cleans it up. A watch whose cursor the feed no longer reaches
-/// — the feed was wiped or reset — observes [`ResourceFeedError::Reset`].
+/// operator cleans it up. A watch whose cursor the feed does not reach
+/// (the feed was wiped or reset) observes [`ResourceFeedError::Reset`].
 ///
 /// The watch holds the store open, exactly like any other live handle: drop
 /// it before reopening the same storage, or the provider's exclusive
@@ -437,8 +437,8 @@ impl ResourceWatch {
   /// Reads every entry past the scan position into the buffer.
   ///
   /// Only the scan position advances here: the delivered cursor moves when
-  /// [`ResourceWatch::next`] pops an entry. A scan that fails partway — a
-  /// damaged entry, a store fault — leaves the entries it already read
+  /// [`ResourceWatch::next`] pops an entry. A scan that fails partway (a
+  /// damaged entry, a store fault) leaves the entries it already read
   /// buffered and the scan position behind the failure, so the next scan
   /// resumes exactly there and no change is lost.
   async fn fill(&mut self) -> std::result::Result<(), ResourceFeedError> {
@@ -471,8 +471,8 @@ impl ResourceWatch {
         )));
       }
       self.scan_cursor = change.version();
-      // The push-down: a non-matching entry is consumed — its version is
-      // spent, exactly as if it had been delivered — but never buffered,
+      // The push-down: a non-matching entry is consumed (its version is
+      // spent, exactly as if it had been delivered) and never buffered,
       // so the delivered cursor (and the consumer's resume point) stays
       // based on the record stream, not on matching.
       if self
@@ -485,8 +485,7 @@ impl ResourceWatch {
     }
     // Every version between the cursor and the head is in the feed by
     // construction, so a scan that stops short means the feed itself is
-    // damaged: fail loudly instead of parking on a change that will never
-    // arrive.
+    // damaged: fail loudly.
     if self.scan_cursor < head {
       return Err(ResourceFeedError::Storage(storage::storage_corrupt(
         ProviderErrorContext::StorageScan,
@@ -837,7 +836,7 @@ mod tests {
   /// A mid-scan decode failure loses nothing: the scan position carries
   /// the resume point, and the delivered cursor advances only when an
   /// entry is popped. The entries read before the anomaly still deliver,
-  /// and once the damaged entry is repaired the watch delivers it —
+  /// and once the damaged entry is repaired the watch delivers it:
   /// nothing was skipped while the anomaly stood, and a consumer
   /// re-listing from the last version it received replays exactly the
   /// undelivered tail.
@@ -1054,8 +1053,8 @@ mod tests {
 
   /// The replay push-down delivers exactly the matching entries, in feed
   /// order, with their original versions: a non-matching entry consumes
-  /// its version (it is spent, not delivered) but never appears on the
-  /// watch.
+  /// its version (the version is spent and never delivered) and never
+  /// appears on the watch.
   #[tokio::test]
   async fn a_filtered_replay_delivers_only_matching_versions() {
     let factory = factory();
@@ -1091,8 +1090,8 @@ mod tests {
   /// The resume position is based on the record stream, never on
   /// matching: a consumer that stopped after the matching version 1
   /// resumes from `Some(1)`, the non-matching version 2 is skipped
-  /// again, and the matching version 3 — plus every later matching
-  /// commit — still arrives. A filtered subscriber never misses a
+  /// again, and the matching version 3, plus every later matching
+  /// commit, still arrives. A filtered subscriber never misses a
   /// post-resume matching change.
   #[tokio::test]
   async fn a_filtered_consumer_resumes_by_record_stream_and_misses_nothing() {

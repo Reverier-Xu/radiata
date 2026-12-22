@@ -245,7 +245,7 @@ pub(crate) mod fixtures {
     FeatureTag::parse(&format!("radiata.woooo.tech/features/{name}")).unwrap()
   }
 
-  /// An extension-domain feature tag (`testing.example/features/…`) for
+  /// An extension-domain feature tag (`testing.example/features/...`) for
   /// tests that register non-built-in definitions.
   pub(crate) fn extension_tag(name: &str) -> FeatureTag {
     FeatureTag::parse(&format!("testing.example/features/{name}")).unwrap()

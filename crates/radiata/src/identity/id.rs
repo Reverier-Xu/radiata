@@ -11,8 +11,8 @@ const SUFFIX_ALPHABET: &str = "0123456789abcdefghijklmnopqrstuvwxyz";
 /// The one separator between a family prefix and its suffix.
 const SEPARATOR: char = '-';
 /// The rejection-sampling draw width: 14 bytes (112 bits) cover the
-/// suffix space (36²¹ ≈ 4.4e32 < 2¹¹² ≈ 5.2e33) with an ~8% acceptance
-/// rate, while a full u128 draw would reject all but ~10⁻⁶ candidates.
+/// suffix space (36^21 ~ 4.4e32 < 2^112 ~ 5.2e33) with an ~8% acceptance
+/// rate, while a full u128 draw would reject all but ~10^-6 candidates.
 const SUFFIX_DRAW_BYTES: usize = 14;
 const SUFFIX_SPACE: u128 = suffix_space();
 
@@ -121,17 +121,17 @@ canonical_id!(TaskId, "task", "task id");
 
 /// The task-id admission-counter space: the low [`TASK_COUNTER_BITS`]
 /// bits of a composed [`TaskId`]. The bound is admissions per node
-/// incarnation, never anything durable — task ids are in-memory
+/// incarnation, never anything durable: task ids are in-memory
 /// observations of admitted intent and do not outlive the process.
 const TASK_COUNTER_BITS: u32 = 40;
 /// One past the largest admissible admission counter (`2^40`).
 const TASK_COUNTER_LIMIT: u128 = 1_u128 << TASK_COUNTER_BITS;
 /// The per-incarnation base mask: bits `[40, 108)`. The 21-character
-/// base36 suffix space is `36^21 ≈ 2^108.57`, so a base whose top bits
-/// reach above `2^108` lets `base | counter` overflow the suffix space —
-/// `encode_suffix` would silently drop the high bits and break the
+/// base36 suffix space is `36^21` (about `2^108.57`), so a base whose top
+/// bits reach above `2^108` lets `base | counter` overflow the suffix
+/// space: `encode_suffix` would silently drop the high bits and break the
 /// id-ordering contract. Masking the draw into bits `[40, 108)` keeps
-/// every composition inside the space (`base | counter ≤ 2^108 − 1 <
+/// every composition inside the space (`base | counter <= 2^108 - 1 <
 /// 36^21`); the 68 remaining base bits are per-incarnation entropy only,
 /// which is the whole durability class of a task id.
 const TASK_BASE_MASK: u128 = ((1_u128 << 108) - 1) & !(TASK_COUNTER_LIMIT - 1);
@@ -141,12 +141,11 @@ impl TaskId {
   /// counter space (and the overflow bits above the suffix space) masked
   /// out, OR'd with the monotonic admission counter. The suffix encoding
   /// is fixed-width big-endian base36, so lexicographic id order equals
-  /// admission order within one incarnation — a `BTreeMap<TaskId, _>`
+  /// admission order within one incarnation, and a `BTreeMap<TaskId, _>`
   /// iterates the manager's deterministic queue order for free.
   ///
   /// The counter bound is the admission count per incarnation: past
-  /// `2^40` admissions the composition is refused typed instead of
-  /// wrapping onto an earlier id.
+  /// `2^40` admissions the composition is refused typed.
   pub(crate) fn compose(base: u128, counter: u64) -> Result<Self> {
     let counter = u128::from(counter);
     if counter >= TASK_COUNTER_LIMIT {
@@ -313,7 +312,7 @@ mod task_id_tests {
     assert_eq!(compose(0xFFFF_FFFF, 7), compose(0, 7));
   }
 
-  /// The startup draw is exactly one 14-byte fill — the lifecycle
+  /// The startup draw is exactly one 14-byte fill: the lifecycle
   /// entropy-sequence test budgets precisely that one addition.
   #[test]
   fn draw_base_is_one_fourteen_byte_fill() {

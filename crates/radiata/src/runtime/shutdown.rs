@@ -18,12 +18,11 @@ use crate::{
 /// The bounded cooperative window the drained connection tasks get at
 /// shutdown before only the stragglers are aborted: the graceful
 /// signal was already broadcast, so an in-flight consumer drain (a
-/// fully received control payload mid persist-and-emit) completes
-/// instead of being aborted mid-apply, while a task that never settles
-/// can hold the shutdown reply no longer than this bound. Handles
-/// already aborted upstream (the anti-entropy driver, the tick
-/// workers, the accept loops) resolve immediately, so a quiet node's
-/// shutdown stays as prompt as before.
+/// fully received control payload mid persist-and-emit) finishes its
+/// apply, while a task that never settles can hold the shutdown reply
+/// no longer than this bound. Handles already aborted upstream (the
+/// anti-entropy driver, the tick workers, the accept loops) resolve
+/// immediately, so a quiet node's shutdown stays prompt.
 pub(super) const CONNECTION_TASK_SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
 /// The shutdown sequence shared by the explicit, fatal, and active-leave
@@ -43,7 +42,7 @@ pub(super) async fn finish_shutdown(
   // The task manager goes first: it stops admitting, releases every
   // cancellable effect, and awaits the journaled kinds (leave,
   // frozen-journal resolution) to their terminal phase. Only then does the
-  // node's own task set shut down — the effects still need the storage and
+  // node's own task set shut down: the effects still need the storage and
   // session machinery this teardown releases.
   if let Some(manager) = dependencies.task_manager.take() {
     manager.begin_shutdown();
@@ -60,7 +59,7 @@ pub(super) async fn finish_shutdown(
   // factory must not race the release). The handles aborted upstream (the
   // anti-entropy driver, the tick workers, the accept loops) resolve
   // immediately; the live connection tasks get one shared, bounded
-  // cooperative window — the graceful signal was already broadcast — so
+  // cooperative window (the graceful signal was already broadcast) so
   // an in-flight consumer drain finishes its apply, and only a task still
   // unfinished at the window's edge is aborted and reaped: a wedged task
   // can never hang the reply past the bound.
@@ -72,7 +71,7 @@ pub(super) async fn finish_shutdown(
     {
       // Straggler: abort it, then reap the aborted join so its captures
       // still drop before the reply. (A handle that settled inside the
-      // window was already joined by the timed poll — re-polling a
+      // window was already joined by the timed poll; re-polling a
       // completed `JoinHandle` panics, so only this arm awaits again.)
       handle.abort();
       let _ = handle.await;
@@ -82,8 +81,8 @@ pub(super) async fn finish_shutdown(
   // every runtime plane is torn down above, so no new execution can
   // start; the storage flush now resolves only when every detached
   // execution the node spawned has ended (committed, failed, or rolled
-  // back) and every snapshot execution has released its handle — commit
-  // and read alike — so the shutdown reply returns only once no
+  // back) and every snapshot execution has released its handle, commit
+  // and read alike, so the shutdown reply returns only once no
   // in-flight execution still holds the database. A still-live read
   // would otherwise pin the file lock past
   // the reply and restarts would race it. Like the task manager's journaled

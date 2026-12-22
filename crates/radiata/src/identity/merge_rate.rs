@@ -2,16 +2,16 @@
 //!
 //! Admission classifies each accepted connection by its hello mode and
 //! meters it against a smooth token-bucket policy in two separate
-//! pools: **join** attempts (untrusted strangers carrying a credential —
+//! pools: **join** attempts (untrusted strangers carrying a credential,
 //! the strictest budget) and **member reconnects** (holders of a trusted
-//! binding — the self-healing path, budgeted by the cluster scale). Each
+//! binding, the self-healing path, budgeted by the cluster scale). Each
 //! pool holds a per-source and a global bucket, per-pool
 //! pending-attempt bounds, and one bounded source-bucket table with
 //! idle eviction shared by both pools; the session driver owns the
 //! configured authentication deadline. Tokens refill continuously at
-//! `burst / window` per second, so a refused party advances at the
-//! refill rate instead of waiting for a window edge, and the head of a
-//! burst can no longer consume a whole window for the tail.
+//! `burst / window` per second, so a refused party advances at the refill
+//! rate, and the head of a burst cannot consume a whole window for the
+//! tail.
 //!
 //! A refused attempt consumes no budget, performs no signing, creates
 //! no bucket, and refreshes no idle clock: buckets and idle clocks
@@ -378,7 +378,7 @@ mod tests {
   /// The default limits derive from the reference cluster scale: the
   /// join pool holds the strict per-source budget, and the member
   /// pool admits a whole same-site cluster reconnecting at once (a
-  /// same-site reconnect burst) instead of starving it.
+  /// same-site reconnect burst).
   #[test]
   fn merge_rate_defaults_derive_from_the_reference_cluster_scale() {
     let limits = MergeAdmissionLimits::default();
@@ -618,8 +618,7 @@ mod tests {
       );
     }
     // Simulate the idle lifetime passing: every refused bucket is now
-    // evictable, so a brand-new source is admitted instead of refused
-    // with "merge source buckets" forever.
+    // evictable, so a brand-new source is admitted.
     {
       let mut inner = limiter.inner.lock().unwrap();
       for bucket in inner.sources.values_mut() {

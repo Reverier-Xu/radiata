@@ -62,7 +62,7 @@ pub(crate) const CRASH_RECORD_ENV: &str = "RADIATA_CRASH_POINT_RECORD";
 const CHILD_OUTPUT_TAIL_CHARS: usize = 2_000;
 
 /// Records that the scripted crash point was reached, then aborts the
-/// process — the single abort site behind every `crash_hook`.
+/// process: the single abort site behind every `crash_hook`.
 ///
 /// A crash matrix is only evidence when the child is proven to have died
 /// AT its scripted boundary: a child that panics earlier also exits
@@ -75,9 +75,8 @@ const CHILD_OUTPUT_TAIL_CHARS: usize = 2_000;
 /// the kernel owns the bytes before `abort()` runs and the parent reads
 /// them back through the same page cache. No `sync_all`: the reader is a
 /// sibling process on this machine, not a post-power-loss reader. A point
-/// that cannot be recorded panics instead of aborting, so the parent
-/// reports that cause from the captured stderr tail rather than an
-/// unexplained missing record.
+/// that cannot be recorded panics, so the parent reports that cause from
+/// the captured stderr tail.
 #[cfg(all(test, feature = "redb"))]
 pub(crate) fn abort_at_crash_point(point: u8) -> ! {
   let path = match env::var_os(CRASH_RECORD_ENV) {
@@ -228,8 +227,8 @@ pub(crate) mod crash_reopen {
   /// crashed child releases its lock when the process dies, but a
   /// loaded or overlay-filesystem runner may schedule the reopen before
   /// the release lands. Parents AND crash children reopen through this,
-  /// never through a bare open — a bare open in a child aborts it
-  /// before its scripted crash point, which the crash matrices read as
+  /// never through a bare open: a bare open in a child aborts it before
+  /// its scripted crash point, which the crash matrices read as
   /// a spurious abort and report as a non-monotonic boundary.
   ///
   /// Unix-gated with its callers: every store-level crash matrix is

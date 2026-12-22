@@ -111,9 +111,9 @@ pub(crate) enum MergeState {
 /// The issuer grant signature is strictly verified by core before commit.
 /// Replaying the identical complete triple is idempotent; re-admission of
 /// the same (generation, subject) pair with a fresh merge id returns the
-/// existing grant (`re_admission`); conflicting reuse — another key for
-/// the same subject, or another subject for the same merge ID — fails
-/// closed without mutation. A subject binding that already exists with
+/// existing grant (`re_admission`); conflicting reuse (another key for the
+/// same subject, or another subject for the same merge ID) fails closed
+/// without mutation. A subject binding that already exists with
 /// the exact same key (the pair merged before) is reused: the transaction
 /// then commits only the credential use and the grant (union semantics).
 pub(crate) async fn commit_merge(
@@ -121,11 +121,11 @@ pub(crate) async fn commit_merge(
   proposal: &MergeProposal,
 ) -> Result<MergeGrant> {
   let store = context.store();
-  // The whole journaled section — recovery prologue, commit, cleanup —
-  // holds one writer permit: concurrent same-generation merges share one
+  // The whole journaled section (recovery prologue, commit, cleanup) holds
+  // one writer permit: concurrent same-generation merges share one
   // purpose-scoped pending slot, and an interleaved prologue that observes
   // another flow's live residue would misclassify it as a crash journal.
-  // The section's helpers receive this permit instead of acquiring again.
+  // The section's helpers receive this permit.
   let permit = store.write_permit().await;
   let purpose = merge_purpose(&proposal.generation);
   if recover_journal_prologue(&permit, store, entropy, &purpose, "merge pending cleanup").await? {
@@ -485,8 +485,7 @@ pub(crate) async fn adopt_merge(
 /// The durable outcome of an adoption attempt: the grant is either present
 /// with its exact issuer binding, or absent. The issuer binding may
 /// pre-exist as a legal baseline (an earlier adoption from the same
-/// issuer), so it is validated rather than required to appear with this
-/// grant.
+/// issuer), so it is validated when present and may be absent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MergeAdoptionState {
   Adopted,
@@ -542,7 +541,7 @@ fn merge_adoption_purpose(merge: &MergeId) -> String {
 }
 
 /// Re-admission classification: the (generation, subject) pair is already
-/// committed under a different merge id — a restarted member re-joining
+/// committed under a different merge id: a restarted member re-joining
 /// with a still-valid credential gets its existing grant back
 /// idempotently. Every field and the issuer signature must verify and the
 /// stored binding must still match the presented subject key; any mismatch
@@ -603,9 +602,8 @@ async fn re_admission(
 /// The credential use and grant are either both present with exact
 /// matching fields and a valid issuer signature, or both absent. The
 /// subject binding may pre-exist as the exact union baseline (re-merge),
-/// so it is preserved and validated rather than required to appear with
-/// this attempt's records. A partial use/grant pair or a mismatched
-/// binding fails closed.
+/// so it is preserved and validated when present. A partial use/grant pair
+/// or a mismatched binding fails closed.
 pub(crate) async fn merge_state(
   context: &LocalIdentityContext, proposal: &MergeProposal,
 ) -> Result<MergeState> {
@@ -881,8 +879,8 @@ mod tests {
 
   /// An aborted re-merge legitimately starts from the exact binding the
   /// first merge installed: the classifier must preserve and validate
-  /// that union baseline instead of reporting storage corruption, and the
-  /// baseline itself must survive the abort untouched (audit B10).
+  /// that union baseline, and the baseline itself must survive the abort
+  /// untouched (audit B10).
   #[tokio::test]
   async fn identity_records_remerge_abort_preserves_the_union_baseline() {
     let (reference, _factory) = fresh_reference();
@@ -1409,7 +1407,7 @@ mod tests {
         "fault: {fault:?} later attempt must consume the generation"
       );
 
-      // A second subject for the same generation now admits: one
+      // A second subject for the same generation admits: one
       // generation may commit any number of distinct subjects; the
       // use record is subject-scoped, so only same-subject replays
       // classify against it.

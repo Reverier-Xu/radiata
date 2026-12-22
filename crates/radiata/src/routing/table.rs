@@ -1,5 +1,5 @@
 //! The node-local route table: bounded in-memory trace
-//! metadata only — identity, selected node, progress, terminal state.
+//! metadata only: identity, selected node, progress, terminal state.
 //! Never payload bytes, no durability claim; the durable twin lives in
 //! [`crate::routing::trace`].
 
@@ -14,16 +14,16 @@ use crate::{
 };
 
 /// The shared node-local route table: bounded in-memory trace metadata
-/// (identity, selected node, progress, terminal state — never
-/// payload bytes, no durability claim). Routing-domain state: session
-/// framing only borrows it while demultiplexing frames.
+/// (identity, selected node, progress, terminal state, never payload
+/// bytes, no durability claim). Routing-domain state: session framing
+/// only borrows it while demultiplexing frames.
 pub(crate) type RouteTable = Arc<Mutex<BTreeMap<TraceId, RouteRecord>>>;
 
 /// Inserts one route record under the configured capacity, evicting the
 /// oldest terminal record when full. Active records are never evicted.
 /// A recorded failure is final: an insert never replaces an existing
-/// `Failed` record — the same stickiness [`update_route`] enforces on
-/// updates — so no route progress can overwrite a terminal fact.
+/// `Failed` record (the same stickiness [`update_route`] enforces on
+/// updates), so no route progress can overwrite a terminal fact.
 pub(crate) fn insert_route(
   routes: &RouteTable, capacity: usize, record: RouteRecord,
 ) -> Result<()> {
@@ -92,7 +92,7 @@ pub(crate) fn record_terminal_failure(
 ) {
   let mut table = match routes.lock() {
     Ok(table) => table,
-    // A poisoned table can no longer record bounded trace facts.
+    // A poisoned table cannot record bounded trace facts.
     Err(_) => return,
   };
   if let Some(record) = table.get_mut(trace_id) {
@@ -106,9 +106,8 @@ pub(crate) fn record_terminal_failure(
   }
   // Presence was decided and the insert lands inside the same lock span:
   // no concurrent write can slip a record between the absent check and
-  // the terminal insert (the drop-then-relock gap once let the fresh
-  // terminal `failing()` record overwrite a racing active insert,
-  // losing its real selected node).
+  // the terminal insert, so a racing active insert keeps its real
+  // selected node.
   let mut record = RouteRecord::failing(trace_id.clone());
   record.update(RouteState::Failed(kind));
   let _ = insert_locked(&mut table, capacity, record);
@@ -135,7 +134,7 @@ mod terminal_failure_tests {
   /// A terminal failure on an already-tracked route moves only the state
   /// to the typed failure: the real selected node and the forwarded
   /// bytes survive so `GetRoute` still answers with the true
-  /// destination instead of a fabricated empty record.
+  /// destination.
   #[test]
   fn terminal_failure_keeps_the_selected_node() {
     let routes: RouteTable = Arc::new(Mutex::new(BTreeMap::new()));
@@ -219,8 +218,7 @@ mod insert_route_tests {
 
   /// A recorded failure is final at insert time too: a late insert for an
   /// already-failed trace succeeds as a no-op and never replaces the
-  /// terminal fact — the same stickiness `update_route` enforces, now
-  /// covering the route table's one unguarded write point.
+  /// terminal fact, the same stickiness `update_route` enforces.
   #[test]
   fn insert_route_never_overwrites_a_recorded_failure() {
     let routes: RouteTable = Arc::new(Mutex::new(BTreeMap::new()));
@@ -254,9 +252,8 @@ mod insert_route_tests {
     assert_eq!(record.selected_node.as_ref(), Some(&node(7)));
   }
 
-  /// A poisoned route table reports the table's named internal error
-  /// instead of a generic one: the lock-poison diagnostic stays uniform
-  /// with the other shared tables.
+  /// A poisoned route table reports the table's named internal error: the
+  /// lock-poison diagnostic stays uniform with the other shared tables.
   #[test]
   fn insert_route_reports_the_named_route_record_error_on_a_poisoned_table() {
     let routes: RouteTable = Arc::new(Mutex::new(BTreeMap::new()));

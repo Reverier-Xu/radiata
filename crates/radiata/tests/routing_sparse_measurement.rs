@@ -1,8 +1,8 @@
 //! Sparse-topology routing measurement.
 //!
 //! Evidence work, not a behavior change: eight real TLS nodes over loopback
-//! are reshaped into sparse graphs — ring, tree, dead-end branches, an
-//! outbound-dial chain, and a partition — and routed packet streams measure
+//! are reshaped into sparse graphs (ring, tree, dead-end branches, an
+//! outbound-dial chain, and a partition) and routed packet streams measure
 //! what the next-hop policy can do when it sees only local live peers
 //! (`NextHopView::peers`) and the core provides no network-wide
 //! reachability knowledge. Forwarding already explores branches on failure;
@@ -10,22 +10,22 @@
 //!
 //! Two lanes run against every cell:
 //!
-//! - **default** — the built-in `DefaultNextHop` algorithm unchanged. A
+//! - **default**: the built-in `DefaultNextHop` algorithm unchanged. A
 //!   measuring wrapper registered under a caller-owned tag selected as every
 //!   node's route policy (`with_route_policy`) delegates every decision to
 //!   `radiata::DefaultNextHop` and only records `(trace, local, chosen)`
 //!   cluster-wide. No production code path changes; the wrapper is a test-side
 //!   observer.
-//! - **oracle** — the same wrapper answers from a precomputed BFS next-hop
-//!   table of the enforced shape: what routing with full reachability knowledge
-//!   would do. The oracle lane's `decisions == distance − 1` invariant and its
+//! - **oracle**: the same wrapper answers from a precomputed BFS next-hop table
+//!   of the enforced shape: what routing with full reachability knowledge would
+//!   do. The oracle lane's `decisions == distance - 1` invariant and its
 //!   latency anchor the comparison.
 //!
 //! Recorded per attempt: delivery outcome and typed failure kind,
-//! send→admission-ack latency, send→consumer-arrival latency, and the
+//! send->admission-ack latency, send->consumer-arrival latency, and the
 //! cluster-wide next-hop decision count (search effort: abandoned-branch
 //! decisions included, the final destination short-circuit hop excluded, so
-//! a delivered branchless walk observes exactly `hops − 1` decisions).
+//! a delivered branchless walk observes exactly `hops - 1` decisions).
 //! Failure cells classify the typed kinds the origin observes and the
 //! recovery that exists (forwarder branch search, caller fresh-trace
 //! retries) or does not (budget exhaustion below path length, unreachable
@@ -42,7 +42,7 @@
 //! ```
 //!
 //! Topology control: nodes join one cluster through the anchor, every shape
-//! edge is dialed (lower node dials higher — the chain's edges are all
+//! edge is dialed (lower node dials higher, the chain's edges are all
 //! outbound from the low end), every non-shape edge is closed from both
 //! endpoints, and the exact undirected edge set must hold stably before and
 //! after each phase. `with_connection_degree(1)` keeps degree maintenance
@@ -82,7 +82,7 @@ const FEATURE_TAG: &str = "radiata.woooo.tech/features/session-core";
 const MEASURE_POLICY_TAG: &str = "example.org/route-policies/sparse-measure";
 /// The generous hop budget: every simple path in an eight-node graph (at
 /// most seven edges) fits, so budget never masks search behavior. A path
-/// of m edges needs m − 1 ≤ budget.
+/// of m edges needs m - 1 <= budget.
 const OPEN_BUDGET: u32 = 8;
 /// The admission-ack wait bound for one attempt (typed failures are fast;
 /// this only bounds pathological waits).
@@ -386,7 +386,7 @@ impl RouteNextHop for MeasuringPolicy {
 }
 
 /// The destination-side consumer: drains the routed body, records the
-/// arrival instant, and — for traces marked as reply probes — derives the
+/// arrival instant, and, for traces marked as reply probes, derives the
 /// convenience return stream and pumps one chunk through it.
 #[derive(Debug)]
 struct Collector {
@@ -812,7 +812,7 @@ struct Attempt {
   e2e: Option<Duration>,
   decisions: usize,
   /// Exact hop count of a delivered branchless walk (ring, chain):
-  /// `decisions + 1` — every decision moves the frame one edge and the
+  /// `decisions + 1`: every decision moves the frame one edge and the
   /// final hop into the destination short-circuits without a decision.
   hops: Option<usize>,
 }
@@ -929,7 +929,7 @@ struct PairCell {
   /// segment): a delivered walk's hop count is exactly `decisions + 1`.
   branchless: bool,
   /// Ring-shaped graph: the direction commitment is derivable and the
-  /// budget model (`path ≤ budget + 1` edges) is exactly predictable.
+  /// budget model (`path <= budget + 1` edges) is exactly predictable.
   ring: bool,
   /// Run the bounded caller-retry lane on the open budget.
   retry_lane: bool,
@@ -988,7 +988,7 @@ fn shapes() -> Vec<Shape> {
     // Balanced-ish tree with pendant leaves: the forwarder branch search
     // recovers dead-end subtrees (leaf origins always deliver), while a
     // branching origin that picks a destination-free subtree fails the
-    // attempt outright — the origin runs no branch search of its own.
+    // attempt outright: the origin runs no branch search of its own.
     Shape {
       name: "tree8",
       edges: vec![(3, 1), (3, 5), (1, 0), (1, 2), (5, 4), (5, 6), (4, 7)],
@@ -1053,7 +1053,7 @@ fn shapes() -> Vec<Shape> {
     },
     // Chain with every edge dialed by its lower endpoint (all outbound
     // from the low end): node 0 holds only an outbound edge, node 7 only
-    // an inbound one — the direction-parity pair — plus the direct
+    // an inbound one (the direction-parity pair) plus the direct
     // baseline (0,1) and the full seven-hop crossing.
     Shape {
       name: "chain8",
@@ -1312,7 +1312,7 @@ async fn measure_shape(
       }
       for attempt in &oracle.attempts {
         // The oracle walks a shortest path of `distance` edges, which a
-        // budget below `distance − 1` can never carry — there the oracle
+        // budget below `distance - 1` can never carry: there the oracle
         // must fail like every policy.
         if distance.saturating_sub(1) <= *budget as usize {
           invariants.check(
@@ -1374,9 +1374,9 @@ async fn measure_shape(
         if attempt.delivered {
           if pair.branchless {
             // On a ring the origin's direction pick commits the walk to
-            // one of the two arcs — the long way around is a valid
-            // branchless walk — so the expected hop count is the
-            // committed arc, not the BFS distance.
+            // one of the two arcs (the long way around is a valid
+            // branchless walk), so the expected hop count is the
+            // committed arc.
             let expected = if pair.ring {
               ring_commitment_hops(&decisions, &ids, pair.origin, pair.destination)
             } else {
@@ -1411,7 +1411,7 @@ async fn measure_shape(
         if pair.ring {
           // The ring budget model: the origin's direction pick fixes the
           // arc; the attempt succeeds exactly when that arc fits the
-          // budget (a path of m edges needs m − 1 ≤ budget).
+          // budget (a path of m edges needs m - 1 <= budget).
           if let Some(committed) =
             ring_commitment_hops(&decisions, &ids, pair.origin, pair.destination)
           {

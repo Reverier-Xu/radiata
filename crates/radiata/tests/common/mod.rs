@@ -47,7 +47,7 @@ pub const CHECKPOINT_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/cleanup-c
 /// retry with the same secret). Merge-sensitive operations
 /// transiently refuse while concurrent metadata commits hold the store.
 ///
-/// The retry ladder covers both halves of the migrated join: the
+/// The retry ladder covers both halves of the join: the
 /// admission (a stopping node refuses admission typed) and the effect
 /// (the dial and merge handshake, observed through the task's `wait`).
 pub async fn merge_with_retry(
@@ -93,7 +93,7 @@ pub async fn merge_with_retry(
 /// the merge harness precedent. `write` rebuilds the write intent for
 /// each attempt (put futures are single-use values).
 ///
-/// The retry ladder covers both halves of the migrated write: the
+/// The retry ladder covers both halves of the write: the
 /// admission (a stopping node refuses admission typed) and the effect
 /// (the store race, observed through the task's `wait`).
 pub async fn put_resource_with_retry(
@@ -823,7 +823,7 @@ impl Storage for FaultingStorage {
 /// Slow-storage injection over the in-memory storage: every commit pays
 /// a configured delay and commits serialize, the slow-flash shape behind
 /// the admission-deadline calibration (device writes never overlap, so N
-/// concurrent commits cost N × delay at the tail). The delay starts at
+/// concurrent commits cost N x delay at the tail). The delay starts at
 /// zero and is armed once setup commits are done, so node startup stays
 /// fast and only the scenario's own writes pay the latency.
 #[derive(Debug)]

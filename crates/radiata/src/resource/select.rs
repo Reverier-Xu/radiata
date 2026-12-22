@@ -1,7 +1,7 @@
 //! Selector-driven paged resource selection.
 //!
 //! Selection evaluates a bounded [`Selector`] against each winner's full
-//! label space — the reserved type and URI labels plus the custom labels —
+//! label space (the reserved type and URI labels plus the custom labels)
 //! and streams the matching catalog in canonical name order through the
 //! store's ordered scans. Pages are bounded and cursor-continued, so a
 //! population-sized catalog never materializes as one allocation. A record
@@ -55,9 +55,9 @@ pub(crate) fn record_matches(record: &ResourceRecord, selector: &Selector) -> bo
 }
 
 /// Whether one record's public label view satisfies `selector`: the
-/// same reserved-aware resolution as [`record_matches`] — the reserved
+/// same reserved-aware resolution as [`record_matches`] (the reserved
 /// type/URI labels resolve to their fields, every other key to the
-/// custom labels — over a [`ResourceLabels`] projection already in hand
+/// custom labels) over a [`ResourceLabels`] projection already in hand
 /// (the resource-change event's labels).
 pub(crate) fn labels_match(labels: &ResourceLabels, selector: &Selector) -> bool {
   fn lookup<'a>(labels: &'a ResourceLabels) -> impl Fn(&QualifiedTag) -> Option<&'a str> {
