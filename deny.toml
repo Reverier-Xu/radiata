@@ -35,6 +35,7 @@ multiple-versions             = "deny"
 multiple-versions-include-dev = false
 skip                          = [
   { crate = "syn@2.0.119", reason = "minicbor-derive 0.19.5 (latest) uses syn 2 while tokio-macros uses syn 3; drop when minicbor-derive upgrades" },
+  { crate = "windows-link@0.2.1", reason = "jiff and windows-sys 0.61 (both Windows-only) use windows-link 0.2 while tokio 1.55 uses 0.101; distinct owners, drop when the 0.2 line leaves the tree" },
 ]
 wildcards                     = "deny"
 
