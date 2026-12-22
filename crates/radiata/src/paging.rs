@@ -23,9 +23,9 @@
 //!   [`crate::sync_common::MAX_SYNC_CHUNKS`]) bound the framing around it.
 //!
 //! The page envelope below (`encode_page`, `decode_page`) is a **test
-//! fixture**: it round-trips the page shapes the page tests exercise, no
-//! production lane encodes it, and no golden vector pins it. Production
-//! pages come from the reconcile plane.
+//! fixture**: it round-trips the page shapes the page tests exercise and
+//! no production lane encodes it. Production pages come from the
+//! reconcile plane.
 
 use std::sync::Arc;
 
@@ -44,8 +44,8 @@ pub(crate) const PAGE_MAX_ITEMS: usize = 64;
 
 /// The test-fixture page envelope: one positional array layout shared by
 /// the membership and resource page round-trip tests. It is **not** a
-/// wire schema — no production lane encodes it and no golden vector pins
-/// it; the shipped anti-entropy wire is [`crate::reconcile::wire`].
+/// wire schema — no production lane encodes it; the shipped anti-entropy
+/// wire is [`crate::reconcile::wire`].
 #[cfg(test)]
 #[derive(Encode, Decode)]
 #[cbor(array)]

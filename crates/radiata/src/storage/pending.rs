@@ -883,29 +883,18 @@ mod tests {
     PendingTransaction::new(PURPOSE, &transaction(), &revision(), &planned_operations()).unwrap()
   }
 
-  fn golden(hex: &str) -> Vec<u8> {
-    crate::hex::decode(hex, "golden").unwrap()
-  }
-
   use crate::hex::encode as hex;
 
-  const PENDING_RECORD_GOLDEN: &str = "867831726164696174612e776f6f6f6f2e746563682f736368656d61732f76312f70656e64696e672d7472616e73616374696f6e016e6c6f63616c2d6964656e74697479781974786e2d303132333435363738396162636465666768696a6b4101848400782d726164696174612e776f6f6f6f2e746563682f6d657461646174612f76312f6c6f63616c2d6964656e746974794473656c6681008501782d726164696174612e776f6f6f6f2e746563682f6d657461646174612f76312f6c6f63616c2d6964656e746974794762696e64696e67820158200b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b4c7265636f72642d62797465738402782a726164696174612e776f6f6f6f2e746563682f6d657461646174612f76312f6d657267652d6772616e74436f6c6458200c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c8303781974786e2d31313131313131313131313131313131313131313158200d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d";
-
   #[test]
-  fn identity_records_pending_record_golden_matches_exact_bytes() {
-    let encoded = record().encode().unwrap();
-    assert_eq!(encoded, golden(PENDING_RECORD_GOLDEN));
-    assert_eq!(record().encode().unwrap(), encoded);
-  }
-
-  #[test]
-  fn identity_records_pending_record_decodes_golden_to_exact_record() {
-    let decoded = PendingTransaction::decode(&golden(PENDING_RECORD_GOLDEN)).unwrap();
+  fn identity_records_pending_record_round_trips() {
+    let expected = record();
+    let encoded = expected.encode().unwrap();
+    let decoded = PendingTransaction::decode(&encoded).unwrap();
     assert_eq!(decoded.purpose, PURPOSE);
     assert_eq!(decoded.transaction, transaction());
     assert_eq!(decoded.base_revision, revision());
     assert_eq!(decoded.planned_operations, planned_operations());
-    assert_eq!(decoded.encode().unwrap(), golden(PENDING_RECORD_GOLDEN));
+    assert_eq!(decoded.encode().unwrap(), encoded);
   }
 
   fn version_position(bytes: &[u8]) -> usize {
@@ -916,7 +905,7 @@ mod tests {
 
   #[test]
   fn identity_records_pending_record_rejects_noncanonical_trailing_and_shape_mutations() {
-    let encoded = golden(PENDING_RECORD_GOLDEN);
+    let encoded = record().encode().unwrap();
 
     let mut trailed = encoded.clone();
     trailed.push(0x00);

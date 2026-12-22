@@ -256,13 +256,12 @@
 //! Each converged key space (a **lane**) is indexed by content: every
 //! row's `(key, content)` pair is hashed by a frozen digest function —
 //! the first eight bytes of SHA-256 over the canonical CBOR encoding
-//! of the pair, a wire-contract constant pinned by golden vectors —
-//! and any digest range aggregates to the pair `(count, xor of
-//! digests)`. The pair forms a commutative group, so any range's
-//! fingerprint is the difference of two prefix fingerprints, and two
-//! peers that agree on a range's fingerprint hold the same rows there
-//! (the remaining disagreement needs a digest collision *and* a
-//! matching count, bounded far below any operational catalog). Merge
+//! of the pair, a wire-contract constant — and any digest range
+//! aggregates to the pair `(count, xor of digests)`. The pair forms a
+//! commutative group, so any range's fingerprint is the difference of two
+//! prefix fingerprints, and two peers that agree on a range's fingerprint hold
+//! the same rows there (the remaining disagreement needs a digest collision
+//! *and* a matching count, bounded far below any operational catalog). Merge
 //! semantics stay where they always were — in the lane's row content
 //! and its apply path — so reconciliation changes how rows travel,
 //! never who wins.

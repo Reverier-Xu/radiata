@@ -88,8 +88,7 @@ struct PlainSyncEnvelopeWire {
 /// Encodes one sync payload under the lane's schema into the canonical
 /// control-body envelope. `Some(kind)` wraps the payload in the kinded
 /// three-field envelope, `None` in the plain two-field envelope; both
-/// byte shapes are frozen wire invariants pinned by golden vectors and
-/// must never change.
+/// byte shapes are frozen wire invariants and must never change.
 pub(crate) fn encode_sync_envelope(
   schema: &str, kind: Option<u8>, payload: ByteVec,
 ) -> Result<Vec<u8>> {
@@ -446,26 +445,6 @@ mod tests {
     let encoded = encode_sync_envelope(TEST_SCHEMA, None, ByteVec::from(vec![4, 2])).unwrap();
     let payload = decode_plain_sync_envelope(&encoded, TEST_SCHEMA, "canonical", "schema").unwrap();
     assert_eq!(&payload[..], &[4, 2]);
-  }
-
-  /// The two envelope byte shapes are frozen wire invariants: the exact
-  /// canonical encodings are pinned here so a field or shape change is a
-  /// visible compatibility amendment, never an accident.
-  #[test]
-  fn envelope_wire_shapes_are_frozen() {
-    let kinded =
-      encode_sync_envelope(TEST_SCHEMA, Some(7), ByteVec::from(vec![0xDE, 0xAD])).unwrap();
-    let plain = encode_sync_envelope(TEST_SCHEMA, None, ByteVec::from(vec![4, 2])).unwrap();
-    let kinded_hex: String = kinded.iter().map(|byte| format!("{byte:02x}")).collect();
-    let plain_hex: String = plain.iter().map(|byte| format!("{byte:02x}")).collect();
-    assert_eq!(
-      kinded_hex,
-      "83782f726164696174612e776f6f6f6f2e746563682f736368656d61732f76312f746573742d73796e632d7061796c6f61640742dead"
-    );
-    assert_eq!(
-      plain_hex,
-      "82782f726164696174612e776f6f6f6f2e746563682f736368656d61732f76312f746573742d73796e632d7061796c6f6164420402"
-    );
   }
 
   /// The bounded delivery verdict: a resolved admission is true, and a

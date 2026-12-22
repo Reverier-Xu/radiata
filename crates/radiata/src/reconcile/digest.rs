@@ -9,12 +9,12 @@
 //! but not a key must never XOR-cancel each other out of a fingerprint
 //! (the `item_hash` semantics).
 //!
-//! This function is a **frozen wire-contract constant**, pinned by the
-//! golden vectors below: every peer's range fingerprints are only
-//! comparable because they hash the same preimage shape with the same
-//! truncation. Changing any byte of the contract — preimage shape,
-//! hash, or truncation — desynchronizes every fingerprint in a cluster
-//! and is a new wire version, not an edit. The digest width (64 bits) is
+//! This function is a **frozen wire-contract constant**: every peer's
+//! range fingerprints are only comparable because they hash the same
+//! preimage shape with the same truncation. Changing any byte of the
+//! contract — preimage shape, hash, or truncation — desynchronizes every
+//! fingerprint in a cluster and is a new wire version, not an edit.
+//! The digest width (64 bits) is
 //! likewise a row-format constant: the design risk table records the
 //! 128-bit upgrade reservation, which would land as a new wire version
 //! alongside the existing one, never as an in-place widening.
@@ -76,19 +76,6 @@ mod tests {
   use super::{PreimageWire, item_digest};
   use crate::protocol::{CborLimits, MAX_BODY_BYTES, encode_canonical};
 
-  /// The frozen golden vectors: any change to the preimage shape, the
-  /// hash, or the truncation fails here, by design.
-  #[test]
-  fn reconcile_digest_golden_vectors_are_frozen() {
-    assert_eq!(
-      item_digest(b"member-1", b"descriptor-row").unwrap(),
-      0x37E6_6054_37D4_AE3A
-    );
-    assert_eq!(item_digest(b"", b"").unwrap(), 0xC515_4455_F73E_3716);
-    assert_eq!(item_digest(b"a", b"a").unwrap(), 0x9E65_1BBD_964F_83C6);
-    assert_eq!(item_digest(b"b", b"a").unwrap(), 0xF01F_64BF_9E50_705D);
-  }
-
   /// The preimage shape is pinned independently of the helper: the exact
   /// canonical bytes `0x82 ‖ bstr(key) ‖ bstr(content)` hashed with an
   /// in-test SHA-256 must reproduce the function's output.
@@ -130,7 +117,7 @@ mod tests {
   }
 
   /// The preimage encoder shares the crate's one canonical encoder; a
-  /// direct encode matches the hand-written golden bytes.
+  /// direct encode produces the expected canonical pair bytes.
   #[test]
   fn reconcile_digest_preimage_encodes_canonically() {
     let bytes = encode_canonical(

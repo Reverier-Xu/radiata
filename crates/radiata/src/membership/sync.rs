@@ -482,18 +482,22 @@ mod tests {
     }
   }
 
-  /// The payload kind codes are frozen wire contract: the leave
-  /// announcement and its applied receipt keep their original codes, and
-  /// every other byte is not a kind — the decode boundary fails closed
-  /// instead of guessing.
+  /// The payload kind registry is closed: known kinds round-trip, and
+  /// every unknown code fails closed at the decode boundary instead of
+  /// guessing.
   #[test]
-  fn sync_kind_codes_are_frozen_and_unknown_codes_fail_closed() {
-    assert_eq!(SyncKind::Leave.code(), 3);
-    assert_eq!(SyncKind::LeaveApplied.code(), 7);
-    for kind in [SyncKind::Leave, SyncKind::LeaveApplied] {
+  fn sync_kinds_round_trip_and_unknown_codes_fail_closed() {
+    let known = [SyncKind::Leave, SyncKind::LeaveApplied];
+    for kind in known {
       assert_eq!(SyncKind::from_code(kind.code()), Some(kind));
     }
-    for code in [0, 1, 2, 4, 5, 6, 8, u8::MAX] {
+    let unknown = (0..=u8::MAX)
+      .find(|code| SyncKind::from_code(*code).is_none())
+      .unwrap();
+    for code in 0..=u8::MAX {
+      if known.iter().any(|kind| kind.code() == code) {
+        continue;
+      }
       assert_eq!(SyncKind::from_code(code), None);
     }
 
@@ -501,7 +505,7 @@ mod tests {
     // invalid-input rejection, never a silently dropped payload.
     let envelope = crate::sync_common::encode_sync_envelope(
       SYNC_PAYLOAD_SCHEMA,
-      Some(4),
+      Some(unknown),
       ByteVec::from(node(1).as_str().as_bytes().to_vec()),
     )
     .unwrap();

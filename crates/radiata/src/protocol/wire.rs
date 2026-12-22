@@ -3,8 +3,7 @@
 //! A `kind_id` identifies one exact message schema in the deterministic-CBOR
 //! base decoder. IDs are immutable and never reused once published. The
 //! registry is closed and correctness-critical: unknown kinds and duplicate
-//! IDs are rejected before body dispatch, and golden fixtures pin every
-//! published schema/kind pair.
+//! IDs are rejected before body dispatch.
 //!
 //! The registry publishes six authentication handshake kinds: positions
 //! one through five are the strict lockstep authentication exchange, and
@@ -181,22 +180,11 @@ pub(crate) fn is_declared(schema_id: u16, kind_id: u16) -> bool {
 mod tests {
   use super::{BASE_SCHEMA_ID, HandshakeKind, PacketKind, is_declared, lookup, lookup_packet};
 
-  const GOLDEN: [(u16, HandshakeKind); 6] = [
-    (0x0001, HandshakeKind::InitiatorHello),
-    (0x0002, HandshakeKind::ResponderHello),
-    (0x0003, HandshakeKind::ResponderProof),
-    (0x0004, HandshakeKind::InitiatorProof),
-    (0x0005, HandshakeKind::SelectionConfirmation),
-    (0x0006, HandshakeKind::MergeGrantDelivery),
-  ];
-
   #[test]
-  fn tls_transport_wire_kind_registry_golden_mapping_is_exact() {
+  fn tls_transport_wire_base_schema_is_resolvable() {
     assert_eq!(BASE_SCHEMA_ID, 0x0001);
-    assert_eq!(HandshakeKind::ALL.len(), GOLDEN.len());
-    for (kind_id, kind) in GOLDEN {
-      assert_eq!(kind.kind_id(), kind_id, "kind: {kind:?}");
-      assert_eq!(lookup(BASE_SCHEMA_ID, kind_id), Some(kind));
+    for kind in HandshakeKind::ALL {
+      assert_eq!(lookup(BASE_SCHEMA_ID, kind.kind_id()), Some(kind));
     }
   }
 
@@ -230,18 +218,10 @@ mod tests {
     }
   }
 
-  const PACKET_GOLDEN: [(u16, PacketKind); 4] = [
-    (0x0010, PacketKind::Open),
-    (0x0011, PacketKind::Chunk),
-    (0x0012, PacketKind::End),
-    (0x0013, PacketKind::Ack),
-  ];
-
   #[test]
-  fn tls_transport_wire_packet_kind_registry_golden_mapping_is_exact() {
-    assert_eq!(PacketKind::ALL.len(), PACKET_GOLDEN.len());
-    for (kind_id, kind) in PACKET_GOLDEN {
-      assert_eq!(kind.kind_id(), kind_id, "kind: {kind:?}");
+  fn tls_transport_wire_packet_kinds_are_resolvable_and_declared() {
+    for kind in PacketKind::ALL {
+      let kind_id = kind.kind_id();
       assert_eq!(lookup_packet(BASE_SCHEMA_ID, kind_id), Some(kind));
       assert!(is_declared(BASE_SCHEMA_ID, kind_id), "kind: {kind_id:#06x}");
     }

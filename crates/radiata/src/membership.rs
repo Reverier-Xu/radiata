@@ -1168,10 +1168,10 @@ mod tests {
     );
   }
 
-  /// Golden compatibility vectors — current fixtures decode to expected
-  /// values; unknown versions fail closed.
+  /// Descriptors round-trip to their canonical values; unknown versions
+  /// fail closed.
   #[test]
-  fn descriptor_compatibility_vectors() {
+  fn descriptor_round_trips_and_unknown_version_fails_closed() {
     // Round-trip produces the expected canonical values.
     let descriptor = descriptor(7, 3, vec!["alpha.example", "beta.example"]);
     let decoded =

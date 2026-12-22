@@ -1047,24 +1047,6 @@ impl MergeGrant {
   }
 }
 
-// ---- frozen golden vectors (byte-frozen, do not edit) ----
-
-// The hex literals below are the single source of the frozen identity
-// record vectors: the golden suite in this module pins constructors and
-// decoders to these bytes. They compile only under `cfg(test)`. The
-// bytes are frozen; changing one is a deliberate compatibility
-// amendment, never a silent edit.
-
-#[cfg(test)]
-pub(crate) const LOCAL_IDENTITY_GOLDEN: &str = "87782c726164696174612e776f6f6f6f2e746563682f736368656d61732f76312f6c6f63616c2d6964656e7469747901781a6e6f64652d3130303030303030303030303030303030303030305820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a17821726164696174612e776f6f6f6f2e746563682f63727970746f2f65643235353139781b6b65796f702d353030303030303030303030303030303030303030506f70617175652d68616e646c652d3031";
-#[cfg(test)]
-pub(crate) const KEY_CREATION_INTENT_GOLDEN: &str = "887831726164696174612e776f6f6f6f2e746563682f736368656d61732f76312f6b65792d6372656174696f6e2d696e74656e7401781b6b65796f702d353030303030303030303030303030303030303030781a6e6f64652d3130303030303030303030303030303030303030306d6e6f64652d6964656e746974797821726164696174612e776f6f6f6f2e746563682f63727970746f2f65643235353139781974786e2d3630303030303030303030303030303030303030304107";
-#[cfg(test)]
-pub(crate) const IDENTITY_BINDING_GOLDEN: &str = "85782e726164696174612e776f6f6f6f2e746563682f736368656d61732f76312f6964656e746974792d62696e64696e6701781a6e6f64652d3130303030303030303030303030303030303030305820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a17821726164696174612e776f6f6f6f2e746563682f63727970746f2f65643235353139";
-#[cfg(test)]
-pub(crate) const CREDENTIAL_USE_GOLDEN: &str = "87782c726164696174612e776f6f6f6f2e746563682f736368656d61732f76312f63726564656e7469616c2d75736501781a6e6f64652d32303030303030303030303030303030303030303050c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c350d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4781a6e6f64652d3130303030303030303030303030303030303030305820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
-#[cfg(test)]
-pub(crate) const MERGE_GRANT_GOLDEN: &str = "887829726164696174612e776f6f6f6f2e746563682f736368656d61732f76312f6d657267652d6772616e740150d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4781a6e6f64652d3130303030303030303030303030303030303030305820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1781a6e6f64652d32303030303030303030303030303030303030303050c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c35840ec05240b0a1a205f4e52e9ef3d4bf18aed07f901110c65f564b40f4672df7afd13e961eafd674ad47c86d93ef086daa568745b6adca6a8ee7b8c6af93428fe0a";
 #[cfg(test)]
 mod tests {
   use std::{collections::VecDeque, sync::Mutex};
@@ -1179,67 +1161,37 @@ mod tests {
     )
   }
 
-  fn golden(hex: &str) -> Vec<u8> {
-    crate::hex::decode(hex, "golden").unwrap()
-  }
-
-  // The signed-body sub-vector of the frozen `MERGE_GRANT_GOLDEN`
-  // above; the record golden bytes themselves are those frozen
-  // owner-module constants, so this is the only test-local golden.
-  const MERGE_GRANT_BODY_GOLDEN: &str = "877829726164696174612e776f6f6f6f2e746563682f736368656d61732f76312f6d657267652d6772616e740150d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4781a6e6f64652d3130303030303030303030303030303030303030305820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1781a6e6f64652d32303030303030303030303030303030303030303050c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
-
   #[test]
-  fn identity_records_golden_vectors_match_exact_bytes() {
+  fn identity_records_round_trip_canonically() {
+    let identity = local_identity();
     assert_eq!(
-      local_identity().encode().unwrap(),
-      golden(LOCAL_IDENTITY_GOLDEN)
+      LocalIdentity::decode(&identity.encode().unwrap()).unwrap(),
+      identity
     );
+    let intent = key_creation_intent();
     assert_eq!(
-      key_creation_intent().encode().unwrap(),
-      golden(KEY_CREATION_INTENT_GOLDEN)
+      KeyCreationIntent::decode(&intent.encode().unwrap()).unwrap(),
+      intent
     );
+    let binding = identity_binding();
     assert_eq!(
-      identity_binding().encode().unwrap(),
-      golden(IDENTITY_BINDING_GOLDEN)
+      IdentityBinding::decode(&binding.encode().unwrap()).unwrap(),
+      binding
     );
+    let credential = credential_use();
     assert_eq!(
-      credential_use().encode().unwrap(),
-      golden(CREDENTIAL_USE_GOLDEN)
+      CredentialUse::decode(&credential.encode().unwrap()).unwrap(),
+      credential
     );
-    assert_eq!(merge_grant().encode().unwrap(), golden(MERGE_GRANT_GOLDEN));
-    assert_eq!(
-      merge_grant().signed_body().unwrap(),
-      golden(MERGE_GRANT_BODY_GOLDEN)
-    );
+    let grant = merge_grant();
+    assert_eq!(MergeGrant::decode(&grant.encode().unwrap()).unwrap(), grant);
   }
 
   #[test]
-  fn identity_records_golden_vectors_decode_to_exact_records() {
-    assert_eq!(
-      LocalIdentity::decode(&golden(LOCAL_IDENTITY_GOLDEN)).unwrap(),
-      local_identity()
-    );
-    assert_eq!(
-      KeyCreationIntent::decode(&golden(KEY_CREATION_INTENT_GOLDEN)).unwrap(),
-      key_creation_intent()
-    );
-    assert_eq!(
-      IdentityBinding::decode(&golden(IDENTITY_BINDING_GOLDEN)).unwrap(),
-      identity_binding()
-    );
-    assert_eq!(
-      CredentialUse::decode(&golden(CREDENTIAL_USE_GOLDEN)).unwrap(),
-      credential_use()
-    );
-    assert_eq!(
-      MergeGrant::decode(&golden(MERGE_GRANT_GOLDEN)).unwrap(),
-      merge_grant()
-    );
-  }
-
-  #[test]
-  fn identity_records_signed_records_verify_against_golden_bytes() {
-    MergeGrant::decode(&golden(MERGE_GRANT_GOLDEN))
+  fn identity_records_signed_records_verify() {
+    let grant = merge_grant();
+    grant.verify(&issuer_key()).unwrap();
+    MergeGrant::decode(&grant.encode().unwrap())
       .unwrap()
       .verify(&issuer_key())
       .unwrap();

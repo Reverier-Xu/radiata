@@ -3,8 +3,8 @@
 //! Every wire transcript, persisted document, purpose string, and digest
 //! rendering in the crate uses the same lowercase hex form. Keeping the
 //! codec in one module prevents the divergence (uppercase vs lowercase,
-//! lookup-table vs nibble-loop) that would silently corrupt golden
-//! fixtures, JSON documents, and durable purpose strings.
+//! lookup-table vs nibble-loop) that would silently corrupt persisted
+//! records, JSON documents, and durable purpose strings.
 
 use crate::{Error, Result};
 

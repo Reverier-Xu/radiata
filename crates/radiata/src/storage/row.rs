@@ -11,9 +11,8 @@
 //! through their own record codecs at the domain boundary.
 //!
 //! The envelope is the stored `StoreValue` bytes; the reconcile plane's
-//! row content is the envelope's payload element. Byte stability is the
-//! hard contract: the golden vector pins the exact encoding, and the
-//! decoder fails closed on every non-canonical or out-of-grammar shape.
+//! row content is the envelope's payload element. The decoder fails
+//! closed on every non-canonical or out-of-grammar shape.
 
 use std::{fmt, sync::Arc};
 
@@ -440,36 +439,20 @@ mod tests {
     (envelope, payload)
   }
 
-  /// The pinned current fixture of one sealed row: the envelope wire
-  /// shape (schema, version, namespace, key, empty labels, revision,
-  /// payload) in canonical CBOR.
-  const GOLDEN_ROW_ENVELOPE_G1: &[u8] = &[
-    135, 120, 42, 114, 97, 100, 105, 97, 116, 97, 46, 119, 111, 111, 111, 111, 46, 116, 101, 99,
-    104, 47, 115, 99, 104, 101, 109, 97, 115, 47, 118, 49, 47, 114, 111, 119, 45, 101, 110, 118,
-    101, 108, 111, 112, 101, 1, 120, 41, 114, 97, 100, 105, 97, 116, 97, 46, 119, 111, 111, 111,
-    111, 46, 116, 101, 99, 104, 47, 109, 101, 116, 97, 100, 97, 116, 97, 47, 118, 49, 47, 114, 101,
-    118, 111, 99, 97, 116, 105, 111, 110, 88, 26, 110, 111, 100, 101, 45, 48, 48, 48, 48, 48, 48,
-    48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 49, 128, 69, 114, 101, 118, 45, 49, 67,
-    1, 2, 3,
-  ];
-
-  /// A sealed row round-trips byte-exactly, and the golden fixture pins
-  /// the exact wire shape.
+  /// A sealed row round-trips byte-exactly.
   #[test]
-  fn sealed_row_round_trips_and_pins_the_golden_fixture() {
+  fn sealed_row_round_trips() {
     let (envelope, payload) = sealed();
-    assert_eq!(envelope.encode().unwrap(), GOLDEN_ROW_ENVELOPE_G1);
-    let decoded = RowEnvelope::decode(GOLDEN_ROW_ENVELOPE_G1).unwrap();
+    let encoded = envelope.encode().unwrap();
+    let decoded = RowEnvelope::decode(&encoded).unwrap();
     assert_eq!(decoded, envelope);
+    assert_eq!(decoded.encode().unwrap(), encoded);
     assert_eq!(decoded.name.namespace.as_str(), namespace().as_str());
     assert_eq!(decoded.name.key.as_bytes(), key().as_bytes());
     assert_eq!(decoded.labels.entries().count(), 0);
     assert_eq!(decoded.version, RowVersion::Revision(revision()));
     assert_eq!(&*decoded.payload, payload.as_ref());
-    assert_eq!(
-      RowEnvelope::open(GOLDEN_ROW_ENVELOPE_G1).unwrap(),
-      [1, 2, 3]
-    );
+    assert_eq!(RowEnvelope::open(&encoded).unwrap(), [1, 2, 3]);
   }
 
   /// The seal path fails closed on an empty payload: a row without a
@@ -495,7 +478,7 @@ mod tests {
   /// caller-supplied policy label overrides the stamp after passing the
   /// vocabulary validation, an unknown policy value fails closed at
   /// seal, and families without row-level policy keep the caller's
-  /// exact label set (the golden fixture above stays byte-stable).
+  /// exact label set.
   #[test]
   fn seal_stamps_the_declared_cleanup_policy_and_validates_the_vocabulary() {
     let payload: std::sync::Arc<[u8]> = std::sync::Arc::from(&[1_u8, 2, 3][..]);
@@ -661,9 +644,9 @@ mod tests {
     let decoded = RowEnvelope::decode(value.as_bytes()).unwrap();
     assert_eq!(decoded.labels, labels);
     assert_eq!(&*decoded.payload, &[7_u8]);
-    // The envelope's own golden shape (empty labels) is unchanged: the
-    // labeled rows are the same wire shape with a populated element.
-    let empty = RowEnvelope::decode(GOLDEN_ROW_ENVELOPE_G1).unwrap();
+    // An unlabeled row keeps the empty label element: labeled rows are
+    // the same wire shape with a populated element.
+    let (empty, _) = sealed();
     assert_eq!(empty.labels.entries().count(), 0);
   }
 

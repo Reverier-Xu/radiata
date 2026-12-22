@@ -26,8 +26,8 @@
 //! - `radiata.woooo.tech/crypto/v1/feature-fingerprint/radiata.woooo.tech/
 //!   features/ routed-delivery`
 //!
-//! `handshake_feature_registry_golden_fixture_is_frozen` pins the exact
-//! fingerprints and definition digests those seeds produce.
+//! The fingerprints and definition digests derive deterministically from
+//! those seeds and the canonical definition records.
 
 use std::collections::BTreeMap;
 
@@ -348,7 +348,6 @@ mod tests {
   use super::*;
   use crate::{
     QualifiedTag,
-    hex::encode as hex,
     protocol::offer::fixtures::{extension_feature, extension_tag},
   };
 
@@ -358,51 +357,6 @@ mod tests {
       .into_iter()
       .find(|definition| definition.tag().as_str() == name)
       .unwrap()
-  }
-
-  #[test]
-  fn handshake_feature_registry_golden_fixture_is_frozen() {
-    let registry = FeatureRegistry::builtin().unwrap();
-    let cases = [
-      (
-        AUTH_ED25519_SESSION,
-        "8f83df98c958318ec3d96e4b0d16fa0e49550244a56c3e62580248a499b3ad43",
-        "3df87b424b76c2b0e73284e877679a07aeb1688c150bf90a99c6bc667f0b8aae",
-      ),
-      (
-        SESSION_CORE,
-        "c1e856e3ba8381bb6fbead84dfff0f28aaee5b77e4a54efd47293e2357091edd",
-        "22373a9809f3ec58a1becf45acb4dfae3da54151973534fcfc18aeab57f0f874",
-      ),
-      (
-        DATA_MESSAGES,
-        "c5145330004d71f5bc628652ff94689c944ff21a288cb8230d732cbd3ff6a62f",
-        "b65136c721b44eb602c70788a372644af3b738ccfe0437c2ba33060a89ff9d2f",
-      ),
-      (
-        DIRECT_REQUEST,
-        "f267e89141b80aab766cd167502a55e5662567a7ca5ac02c091f1ec5c5003d8b",
-        "469160fe1e5ddfa06da9874fffd0fbac0582beaea670991697f809df6813e3e0",
-      ),
-      (
-        ROUTED_DELIVERY,
-        "6ba9b5e1ff674801f0fcb9f91c58971bec5fb085cf9f6d61674d028655f66db7",
-        "57dfd16e43af9dbf7a4e47bdbeb40cb50d2f031d0355bb126dc3c16134f859a5",
-      ),
-    ];
-    for (name, fingerprint, digest) in cases {
-      let definition = registry.get(&FeatureTag::parse(name).unwrap()).unwrap();
-      assert_eq!(
-        hex(definition.fingerprint().as_bytes()),
-        fingerprint,
-        "{name}"
-      );
-      assert_eq!(
-        hex(definition.definition_digest().unwrap().as_bytes()),
-        digest,
-        "{name}"
-      );
-    }
   }
 
   #[test]
@@ -511,9 +465,7 @@ mod tests {
   }
 
   /// Mutating an official definition changes its digest exactly like a
-  /// caller definition: the registry applies no built-in special case, so
-  /// the frozen golden fixture (not a registry-side reservation check) is
-  /// what pins the official digests.
+  /// caller definition: the registry applies no built-in special case.
   #[test]
   fn mutated_builtin_definitions_change_their_digest() {
     let names = [

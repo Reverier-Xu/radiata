@@ -273,7 +273,7 @@ pub(crate) mod fixtures {
       .collect()
   }
 
-  /// The fixed initiator golden offer: all built-ins supported, the direct
+  /// The fixed initiator baseline offer: all built-ins supported, the direct
   /// request chain required.
   pub(crate) fn initiator_offer(registry: &FeatureRegistry) -> FeatureOffer {
     FeatureOffer::new(
@@ -288,7 +288,7 @@ pub(crate) mod fixtures {
     .unwrap()
   }
 
-  /// The fixed responder golden offer: all built-ins supported and
+  /// The fixed responder baseline offer: all built-ins supported and
   /// required.
   pub(crate) fn responder_offer(registry: &FeatureRegistry) -> FeatureOffer {
     FeatureOffer::new(
@@ -315,7 +315,7 @@ mod tests {
   }
 
   /// Returns true only when the offer decodes, selects against `peer`, and
-  /// reproduces the exact golden selection bytes for the unmutated pair.
+  /// reproduces the baseline selection bytes for the unmutated pair.
   fn verifies(offer: &FeatureOffer, peer: &FeatureOffer, registry: &FeatureRegistry) -> bool {
     let bytes = offer.encode().unwrap();
     let Ok(decoded) = FeatureOffer::decode(&bytes) else {
@@ -330,16 +330,16 @@ mod tests {
     ) else {
       return false;
     };
-    let golden_offer = initiator_offer(registry);
-    let golden = select(
+    let baseline_offer = initiator_offer(registry);
+    let baseline = select(
       registry,
-      &golden_offer,
+      &baseline_offer,
       peer,
-      golden_offer.required(),
+      baseline_offer.required(),
       peer.required(),
     )
     .unwrap();
-    selection.bytes() == golden.bytes()
+    selection.bytes() == baseline.bytes()
   }
 
   #[test]

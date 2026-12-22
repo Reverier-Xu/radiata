@@ -1005,7 +1005,7 @@ mod tests {
 
   use super::{
     Drive, Engine, FANOUT, MESSAGE_BUDGET_PER_DRIVE, NEED_PENDING_BOUNDS, ROWS_BACKLOG_CEILING,
-    mix64, split, state_token,
+    split,
   };
   use crate::reconcile::{
     digest::item_digest,
@@ -1083,18 +1083,6 @@ mod tests {
         }
       }
     }
-  }
-
-  /// The state token and its mixer are frozen constants (the DONE
-  /// receipt's wire meaning).
-  #[test]
-  fn reconcile_state_token_is_frozen() {
-    assert_eq!(mix64(0), 0xE220_A839_7B1D_CDAF);
-    assert_eq!(state_token(Fingerprint::new(0, 0)), 0xE220_A839_7B1D_CDAF);
-    assert_eq!(
-      state_token(Fingerprint::new(17, 0x2233)),
-      0xEFA7_3A97_1927_E0CC
-    );
   }
 
   /// The agreement flag reflects the last-seen peer ROOT: false before

@@ -203,9 +203,9 @@ impl TraceRecord {
 
   /// Applies one route transition beyond the initial routing record.
   /// The state is the single route-state type ([`RouteState`]); the
-  /// in-flight `Streaming` value exists for the frozen golden-vector
-  /// fixtures — production records route progress in memory and
-  /// terminals durably, so production writes only terminal states.
+  /// in-flight `Streaming` value is reachable through transition tests —
+  /// production records route progress in memory and terminals durably,
+  /// so production writes only terminal states.
   pub(crate) fn with_transition(mut self, state: RouteState, at: SystemTime) -> Self {
     self.updated_at = at;
     self.phase = state;

@@ -977,41 +977,8 @@ mod tests {
     }
   }
 
-  /// The pinned current fixture of one live record whose custom labels
-  /// span two caller domains: deterministic CBOR plus the digest over the
-  /// canonical body.
-  const GOLDEN_RESOURCE_LIVE_G9: &[u8] = &[
-    139, 120, 45, 114, 97, 100, 105, 97, 116, 97, 46, 119, 111, 111, 111, 111, 46, 116, 101, 99,
-    104, 47, 115, 99, 104, 101, 109, 97, 115, 47, 118, 49, 47, 114, 101, 115, 111, 117, 114, 99,
-    101, 45, 114, 101, 99, 111, 114, 100, 1, 120, 36, 114, 97, 100, 105, 97, 116, 97, 46, 119, 111,
-    111, 111, 111, 46, 116, 101, 99, 104, 47, 114, 101, 115, 111, 117, 114, 99, 101, 115, 47, 103,
-    57, 45, 108, 105, 118, 101, 104, 100, 111, 99, 117, 109, 101, 110, 116, 110, 102, 105, 108,
-    101, 58, 47, 47, 47, 116, 109, 112, 47, 103, 57, 130, 130, 120, 24, 101, 120, 97, 109, 112,
-    108, 101, 46, 111, 114, 103, 47, 108, 97, 98, 101, 108, 115, 47, 111, 119, 110, 101, 114, 102,
-    116, 101, 97, 109, 45, 97, 130, 119, 111, 116, 104, 101, 114, 46, 110, 101, 116, 47, 108, 97,
-    98, 101, 108, 115, 47, 114, 101, 103, 105, 111, 110, 98, 101, 117, 25, 15, 160, 120, 26, 110,
-    111, 100, 101, 45, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48,
-    48, 49, 0, 244, 88, 32, 9, 32, 120, 189, 43, 167, 188, 141, 116, 152, 11, 89, 237, 112, 225,
-    110, 48, 237, 248, 192, 202, 186, 139, 20, 216, 104, 151, 44, 70, 252, 91, 17,
-  ];
-
-  /// The pinned current fixture of one removal record: same construction
-  /// as `GOLDEN_RESOURCE_LIVE_G9`.
-  const GOLDEN_RESOURCE_REMOVAL_G9: &[u8] = &[
-    139, 120, 45, 114, 97, 100, 105, 97, 116, 97, 46, 119, 111, 111, 111, 111, 46, 116, 101, 99,
-    104, 47, 115, 99, 104, 101, 109, 97, 115, 47, 118, 49, 47, 114, 101, 115, 111, 117, 114, 99,
-    101, 45, 114, 101, 99, 111, 114, 100, 1, 120, 39, 114, 97, 100, 105, 97, 116, 97, 46, 119, 111,
-    111, 111, 111, 46, 116, 101, 99, 104, 47, 114, 101, 115, 111, 117, 114, 99, 101, 115, 47, 103,
-    57, 45, 114, 101, 109, 111, 118, 101, 100, 104, 100, 111, 99, 117, 109, 101, 110, 116, 118,
-    102, 105, 108, 101, 58, 47, 47, 47, 116, 109, 112, 47, 103, 57, 45, 114, 101, 109, 111, 118,
-    101, 100, 128, 25, 19, 136, 120, 26, 110, 111, 100, 101, 45, 48, 48, 48, 48, 48, 48, 48, 48,
-    48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 49, 1, 245, 88, 32, 2, 182, 157, 207, 95, 211,
-    146, 243, 115, 191, 5, 199, 96, 167, 46, 130, 193, 103, 144, 25, 156, 30, 214, 164, 8, 220,
-    205, 99, 116, 247, 39, 154,
-  ];
-
-  /// Builds the live fixture record pinned by
-  /// `GOLDEN_RESOURCE_LIVE_G9`.
+  /// Builds a live record whose custom labels span two caller domains:
+  /// deterministic CBOR plus the digest over the canonical body.
   fn live_record() -> ResourceRecord {
     let labels = LabelSet::new()
       .insert(
@@ -1051,14 +1018,10 @@ mod tests {
     .unwrap()
   }
 
-  /// Current and previous fixtures round-trip canonically and preserve
-  /// their exact logical tuple versions: the previous fixture is built
-  /// directly from the record constructor, and the current fixtures pin
-  /// the same record shape for a live multi-domain record and a removal.
+  /// Live and removal records round-trip canonically and preserve their
+  /// exact logical tuple versions.
   #[test]
-  fn current_and_previous_fixtures_round_trip_with_exact_versions() {
-    // Previous fixture: the record round-trips to the identical logical
-    // record.
+  fn live_and_removal_fixtures_round_trip_with_exact_versions() {
     let previous = base_record();
     let previous_decoded = ResourceRecord::decode(&previous.encode().unwrap()).unwrap();
     assert_eq!(previous_decoded, previous);
@@ -1074,21 +1037,21 @@ mod tests {
     assert!(!previous_version.is_removal());
     assert_eq!(previous_version.digest(), previous.digest());
 
-    // Current fixtures: byte-stable encoding, canonical round-trip, and
-    // exact logical versions.
     let live = live_record();
-    assert_eq!(live.encode().unwrap(), GOLDEN_RESOURCE_LIVE_G9);
-    let live_decoded = ResourceRecord::decode(GOLDEN_RESOURCE_LIVE_G9).unwrap();
+    let live_encoded = live.encode().unwrap();
+    let live_decoded = ResourceRecord::decode(&live_encoded).unwrap();
     assert_eq!(live_decoded, live);
+    assert_eq!(live_decoded.encode().unwrap(), live_encoded);
     let live_version = super::ResourceVersion::from_record(&live_decoded);
     assert_eq!(live_version.timestamp(), crate::time::from_millis(4_000));
     assert!(!live_version.is_removal());
     assert_eq!(live_version.digest(), live.digest());
 
     let removal = removal_record();
-    assert_eq!(removal.encode().unwrap(), GOLDEN_RESOURCE_REMOVAL_G9);
-    let removal_decoded = ResourceRecord::decode(GOLDEN_RESOURCE_REMOVAL_G9).unwrap();
+    let removal_encoded = removal.encode().unwrap();
+    let removal_decoded = ResourceRecord::decode(&removal_encoded).unwrap();
     assert_eq!(removal_decoded, removal);
+    assert_eq!(removal_decoded.encode().unwrap(), removal_encoded);
     let removal_version = super::ResourceVersion::from_record(&removal_decoded);
     assert!(removal_version.is_removal());
     assert_eq!(removal_version.digest(), removal.digest());

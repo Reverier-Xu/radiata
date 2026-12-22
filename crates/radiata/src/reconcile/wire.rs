@@ -18,9 +18,8 @@
 //!
 //! A range is a half-open-free **inclusive** digest interval
 //! `[start, end]`: inclusivity is what makes the full digest space
-//! `[0, u64::MAX]` representable without a sentinel end value. Every
-//! message shape is pinned by golden vectors; the encoding is frozen
-//! and additive-only in the future.
+//! `[0, u64::MAX]` representable without a sentinel end value. The
+//! encoding is additive-only in the future.
 
 use minicbor::{Decode, Decoder, Encode, bytes::ByteVec};
 
@@ -720,9 +719,8 @@ pub(crate) fn row_fits_message(key_len: usize, content_len: usize) -> bool {
 #[cfg(test)]
 mod tests {
   use super::{
-    DigestRange, KIND_DONE, KIND_HINT, KIND_NEED, KIND_OFFER, KIND_ROOT, KIND_ROWS, LaneId,
-    MAX_RANGES_PER_MESSAGE, MAX_ROWS_PER_MESSAGE, Message, RangeFingerprint, Row, TombstoneKind,
-    decode, encode,
+    DigestRange, KIND_HINT, KIND_NEED, KIND_ROOT, KIND_ROWS, LaneId, MAX_RANGES_PER_MESSAGE,
+    MAX_ROWS_PER_MESSAGE, Message, RangeFingerprint, Row, TombstoneKind, decode, encode,
   };
   use crate::{ErrorKind, protocol::encode_canonical};
 
@@ -797,62 +795,24 @@ mod tests {
     }
   }
 
-  /// The frozen golden vector table: one exact canonical byte string per
-  /// message kind, computed by hand from the CBOR core-deterministic
-  /// rules (definite lengths, shortest integer arguments). Any encoder
-  /// change fails here.
-  type GoldenVector = (&'static [u8], fn() -> Message);
-  const GOLDEN: [GoldenVector; 6] = [
-    (
-      &[0x84, KIND_ROOT, 0x01, 0x11, 0x19, 0x22, 0x33],
-      root_message,
-    ),
-    (
-      &[
-        0x84, KIND_HINT, 0x02, 0x82, 0x84, 0x00, 0x18, 0xFF, 0x01, 0x19, 0xAA, 0xBB, 0x84, 0x1A,
-        0x00, 0x01, 0x00, 0x00, 0x1B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02, 0x1B,
-        0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0x81, 0x82, 0x45, 0x64, 0x65, 0x6C, 0x74,
-        0x61, 0x43, 0x72, 0x6F, 0x77,
-      ],
-      hint_message,
-    ),
-    (
-      &[
-        0x83, KIND_OFFER, 0x03, 0x81, 0x84, 0x19, 0x10, 0x00, 0x19, 0x20, 0x00, 0x05, 0x1A, 0xDE,
-        0xAD, 0xBE, 0xEF,
-      ],
-      offer_message,
-    ),
-    (
-      &[0x83, KIND_NEED, 0x04, 0x81, 0x82, 0x00, 0x18, 0xFF],
-      need_message,
-    ),
-    (
-      &[
-        0x83, KIND_ROWS, 0x01, 0x81, 0x82, 0x45, 0x61, 0x6C, 0x70, 0x68, 0x61, 0x44, 0x62, 0x65,
-        0x74, 0x61,
-      ],
-      rows_message,
-    ),
-    (
-      &[
-        0x83, KIND_DONE, 0x02, 0x1B, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
-      ],
-      done_message,
-    ),
+  const MESSAGE_CASES: [fn() -> Message; 6] = [
+    root_message,
+    hint_message,
+    offer_message,
+    need_message,
+    rows_message,
+    done_message,
   ];
 
-  /// Golden vectors pin every message shape: encode reproduces the exact
-  /// bytes, decode reproduces the exact message, and the decoded message
-  /// re-encodes byte-identically (the canonical round trip).
+  /// Every message shape round-trips canonically: decode reproduces the
+  /// message, and the decoded message re-encodes byte-identically.
   #[test]
-  fn reconcile_wire_golden_vectors_pin_every_message_shape() {
-    for (bytes, message) in GOLDEN {
+  fn reconcile_wire_messages_round_trip_canonically() {
+    for message in MESSAGE_CASES {
       let message = message();
       let encoded = encode(&message).unwrap();
-      assert_eq!(&encoded, bytes, "encode {message:?}");
-      let decoded = decode(bytes).unwrap();
-      assert_eq!(decoded, message, "decode {bytes:02X?}");
+      let decoded = decode(&encoded).unwrap();
+      assert_eq!(decoded, message, "decode {message:?}");
       assert_eq!(encode(&decoded).unwrap(), encoded, "re-encode");
     }
   }

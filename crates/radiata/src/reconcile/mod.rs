@@ -11,10 +11,9 @@
 //! - [`fingerprint`] — the digest-ordered aggregate index (phase 1), the
 //!   derived local view a lane negotiates over;
 //! - [`digest`] — the frozen row-digest function every fingerprint aggregates
-//!   (a wire-contract constant, pinned by golden vectors);
+//!   (a wire-contract constant);
 //! - [`wire`] — the reconcile v1 message contract: canonical CBOR encodings for
-//!   ROOT/HINT/OFFER/NEED/ROWS/DONE, fail-closed decode, bounded shapes, golden
-//!   vectors;
+//!   ROOT/HINT/OFFER/NEED/ROWS/DONE, fail-closed decode, bounded shapes;
 //! - [`engine`] — the per-session, per-lane negotiation state machine (phase
 //!   2): pure deterministic drives from inputs (messages, local changes, root
 //!   exchanges) to the exact outbound message set.

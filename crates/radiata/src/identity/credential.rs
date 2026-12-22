@@ -250,11 +250,11 @@ mod tests {
   };
   use crate::{Error, ErrorKind, Result, api::Entropy};
 
-  const GOLDEN_BODY: [u8; BODY_LEN] = [
+  const SAMPLE_BODY: [u8; BODY_LEN] = [
     0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
     0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F,
   ];
-  const GOLDEN_TEXT: &str = "join_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+  const SAMPLE_TEXT: &str = "join_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
   const ISSUED_AT: SystemTime = SystemTime::UNIX_EPOCH;
 
   /// Deterministic entropy: fill `n` produces bytes `n, n+1, n+2, ...`.
@@ -291,53 +291,53 @@ mod tests {
 
   #[test]
   fn tls_transport_credential_parse_accepts_exact_canonical_form() {
-    assert_eq!(GOLDEN_TEXT.len(), CREDENTIAL_LEN);
-    let credential = MergeCredential::parse(GOLDEN_TEXT).unwrap();
-    assert_eq!(credential.expose_secret(), GOLDEN_TEXT);
-    assert_eq!(credential.expose_secret_bytes(), &GOLDEN_BODY);
+    assert_eq!(SAMPLE_TEXT.len(), CREDENTIAL_LEN);
+    let credential = MergeCredential::parse(SAMPLE_TEXT).unwrap();
+    assert_eq!(credential.expose_secret(), SAMPLE_TEXT);
+    assert_eq!(credential.expose_secret_bytes(), &SAMPLE_BODY);
   }
 
   #[test]
   fn tls_transport_credential_parse_rejects_noncanonical_forms() {
-    let mut noncanonical_trailing_bits = GOLDEN_TEXT.to_owned();
+    let mut noncanonical_trailing_bits = SAMPLE_TEXT.to_owned();
     noncanonical_trailing_bits.replace_range(CREDENTIAL_LEN - 1.., "9");
     let rejected = [
       String::new(),
       "join_".to_owned(),
-      GOLDEN_TEXT[..CREDENTIAL_LEN - 1].to_owned(),
-      format!("{GOLDEN_TEXT}="),
-      format!(" {GOLDEN_TEXT}"),
-      format!("{GOLDEN_TEXT} "),
-      GOLDEN_TEXT.replacen("join_", "JOIN_", 1),
-      GOLDEN_TEXT.replacen("join_", "join-", 1),
-      GOLDEN_TEXT.replacen('A', "+", 1),
-      GOLDEN_TEXT.replacen('8', "/", 1),
+      SAMPLE_TEXT[..CREDENTIAL_LEN - 1].to_owned(),
+      format!("{SAMPLE_TEXT}="),
+      format!(" {SAMPLE_TEXT}"),
+      format!("{SAMPLE_TEXT} "),
+      SAMPLE_TEXT.replacen("join_", "JOIN_", 1),
+      SAMPLE_TEXT.replacen("join_", "join-", 1),
+      SAMPLE_TEXT.replacen('A', "+", 1),
+      SAMPLE_TEXT.replacen('8', "/", 1),
       noncanonical_trailing_bits,
     ];
     for value in &rejected {
-      assert_ne!(value, GOLDEN_TEXT);
+      assert_ne!(value, SAMPLE_TEXT);
       assert_eq!(
         MergeCredential::parse(value).unwrap_err().kind(),
         ErrorKind::InvalidInput,
         "value: {value:?}"
       );
     }
-    assert!(MergeCredential::parse(GOLDEN_TEXT).is_ok());
+    assert!(MergeCredential::parse(SAMPLE_TEXT).is_ok());
   }
 
   #[test]
   fn tls_transport_credential_debug_and_errors_redact_the_secret() {
-    let credential = MergeCredential::parse(GOLDEN_TEXT).unwrap();
+    let credential = MergeCredential::parse(SAMPLE_TEXT).unwrap();
     let debug = format!("{credential:?}");
     assert_eq!(debug, "MergeCredential(..)");
-    assert!(!debug.contains(GOLDEN_TEXT));
+    assert!(!debug.contains(SAMPLE_TEXT));
 
     let error = MergeCredential::parse("join_").unwrap_err();
     assert_eq!(
       format!("{error:?}"),
       "Error { kind: InvalidInput, context: \"join credential\" }"
     );
-    assert!(!format!("{error}").contains(GOLDEN_TEXT));
+    assert!(!format!("{error}").contains(SAMPLE_TEXT));
   }
 
   #[test]
@@ -346,7 +346,7 @@ mod tests {
     let mut issuer = MergeCredentialIssuer::new();
     let issued = issuer.issue(&entropy, ISSUED_AT).unwrap();
 
-    assert_eq!(issued.credential().expose_secret(), GOLDEN_TEXT);
+    assert_eq!(issued.credential().expose_secret(), SAMPLE_TEXT);
     assert_eq!(issued.expires_at(), ISSUED_AT + LIFETIME);
     let mut generation = [0_u8; GENERATION_ID_LEN];
     for (index, byte) in generation.iter_mut().enumerate() {
@@ -358,13 +358,13 @@ mod tests {
         .active_credential(at(599))
         .unwrap()
         .expose_secret_bytes(),
-      &GOLDEN_BODY
+      &SAMPLE_BODY
     );
 
     // A second issue while the generation is live hands out the same
     // credential (multi-admission); only rotation replaces it.
     let again = issuer.issue(&entropy, ISSUED_AT).unwrap();
-    assert_eq!(again.credential().expose_secret(), GOLDEN_TEXT);
+    assert_eq!(again.credential().expose_secret(), SAMPLE_TEXT);
     assert_eq!(again.expires_at(), ISSUED_AT + LIFETIME);
     assert_eq!(issuer.generation_id(), Some(generation));
 
@@ -380,7 +380,7 @@ mod tests {
         .active_credential(ISSUED_AT)
         .unwrap()
         .expose_secret_bytes(),
-      &GOLDEN_BODY
+      &SAMPLE_BODY
     );
   }
 

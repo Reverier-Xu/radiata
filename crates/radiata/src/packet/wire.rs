@@ -520,8 +520,7 @@ mod tests {
       };
       let decoded = decode_end(&encode_end(&end).unwrap(), PACKET_CBOR_LIMITS).unwrap();
       assert_eq!(decoded, end);
-      // The two terminal outcomes carry distinct wire bytes (pinned by
-      // the end-frame golden vectors).
+      // The two terminal outcomes carry distinct wire bytes.
       assert_eq!(decoded.reason, reason);
     }
 

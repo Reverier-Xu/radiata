@@ -99,8 +99,8 @@ pub fn persisted_decode(input: &[u8]) {
 /// message shapes under the frozen canonical contract. Every input runs
 /// the exact fail-closed production decode; an input that decodes must
 /// re-encode byte-exactly and re-decode to the identical message — the
-/// canonical round-trip invariant the golden vectors pin pointwise,
-/// asserted here over arbitrary bytes. Any panic is a finding; every
+/// canonical round-trip invariant, asserted here over arbitrary bytes.
+/// Any panic is a finding; every
 /// malformed shape (unknown kinds and lanes, over-bound lists, inverted
 /// ranges, non-canonical integers, padding, truncation) stays a typed
 /// rejection.

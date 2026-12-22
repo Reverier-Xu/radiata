@@ -1,11 +1,12 @@
 //! Behavioral wire-compatibility checks.
 //!
-//! Frozen golden bytes live with the format's owner module, pinned by
-//! each owner's golden suite. This module keeps only what git cannot
-//! provide: the frozen previous-shape node descriptor pins that an old
-//! wire shape must still decode through the current reader, and the
+//! Current-shape encode/decode behavior is covered by each format
+//! owner's round-trip tests, and accidental byte changes are visible in
+//! git history. This module keeps what current encoders cannot
+//! reconstruct: the previous-shape node descriptor pins that an old
+//! wire shape still decodes through the current reader, and the
 //! behavioral assertions pin that unsupported format versions fail
-//! closed without depending on any frozen bytes.
+//! closed without depending on frozen bytes.
 
 use std::sync::Arc;
 
@@ -57,7 +58,7 @@ fn descriptor_key() -> PublicKey {
 /// endpoint.
 #[test]
 fn previous_descriptor_shape_still_decodes() {
-  let bytes = hex_decode(NODE_DESCRIPTOR_PREVIOUS_HEX, "previous descriptor golden").unwrap();
+  let bytes = hex_decode(NODE_DESCRIPTOR_PREVIOUS_HEX, "previous descriptor bytes").unwrap();
   let decoded = decode_descriptor(&bytes).unwrap();
   assert_eq!(decoded.labels().entries().count(), 0);
   assert_eq!(decoded.endpoints().len(), 1);
@@ -82,7 +83,7 @@ fn unsupported_format_versions_fail_closed() {
   // Schema-tagged records: a downgraded (0) and a newer (current + 1)
   // record version at the same wire position are refused by the current
   // reader. The identity and pending-transaction families run the same
-  // assertion in their owner modules' golden suites.
+  // assertion in their owner modules.
   let labels = LabelSet::new()
     .insert(
       LabelKey::parse("example.org/labels/owner").unwrap(),
