@@ -122,7 +122,7 @@ use crate::{
   api::{BoxFuture, Entropy},
   extension_registry::{PacketConsumer, ProtocolDefinition},
   identity::{
-    cleanup::latest_checkpoint_millis_ctx, lifecycle::LocalIdentityContext,
+    cleanup::latest_checkpoint_millis, lifecycle::LocalIdentityContext,
     trust::store::has_more_than_bindings,
   },
   node::{EventHub, MemberRevisionSignal},
@@ -587,7 +587,7 @@ impl ReconcilePlane {
       removal_retention: self.shared.resource_removal_retention,
     };
     let checkpoint = if plan.iter().any(|lane| lane.policy().reads_checkpoint()) {
-      latest_checkpoint_millis_ctx(store).await?
+      latest_checkpoint_millis(store).await?
     } else {
       None
     };
@@ -784,7 +784,7 @@ impl ReconcilePlane {
     }
     let context = self.shared.context()?;
     let lane_context = LaneContext {
-      context: &context,
+      identity: &context,
       entropy: &self.shared.entropy,
       events: &self.shared.events,
       revision: &self.shared.revision,
@@ -1532,7 +1532,7 @@ async fn apply_rows(
 ) -> Result<LaneOutcome> {
   let context = shared.context()?;
   let lane_context = LaneContext {
-    context: &context,
+    identity: &context,
     entropy: &shared.entropy,
     events: &shared.events,
     revision: &shared.revision,
@@ -1565,7 +1565,7 @@ mod tests {
     ResourceName, ResourceOrigin, ResourceUri, Signature, StoreKey,
     api::SystemEntropy,
     identity::{
-      leave::{is_left_ctx, sign_leave_record},
+      leave::{is_left, sign_leave_record},
       lifecycle::LocalIdentityContext,
       records::{IdentityBinding, identity_binding_key},
       revocation::RevocationRecord,
@@ -1573,11 +1573,11 @@ mod tests {
         ScriptedKeys, SequenceEntropy, fresh_reference, inject_enveloped_entry, open_context,
         scripted_signing,
       },
-      trust::store::{adopt_binding_ctx, trusted_bindings},
+      trust::store::{adopt_binding, trusted_bindings},
     },
     membership::{
       NodeDescriptor,
-      store::{read_descriptor_ctx, store_descriptor_ctx},
+      store::{read_descriptor, store_descriptor},
       tombstone::collected_row,
     },
     node::{EventHub, MemberRevisionSignal},
@@ -1585,8 +1585,8 @@ mod tests {
     reconcile::wire::{self, Message},
     resource::{
       ResourceRecord,
-      retention::{RESOURCE_REMOVAL_RETENTION, reclaimed, sweep_removed_ctx},
-      store::{commit_record_ctx, read_record_ctx},
+      retention::{RESOURCE_REMOVAL_RETENTION, reclaimed, sweep_removed},
+      store::{commit_expected_record, read_record},
     },
     routing::RouteTable,
     runtime::RuntimeClient,
@@ -1637,7 +1637,7 @@ mod tests {
     for value in bindings {
       let (namespace, store_key) = identity_binding_key(&node(*value)).unwrap();
       let binding = IdentityBinding::new(node(*value), key(*value));
-      adopt_binding_ctx(
+      adopt_binding(
         context.store(),
         entropy.as_ref(),
         &node(*value),
@@ -1711,10 +1711,7 @@ mod tests {
     for (row_key, _) in &rows {
       let name = ResourceName::parse(str::from_utf8(row_key).unwrap()).unwrap();
       assert!(
-        read_record_ctx(context.store(), &name)
-          .await
-          .unwrap()
-          .is_some(),
+        read_record(context.store(), &name).await.unwrap().is_some(),
         "a row delivered over the authenticated session installs"
       );
     }
@@ -1757,7 +1754,7 @@ mod tests {
     .await
     .unwrap();
     assert!(
-      read_descriptor_ctx(context.store(), &node(51))
+      read_descriptor(context.store(), &node(51))
         .await
         .unwrap()
         .is_some(),
@@ -1824,7 +1821,7 @@ mod tests {
       1,
       1,
     );
-    store_descriptor_ctx(context.store(), &SystemEntropy, &descriptor)
+    store_descriptor(context.store(), &SystemEntropy, &descriptor)
       .await
       .unwrap();
     let name = ResourceName::parse("example.org/resources/good").unwrap();
@@ -1862,10 +1859,7 @@ mod tests {
     .await
     .unwrap();
     assert!(
-      read_record_ctx(context.store(), &name)
-        .await
-        .unwrap()
-        .is_some(),
+      read_record(context.store(), &name).await.unwrap().is_some(),
       "the good resource row applied behind the poison row"
     );
   }
@@ -1881,7 +1875,7 @@ mod tests {
     // A properly signed leave for the context's own node; its binding
     // is adopted into the trusted set first, so the evidence gate
     // passes and the signature verifies.
-    adopt_binding_ctx(
+    adopt_binding(
       context.store(),
       &SystemEntropy,
       context.identity().node(),
@@ -1921,7 +1915,7 @@ mod tests {
     apply(rows.clone()).await.unwrap();
     apply(rows).await.unwrap();
     assert!(
-      is_left_ctx(context.store(), &leaver).await.unwrap(),
+      is_left(context.store(), &leaver).await.unwrap(),
       "the good leave row applied behind the poison rows"
     );
   }
@@ -2412,7 +2406,7 @@ mod tests {
       1,
       1,
     );
-    store_descriptor_ctx(context.store(), &SystemEntropy, &descriptor)
+    store_descriptor(context.store(), &SystemEntropy, &descriptor)
       .await
       .unwrap();
     let name = ResourceName::parse("radiata.woooo.tech/resources/swept").unwrap();
@@ -2428,7 +2422,7 @@ mod tests {
     )
     .unwrap();
     let encoded = removal.encode().unwrap();
-    commit_record_ctx(context.store(), &SystemEntropy, &removal)
+    commit_expected_record(context.store(), &SystemEntropy, &removal, None)
       .await
       .unwrap();
     // The plane primes: the removal row is live data (within any
@@ -2442,7 +2436,7 @@ mod tests {
     );
 
     // The retention sweep reclaims it (zero window, immediate).
-    let swept = sweep_removed_ctx(context.store(), &HostWallClock, Duration::ZERO, 0)
+    let swept = sweep_removed(context.store(), &HostWallClock, Duration::ZERO, 0)
       .await
       .unwrap();
     assert_eq!(swept, 1, "the removal swept");
@@ -2455,10 +2449,7 @@ mod tests {
       "the swept removal row left the engines, not the repair set"
     );
     assert!(
-      read_record_ctx(context.store(), &name)
-        .await
-        .unwrap()
-        .is_none(),
+      read_record(context.store(), &name).await.unwrap().is_none(),
       "the repair did not resurrect the swept row"
     );
 
@@ -2483,10 +2474,7 @@ mod tests {
       "the swept row never re-enters the engine"
     );
     assert!(
-      read_record_ctx(context.store(), &name)
-        .await
-        .unwrap()
-        .is_none(),
+      read_record(context.store(), &name).await.unwrap().is_none(),
       "the swept row never re-materializes in the store"
     );
 
@@ -2516,7 +2504,7 @@ mod tests {
       1,
       1,
     );
-    store_descriptor_ctx(context.store(), &SystemEntropy, &descriptor)
+    store_descriptor(context.store(), &SystemEntropy, &descriptor)
       .await
       .unwrap();
   }
@@ -2731,7 +2719,7 @@ mod tests {
       )
       .await
       .unwrap();
-    let stored = read_record_ctx(context.store(), &name)
+    let stored = read_record(context.store(), &name)
       .await
       .unwrap()
       .expect("the fresh deletion installed as the register's winner");
@@ -2760,7 +2748,7 @@ mod tests {
       )
       .await
       .unwrap();
-    let stored = read_record_ctx(context.store(), &name)
+    let stored = read_record(context.store(), &name)
       .await
       .unwrap()
       .expect("the register still holds the deletion");
@@ -2818,7 +2806,7 @@ mod tests {
     // Live first: the node never saw the resource, so the live value
     // installs as the first winner.
     deliver_row(older_live).await;
-    let stored = read_record_ctx(context.store(), &name)
+    let stored = read_record(context.store(), &name)
       .await
       .unwrap()
       .expect("the live value installed");
@@ -2827,7 +2815,7 @@ mod tests {
     // The fresh removal wins the register, delivered twice.
     deliver_row(removal.clone()).await;
     deliver_row(removal.clone()).await;
-    let stored = read_record_ctx(context.store(), &name)
+    let stored = read_record(context.store(), &name)
       .await
       .unwrap()
       .expect("the register holds a record");
@@ -2873,10 +2861,7 @@ mod tests {
       .await
       .unwrap();
     assert!(
-      read_record_ctx(context.store(), &name)
-        .await
-        .unwrap()
-        .is_none(),
+      read_record(context.store(), &name).await.unwrap().is_none(),
       "the expired removal never materialized a tombstone"
     );
     assert!(
@@ -2905,7 +2890,7 @@ mod tests {
       1,
       1,
     );
-    store_descriptor_ctx(context.store(), &SystemEntropy, &descriptor)
+    store_descriptor(context.store(), &SystemEntropy, &descriptor)
       .await
       .unwrap();
     plane.tick(&runtime).await.unwrap();
@@ -2922,7 +2907,7 @@ mod tests {
       2,
       1,
     );
-    store_descriptor_ctx(context.store(), &SystemEntropy, &bumped)
+    store_descriptor(context.store(), &SystemEntropy, &bumped)
       .await
       .unwrap();
     plane.tick(&runtime).await.unwrap();
@@ -2992,7 +2977,7 @@ mod tests {
       1,
     );
     for descriptor in [&stale, &current] {
-      store_descriptor_ctx(context.store(), &SystemEntropy, descriptor)
+      store_descriptor(context.store(), &SystemEntropy, descriptor)
         .await
         .unwrap();
     }
@@ -3026,7 +3011,7 @@ mod tests {
     );
     assert_eq!(rows[0].1, current.encode().unwrap(), "the current row only");
     assert_eq!(
-      read_descriptor_ctx(context.store(), &node(700))
+      read_descriptor(context.store(), &node(700))
         .await
         .unwrap()
         .as_ref()
@@ -3086,7 +3071,7 @@ mod tests {
       "the unhealable first install never entered the engine"
     );
     assert!(
-      read_descriptor_ctx(context.store(), &node(700))
+      read_descriptor(context.store(), &node(700))
         .await
         .unwrap()
         .is_none(),

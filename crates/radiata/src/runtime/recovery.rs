@@ -21,7 +21,7 @@ use super::{
 use crate::{
   DialObservation, Endpoint, Error, MemberStatus, NodeId, RecoveryChanged, RecoveryView, Result,
   SessionChanged, StoreRevision,
-  identity::{cleanup::cleaned_nodes_ctx, leave::left_nodes_ctx, trust::store::trusted_bindings},
+  identity::{cleanup::cleaned_nodes, leave::left_nodes, trust::store::trusted_bindings},
   membership::{
     descriptor_namespace, member_status,
     page::decode_stored_row,
@@ -86,8 +86,8 @@ pub(super) struct Departed {
 impl Departed {
   async fn compute(store: &MetadataStore) -> Result<Self> {
     Ok(Self {
-      cleaned: cleaned_nodes_ctx(store).await?,
-      left: left_nodes_ctx(store).await?,
+      cleaned: cleaned_nodes(store).await?,
+      left: left_nodes(store).await?,
     })
   }
 
@@ -858,12 +858,10 @@ mod tests {
   #[tokio::test]
   async fn recovery_worker_collects_identity_tombstones_only_under_a_checkpoint() {
     use crate::identity::{
-      cleanup::{
-        is_cleaned_ctx, issue_checkpoint_ctx, persist_cleanup_record_ctx, sign_cleanup_record,
-      },
+      cleanup::{is_cleaned, issue_checkpoint, persist_cleanup_record, sign_cleanup_record},
       lifecycle::ensure_self_binding,
       testing::fresh_reference,
-      trust::store::adopt_binding_ctx,
+      trust::store::adopt_binding,
     };
 
     let (_reference, factory) = fresh_reference();
@@ -875,32 +873,30 @@ mod tests {
       .await
       .unwrap();
     let subject = member_id(9_000);
-    adopt_binding_ctx(store, entropy.as_ref(), &subject, &member_key(9_000))
+    adopt_binding(store, entropy.as_ref(), &subject, &member_key(9_000))
       .await
       .unwrap();
     let record = sign_cleanup_record(&context, context.keys(), &subject)
       .await
       .unwrap();
-    persist_cleanup_record_ctx(store, entropy.as_ref(), &record)
+    persist_cleanup_record(store, entropy.as_ref(), &record)
       .await
       .unwrap();
-    assert!(is_cleaned_ctx(store, &subject).await.unwrap());
+    assert!(is_cleaned(store, &subject).await.unwrap());
 
     // No checkpoint: the pass is a no-op and the tombstone stays.
     ticks.collected_tombstone_sweep().await;
     assert!(
-      is_cleaned_ctx(store, &subject).await.unwrap(),
+      is_cleaned(store, &subject).await.unwrap(),
       "without a checkpoint the sweep must not collect"
     );
 
     // A checkpoint makes the tombstone eligible: the recovery pass
     // collects it.
-    issue_checkpoint_ctx(&context, entropy.as_ref())
-      .await
-      .unwrap();
+    issue_checkpoint(&context, entropy.as_ref()).await.unwrap();
     recovery_pass(&ticks).await;
     assert!(
-      !is_cleaned_ctx(store, &subject).await.unwrap(),
+      !is_cleaned(store, &subject).await.unwrap(),
       "the recovery pass must collect an eligible tombstone"
     );
   }

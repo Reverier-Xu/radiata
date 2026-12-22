@@ -1080,9 +1080,11 @@ pub(crate) mod test_support {
               .unwrap();
           let done = page_out.cursor().is_none();
           cursor = page_out.cursor().map(|value| value.to_vec());
-          applied += page::sync::apply_page_ctx(receiver, &SystemEntropy, &page_out)
+          applied += page::sync::apply_page(receiver, &SystemEntropy, &page_out)
             .await
-            .unwrap();
+            .unwrap()
+            .installed
+            .len();
           if done {
             break;
           }

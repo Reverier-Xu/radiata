@@ -75,7 +75,7 @@ impl Lane for ResourcesLane {
   }
 
   fn receive<'a>(
-    &self, ctx: &'a LaneContext<'a>, basis: &'a SweptBasis, rows: &'a mut LaneRows,
+    &self, lane: &'a LaneContext<'a>, basis: &'a SweptBasis, rows: &'a mut LaneRows,
   ) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
       // The retention-reclaimed receive filter, the tombstone mirror: a
@@ -92,7 +92,7 @@ impl Lane for ResourcesLane {
       // way, and admitting the row installs the tombstone that beats the
       // late live value, while the local sweep reclaims the record at its
       // own deadline.
-      let store = ctx.context.store();
+      let store = lane.identity.store();
       let namespace = store::namespace()?;
       let snapshot = store.snapshot().await?;
       let mut retained = LaneRows::with_capacity(rows.len());
@@ -116,12 +116,12 @@ impl Lane for ResourcesLane {
   }
 
   fn apply<'a>(
-    &self, ctx: &'a LaneContext<'a>, rows: &'a LaneRows, _source: Option<&'a NodeId>,
+    &self, lane: &'a LaneContext<'a>, rows: &'a LaneRows, _source: Option<&'a NodeId>,
     _runtime: Option<&'a RuntimeClient>, _sessions: &'a SessionTable,
     _authorization: &'a AuthorizationBoundary,
   ) -> BoxFuture<'a, Result<LaneOutcome>> {
     Box::pin(async move {
-      let store = ctx.context.store();
+      let store = lane.identity.store();
       // The same row-level policy as the descriptors lane: a corrupt or
       // misattributed record row skips, and the page apply's store
       // faults propagate.
@@ -132,8 +132,7 @@ impl Lane for ResourcesLane {
       let staged: Vec<ResourceRecord> = decoded.into_iter().map(|(_, record)| record).collect();
       for chunk in staged.chunks(PAGE_MAX_ITEMS) {
         let page = page::ResourcePage::new(chunk.to_vec(), None)?;
-        let outcome =
-          page::sync::apply_page_reported_ctx(store, ctx.entropy.as_ref(), &page).await?;
+        let outcome = page::sync::apply_page(store, lane.entropy.as_ref(), &page).await?;
         tracing::debug!(
           applied = outcome.installed.len(),
           "reconcile resource rows applied"
@@ -143,7 +142,7 @@ impl Lane for ResourcesLane {
         // `Remote` so a hook can tell the two apart. The removal flag
         // follows the winning record.
         for record in &outcome.installed {
-          ctx.events.emit(ResourceChanged::new(
+          lane.events.emit(ResourceChanged::new(
             record.name().clone(),
             ResourceLabels::from_record(record),
             ResourceOrigin::Remote,

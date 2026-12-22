@@ -404,7 +404,7 @@ pub(crate) fn sync_protocol_definition() -> Result<ProtocolDefinition> {
 /// endpoint candidates, so the anti-entropy tick can page it. The
 /// read-decide-rewrite and its race recovery live in the unified
 /// register persist path
-/// ([`crate::membership::store::ensure_local_descriptor_ctx`]); this wrapper
+/// ([`crate::membership::store::ensure_local_descriptor`]); this wrapper
 /// adds the member-set reporting: an install or an endpoint change
 /// advances the store's descriptor revision (a member-set change), so the
 /// paired member-set notification fires here: the transient
@@ -415,7 +415,7 @@ pub(crate) async fn ensure_local_descriptor(
   events: &Arc<EventHub>, revision: &MemberRevisionSignal,
 ) -> Result<()> {
   let node = context.identity().node().clone();
-  let changed = store::ensure_local_descriptor_ctx(
+  let changed = store::ensure_local_descriptor(
     context.store(),
     entropy.as_ref(),
     &node,
@@ -581,7 +581,7 @@ mod tests {
     let tier = crate::LabelKey::parse("example.org/labels/tier").unwrap();
     let gold = crate::LabelValue::parse("gold").unwrap();
     let read_current = |context: Arc<crate::identity::lifecycle::LocalIdentityContext>| async move {
-      crate::membership::store::read_descriptor_ctx(context.store(), context.identity().node())
+      crate::membership::store::read_descriptor(context.store(), context.identity().node())
         .await
         .unwrap()
         .unwrap()
@@ -602,7 +602,7 @@ mod tests {
         .unwrap(),
     )
     .unwrap();
-    crate::membership::store::store_descriptor_ctx(context.store(), entropy.as_ref(), &patched)
+    crate::membership::store::store_descriptor(context.store(), entropy.as_ref(), &patched)
       .await
       .unwrap();
 
@@ -747,7 +747,7 @@ mod tests {
       "the losing call must not emit the paired member event"
     );
     let stored =
-      crate::membership::store::read_descriptor_ctx(context.store(), context.identity().node())
+      crate::membership::store::read_descriptor(context.store(), context.identity().node())
         .await
         .unwrap()
         .unwrap();
@@ -839,7 +839,7 @@ mod tests {
     );
     // Nothing landed: the store holds no leave record for the leaver.
     assert!(
-      !crate::identity::leave::is_left_ctx(receiver.store(), record.node())
+      !crate::identity::leave::is_left(receiver.store(), record.node())
         .await
         .unwrap(),
       "the failed persist must not leave a leave record behind"
@@ -1231,7 +1231,7 @@ mod tests {
       1,
       1,
     );
-    crate::membership::store::store_descriptor_ctx(
+    crate::membership::store::store_descriptor(
       harness.context.store(),
       &crate::api::SystemEntropy,
       &descriptor,
@@ -1282,14 +1282,14 @@ mod tests {
       .await;
     let leaver = delivered.context.identity().node().clone();
     assert!(
-      !crate::identity::leave::is_left_ctx(delivered.peer_context.store(), &leaver)
+      !crate::identity::leave::is_left(delivered.peer_context.store(), &leaver)
         .await
         .unwrap(),
       "the row skipped: the far node lacks the leaver's binding"
     );
     // The binding arrives (a real store write through the adoption
     // path): the next epoch pass re-applies the pending row.
-    crate::identity::trust::store::adopt_binding_ctx(
+    crate::identity::trust::store::adopt_binding(
       delivered.peer_context.store(),
       &crate::identity::testing::SequenceEntropy::default(),
       &leaver,
@@ -1302,7 +1302,7 @@ mod tests {
       harness.peer_tick().await;
     }
     assert!(
-      crate::identity::leave::is_left_ctx(delivered.peer_context.store(), &leaver)
+      crate::identity::leave::is_left(delivered.peer_context.store(), &leaver)
         .await
         .unwrap(),
       "the binding arrival re-applied the skipped row"

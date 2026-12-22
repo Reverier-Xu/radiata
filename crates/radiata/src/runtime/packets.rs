@@ -307,7 +307,7 @@ impl PacketAdmission {
       return Err(Error::route_unavailable("stream path"));
     }
     for hop in path {
-      if membership_store::read_descriptor_ctx(context.store(), hop)
+      if membership_store::read_descriptor(context.store(), hop)
         .await?
         .is_none()
       {
@@ -427,7 +427,7 @@ impl PacketAdmission {
     let reader = StoreCandidateReader::new(snapshot);
     let selected = policy.select(selector, &reader).await?;
     // Authoritative re-validation of the selected destination.
-    let descriptor = membership_store::read_descriptor_ctx(context.store(), &selected).await?;
+    let descriptor = membership_store::read_descriptor(context.store(), &selected).await?;
     let Some(descriptor) = descriptor else {
       return Err(Error::not_found("packet destination"));
     };

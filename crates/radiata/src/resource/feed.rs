@@ -509,7 +509,7 @@ mod tests {
     provider::StorageFactory,
     resource::{
       ResourceName, ResourceRecord,
-      store::{ResourceCommitOutcome, commit_expected_record_ctx},
+      store::{ResourceCommitOutcome, commit_expected_record},
     },
     storage::MetadataStore,
   };
@@ -564,7 +564,7 @@ mod tests {
   async fn install(
     store: &crate::storage::MetadataStore, record: &ResourceRecord,
   ) -> ResourceCommitOutcome {
-    commit_expected_record_ctx(store, &SystemEntropy, record, None)
+    commit_expected_record(store, &SystemEntropy, record, None)
       .await
       .unwrap()
   }
@@ -767,7 +767,7 @@ mod tests {
     // feed, and the wait below starts well inside one re-check interval.
     tokio::time::sleep(Duration::from_millis(20)).await;
 
-    match commit_expected_record_ctx(
+    match commit_expected_record(
       &store,
       &SystemEntropy,
       &record(&name(1), 1_000, false),
@@ -915,7 +915,7 @@ mod tests {
     let removal = record(&name(1), 2_000, true);
     let expected = crate::ResourceVersion::from_record(&live);
     assert!(matches!(
-      commit_expected_record_ctx(&store, &SystemEntropy, &removal, Some(&expected))
+      commit_expected_record(&store, &SystemEntropy, &removal, Some(&expected))
         .await
         .unwrap(),
       ResourceCommitOutcome::Installed(_)
@@ -985,7 +985,7 @@ mod tests {
       commit_calls: Arc::new(AtomicUsize::new(0)),
     });
     let store = open(&fault).await;
-    match commit_expected_record_ctx(
+    match commit_expected_record(
       &store,
       &SystemEntropy,
       &record(&name(1), 1_000, false),

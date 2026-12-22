@@ -88,7 +88,7 @@ pub(crate) fn resource_view(record: &ResourceRecord) -> ResourceView {
 /// Pages the live resource winners matching `selector` in canonical name
 /// order: deterministic unsigned-byte key order, bounded
 /// pages, cursor continuation, and no whole-population output.
-pub(crate) async fn select_page_ctx(
+pub(crate) async fn select_page(
   store: &MetadataStore, selector: &Selector, cursor: Option<&PageCursor>, limit: usize,
 ) -> Result<ResourcePage> {
   let limit = limit.clamp(1, MAX_VIEW_PAGE_ITEMS);
@@ -118,7 +118,7 @@ pub(crate) async fn select_page_ctx(
 mod tests {
   use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
-  use super::{super::store, select_page_ctx};
+  use super::{super::store, select_page};
   use crate::{
     LabelKey, LabelSet, LabelValue, NodeId, ResourceName, ResourceUri, Selector,
     api::SystemEntropy, provider::StorageFactory, storage::MetadataStore,
@@ -182,7 +182,7 @@ mod tests {
   }
 
   async fn install(store: &MetadataStore, record: &super::ResourceRecord) {
-    match store::commit_record_ctx(store, &SystemEntropy, record)
+    match store::commit_expected_record(store, &SystemEntropy, record, None)
       .await
       .unwrap()
     {
@@ -196,7 +196,7 @@ mod tests {
     let mut names = Vec::new();
     let mut cursor = None;
     loop {
-      let page = select_page_ctx(store, selector, cursor.as_ref(), limit)
+      let page = select_page(store, selector, cursor.as_ref(), limit)
         .await
         .unwrap();
       names.extend(
@@ -265,9 +265,9 @@ mod tests {
 
     // Requesting more than the view bound clamps to it: one 64-item page
     // plus one 6-item page.
-    let first = select_page_ctx(&store, &all, None, 1_000).await.unwrap();
+    let first = select_page(&store, &all, None, 1_000).await.unwrap();
     assert_eq!(first.items().len(), crate::paging::MAX_VIEW_PAGE_ITEMS);
-    let second = select_page_ctx(&store, &all, first.next(), 1_000)
+    let second = select_page(&store, &all, first.next(), 1_000)
       .await
       .unwrap();
     assert_eq!(second.items().len(), 6);

@@ -135,7 +135,7 @@ impl Ord for RemovalCandidate {
 ///
 /// Live records are never evicted, matching the trace lane's active-record
 /// rule. Returns the number of removal records actually cleaned.
-pub(crate) async fn sweep_removed_ctx(
+pub(crate) async fn sweep_removed(
   store: &MetadataStore, clock: &dyn WallClock, retention: Duration, cap: usize,
 ) -> Result<usize> {
   let _permit = store.write_permit().await;
@@ -268,7 +268,7 @@ mod tests {
     time::{Duration, UNIX_EPOCH},
   };
 
-  use super::sweep_removed_ctx;
+  use super::sweep_removed;
   use crate::{
     LabelKey, LabelSet, LabelValue, NodeId,
     api::SystemEntropy,
@@ -319,7 +319,7 @@ mod tests {
   }
 
   async fn install(store: &MetadataStore, record: &ResourceRecord) {
-    match crate::resource::store::commit_record_ctx(store, &SystemEntropy, record)
+    match crate::resource::store::commit_expected_record(store, &SystemEntropy, record, None)
       .await
       .unwrap()
     {
@@ -344,24 +344,24 @@ mod tests {
       install(&store, value).await;
     }
     clock.set(UNIX_EPOCH + Duration::from_secs(9_500));
-    let removed = sweep_removed_ctx(&store, clock.as_ref(), Duration::from_secs(1_000), 128)
+    let removed = sweep_removed(&store, clock.as_ref(), Duration::from_secs(1_000), 128)
       .await
       .unwrap();
     assert_eq!(removed, 1);
     assert!(
-      crate::resource::store::read_record_ctx(&store, &name(1))
+      crate::resource::store::read_record(&store, &name(1))
         .await
         .unwrap()
         .is_none()
     );
     assert!(
-      crate::resource::store::read_record_ctx(&store, &name(2))
+      crate::resource::store::read_record(&store, &name(2))
         .await
         .unwrap()
         .is_some()
     );
     assert!(
-      crate::resource::store::read_record_ctx(&store, &name(3))
+      crate::resource::store::read_record(&store, &name(3))
         .await
         .unwrap()
         .is_some()
@@ -381,18 +381,18 @@ mod tests {
     install(&store, &first).await;
     install(&store, &second).await;
     clock.set(UNIX_EPOCH + Duration::from_secs(10_000));
-    let removed = sweep_removed_ctx(&store, clock.as_ref(), Duration::from_secs(1_000), 128)
+    let removed = sweep_removed(&store, clock.as_ref(), Duration::from_secs(1_000), 128)
       .await
       .unwrap();
     assert_eq!(removed, 2);
     assert!(
-      crate::resource::store::read_record_ctx(&store, &name(7))
+      crate::resource::store::read_record(&store, &name(7))
         .await
         .unwrap()
         .is_none()
     );
     assert!(
-      crate::resource::store::read_record_ctx(&store, &name(8))
+      crate::resource::store::read_record(&store, &name(8))
         .await
         .unwrap()
         .is_none()
@@ -413,7 +413,7 @@ mod tests {
       .await;
     }
     install(&store, &record(&name(4), 6_000, false, "u://live")).await;
-    let removed = sweep_removed_ctx(
+    let removed = sweep_removed(
       &store,
       clock.as_ref(),
       Duration::from_secs(3_600 * 24 * 365),
@@ -423,14 +423,14 @@ mod tests {
     .unwrap();
     assert_eq!(removed, 1);
     assert!(
-      crate::resource::store::read_record_ctx(&store, &name(1))
+      crate::resource::store::read_record(&store, &name(1))
         .await
         .unwrap()
         .is_none()
     );
     for seed in 2..=4_u8 {
       assert!(
-        crate::resource::store::read_record_ctx(&store, &name(seed))
+        crate::resource::store::read_record(&store, &name(seed))
           .await
           .unwrap()
           .is_some()
@@ -467,18 +467,18 @@ mod tests {
       vec![0x00],
     );
 
-    let removed = sweep_removed_ctx(&store, clock.as_ref(), Duration::from_secs(1_000), 128)
+    let removed = sweep_removed(&store, clock.as_ref(), Duration::from_secs(1_000), 128)
       .await
       .unwrap();
     assert_eq!(removed, 1, "only the decodable expired removal left");
     assert!(
-      crate::resource::store::read_record_ctx(&store, &name(1))
+      crate::resource::store::read_record(&store, &name(1))
         .await
         .unwrap()
         .is_none()
     );
     assert!(
-      crate::resource::store::read_record_ctx(&store, &name(2))
+      crate::resource::store::read_record(&store, &name(2))
         .await
         .unwrap()
         .is_some()
@@ -545,12 +545,12 @@ mod tests {
     let (_factory, store, clock) = open_store().await;
     install(&store, &record(&name(6), 1_000, true, &uri)).await;
     clock.set(UNIX_EPOCH + Duration::from_secs(20_000));
-    let removed = sweep_removed_ctx(&store, clock.as_ref(), Duration::ZERO, 0)
+    let removed = sweep_removed(&store, clock.as_ref(), Duration::ZERO, 0)
       .await
       .unwrap();
     assert_eq!(removed, 1);
     assert!(
-      crate::resource::store::read_record_ctx(&store, &name(6))
+      crate::resource::store::read_record(&store, &name(6))
         .await
         .unwrap()
         .is_none()
@@ -568,7 +568,7 @@ mod tests {
     install(&store, &record(&name(7), 1_000, true, "file:///noted")).await;
     let epoch = store.register_epoch();
     clock.set(UNIX_EPOCH + Duration::from_secs(20_000));
-    let removed = sweep_removed_ctx(&store, clock.as_ref(), Duration::ZERO, 0)
+    let removed = sweep_removed(&store, clock.as_ref(), Duration::ZERO, 0)
       .await
       .unwrap();
     assert_eq!(removed, 1, "the removal swept");

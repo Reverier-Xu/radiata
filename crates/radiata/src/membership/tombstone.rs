@@ -22,12 +22,12 @@ use crate::{
   identity::{
     cleanup::{
       CHECKPOINT_KEY, CleanupCheckpoint, CleanupRecord, checkpoint_key, latest_checkpoint_millis,
-      latest_checkpoint_millis_ctx, persist_checkpoint_ctx, persist_cleanup_record_ctx,
+      latest_checkpoint_millis_in, persist_checkpoint, persist_cleanup_record,
     },
-    leave::{LeaveRecord, persist_leave_record_ctx},
+    leave::{LeaveRecord, persist_leave_record},
     lifecycle::LocalIdentityContext,
     records::TerminalInstall,
-    revocation::{RevocationRecord, persist_revocation_ctx},
+    revocation::{RevocationRecord, persist_revocation_record},
     trust::store as trust_store,
   },
   node::{EventHub, MemberRevisionSignal},
@@ -53,7 +53,7 @@ pub(super) struct TombstoneEvidence {
 pub(super) async fn tombstone_evidence(store: &MetadataStore) -> Result<TombstoneEvidence> {
   Ok(TombstoneEvidence {
     bindings: trust_store::trusted_bindings(store).await?,
-    checkpoint: latest_checkpoint_millis_ctx(store).await?,
+    checkpoint: latest_checkpoint_millis(store).await?,
   })
 }
 
@@ -122,7 +122,7 @@ pub(super) async fn apply_leave_record(
   // A persist failure must be attributable at the apply site: the
   // sender keeps forwarding the record, so an unlogged failure here
   // looks like a receiver-side roster stall.
-  if let Err(error) = persist_leave_record_ctx(store, entropy.as_ref(), record).await {
+  if let Err(error) = persist_leave_record(store, entropy.as_ref(), record).await {
     tracing::debug!(
       node = %record.node(),
       kind = ?error.kind(),
@@ -182,7 +182,7 @@ async fn apply_cleanup_record(
     tracing::debug!(subject = %record.subject(), "cleanup record skipped: bindings unknown");
     return Ok(());
   }
-  let install = persist_cleanup_record_ctx(store, entropy.as_ref(), record).await?;
+  let install = persist_cleanup_record(store, entropy.as_ref(), record).await?;
   // Only a real install changes the member set: an exact replay or a
   // legitimate losing record is a no-op success, not a notification.
   if install == TerminalInstall::Installed {
@@ -227,7 +227,7 @@ async fn apply_revocation_record(
   // observes the record the durable install already made true. A failed
   // install takes no section at all and propagates as before, so a
   // refused revocation row leaves the authorization boundary untouched.
-  let transition = persist_revocation_ctx(store, entropy.as_ref(), record).await?;
+  let transition = persist_revocation_record(store, entropy.as_ref(), record).await?;
   let mut revoked = authorization.section().await;
   revoked.record(record.subject());
   retire_session(sessions, record.subject())?;
@@ -248,7 +248,7 @@ async fn apply_revocation_record(
 async fn apply_checkpoint_record(
   store: &MetadataStore, entropy: &Arc<dyn Entropy>, checkpoint: &CleanupCheckpoint,
 ) -> Result<()> {
-  persist_checkpoint_ctx(store, entropy.as_ref(), checkpoint).await?;
+  persist_checkpoint(store, entropy.as_ref(), checkpoint).await?;
   Ok(())
 }
 
@@ -480,7 +480,7 @@ async fn apply_revocation_row(
 /// argument lists to the inputs a caller actually varies (rows, source,
 /// runtime).
 pub(crate) struct TombstoneApply<'a> {
-  pub(crate) context: &'a Arc<LocalIdentityContext>,
+  pub(crate) identity: &'a Arc<LocalIdentityContext>,
   pub(crate) entropy: &'a Arc<dyn Entropy>,
   pub(crate) events: &'a Arc<EventHub>,
   pub(crate) revision: &'a MemberRevisionSignal,
@@ -501,7 +501,7 @@ pub(crate) async fn apply_tombstone_rows(
   apply: &TombstoneApply<'_>, rows: &[(Vec<u8>, Vec<u8>)], source: Option<&NodeId>,
   runtime: Option<&RuntimeClient>,
 ) -> Result<LaneRows> {
-  let store = apply.context.store();
+  let store = apply.identity.store();
   let evidence = tombstone_evidence(store).await?;
   // Row-level fault tolerance, the scan side's corrupt-row policy: one
   // undecodable or misattributed tombstone row is refused with a typed
@@ -591,7 +591,7 @@ impl Lane for TombstonesLane {
       // own snapshot: the checkpoint singleton this scan reads anyway is
       // the row the watermark derives from, so the scan and its
       // collected-row filter judge one store instant.
-      let checkpoint = latest_checkpoint_millis(snapshot).await?;
+      let checkpoint = latest_checkpoint_millis_in(snapshot).await?;
       let mut rows = LaneRows::new();
       for kind in TombstoneKind::ALL {
         if kind == TombstoneKind::Checkpoint {
@@ -647,31 +647,31 @@ impl Lane for TombstonesLane {
   }
 
   fn receive<'a>(
-    &self, ctx: &'a LaneContext<'a>, _basis: &'a SweptBasis, rows: &'a mut LaneRows,
+    &self, lane: &'a LaneContext<'a>, _basis: &'a SweptBasis, rows: &'a mut LaneRows,
   ) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
       // The collected-row receive filter: a leave or cleanup record at or
       // before the local checkpoint watermark never enters an engine (its
       // fingerprints, its fan-out, and its repair-set candidacy alike), so
       // collected evidence cannot re-propagate forever.
-      let checkpoint = latest_checkpoint_millis_ctx(ctx.context.store()).await?;
+      let checkpoint = latest_checkpoint_millis(lane.identity.store()).await?;
       rows.retain(|(key, content)| !collected_row(checkpoint, key, content));
       Ok(())
     })
   }
 
   fn apply<'a>(
-    &self, ctx: &'a LaneContext<'a>, rows: &'a LaneRows, source: Option<&'a NodeId>,
+    &self, lane: &'a LaneContext<'a>, rows: &'a LaneRows, source: Option<&'a NodeId>,
     runtime: Option<&'a RuntimeClient>, sessions: &'a SessionTable,
     authorization: &'a AuthorizationBoundary,
   ) -> BoxFuture<'a, Result<LaneOutcome>> {
     Box::pin(async move {
       let refused = apply_tombstone_rows(
         &TombstoneApply {
-          context: ctx.context,
-          entropy: ctx.entropy,
-          events: ctx.events,
-          revision: ctx.revision,
+          identity: lane.identity,
+          entropy: lane.entropy,
+          events: lane.events,
+          revision: lane.revision,
           sessions,
           authorization,
         },
@@ -751,7 +751,7 @@ mod tests {
 
     use crate::identity::{
       cleanup::CleanupRecord,
-      revocation::{REVOCATION_RECORD_DOMAIN, RevocationRecord, revoked_key_ctx},
+      revocation::{REVOCATION_RECORD_DOMAIN, RevocationRecord, revoked_subject_key},
       signature::signature_message,
       testing::{ScriptedKeys, SequenceEntropy, fresh_reference, open_context},
     };
@@ -778,7 +778,7 @@ mod tests {
       (other_issuer.clone(), key_at(9_931)),
       (subject.clone(), subject_key.clone()),
     ] {
-      crate::identity::trust::store::adopt_binding_ctx(store, entropy.as_ref(), &node, &key)
+      crate::identity::trust::store::adopt_binding(store, entropy.as_ref(), &node, &key)
         .await
         .unwrap();
     }
@@ -844,7 +844,7 @@ mod tests {
     ];
     apply_tombstone_rows(
       &TombstoneApply {
-        context: &context,
+        identity: &context,
         entropy: &entropy,
         events: &events,
         revision: &revision,
@@ -869,7 +869,7 @@ mod tests {
     // An exact replay notifies nothing and bumps nothing.
     apply_tombstone_rows(
       &TombstoneApply {
-        context: &context,
+        identity: &context,
         entropy: &entropy,
         events: &events,
         revision: &revision,
@@ -892,7 +892,7 @@ mod tests {
     let replacement_rows = vec![row(2, &subject, cleanup(5_000).encode().unwrap())];
     apply_tombstone_rows(
       &TombstoneApply {
-        context: &context,
+        identity: &context,
         entropy: &entropy,
         events: &events,
         revision: &revision,
@@ -917,7 +917,7 @@ mod tests {
     let replacement_rows = vec![row(3, &subject, winner_bytes.clone())];
     apply_tombstone_rows(
       &TombstoneApply {
-        context: &context,
+        identity: &context,
         entropy: &entropy,
         events: &events,
         revision: &revision,
@@ -942,7 +942,7 @@ mod tests {
       "the canonical winner replaced the stored evidence"
     );
     assert_eq!(
-      revoked_key_ctx(store, &subject).await.unwrap(),
+      revoked_subject_key(store, &subject).await.unwrap(),
       Some(subject_key)
     );
   }
@@ -980,9 +980,9 @@ mod tests {
     use ed25519_dalek::Signer as _;
 
     use crate::identity::{
-      cleanup::{CleanupRecord, known_cleanup_records_ctx, persist_cleanup_record_ctx},
-      leave::{LeaveRecord, is_left_ctx},
-      revocation::{RevocationRecord, persist_revocation_ctx, revoked_key_ctx},
+      cleanup::{CleanupRecord, known_cleanup_records, persist_cleanup_record},
+      leave::{LeaveRecord, is_left},
+      revocation::{RevocationRecord, persist_revocation_record, revoked_subject_key},
       signature::signature_message,
       testing::{ScriptedKeys, SequenceEntropy, fresh_reference, open_context},
     };
@@ -1017,7 +1017,7 @@ mod tests {
       (cleaned.clone(), cleaned_key.clone()),
       (leaver.clone(), leaver_key.clone()),
     ] {
-      crate::identity::trust::store::adopt_binding_ctx(store, entropy.as_ref(), &node, &key)
+      crate::identity::trust::store::adopt_binding(store, entropy.as_ref(), &node, &key)
         .await
         .unwrap();
     }
@@ -1051,10 +1051,10 @@ mod tests {
     };
 
     // The stored evidence the arriving rows diverge from.
-    persist_revocation_ctx(store, entropy.as_ref(), &revocation_of(&revoked_key))
+    persist_revocation_record(store, entropy.as_ref(), &revocation_of(&revoked_key))
       .await
       .unwrap();
-    persist_cleanup_record_ctx(store, entropy.as_ref(), &cleanup_of(&cleaned_key, 9_000))
+    persist_cleanup_record(store, entropy.as_ref(), &cleanup_of(&cleaned_key, 9_000))
       .await
       .unwrap();
 
@@ -1106,7 +1106,7 @@ mod tests {
 
     apply_tombstone_rows(
       &TombstoneApply {
-        context: &context,
+        identity: &context,
         entropy: &entropy,
         events: &events,
         revision: &revision,
@@ -1122,12 +1122,12 @@ mod tests {
 
     // The refused row left the stored revocation untouched.
     assert_eq!(
-      revoked_key_ctx(store, &revoked).await.unwrap(),
+      revoked_subject_key(store, &revoked).await.unwrap(),
       Some(revoked_key)
     );
     // The merge row replaced the stored cleanup record with the
     // earliest-stamp winner.
-    let cleaned_records = known_cleanup_records_ctx(store, 64).await.unwrap();
+    let cleaned_records = known_cleanup_records(store, 64).await.unwrap();
     assert_eq!(
       cleaned_records
         .iter()
@@ -1138,7 +1138,7 @@ mod tests {
     );
     // The leave row ordered after the poison rows applied in the same
     // pass: the batch did not abort.
-    assert!(is_left_ctx(store, &leaver).await.unwrap());
+    assert!(is_left(store, &leaver).await.unwrap());
     // The refused revocation row's failed install left the shared
     // authorization boundary untouched: no section was taken, so the
     // subject's session publication stays ungated by a revocation that
@@ -1161,7 +1161,7 @@ mod tests {
 
     use crate::{
       identity::{
-        cleanup::{CleanupRecord, known_cleanup_records_ctx},
+        cleanup::{CleanupRecord, known_cleanup_records},
         leave::LeaveRecord,
         signature::signature_message,
         testing::{ScriptedKeys, SequenceEntropy, fresh_reference, open_context},
@@ -1188,7 +1188,7 @@ mod tests {
       (subject.clone(), subject_key.clone()),
       (issuer.clone(), key_at(9_521)),
     ] {
-      crate::identity::trust::store::adopt_binding_ctx(store, entropy.as_ref(), &node, &key)
+      crate::identity::trust::store::adopt_binding(store, entropy.as_ref(), &node, &key)
         .await
         .unwrap();
     }
@@ -1253,7 +1253,7 @@ mod tests {
     let sessions: SessionTable = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
     let authorization = crate::session::stream::AuthorizationBoundary::default();
     let lane_context = LaneContext {
-      context: &context,
+      identity: &context,
       entropy: &entropy,
       events: &events,
       revision: &revision,
@@ -1269,7 +1269,7 @@ mod tests {
     );
     // The valid row in the same batch applied: the batch was not aborted.
     assert!(
-      known_cleanup_records_ctx(store, 64)
+      known_cleanup_records(store, 64)
         .await
         .unwrap()
         .iter()
@@ -1288,7 +1288,7 @@ mod tests {
     use ed25519_dalek::Signer as _;
 
     use crate::identity::{
-      revocation::{REVOCATION_RECORD_DOMAIN, RevocationRecord, revoked_key_ctx},
+      revocation::{REVOCATION_RECORD_DOMAIN, RevocationRecord, revoked_subject_key},
       signature::signature_message,
       testing::{ScriptedKeys, SequenceEntropy, fresh_reference, open_context},
     };
@@ -1312,7 +1312,7 @@ mod tests {
       (issuer.clone(), key_at(9_964)),
       (subject.clone(), subject_key.clone()),
     ] {
-      crate::identity::trust::store::adopt_binding_ctx(store, entropy.as_ref(), &node, &key)
+      crate::identity::trust::store::adopt_binding(store, entropy.as_ref(), &node, &key)
         .await
         .unwrap();
     }
@@ -1351,7 +1351,7 @@ mod tests {
       async move {
         apply_tombstone_rows(
           &TombstoneApply {
-            context: &context,
+            identity: &context,
             entropy: &entropy,
             events: &events,
             revision: &revision,
@@ -1366,7 +1366,11 @@ mod tests {
       }
     });
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-      while revoked_key_ctx(store, &subject).await.unwrap().is_none() {
+      while revoked_subject_key(store, &subject)
+        .await
+        .unwrap()
+        .is_none()
+      {
         tokio::task::yield_now().await;
       }
     })
@@ -1430,7 +1434,7 @@ mod tests {
       (issuer.clone(), key_at(9_956)),
       (subject.clone(), subject_key.clone()),
     ] {
-      crate::identity::trust::store::adopt_binding_ctx(store, entropy.as_ref(), &node, &key)
+      crate::identity::trust::store::adopt_binding(store, entropy.as_ref(), &node, &key)
         .await
         .unwrap();
     }
@@ -1473,7 +1477,7 @@ mod tests {
     ];
     apply_tombstone_rows(
       &TombstoneApply {
-        context: &context,
+        identity: &context,
         entropy: &entropy,
         events: &events,
         revision: &revision,
@@ -1500,7 +1504,7 @@ mod tests {
     // fresh-commit-and-replay alike.
     apply_tombstone_rows(
       &TombstoneApply {
-        context: &context,
+        identity: &context,
         entropy: &entropy,
         events: &events,
         revision: &revision,

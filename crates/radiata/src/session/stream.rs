@@ -176,7 +176,7 @@ impl ConsumerBudget {
 /// The in-incarnation ledger of durably revoked subjects: the state the
 /// [`AuthorizationBoundary`] sequences revocation against publication
 /// over. NodeId-keyed by construction: a revocation only commits against
-/// the exact current trusted binding (`revoke_binding_ctx`), so the
+/// the exact current trusted binding (`revoke_trusted_binding`), so the
 /// subject names the revoked identity; a stale-key revoke fails before it
 /// reaches this ledger.
 #[derive(Default)]

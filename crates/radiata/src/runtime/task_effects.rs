@@ -45,12 +45,12 @@ use crate::{
   audit::{DialInitiator, dial_settled, dial_started},
   extension_registry::ExtensionRegistry,
   identity::{
-    cleanup::{issue_checkpoint_ctx, persist_cleanup_record_ctx, sign_cleanup_record},
+    cleanup::{issue_checkpoint, persist_cleanup_record, sign_cleanup_record},
     credential::MergeCredential,
     leave::{journal_leave, run_leave},
     lifecycle::LocalIdentityContext,
     records::TerminalInstall,
-    revocation::{purge_revocation_ctx, revoke_binding_ctx, sign_revocation_record},
+    revocation::{purge_revocation_record, revoke_trusted_binding, sign_revocation_record},
   },
   membership::{
     apply_metadata_patch, descriptor_namespace, member_view,
@@ -79,7 +79,7 @@ use crate::{
   },
   time::{now, now_seconds},
   transport::registry::{Transport, TransportListener},
-  trigger::{TriggerRow, TriggerState, evaluate_pass, put_trigger_row_ctx, remove_trigger_ctx},
+  trigger::{TriggerRow, TriggerState, evaluate_pass, put_trigger_row, remove_trigger_row},
 };
 
 /// The node's tracked connection tasks: the kept session tasks of the
@@ -622,7 +622,7 @@ async fn reconcile_revoke(
   // survives as a fresh session either way. The section is short and
   // touches no network negotiation.
   let mut revoked = planes.packet.authorization_boundary().section().await;
-  let outcome = revoke_binding_ctx(context.store(), planes.entropy.as_ref(), &record).await?;
+  let outcome = revoke_trusted_binding(context.store(), planes.entropy.as_ref(), &record).await?;
   revoked.record(&subject);
   let transition = outcome.transition();
   // The execution plane is independent of the evidence verdict: a revoked
@@ -655,8 +655,7 @@ async fn reconcile_cleanup(deps: Arc<OperationDeps>, subject: NodeId) -> Result<
     return Err(Error::invalid_input("cleanup subject"));
   }
   let record = sign_cleanup_record(context, context.keys(), &subject).await?;
-  let install =
-    persist_cleanup_record_ctx(context.store(), planes.entropy.as_ref(), &record).await?;
+  let install = persist_cleanup_record(context.store(), planes.entropy.as_ref(), &record).await?;
   // An exact replay or a legitimate losing record changed nothing: the
   // member set may be notified only for a real install.
   if install == TerminalInstall::Installed {
@@ -678,7 +677,7 @@ async fn reconcile_purge_revocation(
   // so a post-purge reconnection in this incarnation is never refused by
   // a stale ledger entry.
   let mut revoked = planes.packet.authorization_boundary().section().await;
-  purge_revocation_ctx(planes.context.store(), planes.entropy.as_ref(), &subject).await?;
+  purge_revocation_record(planes.context.store(), planes.entropy.as_ref(), &subject).await?;
   revoked.forget(&subject);
   drop(revoked);
   Ok(EffectOutcome::new(encode_unit()?))
@@ -690,7 +689,7 @@ async fn reconcile_issue_cleanup_checkpoint(deps: Arc<OperationDeps>) -> Result<
   let planes = deps.planes();
   planes.context.require_unblocked()?;
   require_members_connected(planes).await?;
-  let watermark = issue_checkpoint_ctx(&planes.context, planes.entropy.as_ref()).await?;
+  let watermark = issue_checkpoint(&planes.context, planes.entropy.as_ref()).await?;
   Ok(EffectOutcome::new(encode_checkpoint(watermark)?))
 }
 
@@ -1079,14 +1078,14 @@ async fn reconcile_put_resource(
       // The caller's expected version is the only authority on which
       // register state the write may replace. This pre-check is the
       // early bail; the authoritative re-verification runs inside the
-      // commit's own snapshot (`commit_expected_record_ctx`), so the
+      // commit's own snapshot (`commit_expected_record`), so the
       // precondition cannot race away: a register that moved past the
       // expected version refuses the write, so a tuple winner never
       // silently overwrites it. A mismatch is final and never
       // retried; the CAS race guard below covers only the
       // snapshot-commit window and re-runs this check per attempt.
       if let Some(expected) = expected {
-        let stored = resource_store::read_record_ctx(context.store(), write.name())
+        let stored = resource_store::read_record(context.store(), write.name())
           .await?
           .ok_or_else(|| Error::not_found("resource"))?;
         if !expected.matches_record(&stored) {
@@ -1107,7 +1106,7 @@ async fn reconcile_put_resource(
         false,
       )?;
       let accepted = resource::select::resource_view(&record);
-      match resource_store::commit_expected_record_ctx(
+      match resource_store::commit_expected_record(
         context.store(),
         planes.entropy.as_ref(),
         &record,
@@ -1188,7 +1187,7 @@ async fn reconcile_delete_resource(
   let view = super::resources::with_commit_race_retry("resource removal", || {
     Box::pin(async move {
       let store = context.store();
-      let stored = resource_store::read_record_ctx(store, name)
+      let stored = resource_store::read_record(store, name)
         .await?
         .ok_or_else(|| Error::not_found("resource"))?;
       if !expected.matches_record(&stored) {
@@ -1235,8 +1234,7 @@ async fn reconcile_delete_resource(
           "resource removal clock",
         ))));
       }
-      match resource_store::commit_removal_ctx(store, planes.entropy.as_ref(), &removal, &stored)
-        .await
+      match resource_store::commit_removal(store, planes.entropy.as_ref(), &removal, &stored).await
       {
         // A lost register race is the only retryable outcome.
         Err(error) if error.kind() == ErrorKind::Conflict => {
@@ -1285,14 +1283,14 @@ async fn reconcile_patch_metadata(
   let context = Arc::clone(&planes.context);
   let local = context.identity().node().clone();
   let store = context.store();
-  let current = membership_store::read_descriptor_ctx(store, &local)
+  let current = membership_store::read_descriptor(store, &local)
     .await?
     .ok_or_else(|| Error::not_ready("local descriptor"))?;
   if current.revision() != expected_revision {
     return Err(Error::conflict("node metadata revision"));
   }
   let updated = apply_metadata_patch(&current, patch)?;
-  membership_store::store_descriptor_ctx(store, planes.entropy.as_ref(), &updated).await?;
+  membership_store::store_descriptor(store, planes.entropy.as_ref(), &updated).await?;
   deps.events().emit(MemberChanged::new(local.clone()));
   planes.member_revision.bump();
   let view = member_view(&updated, ConnectivityStatus::Connected)?;
@@ -1564,14 +1562,14 @@ fn trace_live_records(deps: &OperationDeps) -> Result<&AtomicUsize> {
 /// (the facade has already validated the pattern frame and the target
 /// reconciler) persists durably through the core-verb entry: a
 /// replace-with-monotone-watermark write whose commit verdict is
-/// fail-closed (see `crate::trigger::put_trigger_row_ctx`). One
+/// fail-closed (see `crate::trigger::put_trigger_row`). One
 /// attempt, no coalescing, cancellable: the caller re-drives a typed
 /// failure.
 pub(crate) async fn register_trigger(tasks: &TaskClient, row: TriggerRow) -> Result<Task<()>> {
   let effect: TaskEffect = Arc::new(move |deps, _attempt| {
     let row = row.clone();
     Box::pin(async move {
-      put_trigger_row_ctx(
+      put_trigger_row(
         deps.planes().context.store(),
         deps.planes().entropy.as_ref(),
         &row,
@@ -1598,12 +1596,12 @@ pub(crate) async fn register_trigger(tasks: &TaskClient, row: TriggerRow) -> Res
 /// commit loses a race to a concurrent removal; a name that keeps
 /// being re-registered under the removal re-drives bounded in the
 /// store write and then fails typed (see
-/// `crate::trigger::remove_trigger_ctx`).
+/// `crate::trigger::remove_trigger_row`).
 pub(crate) async fn remove_trigger(tasks: &TaskClient, name: String) -> Result<Task<()>> {
   let effect: TaskEffect = Arc::new(move |deps, _attempt| {
     let name = name.clone();
     Box::pin(async move {
-      remove_trigger_ctx(
+      remove_trigger_row(
         deps.planes().context.store(),
         deps.planes().entropy.as_ref(),
         &name,

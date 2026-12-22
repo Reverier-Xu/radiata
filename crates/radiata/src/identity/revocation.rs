@@ -4,9 +4,9 @@
 //! over one exact node-to-key binding: any member may expel a compromised
 //! binding cluster-wide, the record rides the sync plane, is never covered
 //! by checkpoints, and is cleared only by an explicit local
-//! `purge_revocation` (the one deliberate exception: a local leave rotation
-//! wipes the revocation family together with the old identity). Once the
-//! revocation is known committed, the node
+//! `purge_revocation_record` (the one deliberate exception: a local leave
+//! rotation wipes the revocation family together with the old identity). Once
+//! the revocation is known committed, the node
 //! closes the revoked identity's sessions, rejects its new sessions and
 //! online operations, refuses a new merge for it, and never adopts a new
 //! binding for it from snapshots. Everything the identity signed before
@@ -241,8 +241,8 @@ impl RevokeStoreOutcome {
   }
 }
 
-/// Conditionally revokes one exact subject/key binding with the given
-/// issuer-signed tombstone.
+/// The local revocation authorization boundary: conditionally revokes one
+/// exact subject/key binding with the given issuer-signed tombstone.
 ///
 /// The record's subject key must equal the locally trusted binding: an
 /// unknown subject fails `NotFound` and a different trusted key fails
@@ -256,7 +256,11 @@ impl RevokeStoreOutcome {
 /// concurrent binding change between the snapshot and the commit fails
 /// closed, and the revoke never lands against a stale key (the
 /// custody-lane precedent in `deletion.rs`).
-pub(crate) async fn revoke_binding_ctx(
+///
+/// A peer's tombstone arrives over sync and enters through
+/// [`persist_revocation_record`] instead: that path merges evidence
+/// without pinning the locally trusted binding.
+pub(crate) async fn revoke_trusted_binding(
   store: &MetadataStore, entropy: &dyn Entropy, record: &RevocationRecord,
 ) -> Result<RevokeStoreOutcome> {
   let _permit = store.write_permit().await;
@@ -338,7 +342,7 @@ pub(crate) async fn revoke_binding_ctx(
     // A raced exact revocation committed first: idempotent. Any other
     // interleaving fails closed and the caller retries the operation.
     CommitOutcome::Conflict | CommitOutcome::Aborted => {
-      match revoked_key_ctx(store, record.subject()).await? {
+      match revoked_subject_key(store, record.subject()).await? {
         Some(key) if key == *record.subject_key() => Ok(RevokeStoreOutcome::AlreadyRevoked),
         _ => Err(Error::conflict("revocation commit")),
       }
@@ -357,8 +361,10 @@ pub(crate) async fn revoke_binding_ctx(
 /// binding (the canonical winner replaces the loser, so partitioned
 /// revocations converge); a record for a different binding fails closed.
 /// The returned transition distinguishes a first revocation from an
-/// evidence-only replacement and an unchanged replay.
-pub(crate) async fn persist_revocation_ctx(
+/// evidence-only replacement and an unchanged replay. The local operator
+/// path is [`revoke_trusted_binding`], which pins the locally trusted
+/// binding instead of merging evidence.
+pub(crate) async fn persist_revocation_record(
   store: &MetadataStore, entropy: &dyn Entropy, record: &RevocationRecord,
 ) -> Result<RevocationTransition> {
   let _permit = store.write_permit().await;
@@ -372,7 +378,7 @@ pub(crate) async fn persist_revocation_ctx(
   // The slot's prior evidence is read under this section's writer permit,
   // so the first-revocation verdict cannot race a concurrent record.
   let already_revoked =
-    revoked_key_ctx(store, record.subject()).await?.as_ref() == Some(record.subject_key());
+    revoked_subject_key(store, record.subject()).await?.as_ref() == Some(record.subject_key());
   let install = records::persist_convergent_terminal_record(
     store,
     entropy,
@@ -393,7 +399,7 @@ pub(crate) async fn persist_revocation_ctx(
 /// The revoked tombstone of `subject`, when this node holds one for that
 /// exact subject key. Snapshot reads only; the result never fabricates a
 /// revocation.
-pub(crate) async fn revoked_key_ctx(
+pub(crate) async fn revoked_subject_key(
   store: &MetadataStore, subject: &NodeId,
 ) -> Result<Option<PublicKey>> {
   let namespace = namespace()?;
@@ -411,10 +417,10 @@ pub(crate) async fn revoked_key_ctx(
 
 /// Whether `subject` is locally revoked under exactly `key` (the session
 /// and admission enforcement checks).
-pub(crate) async fn is_revoked_ctx(
+pub(crate) async fn is_revoked(
   store: &MetadataStore, subject: &NodeId, key: &PublicKey,
 ) -> Result<bool> {
-  Ok(revoked_key_ctx(store, subject).await?.as_ref() == Some(key))
+  Ok(revoked_subject_key(store, subject).await?.as_ref() == Some(key))
 }
 
 /// Explicitly clears the local revocation record for `subject`:
@@ -422,7 +428,7 @@ pub(crate) async fn is_revoked_ctx(
 /// It is the operator's deliberate escape from a fat-fingered revoke; a
 /// purge is transient by nature (peers still hold the permanent tombstone
 /// and sync re-delivers it).
-pub(crate) async fn purge_revocation_ctx(
+pub(crate) async fn purge_revocation_record(
   store: &MetadataStore, entropy: &dyn Entropy, subject: &NodeId,
 ) -> Result<()> {
   let _permit = store.write_permit().await;
@@ -465,7 +471,7 @@ mod tests {
 
   use super::{
     REVOCATION_RECORD_DOMAIN, RevocationRecord, RevocationTransition, RevokeStoreOutcome,
-    is_revoked_ctx, persist_revocation_ctx, revoke_binding_ctx, revoked_key_ctx,
+    is_revoked, persist_revocation_record, revoke_trusted_binding, revoked_subject_key,
   };
   use crate::{
     ErrorKind, NodeId, PublicKey, Signature, StoreExpectation,
@@ -560,7 +566,7 @@ mod tests {
     let store = open_store().await;
     trust(&store, &subject(), &key(7)).await;
 
-    let first = revoke_binding_ctx(&store, &SystemEntropy, &signed_record(&subject(), &key(7)))
+    let first = revoke_trusted_binding(&store, &SystemEntropy, &signed_record(&subject(), &key(7)))
       .await
       .unwrap();
     assert!(matches!(
@@ -569,11 +575,11 @@ mod tests {
     ));
     assert!(first.transition().changed_authorization());
     assert_eq!(
-      revoked_key_ctx(&store, &subject()).await.unwrap(),
+      revoked_subject_key(&store, &subject()).await.unwrap(),
       Some(key(7))
     );
-    assert!(is_revoked_ctx(&store, &subject(), &key(7)).await.unwrap());
-    assert!(!is_revoked_ctx(&store, &subject(), &key(8)).await.unwrap());
+    assert!(is_revoked(&store, &subject(), &key(7)).await.unwrap());
+    assert!(!is_revoked(&store, &subject(), &key(8)).await.unwrap());
     // The committed record is the family's whole content: the shared
     // namespace scan decodes it back, and (permanent records being exempt
     // from every GC pass) it is the only entry the scan finds.
@@ -590,15 +596,16 @@ mod tests {
     assert_eq!(known[0].subject(), &subject());
 
     // Idempotent: the same exact revocation reports no new transition.
-    let replay = revoke_binding_ctx(&store, &SystemEntropy, &signed_record(&subject(), &key(7)))
-      .await
-      .unwrap();
+    let replay =
+      revoke_trusted_binding(&store, &SystemEntropy, &signed_record(&subject(), &key(7)))
+        .await
+        .unwrap();
     assert!(matches!(replay, RevokeStoreOutcome::AlreadyRevoked));
     assert_eq!(replay.transition(), RevocationTransition::Unchanged);
     assert!(!replay.transition().changed_authorization());
     // A revocation recorded under one key never silently rekeys.
     assert_eq!(
-      revoke_binding_ctx(&store, &SystemEntropy, &signed_record(&subject(), &key(8)))
+      revoke_trusted_binding(&store, &SystemEntropy, &signed_record(&subject(), &key(8)))
         .await
         .unwrap_err()
         .kind(),
@@ -608,7 +615,7 @@ mod tests {
     // An unknown subject and a substituted trusted key both fail closed.
     let unknown = NodeId::parse("node-000000000000000000052").unwrap();
     assert_eq!(
-      revoke_binding_ctx(&store, &SystemEntropy, &signed_record(&unknown, &key(7)))
+      revoke_trusted_binding(&store, &SystemEntropy, &signed_record(&unknown, &key(7)))
         .await
         .unwrap_err()
         .kind(),
@@ -617,7 +624,7 @@ mod tests {
     let substituted = NodeId::parse("node-000000000000000000053").unwrap();
     trust(&store, &substituted, &key(9)).await;
     assert_eq!(
-      revoke_binding_ctx(
+      revoke_trusted_binding(
         &store,
         &SystemEntropy,
         &signed_record(&substituted, &key(10))
@@ -627,7 +634,7 @@ mod tests {
       .kind(),
       ErrorKind::Conflict
     );
-    assert!(!is_revoked_ctx(&store, &substituted, &key(9)).await.unwrap());
+    assert!(!is_revoked(&store, &substituted, &key(9)).await.unwrap());
   }
 
   /// One deterministic foreign issuer on each side of the fixed test
@@ -695,26 +702,26 @@ mod tests {
     trust(&store, &subject(), &key(7)).await;
     trust(&store, &low_node, &low_key).await;
     assert_eq!(
-      persist_revocation_ctx(&store, &SystemEntropy, &foreign_low)
+      persist_revocation_record(&store, &SystemEntropy, &foreign_low)
         .await
         .unwrap(),
       RevocationTransition::Revoked,
       "the first persisted revocation establishes the boundary"
     );
-    let losing_local = revoke_binding_ctx(&store, &SystemEntropy, &local)
+    let losing_local = revoke_trusted_binding(&store, &SystemEntropy, &local)
       .await
       .unwrap();
     assert!(matches!(losing_local, RevokeStoreOutcome::AlreadyRevoked));
     assert_eq!(losing_local.transition(), RevocationTransition::Unchanged);
     assert_eq!(stored_bytes(&store).await, foreign_low.encode().unwrap());
-    assert!(is_revoked_ctx(&store, &subject(), &key(7)).await.unwrap());
+    assert!(is_revoked(&store, &subject(), &key(7)).await.unwrap());
 
     // The opposite delivery order converges to the same winner, and the
     // arriving loser is an unchanged replay that notifies nothing.
     let store = open_store().await;
     trust(&store, &subject(), &key(7)).await;
     trust(&store, &low_node, &low_key).await;
-    let local_first = revoke_binding_ctx(&store, &SystemEntropy, &local)
+    let local_first = revoke_trusted_binding(&store, &SystemEntropy, &local)
       .await
       .unwrap();
     assert_eq!(
@@ -724,7 +731,7 @@ mod tests {
     );
     assert!(local_first.transition().changed_authorization());
     assert_eq!(
-      persist_revocation_ctx(&store, &SystemEntropy, &foreign_low)
+      persist_revocation_record(&store, &SystemEntropy, &foreign_low)
         .await
         .unwrap(),
       RevocationTransition::Replaced,
@@ -740,12 +747,12 @@ mod tests {
     trust(&store, &subject(), &key(7)).await;
     trust(&store, &high_node, &high_key).await;
     assert_eq!(
-      persist_revocation_ctx(&store, &SystemEntropy, &foreign_high)
+      persist_revocation_record(&store, &SystemEntropy, &foreign_high)
         .await
         .unwrap(),
       RevocationTransition::Revoked
     );
-    let replacement = revoke_binding_ctx(&store, &SystemEntropy, &local)
+    let replacement = revoke_trusted_binding(&store, &SystemEntropy, &local)
       .await
       .unwrap();
     assert!(matches!(
@@ -760,14 +767,14 @@ mod tests {
     trust(&store, &subject(), &key(7)).await;
     trust(&store, &high_node, &high_key).await;
     assert_eq!(
-      revoke_binding_ctx(&store, &SystemEntropy, &local)
+      revoke_trusted_binding(&store, &SystemEntropy, &local)
         .await
         .unwrap()
         .transition(),
       RevocationTransition::Revoked
     );
     assert_eq!(
-      persist_revocation_ctx(&store, &SystemEntropy, &foreign_high)
+      persist_revocation_record(&store, &SystemEntropy, &foreign_high)
         .await
         .unwrap(),
       RevocationTransition::Unchanged
@@ -781,13 +788,13 @@ mod tests {
     trust(&store, &low_node, &low_key).await;
     trust(&store, &high_node, &high_key).await;
     assert_eq!(
-      persist_revocation_ctx(&store, &SystemEntropy, &foreign_high)
+      persist_revocation_record(&store, &SystemEntropy, &foreign_high)
         .await
         .unwrap(),
       RevocationTransition::Revoked
     );
     assert_eq!(
-      persist_revocation_ctx(&store, &SystemEntropy, &foreign_low)
+      persist_revocation_record(&store, &SystemEntropy, &foreign_low)
         .await
         .unwrap(),
       RevocationTransition::Replaced
@@ -809,18 +816,18 @@ mod tests {
       &PublicKey::from_bytes(issuer_signing().verifying_key().to_bytes()),
     )
     .await;
-    persist_revocation_ctx(&store, &SystemEntropy, &signed_record(&subject(), &key(7)))
+    persist_revocation_record(&store, &SystemEntropy, &signed_record(&subject(), &key(7)))
       .await
       .unwrap();
     assert_eq!(
-      persist_revocation_ctx(&store, &SystemEntropy, &signed_record(&subject(), &key(8)))
+      persist_revocation_record(&store, &SystemEntropy, &signed_record(&subject(), &key(8)))
         .await
         .unwrap_err()
         .kind(),
       ErrorKind::Conflict
     );
     assert_eq!(
-      revoked_key_ctx(&store, &subject()).await.unwrap(),
+      revoked_subject_key(&store, &subject()).await.unwrap(),
       Some(key(7))
     );
   }
@@ -839,7 +846,7 @@ mod tests {
       .unwrap();
     trust(&store, &subject(), &key(7)).await;
     assert!(matches!(
-      revoke_binding_ctx(&store, &SystemEntropy, &signed_record(&subject(), &key(7)))
+      revoke_trusted_binding(&store, &SystemEntropy, &signed_record(&subject(), &key(7)))
         .await
         .unwrap(),
       RevokeStoreOutcome::Committed(RevocationTransition::Revoked, _)
@@ -849,7 +856,7 @@ mod tests {
     let reopened =
       crate::storage::test_util::crash_reopen::open_store_with_lock_retry(&factory).await;
     assert_eq!(
-      revoked_key_ctx(&reopened, &subject()).await.unwrap(),
+      revoked_subject_key(&reopened, &subject()).await.unwrap(),
       Some(key(7))
     );
   }
@@ -870,8 +877,8 @@ mod crash {
   use tempfile::TempDir;
 
   use super::{
-    REVOCATION_RECORD_DOMAIN, RevocationRecord, RevokeStoreOutcome, revoke_binding_ctx,
-    revoked_key_ctx,
+    REVOCATION_RECORD_DOMAIN, RevocationRecord, RevokeStoreOutcome, revoke_trusted_binding,
+    revoked_subject_key,
   };
   use crate::{
     CommitReceipt, NodeId, PublicKey, ReconcileOutcome, Signature, StoreExpectation,
@@ -987,7 +994,7 @@ mod crash {
     let factory = factory(backend, dir.path());
     seed(&factory).await;
     let store = open_store(&factory).await;
-    match revoke_binding_ctx(
+    match revoke_trusted_binding(
       &store,
       &SeedEntropy(CHILD_ENTROPY_SEED),
       &signed_record(&subject(), &key()),
@@ -1027,7 +1034,7 @@ mod crash {
     // release window before the scripted crash point (the same reopen
     // policy the matrix's parent side uses).
     let store = crate::storage::test_util::crash_reopen::open_store_with_lock_retry(&factory).await;
-    match revoke_binding_ctx(
+    match revoke_trusted_binding(
       &store,
       &SeedEntropy(CHILD_ENTROPY_SEED),
       &signed_record(&subject(), &key()),
@@ -1056,7 +1063,7 @@ mod crash {
         run_child(&dir, backend, point);
 
         let reopened = open_store(&factory).await;
-        let observed = revoked_key_ctx(&reopened, &subject()).await.unwrap();
+        let observed = revoked_subject_key(&reopened, &subject()).await.unwrap();
         let observed_old = observed.is_none();
         let observed_new = observed == Some(key());
         assert!(

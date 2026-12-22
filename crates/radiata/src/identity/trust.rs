@@ -5,8 +5,8 @@
 //! [`TrustBinding`] is the read view of one binding.
 //! `store::trusted_bindings` resolves the whole set as the verification
 //! basis for membership pages, cleanup tombstones, and session
-//! establishment; `store::paged_trust_ctx` pages it for the trust view,
-//! and `store::adopt_binding_ctx` commits one verified binding. There is
+//! establishment; `store::paged_trust` pages it for the trust view,
+//! and `store::adopt_binding` commits one verified binding. There is
 //! no whole-set snapshot record: the bindings are the record, and a
 //! leave wipes them with the old identity.
 
@@ -54,28 +54,54 @@ mod tests {
     ))
   }
 
+  /// One standalone store open over the factory: the restart harness
+  /// (each call re-opens storage like a fresh process).
+  async fn open(
+    factory: &std::sync::Arc<dyn crate::provider::StorageFactory>,
+  ) -> crate::storage::MetadataStore {
+    crate::storage::MetadataStore::open(factory, std::time::Duration::from_secs(10))
+      .await
+      .unwrap()
+  }
+
+  /// Adopts one verified nonconflicting binding over a standalone
+  /// factory handle.
+  async fn adopt_binding(
+    factory: &std::sync::Arc<dyn crate::provider::StorageFactory>, node: &NodeId,
+    key: &crate::PublicKey,
+  ) {
+    let store = open(factory).await;
+    super::store::adopt_binding(&store, &crate::api::SystemEntropy, node, key)
+      .await
+      .unwrap();
+  }
+
+  /// Paged trust observations over a standalone factory handle.
+  async fn paged_trust(
+    factory: &std::sync::Arc<dyn crate::provider::StorageFactory>, cursor: Option<&[u8]>,
+    limit: usize,
+  ) -> crate::paging::Paged<TrustBinding> {
+    let store = open(factory).await;
+    super::store::paged_trust(&store, cursor, limit)
+      .await
+      .unwrap()
+  }
+
   /// The paged trust view serves the adopted bindings in canonical node
   /// order across an offline restart: each store call opens and drops its
   /// own storage handle, so the second page reads a fresh open of the same
   /// provider: the adopted bindings are the durable record, nothing else.
   #[tokio::test]
   async fn paged_trust_pages_the_adopted_bindings_after_restart() {
-    use super::store;
     let factory = factory();
-    store::adopt_binding(&factory, &node(2), &key(2))
-      .await
-      .unwrap();
-    store::adopt_binding(&factory, &node(3), &key(3))
-      .await
-      .unwrap();
+    adopt_binding(&factory, &node(2), &key(2)).await;
+    adopt_binding(&factory, &node(3), &key(3)).await;
 
-    let page = store::paged_trust(&factory, None, 1).await.unwrap();
+    let page = paged_trust(&factory, None, 1).await;
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0], TrustBinding::new(node(2), key(2)));
     assert!(page.next.is_some());
-    let page = store::paged_trust(&factory, page.next.as_deref(), 8)
-      .await
-      .unwrap();
+    let page = paged_trust(&factory, page.next.as_deref(), 8).await;
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0], TrustBinding::new(node(3), key(3)));
     assert!(page.next.is_none());
@@ -88,8 +114,6 @@ pub(crate) mod store {
   use std::{collections::BTreeMap, sync::Arc};
 
   use super::TrustBinding;
-  #[cfg(test)]
-  use crate::provider::StorageFactory;
   use crate::{
     NodeId, PublicKey, Result, StoreExpectation, StoreOperation, TransactionId,
     api::Entropy,
@@ -106,8 +130,8 @@ pub(crate) mod store {
   /// path) under a new key is the only revival.
   pub(crate) async fn peer_is_terminal(store: &MetadataStore, node: &NodeId) -> Result<bool> {
     Ok(
-      crate::identity::leave::is_left_ctx(store, node).await?
-        || crate::identity::cleanup::is_cleaned_ctx(store, node).await?,
+      crate::identity::leave::is_left(store, node).await?
+        || crate::identity::cleanup::is_cleaned(store, node).await?,
     )
   }
 
@@ -145,7 +169,7 @@ pub(crate) mod store {
     )
     .map_err(|_| crate::Error::authentication_failed("session binding"))?;
     let public_key = binding.public_key().clone();
-    if crate::identity::revocation::is_revoked_ctx(store, peer, &public_key).await? {
+    if crate::identity::revocation::is_revoked(store, peer, &public_key).await? {
       return Err(crate::Error::revoked("session binding"));
     }
     Ok(public_key)
@@ -158,7 +182,7 @@ pub(crate) mod store {
   /// [`crate::paging::scan_paged`] loop: the continuation cursor is the
   /// page's last raw key, resumed strictly past it (one end-of-stream
   /// rule for every paged read).
-  pub(crate) async fn paged_trust_ctx(
+  pub(crate) async fn paged_trust(
     store: &MetadataStore, cursor: Option<&[u8]>, limit: usize,
   ) -> Result<crate::paging::Paged<TrustBinding>> {
     let namespace = crate::identity::records::identity_binding_namespace()?;
@@ -239,7 +263,7 @@ pub(crate) mod store {
   /// re-delivery of its existing binding stays idempotent, but a fresh
   /// adoption is refused (revocation removes the authority to gain trust
   /// through this node).
-  pub(crate) async fn adopt_binding_ctx(
+  pub(crate) async fn adopt_binding(
     store: &MetadataStore, entropy: &dyn Entropy, node: &NodeId, key: &PublicKey,
   ) -> Result<()> {
     let _permit = store.write_permit().await;
@@ -256,7 +280,7 @@ pub(crate) mod store {
       }
       return Ok(());
     }
-    if crate::identity::revocation::revoked_key_ctx(store, node)
+    if crate::identity::revocation::revoked_subject_key(store, node)
       .await?
       .is_some()
     {
@@ -290,25 +314,5 @@ pub(crate) mod store {
     // epoch arms the walks for a next-tick push.
     store.note_local_write_tag(crate::storage::families::IDENTITY_BINDING_NAMESPACE);
     Ok(())
-  }
-
-  /// Adopts one verified nonconflicting binding over a standalone
-  /// factory handle (test-only restart harness).
-  #[cfg(test)]
-  pub(crate) async fn adopt_binding(
-    factory: &Arc<dyn StorageFactory>, node: &NodeId, key: &PublicKey,
-  ) -> Result<()> {
-    let store = MetadataStore::open(factory, std::time::Duration::from_secs(10)).await?;
-    adopt_binding_ctx(&store, &crate::api::SystemEntropy, node, key).await
-  }
-
-  /// Paged trust observations over a standalone factory handle (test-only
-  /// restart harness).
-  #[cfg(test)]
-  pub(crate) async fn paged_trust(
-    factory: &Arc<dyn StorageFactory>, cursor: Option<&[u8]>, limit: usize,
-  ) -> Result<crate::paging::Paged<TrustBinding>> {
-    let store = MetadataStore::open(factory, std::time::Duration::from_secs(10)).await?;
-    paged_trust_ctx(&store, cursor, limit).await
   }
 }

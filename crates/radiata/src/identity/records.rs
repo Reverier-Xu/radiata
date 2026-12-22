@@ -477,15 +477,20 @@ pub(crate) async fn key_present(
   Ok(snapshot.get(namespace, key).await?.is_some())
 }
 
-/// The subjects of decoded tombstone records, collected into the ordered
-/// set the exclusion sweeps consume.
-pub(crate) fn collect_subjects<T>(
-  records: &[T], subject: fn(&T) -> &NodeId,
-) -> std::collections::BTreeSet<NodeId> {
-  records
-    .iter()
-    .map(|record| subject(record).clone())
-    .collect()
+/// The subjects of one terminal tombstone family's known records, in the
+/// ordered set the exclusion sweeps consume: one ordered namespace scan
+/// decoded through `decode`, each record projected to its subject.
+pub(crate) async fn known_subjects<T: Send>(
+  store: &MetadataStore, namespace: StoreNamespace, skip: fn(&StoreKey) -> bool,
+  decode: fn(&[u8]) -> Result<T>, subject: fn(&T) -> &NodeId,
+) -> Result<std::collections::BTreeSet<NodeId>> {
+  let records = scan_decoded_records(store, namespace, usize::MAX, skip, decode).await?;
+  Ok(
+    records
+      .iter()
+      .map(|record| subject(record).clone())
+      .collect(),
+  )
 }
 
 #[derive(Clone, Eq, PartialEq)]

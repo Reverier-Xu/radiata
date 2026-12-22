@@ -100,9 +100,9 @@ pub(crate) enum ResourceCommitOutcome {
 /// "no such resource" would be a fabricated answer. The write path is
 /// where corruption is repaired: a plain put treats the row as
 /// non-evidence and installs over it (see
-/// [`commit_expected_record_ctx`]), so a corrupt register is readable
+/// [`commit_expected_record`]), so a corrupt register is readable
 /// again after its owner's next plain put.
-pub(crate) async fn read_record_ctx(
+pub(crate) async fn read_record(
   store: &MetadataStore, name: &ResourceName,
 ) -> Result<Option<ResourceRecord>> {
   let namespace = namespace()?;
@@ -117,20 +117,6 @@ pub(crate) async fn read_record_ctx(
   Ok(Some(ResourceRecord::decode(&RowEnvelope::open(
     value.as_bytes(),
   )?)?))
-}
-
-/// Conditionally commits one resource record: the register accepts
-/// the record only when its tuple strictly wins over any stored winner.
-/// The whole record is one store value, so no outcome can expose partial
-/// labels, and every transaction id is freshly generated so digests are
-/// never reused. Production callers enter through
-/// [`commit_expected_record_ctx`] (with or without a precondition); this
-/// unconditional entry remains for the crate's test install helpers.
-#[cfg(test)]
-pub(crate) async fn commit_record_ctx(
-  store: &MetadataStore, entropy: &dyn Entropy, record: &ResourceRecord,
-) -> Result<ResourceCommitOutcome> {
-  commit_expected_record_ctx(store, entropy, record, None).await
 }
 
 /// The preconditioned commit for one resource record, the form
@@ -154,7 +140,7 @@ pub(crate) async fn commit_record_ctx(
 /// verify the caller's observation against a row it cannot read, so it
 /// reports the same not-found an empty register does: the caller's
 /// remedy is the plain put that repairs the row.
-pub(crate) async fn commit_expected_record_ctx(
+pub(crate) async fn commit_expected_record(
   store: &MetadataStore, entropy: &dyn Entropy, record: &ResourceRecord,
   expected: Option<&ResourceVersion>,
 ) -> Result<ResourceCommitOutcome> {
@@ -186,7 +172,7 @@ pub(crate) async fn commit_expected_record_ctx(
     None if expected.is_some() => return Err(Error::not_found("resource")),
     None => {}
   }
-  commit_put_ctx(
+  commit_put(
     store,
     entropy,
     snapshot.as_ref(),
@@ -200,7 +186,7 @@ pub(crate) async fn commit_expected_record_ctx(
     // Every put install path funnels through here (caller writes,
     // retention rewrites), so this one bump is the change signal the sync
     // driver turns into next-tick pushes. The feed wake-up rides the
-    // append itself (`commit_put_ctx`), so removals wake watchers too.
+    // append itself (`commit_put`), so removals wake watchers too.
     if matches!(outcome, ResourceCommitOutcome::Installed(_)) {
       store.note_local_write_tag(crate::resource::store::RESOURCE_RECORD_NAMESPACE);
     }
@@ -219,7 +205,7 @@ pub(crate) async fn commit_expected_record_ctx(
 /// cadence. An
 /// undecodable stored incumbent is non-evidence: the incoming record
 /// installs over it through the normal exact-CAS Put.
-pub(crate) async fn commit_page_batch_ctx(
+pub(crate) async fn commit_page_batch(
   store: &MetadataStore, entropy: &dyn Entropy, records: &[&ResourceRecord],
 ) -> Result<Vec<ResourceRecord>> {
   let _permit = store.write_permit().await;
@@ -333,7 +319,7 @@ pub(crate) async fn commit_page_batch_ctx(
 /// snapshot-exact CAS, one typed outcome mapping. The caller's
 /// snapshot view stays the single authority for both the per-key
 /// expectation and the CAS revision.
-async fn commit_put_ctx(
+async fn commit_put(
   store: &MetadataStore, entropy: &dyn Entropy, snapshot: &dyn crate::provider::StoreSnapshot,
   namespace: StoreNamespace, key: StoreKey, record: &ResourceRecord, conflict: &'static str,
 ) -> Result<ResourceCommitOutcome> {
@@ -403,7 +389,7 @@ async fn commit_put_ctx(
 /// yields no removable content and the commit fails closed. The caller's
 /// own read of the register fails the same way first; the plain put that
 /// repairs the row is the caller's remedy.
-pub(crate) async fn commit_removal_ctx(
+pub(crate) async fn commit_removal(
   store: &MetadataStore, entropy: &dyn Entropy, record: &ResourceRecord, expected: &ResourceRecord,
 ) -> Result<ResourceCommitOutcome> {
   let _permit = store.write_permit().await;
@@ -426,7 +412,7 @@ pub(crate) async fn commit_removal_ctx(
   if !record.wins_over(&existing) {
     return Err(Error::conflict("resource removal tuple"));
   }
-  commit_put_ctx(
+  commit_put(
     store,
     entropy,
     snapshot.as_ref(),
@@ -443,8 +429,8 @@ mod tests {
   use std::{sync::Arc, time::Duration};
 
   use super::{
-    ResourceCommitOutcome, ResourceName, ResourceRecord, ResourceVersion,
-    commit_expected_record_ctx, commit_record_ctx, read_record_ctx,
+    ResourceCommitOutcome, ResourceName, ResourceRecord, ResourceVersion, commit_expected_record,
+    read_record,
   };
   use crate::{
     LabelKey, LabelSet, LabelValue, NodeId, api::SystemEntropy, provider::StorageFactory,
@@ -502,7 +488,7 @@ mod tests {
     let (_factory, store) = open_store().await;
     assert_eq!(store.register_epoch(), 0);
     assert!(matches!(
-      commit_record_ctx(&store, &SystemEntropy, &put(2_000, "file:///live"))
+      commit_expected_record(&store, &SystemEntropy, &put(2_000, "file:///live"), None)
         .await
         .unwrap(),
       ResourceCommitOutcome::Installed(_)
@@ -510,7 +496,7 @@ mod tests {
     let after_install = store.register_epoch();
     assert_eq!(after_install, 1);
     // An older-stamped write loses the tuple: no install, no bump.
-    commit_record_ctx(&store, &SystemEntropy, &put(1_000, "file:///loser"))
+    commit_expected_record(&store, &SystemEntropy, &put(1_000, "file:///loser"), None)
       .await
       .unwrap();
     assert_eq!(
@@ -548,13 +534,13 @@ mod tests {
 
     // The corrupt row is not readable: the register's content is
     // genuinely unknown, so a read reports the decode fault.
-    let error = read_record_ctx(&store, &name()).await.unwrap_err();
+    let error = read_record(&store, &name()).await.unwrap_err();
     assert_ne!(error.kind(), crate::ErrorKind::NotFound);
 
     // A preconditioned write cannot verify its observation against the
     // corrupt row and refuses exactly as it would on an empty register.
     let expected = ResourceVersion::from_record(&put(1_000, "file:///gone"));
-    let error = commit_expected_record_ctx(
+    let error = commit_expected_record(
       &store,
       &SystemEntropy,
       &put(2_000, "file:///candidate"),
@@ -567,14 +553,14 @@ mod tests {
     // The plain put heals the register: the corrupt row is non-evidence
     // and the verified record replaces it through the exact-CAS Put.
     let healed = put(3_000, "file:///healed");
-    match commit_expected_record_ctx(&store, &SystemEntropy, &healed, None)
+    match commit_expected_record(&store, &SystemEntropy, &healed, None)
       .await
       .unwrap()
     {
       ResourceCommitOutcome::Installed(_) => {}
       other => panic!("the plain put must install over the corrupt row, got {other:?}"),
     }
-    let stored = read_record_ctx(&store, &name()).await.unwrap().unwrap();
+    let stored = read_record(&store, &name()).await.unwrap().unwrap();
     assert_eq!(stored.digest(), healed.digest());
   }
 
@@ -619,7 +605,7 @@ mod tests {
       .unwrap();
 
     let record = put(1_000, "file:///page-batch");
-    let error = super::commit_page_batch_ctx(&store, &SystemEntropy, &[&record])
+    let error = super::commit_page_batch(&store, &SystemEntropy, &[&record])
       .await
       .unwrap_err();
     assert_eq!(error.kind(), crate::ErrorKind::CommitUnknown);
@@ -629,6 +615,6 @@ mod tests {
       "an indeterminate page commit must not be retried"
     );
     // The faulted transaction landed nothing.
-    assert_eq!(read_record_ctx(&store, &name()).await.unwrap(), None);
+    assert_eq!(read_record(&store, &name()).await.unwrap(), None);
   }
 }

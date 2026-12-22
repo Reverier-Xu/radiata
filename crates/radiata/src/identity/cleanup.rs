@@ -46,10 +46,7 @@ use crate::{
   CommitOutcome, Error, LabelSet, NodeId, ProviderErrorContext, ProviderErrorKind, PublicKey,
   Result, Signature, StoreKey, StoreNamespace, StoreOperation, TransactionId,
   api::Entropy,
-  identity::{
-    records::{scan_decoded_records, skip_none},
-    trust::store::trusted_bindings,
-  },
+  identity::{records::skip_none, trust::store::trusted_bindings},
   provider::{KeyProvider, StoreSnapshot, commit_verdict, snapshot_expectation},
   storage::{MetadataStore, RowEnvelope},
   time::now_millis,
@@ -227,7 +224,7 @@ pub(crate) async fn sign_cleanup_record(
 /// converge), and failing closed for a record over a different binding.
 /// The returned verdict says whether the call changed the family's slot;
 /// notification callers act only on [`TerminalInstall::Installed`].
-pub(crate) async fn persist_cleanup_record_ctx(
+pub(crate) async fn persist_cleanup_record(
   store: &MetadataStore, entropy: &dyn Entropy, record: &CleanupRecord,
 ) -> Result<records::TerminalInstall> {
   let _permit = store.write_permit().await;
@@ -246,7 +243,7 @@ pub(crate) async fn persist_cleanup_record_ctx(
 }
 
 /// Whether `node` has a cleanup tombstone in the local store.
-pub(crate) async fn is_cleaned_ctx(store: &MetadataStore, node: &NodeId) -> Result<bool> {
+pub(crate) async fn is_cleaned(store: &MetadataStore, node: &NodeId) -> Result<bool> {
   records::key_present(
     store,
     &metadata_namespace(CLEANUP_NAMESPACE)?,
@@ -255,11 +252,13 @@ pub(crate) async fn is_cleaned_ctx(store: &MetadataStore, node: &NodeId) -> Resu
   .await
 }
 
-/// Every known cleanup tombstone, bounded by `cap`, for sync forwarding.
-pub(crate) async fn known_cleanup_records_ctx(
+/// Every known cleanup tombstone, bounded by `cap`: the test-facing view
+/// of the family's rows (sync forwarding asserts against it).
+#[cfg(test)]
+pub(crate) async fn known_cleanup_records(
   store: &MetadataStore, cap: usize,
 ) -> Result<Vec<CleanupRecord>> {
-  scan_decoded_records(
+  records::scan_decoded_records(
     store,
     metadata_namespace(CLEANUP_NAMESPACE)?,
     cap,
@@ -270,11 +269,15 @@ pub(crate) async fn known_cleanup_records_ctx(
 }
 
 /// Every cleaned node, for exclusion sweeps.
-pub(crate) async fn cleaned_nodes_ctx(store: &MetadataStore) -> Result<BTreeSet<NodeId>> {
-  Ok(records::collect_subjects(
-    &known_cleanup_records_ctx(store, usize::MAX).await?,
+pub(crate) async fn cleaned_nodes(store: &MetadataStore) -> Result<BTreeSet<NodeId>> {
+  records::known_subjects(
+    store,
+    metadata_namespace(CLEANUP_NAMESPACE)?,
+    skip_none,
+    CleanupRecord::decode,
     CleanupRecord::subject,
-  ))
+  )
+  .await
 }
 
 /// The durable schema of the cleanup checkpoint (GC epoch) record.
@@ -344,7 +347,7 @@ fn checkpoint_namespace() -> Result<StoreNamespace> {
 /// one max-wins row: issuing and persisting are complete at the local
 /// commit alone (a stale watermark arriving later is a silent no-op by
 /// design, and no peer receipt is ever owed or tracked).
-pub(crate) async fn issue_checkpoint_ctx(
+pub(crate) async fn issue_checkpoint(
   context: &LocalIdentityContext, entropy: &dyn Entropy,
 ) -> Result<i64> {
   let store = context.store();
@@ -393,7 +396,7 @@ pub(crate) async fn issue_checkpoint_ctx(
     // landed between the read and the commit through a path that did not
     // hold the permit (impossible in-process; defensive).
     CommitOutcome::Conflict | CommitOutcome::Aborted => {
-      match latest_checkpoint_millis_ctx(context.store()).await? {
+      match latest_checkpoint_millis(context.store()).await? {
         Some(stored) if stored >= requested => Ok(stored),
         _ => Err(Error::conflict("cleanup checkpoint")),
       }
@@ -409,7 +412,7 @@ pub(crate) async fn issue_checkpoint_ctx(
 /// scan side self-serves it (the reconcile tombstones lane judges its
 /// collected rows against the same store instant its snapshot lists),
 /// while the store handle wrapper below opens that snapshot.
-pub(crate) async fn latest_checkpoint_millis(
+pub(crate) async fn latest_checkpoint_millis_in(
   snapshot: &(dyn StoreSnapshot + '_),
 ) -> Result<Option<i64>> {
   let Some(value) = snapshot
@@ -424,13 +427,13 @@ pub(crate) async fn latest_checkpoint_millis(
 }
 
 /// The latest local checkpoint watermark, if any.
-pub(crate) async fn latest_checkpoint_millis_ctx(store: &MetadataStore) -> Result<Option<i64>> {
-  latest_checkpoint_millis(store.snapshot().await?.as_ref()).await
+pub(crate) async fn latest_checkpoint_millis(store: &MetadataStore) -> Result<Option<i64>> {
+  latest_checkpoint_millis_in(store.snapshot().await?.as_ref()).await
 }
 
 /// Persists one checkpoint received over sync: max-wins by watermark, so
 /// stale epochs from stragglers never roll the local watermark back.
-pub(crate) async fn persist_checkpoint_ctx(
+pub(crate) async fn persist_checkpoint(
   store: &MetadataStore, entropy: &dyn Entropy, checkpoint: &CleanupCheckpoint,
 ) -> Result<()> {
   let _permit = store.write_permit().await;
@@ -478,9 +481,8 @@ mod tests {
 
   use super::{
     CHECKPOINT_NAMESPACE, CLEANUP_RECORD_DOMAIN, CleanupCheckpoint, CleanupRecord, checkpoint_key,
-    cleaned_nodes_ctx, is_cleaned_ctx, issue_checkpoint_ctx, known_cleanup_records_ctx,
-    latest_checkpoint_millis_ctx, metadata_namespace, persist_cleanup_record_ctx,
-    sign_cleanup_record,
+    cleaned_nodes, is_cleaned, issue_checkpoint, known_cleanup_records, latest_checkpoint_millis,
+    metadata_namespace, persist_cleanup_record, sign_cleanup_record,
   };
   use crate::{
     ErrorKind, NodeId, PublicKey, Signature,
@@ -488,7 +490,7 @@ mod tests {
       lifecycle::{self, ensure_self_binding},
       signature::signature_message,
       testing::{ScriptedKeys, SequenceEntropy, node, scripted_signing},
-      trust::store::adopt_binding_ctx,
+      trust::store::adopt_binding,
     },
     provider::StorageFactory,
     storage::contract::{ReferenceFactory, required_capabilities},
@@ -501,11 +503,11 @@ mod tests {
   /// The generic sweep engine's pass at the context's adopted checkpoint
   /// watermark (the engine takes the watermark; the test installs the
   /// checkpoint that declares it).
-  async fn collect_checkpoint_watermark(
+  async fn sweep_at_latest_checkpoint(
     store: &crate::storage::MetadataStore, entropy: &dyn crate::api::Entropy,
   ) -> usize {
-    let watermark = latest_checkpoint_millis_ctx(store).await.unwrap().unwrap();
-    crate::identity::sweep::collect_checkpoint_watermark_ctx(store, entropy, watermark)
+    let watermark = latest_checkpoint_millis(store).await.unwrap().unwrap();
+    crate::identity::sweep::collect_checkpoint_watermark(store, entropy, watermark)
       .await
       .unwrap()
   }
@@ -598,7 +600,7 @@ mod tests {
       .unwrap();
     let subject = node(7_000);
     let subject_key = PublicKey::from_bytes(scripted_signing(7).verifying_key().to_bytes());
-    adopt_binding_ctx(context.store(), entropy.as_ref(), &subject, &subject_key)
+    adopt_binding(context.store(), entropy.as_ref(), &subject, &subject_key)
       .await
       .unwrap();
 
@@ -643,29 +645,29 @@ mod tests {
       .unwrap();
     let subject = node(7_100);
     let subject_key = PublicKey::from_bytes(scripted_signing(71).verifying_key().to_bytes());
-    adopt_binding_ctx(context.store(), entropy.as_ref(), &subject, &subject_key)
+    adopt_binding(context.store(), entropy.as_ref(), &subject, &subject_key)
       .await
       .unwrap();
 
     let record = sign_cleanup_record(&context, &keys.as_provider(), &subject)
       .await
       .unwrap();
-    assert!(!is_cleaned_ctx(context.store(), &subject).await.unwrap());
-    persist_cleanup_record_ctx(context.store(), entropy.as_ref(), &record)
+    assert!(!is_cleaned(context.store(), &subject).await.unwrap());
+    persist_cleanup_record(context.store(), entropy.as_ref(), &record)
       .await
       .unwrap();
-    persist_cleanup_record_ctx(context.store(), entropy.as_ref(), &record)
+    persist_cleanup_record(context.store(), entropy.as_ref(), &record)
       .await
       .unwrap();
-    assert!(is_cleaned_ctx(context.store(), &subject).await.unwrap());
+    assert!(is_cleaned(context.store(), &subject).await.unwrap());
     assert!(
-      cleaned_nodes_ctx(context.store())
+      cleaned_nodes(context.store())
         .await
         .unwrap()
         .contains(&subject)
     );
     assert_eq!(
-      known_cleanup_records_ctx(context.store(), 64)
+      known_cleanup_records(context.store(), 64)
         .await
         .unwrap()
         .len(),
@@ -680,7 +682,7 @@ mod tests {
       record.timestamp_millis(),
       Signature::from_bytes([0x5A; 64]),
     );
-    let error = persist_cleanup_record_ctx(context.store(), entropy.as_ref(), &divergent)
+    let error = persist_cleanup_record(context.store(), entropy.as_ref(), &divergent)
       .await
       .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::AuthenticationFailed);
@@ -729,12 +731,12 @@ mod tests {
 
     let subject = node(7_600);
     let subject_key = PublicKey::from_bytes(scripted_signing(76).verifying_key().to_bytes());
-    adopt_binding_ctx(context.store(), entropy.as_ref(), &subject, &subject_key)
+    adopt_binding(context.store(), entropy.as_ref(), &subject, &subject_key)
       .await
       .unwrap();
     let foreign = node(7_610);
     let foreign_signing = scripted_signing(761);
-    adopt_binding_ctx(
+    adopt_binding(
       context.store(),
       entropy.as_ref(),
       &foreign,
@@ -748,33 +750,29 @@ mod tests {
 
     // Delivery order one: the later local record lands first, the
     // earlier foreign record replaces it.
-    persist_cleanup_record_ctx(context.store(), entropy.as_ref(), &later)
+    persist_cleanup_record(context.store(), entropy.as_ref(), &later)
       .await
       .unwrap();
-    persist_cleanup_record_ctx(context.store(), entropy.as_ref(), &earlier)
+    persist_cleanup_record(context.store(), entropy.as_ref(), &earlier)
       .await
       .unwrap();
-    let known = known_cleanup_records_ctx(context.store(), 64)
-      .await
-      .unwrap();
+    let known = known_cleanup_records(context.store(), 64).await.unwrap();
     assert_eq!(known.len(), 1);
     assert_eq!(known[0].timestamp_millis(), 5_000);
     assert_eq!(known[0].issuer(), &foreign);
 
     // A re-delivery of the losing record never rolls the winner back.
-    persist_cleanup_record_ctx(context.store(), entropy.as_ref(), &later)
+    persist_cleanup_record(context.store(), entropy.as_ref(), &later)
       .await
       .unwrap();
-    let known = known_cleanup_records_ctx(context.store(), 64)
-      .await
-      .unwrap();
+    let known = known_cleanup_records(context.store(), 64).await.unwrap();
     assert_eq!(known.len(), 1);
     assert_eq!(known[0].timestamp_millis(), 5_000);
 
     // Delivery order two (a fresh subject, reversed): the same winner.
     let subject_two = node(7_620);
     let subject_two_key = PublicKey::from_bytes(scripted_signing(762).verifying_key().to_bytes());
-    adopt_binding_ctx(
+    adopt_binding(
       context.store(),
       entropy.as_ref(),
       &subject_two,
@@ -790,15 +788,13 @@ mod tests {
       &subject_two_key,
       5_000,
     );
-    persist_cleanup_record_ctx(context.store(), entropy.as_ref(), &earlier_two)
+    persist_cleanup_record(context.store(), entropy.as_ref(), &earlier_two)
       .await
       .unwrap();
-    persist_cleanup_record_ctx(context.store(), entropy.as_ref(), &later_two)
+    persist_cleanup_record(context.store(), entropy.as_ref(), &later_two)
       .await
       .unwrap();
-    let known = known_cleanup_records_ctx(context.store(), 64)
-      .await
-      .unwrap();
+    let known = known_cleanup_records(context.store(), 64).await.unwrap();
     let stored = known
       .iter()
       .find(|record| record.subject() == &subject_two)
@@ -828,7 +824,7 @@ mod tests {
 
     let foreign = node(7_630);
     let foreign_signing = scripted_signing(763);
-    adopt_binding_ctx(
+    adopt_binding(
       context.store(),
       entropy.as_ref(),
       &foreign,
@@ -848,15 +844,13 @@ mod tests {
     );
     let foreign_wins = foreign_tie.encode().unwrap() < local_tie.encode().unwrap();
 
-    persist_cleanup_record_ctx(context.store(), entropy.as_ref(), &local_tie)
+    persist_cleanup_record(context.store(), entropy.as_ref(), &local_tie)
       .await
       .unwrap();
-    persist_cleanup_record_ctx(context.store(), entropy.as_ref(), &foreign_tie)
+    persist_cleanup_record(context.store(), entropy.as_ref(), &foreign_tie)
       .await
       .unwrap();
-    let known = known_cleanup_records_ctx(context.store(), 64)
-      .await
-      .unwrap();
+    let known = known_cleanup_records(context.store(), 64).await.unwrap();
     assert_eq!(
       *known
         .iter()
@@ -879,15 +873,13 @@ mod tests {
       &subject_key,
       7_000,
     );
-    persist_cleanup_record_ctx(context.store(), entropy.as_ref(), &foreign_tie)
+    persist_cleanup_record(context.store(), entropy.as_ref(), &foreign_tie)
       .await
       .unwrap();
-    persist_cleanup_record_ctx(context.store(), entropy.as_ref(), &local_tie)
+    persist_cleanup_record(context.store(), entropy.as_ref(), &local_tie)
       .await
       .unwrap();
-    let known = known_cleanup_records_ctx(context.store(), 64)
-      .await
-      .unwrap();
+    let known = known_cleanup_records(context.store(), 64).await.unwrap();
     assert_eq!(
       *known
         .iter()
@@ -924,19 +916,17 @@ mod tests {
     let other = PublicKey::from_bytes(scripted_signing(78).verifying_key().to_bytes());
     let first = stamped_tombstone(&context, &keys, &subject, &bound, 1_000).await;
     let divergent = stamped_tombstone(&context, &keys, &subject, &other, 1_000).await;
-    persist_cleanup_record_ctx(context.store(), entropy.as_ref(), &first)
+    persist_cleanup_record(context.store(), entropy.as_ref(), &first)
       .await
       .unwrap();
     assert_eq!(
-      persist_cleanup_record_ctx(context.store(), entropy.as_ref(), &divergent)
+      persist_cleanup_record(context.store(), entropy.as_ref(), &divergent)
         .await
         .unwrap_err()
         .kind(),
       ErrorKind::Conflict
     );
-    let known = known_cleanup_records_ctx(context.store(), 64)
-      .await
-      .unwrap();
+    let known = known_cleanup_records(context.store(), 64).await.unwrap();
     assert_eq!(known.len(), 1);
     assert_eq!(known[0].subject_key(), &bound);
   }
@@ -947,7 +937,7 @@ mod tests {
   /// max-wins by watermark.
   #[tokio::test]
   async fn checkpoint_gc_collects_only_up_to_the_watermark() {
-    use crate::identity::revocation::{RevocationRecord, is_revoked_ctx};
+    use crate::identity::revocation::{RevocationRecord, is_revoked};
 
     let factory = reference_factory();
     let keys = ScriptedKeys::full();
@@ -969,7 +959,7 @@ mod tests {
     let stale_key = PublicKey::from_bytes(scripted_signing(72).verifying_key().to_bytes());
     let fresh_subject = node(7_300);
     let fresh_key = PublicKey::from_bytes(scripted_signing(73).verifying_key().to_bytes());
-    adopt_binding_ctx(
+    adopt_binding(
       context.store(),
       entropy.as_ref(),
       &stale_subject,
@@ -977,7 +967,7 @@ mod tests {
     )
     .await
     .unwrap();
-    adopt_binding_ctx(
+    adopt_binding(
       context.store(),
       entropy.as_ref(),
       &fresh_subject,
@@ -990,10 +980,10 @@ mod tests {
     // signature covers the timestamp, so each body is signed exactly.
     let stale = stamped_tombstone(&context, &keys, &stale_subject, &stale_key, 1_000).await;
     let fresh = stamped_tombstone(&context, &keys, &fresh_subject, &fresh_key, 9_000).await;
-    persist_cleanup_record_ctx(context.store(), entropy.as_ref(), &stale)
+    persist_cleanup_record(context.store(), entropy.as_ref(), &stale)
       .await
       .unwrap();
-    persist_cleanup_record_ctx(context.store(), entropy.as_ref(), &fresh)
+    persist_cleanup_record(context.store(), entropy.as_ref(), &fresh)
       .await
       .unwrap();
 
@@ -1003,7 +993,7 @@ mod tests {
     // meets the permanent class head-on below.
     let expelled = node(7_400);
     let expelled_key = PublicKey::from_bytes(scripted_signing(74).verifying_key().to_bytes());
-    adopt_binding_ctx(context.store(), entropy.as_ref(), &expelled, &expelled_key)
+    adopt_binding(context.store(), entropy.as_ref(), &expelled, &expelled_key)
       .await
       .unwrap();
     let revocation_body =
@@ -1026,7 +1016,7 @@ mod tests {
       context.identity().node().clone(),
       revocation_signature,
     );
-    crate::identity::revocation::persist_revocation_ctx(
+    crate::identity::revocation::persist_revocation_record(
       context.store(),
       entropy.as_ref(),
       &revocation,
@@ -1035,7 +1025,7 @@ mod tests {
     .unwrap();
     let expelled_tombstone =
       stamped_tombstone(&context, &keys, &expelled, &expelled_key, 1_000).await;
-    persist_cleanup_record_ctx(context.store(), entropy.as_ref(), &expelled_tombstone)
+    persist_cleanup_record(context.store(), entropy.as_ref(), &expelled_tombstone)
       .await
       .unwrap();
 
@@ -1048,20 +1038,12 @@ mod tests {
     // retirement retires the collected subject's pinned binding, while
     // the revoked subject keeps its binding: permanent exclusion outranks
     // collection, so a fresh-key merge for it still conflicts.
-    let collected = collect_checkpoint_watermark(context.store(), entropy.as_ref()).await;
+    let collected = sweep_at_latest_checkpoint(context.store(), entropy.as_ref()).await;
     assert_eq!(collected, 2);
+    assert!(!is_cleaned(context.store(), &stale_subject).await.unwrap());
+    assert!(is_cleaned(context.store(), &fresh_subject).await.unwrap());
     assert!(
-      !is_cleaned_ctx(context.store(), &stale_subject)
-        .await
-        .unwrap()
-    );
-    assert!(
-      is_cleaned_ctx(context.store(), &fresh_subject)
-        .await
-        .unwrap()
-    );
-    assert!(
-      is_revoked_ctx(context.store(), &expelled, &expelled_key)
+      is_revoked(context.store(), &expelled, &expelled_key)
         .await
         .unwrap()
     );
@@ -1091,11 +1073,9 @@ mod tests {
     );
 
     // Max-wins: issuing again cannot roll the epoch back.
-    let watermark = latest_checkpoint_millis_ctx(context.store()).await.unwrap();
+    let watermark = latest_checkpoint_millis(context.store()).await.unwrap();
     assert_eq!(watermark, Some(5_000));
-    let issued = issue_checkpoint_ctx(&context, entropy.as_ref())
-      .await
-      .unwrap();
+    let issued = issue_checkpoint(&context, entropy.as_ref()).await.unwrap();
     assert!(issued >= 5_000);
   }
 
@@ -1137,7 +1117,7 @@ mod tests {
           .to_bytes(),
       );
       let fresh = stamped_tombstone(&context, &keys, &subject, &subject_key, 9_000).await;
-      persist_cleanup_record_ctx(context.store(), entropy.as_ref(), &fresh)
+      persist_cleanup_record(context.store(), entropy.as_ref(), &fresh)
         .await
         .unwrap();
     }
@@ -1151,14 +1131,10 @@ mod tests {
         .to_bytes(),
     );
     let stale = stamped_tombstone(&context, &keys, &stale_subject, &stale_key, 1_000).await;
-    persist_cleanup_record_ctx(context.store(), entropy.as_ref(), &stale)
+    persist_cleanup_record(context.store(), entropy.as_ref(), &stale)
       .await
       .unwrap();
-    assert!(
-      is_cleaned_ctx(context.store(), &stale_subject)
-        .await
-        .unwrap()
-    );
+    assert!(is_cleaned(context.store(), &stale_subject).await.unwrap());
 
     // The checkpoint (written directly: unsigned hygiene knowledge)
     // declares a watermark between the two tombstone stamps.
@@ -1166,18 +1142,10 @@ mod tests {
 
     // The sweep walks past the entire fresh head (an over-window
     // tombstone consumes no batch budget) and collects the stale tail.
-    let collected = collect_checkpoint_watermark(context.store(), entropy.as_ref()).await;
+    let collected = sweep_at_latest_checkpoint(context.store(), entropy.as_ref()).await;
     assert_eq!(collected, 1);
-    assert!(
-      !is_cleaned_ctx(context.store(), &stale_subject)
-        .await
-        .unwrap()
-    );
-    assert!(
-      is_cleaned_ctx(context.store(), &head_subject)
-        .await
-        .unwrap()
-    );
+    assert!(!is_cleaned(context.store(), &stale_subject).await.unwrap());
+    assert!(is_cleaned(context.store(), &head_subject).await.unwrap());
   }
 
   /// The full GC contract on one cleaned subject, end to end at the
@@ -1212,11 +1180,11 @@ mod tests {
 
     let subject = node(7_800);
     let old_key = PublicKey::from_bytes(scripted_signing(78).verifying_key().to_bytes());
-    adopt_binding_ctx(context.store(), entropy.as_ref(), &subject, &old_key)
+    adopt_binding(context.store(), entropy.as_ref(), &subject, &old_key)
       .await
       .unwrap();
     let tombstone = stamped_tombstone(&context, &keys, &subject, &old_key, 1_000).await;
-    persist_cleanup_record_ctx(context.store(), entropy.as_ref(), &tombstone)
+    persist_cleanup_record(context.store(), entropy.as_ref(), &tombstone)
       .await
       .unwrap();
 
@@ -1229,17 +1197,17 @@ mod tests {
         .kind(),
       ErrorKind::NotTrusted
     );
-    assert!(is_cleaned_ctx(context.store(), &subject).await.unwrap());
+    assert!(is_cleaned(context.store(), &subject).await.unwrap());
 
     // The collection couples the tombstone delete with the pinned
     // binding's retirement: afterwards the subject carries neither
     // terminal evidence nor a resolvable binding.
     install_checkpoint(&context, entropy.as_ref(), 5_000).await;
     assert_eq!(
-      collect_checkpoint_watermark(context.store(), entropy.as_ref()).await,
+      sweep_at_latest_checkpoint(context.store(), entropy.as_ref()).await,
       1
     );
-    assert!(!is_cleaned_ctx(context.store(), &subject).await.unwrap());
+    assert!(!is_cleaned(context.store(), &subject).await.unwrap());
     assert_eq!(
       trusted_binding(context.store(), &subject)
         .await
@@ -1276,13 +1244,13 @@ mod tests {
     // re-bound subject: refused without mutation, the old identity
     // stays retired.
     assert_eq!(
-      persist_cleanup_record_ctx(context.store(), entropy.as_ref(), &tombstone)
+      persist_cleanup_record(context.store(), entropy.as_ref(), &tombstone)
         .await
         .unwrap_err()
         .kind(),
       ErrorKind::NotTrusted
     );
-    assert!(!is_cleaned_ctx(context.store(), &subject).await.unwrap());
+    assert!(!is_cleaned(context.store(), &subject).await.unwrap());
     assert_eq!(
       trusted_binding(context.store(), &subject).await.unwrap(),
       new_key
@@ -1322,10 +1290,10 @@ mod tests {
     let leaver_key = PublicKey::from_bytes(leaver_signing.verifying_key().to_bytes());
     let cleaned = node(7_860);
     let cleaned_key = PublicKey::from_bytes(scripted_signing(786).verifying_key().to_bytes());
-    adopt_binding_ctx(context.store(), entropy.as_ref(), &leaver, &leaver_key)
+    adopt_binding(context.store(), entropy.as_ref(), &leaver, &leaver_key)
       .await
       .unwrap();
-    adopt_binding_ctx(context.store(), entropy.as_ref(), &cleaned, &cleaned_key)
+    adopt_binding(context.store(), entropy.as_ref(), &cleaned, &cleaned_key)
       .await
       .unwrap();
     let leave_record = {
@@ -1344,15 +1312,11 @@ mod tests {
         crate::Signature::from_bytes(signature.to_bytes()),
       )
     };
-    crate::identity::leave::persist_leave_record_ctx(
-      context.store(),
-      entropy.as_ref(),
-      &leave_record,
-    )
-    .await
-    .unwrap();
+    crate::identity::leave::persist_leave_record(context.store(), entropy.as_ref(), &leave_record)
+      .await
+      .unwrap();
     let cleanup_record = stamped_tombstone(&context, &keys, &cleaned, &cleaned_key, 1_000).await;
-    persist_cleanup_record_ctx(context.store(), entropy.as_ref(), &cleanup_record)
+    persist_cleanup_record(context.store(), entropy.as_ref(), &cleanup_record)
       .await
       .unwrap();
     install_checkpoint(&context, entropy.as_ref(), 5_000).await;
@@ -1366,9 +1330,8 @@ mod tests {
     let mut resolved = Vec::new();
     let mut kinds = Vec::new();
     for _ in 0..16 {
-      let (_collected, observed) = tokio::join!(
-        collect_checkpoint_watermark(store, entropy.as_ref()),
-        async {
+      let (_collected, observed) =
+        tokio::join!(sweep_at_latest_checkpoint(store, entropy.as_ref()), async {
           let mut resolved = Vec::new();
           let mut kinds = Vec::new();
           for _ in 0..8 {
@@ -1380,8 +1343,7 @@ mod tests {
             }
           }
           (resolved, kinds)
-        },
-      );
+        },);
       resolved.extend(observed.0);
       kinds.extend(observed.1);
     }
@@ -1397,11 +1359,11 @@ mod tests {
       "every rejection stays a terminal or unknown refusal: {kinds:?}"
     );
     assert!(
-      !crate::identity::leave::is_left_ctx(store, &leaver)
+      !crate::identity::leave::is_left(store, &leaver)
         .await
         .unwrap()
     );
-    assert!(!is_cleaned_ctx(store, &cleaned).await.unwrap());
+    assert!(!is_cleaned(store, &cleaned).await.unwrap());
     let bindings = crate::identity::trust::store::trusted_bindings(store)
       .await
       .unwrap();

@@ -255,7 +255,7 @@ impl SessionDriver {
     if trust_store::peer_is_terminal(self.context.store(), &peek.node_id).await? {
       return Err(Error::not_trusted("peer left"));
     }
-    if revocation::is_revoked_ctx(self.context.store(), &peek.node_id, &peek.public_key).await? {
+    if revocation::is_revoked(self.context.store(), &peek.node_id, &peek.public_key).await? {
       return Err(Error::revoked("join admission"));
     }
     let identity = self.context.identity();
@@ -447,7 +447,7 @@ impl SessionDriver {
     // A newly presented raw grant whose issuer is already locally revoked
     // is rejected even when its signature verifies; bindings accepted
     // anywhere before the revoke still converge through snapshots.
-    if revocation::is_revoked_ctx(self.context.store(), grant.issuer(), issuer_key).await? {
+    if revocation::is_revoked(self.context.store(), grant.issuer(), issuer_key).await? {
       return Err(Error::revoked("merge grant issuer"));
     }
     adopt_merge(&self.context, self.entropy.as_ref(), &grant, issuer_key).await?;
