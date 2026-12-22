@@ -19,6 +19,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use secrecy::{ExposeSecret, SecretBox, SecretString};
 use zeroize::Zeroizing;
 
+use super::records::GenerationId;
 use crate::{Error, Result, api::Entropy};
 
 const PREFIX: &str = "join_";
@@ -208,8 +209,7 @@ impl MergeCredentialIssuer {
   fn replace(&mut self, entropy: &dyn Entropy, now: SystemTime) -> Result<IssuedMergeCredential> {
     let mut body = Zeroizing::new([0_u8; BODY_LEN]);
     entropy.fill(body.as_mut())?;
-    let mut generation_id = [0_u8; GENERATION_ID_LEN];
-    entropy.fill(&mut generation_id)?;
+    let generation_id = *GenerationId::generate(entropy)?.as_bytes();
     let expires_at = now
       .checked_add(LIFETIME)
       .ok_or_else(|| Error::internal("join credential expiry"))?;

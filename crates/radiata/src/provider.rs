@@ -6,8 +6,10 @@ use crate::{
   BoxFuture, Digest, Error, ProviderErrorContext, ProviderErrorKind, PublicKey, QualifiedTag,
   Result, Signature, TransactionId,
   api::Entropy,
-  identity as identity_mod,
-  identity::{id::canonical_id, validate_id},
+  identity::{
+    id::{canonical_id, generated_id, random_prefixed_id},
+    validate_id,
+  },
 };
 
 const STORE_VALUE_DOMAIN: &str = "radiata/store-value/v1";
@@ -54,13 +56,7 @@ impl KeyCapabilities {
 }
 
 canonical_id!(KeyOperationId, "keyop", "key operation id");
-
-impl KeyOperationId {
-  pub(crate) fn generate(entropy: &dyn Entropy) -> Result<Self> {
-    let value = identity_mod::id::random_prefixed_id("keyop", entropy)?;
-    Ok(Self(value))
-  }
-}
+generated_id!(KeyOperationId, "keyop");
 
 #[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct KeyHandle(Arc<[u8]>);

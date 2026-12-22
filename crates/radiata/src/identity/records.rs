@@ -492,7 +492,6 @@ pub(crate) fn collect_subjects<T>(
 pub(crate) struct GenerationId(OperationId);
 
 impl GenerationId {
-  #[cfg(any(test, fuzzing))]
   pub(crate) fn generate(entropy: &dyn Entropy) -> Result<Self> {
     OperationId::generate(entropy).map(Self)
   }

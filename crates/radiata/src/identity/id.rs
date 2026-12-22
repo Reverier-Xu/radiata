@@ -178,6 +178,10 @@ macro_rules! generated_id {
   };
 }
 
+// The random identifier generator, importable by the other modules that
+// own one identifier family (`provider::KeyOperationId`).
+pub(crate) use generated_id;
+
 generated_id!(NodeId, "node");
 generated_id!(TraceId, "trace");
 generated_id!(TransactionId, "txn");
