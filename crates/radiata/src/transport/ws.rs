@@ -26,7 +26,7 @@ use tokio_tungstenite::{
 use super::{connection::ws_io_error, framing::MergeHint};
 use crate::{
   Error, ProviderErrorContext, Result,
-  identity::id::GenerationId,
+  identity::credential::GenerationId,
   protocol::{MAX_BODY_BYTES, PRELUDE_LEN},
 };
 

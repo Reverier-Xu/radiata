@@ -149,8 +149,8 @@ use std::{collections::BTreeSet, sync::Arc as SharedArc};
 use crate::{
   ErrorKind, NodeId, PublicKey, TraceId,
   identity::{
-    merge::{MergeProposal, MergeState, commit_merge, merge_state},
-    records::{GenerationId, MergeId},
+    credential::GenerationId,
+    merge::{MergeId, MergeProposal, MergeState, commit_merge, merge_state},
     testing::{
       ScriptedKeys, SequenceEntropy, fresh_reference, node, open_context, scripted_signing,
     },

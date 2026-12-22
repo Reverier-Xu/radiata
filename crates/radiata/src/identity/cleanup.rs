@@ -1056,8 +1056,8 @@ mod tests {
     let rebind = crate::identity::merge::MergeProposal::new(
       expelled.clone(),
       PublicKey::from_bytes(scripted_signing(741).verifying_key().to_bytes()),
-      crate::identity::records::GenerationId::generate(entropy.as_ref()).unwrap(),
-      crate::identity::records::MergeId::generate(entropy.as_ref()).unwrap(),
+      crate::identity::credential::GenerationId::generate(entropy.as_ref()).unwrap(),
+      crate::identity::merge::MergeId::generate(entropy.as_ref()).unwrap(),
     );
     assert_eq!(
       crate::identity::merge::commit_merge(
@@ -1158,8 +1158,8 @@ mod tests {
   #[tokio::test]
   async fn gc_retires_the_cleaned_binding_and_a_fresh_merge_rebinds_the_node() {
     use crate::identity::{
-      merge::{MergeProposal, commit_merge},
-      records::{GenerationId, MergeId},
+      credential::GenerationId,
+      merge::{MergeId, MergeProposal, commit_merge},
       trust::store::{trusted_binding, trusted_bindings},
     };
 

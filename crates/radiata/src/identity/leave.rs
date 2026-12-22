@@ -1004,9 +1004,9 @@ mod tests {
     use crate::{
       PublicKey,
       identity::{
+        credential::GenerationId,
         lifecycle::ensure_self_binding,
-        merge::{MergeProposal, commit_merge},
-        records::{GenerationId, MergeId},
+        merge::{MergeId, MergeProposal, commit_merge},
         testing::scripted_signing,
         trust::store::{adopt_binding, trusted_binding, trusted_bindings},
       },

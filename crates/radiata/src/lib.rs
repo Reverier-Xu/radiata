@@ -72,15 +72,12 @@ pub use endpoint_selection::{
 };
 pub use error::{Error, ErrorKind, ProviderErrorContext, ProviderErrorKind, Result};
 pub use extension_registry::{ExtensionRegistry, PacketConsumer, ProtocolDefinition};
-pub use identity::{
-  Digest, IssuedMergeCredential, ListenerId, MergeCredential, NodeId, PublicKey, SessionId,
-  Signature, TaskId, TraceId, TransactionId,
-};
+pub use identity::{Digest, IssuedMergeCredential, MergeCredential, PublicKey, Signature};
 pub use label::{LabelKey, LabelSet, LabelValue};
 pub use node::{
   Credentials, EventOptions, EventReceive, EventSubscription, Listeners, MemberRevision, Members,
-  NodeBuilder, NodeHandle, Resources, Routes, Sessions, SubscriptionPredicate, Tasks, Topology,
-  Triggers, Trust,
+  NodeBuilder, NodeHandle, NodeId, Resources, Routes, Sessions, SubscriptionPredicate, Tasks,
+  Topology, Triggers, Trust,
 };
 pub use operation::{
   Event, IdentityReplaced, MemberChanged, NodeRevoked, RecoveryChanged, ResourceChanged,
@@ -108,12 +105,15 @@ pub use resource::{
 };
 pub use routing::{
   CandidateNodeReader, DefaultLoadBalancer, DefaultNextHop, LoadBalancingPolicy, NextHopView,
-  RouteNextHop, Selector,
+  RouteNextHop, Selector, TraceId,
 };
+pub use runtime::ListenerId;
+pub use session::SessionId;
+pub use storage::TransactionId;
 pub use task::{
   ActionHook, CredentialIssued, CustomTaskSpec, ReconcileContext, ReconcileDecision, ResourceHook,
-  Task, TaskError, TaskKind, TaskOrdinal, TaskOutput, TaskPhase, TaskReconciler, TaskStatus,
-  TaskTransition,
+  Task, TaskError, TaskId, TaskKind, TaskOrdinal, TaskOutput, TaskPhase, TaskReconciler,
+  TaskStatus, TaskTransition,
 };
 pub use transport::{
   AcceptedStream, Endpoint, PageCursor, ProviderListener, TransportAdmission, TransportName,

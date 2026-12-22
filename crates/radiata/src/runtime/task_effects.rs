@@ -2348,10 +2348,12 @@ mod leave_teardown_tests {
 
   use crate::{
     ErrorKind, NodeConfig,
-    identity::ListenerId,
-    runtime::supervisor::{
-      ListenerRegistry,
-      test_support::{RuntimeFixture, runtime_fixture_over},
+    runtime::{
+      ListenerId,
+      supervisor::{
+        ListenerRegistry,
+        test_support::{RuntimeFixture, runtime_fixture_over},
+      },
     },
   };
 

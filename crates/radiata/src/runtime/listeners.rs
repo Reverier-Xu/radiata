@@ -10,7 +10,17 @@ use std::{
 };
 
 use super::supervisor::ListenerRegistry;
-use crate::{Endpoint, Error, ListenerId, Result};
+use crate::{
+  Endpoint, Error, Result,
+  identity::id::{Id, IdFamily, IdGenerator, Sealed},
+};
+
+pub struct ListenerFamily;
+impl Sealed for ListenerFamily {}
+impl IdFamily for ListenerFamily {
+  const GENERATOR: IdGenerator = IdGenerator::new("ListenerId", "listener", "listener id");
+}
+pub type ListenerId = Id<ListenerFamily>;
 
 /// The accept-loop backoff: every consecutive failed upgrade delays the
 /// next accept by one step, capped at `ACCEPT_BACKOFF_MAX_STEPS` steps,
@@ -87,7 +97,10 @@ mod stop_listener_tests {
   };
 
   use super::stop_listener;
-  use crate::{ErrorKind, identity::ListenerId, runtime::supervisor::ListenerRegistry};
+  use crate::{
+    ErrorKind,
+    runtime::{ListenerId, supervisor::ListenerRegistry},
+  };
 
   /// A poisoned listener registry reports the registry's named internal
   /// error, so the lock-poison diagnostic stays uniform with the other

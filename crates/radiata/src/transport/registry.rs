@@ -853,7 +853,8 @@ mod tests {
     assert_eq!(bound.selector().as_str(), "tls");
     assert_ne!(bound.port(), Some(0));
 
-    let generation = crate::identity::id::GenerationId::parse("gen-000000000000000000042").unwrap();
+    let generation =
+      crate::identity::credential::GenerationId::parse("gen-000000000000000000042").unwrap();
     let generation_hint = super::MergeHint::new(generation.clone());
     let hint_provider = move || Some(generation_hint.clone());
     let (client, accepted) =

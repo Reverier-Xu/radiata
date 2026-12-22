@@ -43,7 +43,7 @@ use std::{
 
 use crate::{
   ConnectivityStatus, Error, LabelKey, LabelSet, MemberPage, NodeId, PageCursor, QualifiedTag,
-  Result, RoutingPolicy, TraceId,
+  Result, RoutingPolicy,
   api::{BoxFuture, insert_once},
   label::validate_bounded_value,
   membership::{descriptor_namespace, member_view, page::decode_stored_row},
@@ -61,6 +61,7 @@ pub(crate) mod trace;
 
 pub(crate) use graph::{RouteOutcome, TopologyGraph};
 pub(crate) use table::{RouteTable, insert_route, record_terminal_failure};
+pub use trace::TraceId;
 
 /// The maximum byte length of one selector input. The bound keeps parsing
 /// work finite and independent of caller payloads; longer inputs are

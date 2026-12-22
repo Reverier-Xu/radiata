@@ -34,14 +34,22 @@ use minicbor::{Decode, Encode};
 
 use crate::{
   CommitOutcome, Digest, Error, ErrorKind, NodeId, Result, StoreExpectation, StoreKey,
-  StoreNamespace, StoreOperation, StoreValue, TraceId, TransactionId,
+  StoreNamespace, StoreOperation, StoreValue, TransactionId,
   api::Entropy,
+  identity::id::{Id, IdFamily, IdGenerator, Sealed},
   packet::RouteState,
   protocol::{CONTROL_CBOR_LIMITS, decode_canonical_strict, encode_canonical},
   provider::{commit_verdict, snapshot_expectation},
   storage::{MetadataStore, families},
   time::{WallClock, from_millis, to_millis},
 };
+
+pub struct TraceFamily;
+impl Sealed for TraceFamily {}
+impl IdFamily for TraceFamily {
+  const GENERATOR: IdGenerator = IdGenerator::new("TraceId", "trace", "trace id");
+}
+pub type TraceId = Id<TraceFamily>;
 
 /// The durable schema and namespace of one route-trace record.
 pub(crate) const TRACE_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/route-trace";

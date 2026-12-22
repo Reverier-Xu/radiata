@@ -28,13 +28,59 @@ use tokio::sync::{mpsc, watch};
 
 use crate::{
   BoxFuture, Error, ErrorKind, IssuedMergeCredential, LabelSet, NodeHandle, NodeId, QualifiedTag,
-  ResourceView, ResourceWrite, Result, TaskId,
+  ResourceView, ResourceWrite, Result,
+  identity::id::{Id, IdFamily, IdGenerator, Sealed},
   paging::{MAX_VIEW_PAGE_ITEMS, finish_page, page_keys},
   view::{
     LeaveOutcome, ListenerView, MemberView, MergeView, ReceiptRetentionReport, RecoveryView,
     ResourceMutationView, RevokeOutcome, TaskPage, TaskView,
   },
 };
+
+pub struct TaskFamily;
+impl Sealed for TaskFamily {}
+impl IdFamily for TaskFamily {
+  const GENERATOR: IdGenerator = IdGenerator::new("TaskId", "task", "task id");
+}
+pub type TaskId = Id<TaskFamily>;
+
+#[cfg(test)]
+mod task_id_tests {
+  use super::TaskId;
+  use crate::{ErrorKind, identity::testing::SequenceEntropy};
+
+  #[test]
+  fn task_ids_round_trip_their_canonical_shape() {
+    let id = TaskId::from_value(7).expect("deterministic id");
+    assert!(id.as_str().starts_with("task-"));
+    assert_eq!(id.as_str().len(), "task-".len() + 21);
+    assert_eq!(TaskId::parse(id.as_str()).ok(), Some(id.clone()));
+    assert_eq!(id.to_string(), id.as_str());
+  }
+
+  #[test]
+  fn task_id_validation_rejects_other_families_and_malformed_suffixes() {
+    let error = TaskId::parse("txn-000000000000000000001").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert_eq!(error.context(), "task id");
+    for value in [
+      "task-00000000000000000000",
+      "task-000000000000000000001x",
+      "task_000000000000000000001",
+      "task-00000000000000000000A",
+    ] {
+      assert!(TaskId::parse(value).is_err(), "{value}");
+    }
+  }
+
+  #[test]
+  fn random_generation_produces_parseable_task_ids() {
+    let entropy = SequenceEntropy::default();
+    let id = TaskId::generate(&entropy).expect("task id");
+    assert_eq!(TaskId::parse(id.as_str()).unwrap(), id);
+    assert_eq!(entropy.fills(), 1);
+  }
+}
 
 /// The canonical-CBOR payloads behind [`TaskOutput`].
 pub(crate) mod output;

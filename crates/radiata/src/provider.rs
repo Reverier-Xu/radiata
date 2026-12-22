@@ -2,14 +2,21 @@ use std::{fmt, sync::Arc};
 
 use sha2::{Digest as ShaDigest, Sha256};
 
-pub use crate::identity::id::KeyOperationId;
 use crate::{
   BoxFuture, Digest, Error, ProviderErrorContext, ProviderErrorKind, PublicKey, QualifiedTag,
   Result, Signature, TransactionId,
+  identity::id::{Id, IdFamily, IdGenerator, Sealed},
 };
 
 const STORE_VALUE_DOMAIN: &str = "radiata/store-value/v1";
 const STORE_TRANSACTION_DOMAIN: &str = "radiata/store-transaction/v1";
+
+pub struct KeyOperationFamily;
+impl Sealed for KeyOperationFamily {}
+impl IdFamily for KeyOperationFamily {
+  const GENERATOR: IdGenerator = IdGenerator::new("KeyOperationId", "keyop", "key operation id");
+}
+pub type KeyOperationId = Id<KeyOperationFamily>;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct KeyCapabilities {

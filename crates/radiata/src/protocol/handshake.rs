@@ -64,7 +64,7 @@ use super::{
 };
 use crate::{
   Digest, Error, FeatureTag, NodeId, PublicKey, Signature, hex,
-  identity::id::GenerationId,
+  identity::credential::GenerationId,
   protocol::{
     signature::{body_digest, signature_message, verify_strict},
     wire::MAGIC as PROTOCOL_MAGIC,

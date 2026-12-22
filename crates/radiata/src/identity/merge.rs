@@ -17,13 +17,15 @@
 use std::sync::Arc;
 
 use super::{
+  credential::GenerationId,
+  id::{Id, IdFamily, IdGenerator, Sealed},
   lifecycle::{
     CommitWithReconcile, LocalIdentityContext, cleanup_pending_exact, commit_with_reconcile,
     discover_local_identity, discovery_corrupt, recover_journal_prologue,
   },
   records::{
-    CredentialUse, GenerationId, IdentityBinding, JournalPurpose, MergeGrant, MergeId,
-    credential_use_key, identity_binding_key, local_identity_key, merge_grant_key,
+    CredentialUse, IdentityBinding, JournalPurpose, MergeGrant, credential_use_key,
+    identity_binding_key, local_identity_key, merge_grant_key,
   },
   signature::{MERGE_GRANT_DOMAIN, signature_message},
 };
@@ -37,6 +39,13 @@ use crate::{
     receipt::{ReceiptReferenceChange, ReceiptReferenceToken},
   },
 };
+
+pub struct MergeFamily;
+impl Sealed for MergeFamily {}
+impl IdFamily for MergeFamily {
+  const GENERATOR: IdGenerator = IdGenerator::new("MergeId", "merge", "merge id");
+}
+pub(crate) type MergeId = Id<MergeFamily>;
 
 /// Opens one stored row's payload, classifying envelope failures as
 /// discovery corruption exactly like the record decoders they precede:
@@ -685,16 +694,16 @@ mod tests {
   use tokio::sync::Notify;
 
   use super::{
-    MergeAdoptionState, MergeProposal, MergeState, adopt_merge, commit_merge, merge_adoption_state,
-    merge_state,
+    MergeAdoptionState, MergeId, MergeProposal, MergeState, adopt_merge, commit_merge,
+    merge_adoption_state, merge_state,
   };
   use crate::{
     ErrorKind, PublicKey,
     identity::{
+      credential::GenerationId,
       lifecycle::{LocalIdentityContext, ensure_self_binding},
       records::{
-        CredentialUse, GenerationId, MergeGrant, MergeId, credential_use_key, identity_binding_key,
-        merge_grant_key,
+        CredentialUse, MergeGrant, credential_use_key, identity_binding_key, merge_grant_key,
       },
       signature::MERGE_GRANT_DOMAIN,
       testing::{

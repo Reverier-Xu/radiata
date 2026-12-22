@@ -11,6 +11,15 @@ pub(crate) mod pending;
 mod queue;
 pub(crate) mod stream;
 
+use crate::identity::id::{Id, IdFamily, IdGenerator, Sealed};
+
+pub struct SessionFamily;
+impl Sealed for SessionFamily {}
+impl IdFamily for SessionFamily {
+  const GENERATOR: IdGenerator = IdGenerator::new("SessionId", "session", "session id");
+}
+pub type SessionId = Id<SessionFamily>;
+
 pub(crate) use driver::{EstablishedSession, SessionDriver};
 pub(crate) use inbound::{DeliveryLeg, LocalLeg};
 

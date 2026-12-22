@@ -18,7 +18,7 @@ use tokio_tungstenite::{WebSocketStream, tungstenite::Message as WsMessage};
 use super::{CHANNEL_BINDING_LEN, Connection, EXPORTER_LABEL, FrameRules};
 use crate::{
   ErrorKind, Result,
-  identity::id::GenerationId,
+  identity::credential::GenerationId,
   transport::{
     cert::EphemeralCertificate,
     framing::MergeHint,

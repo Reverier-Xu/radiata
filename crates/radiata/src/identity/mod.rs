@@ -19,5 +19,4 @@ pub(crate) mod trust;
 mod value;
 
 pub use credential::{IssuedMergeCredential, MergeCredential};
-pub use id::{ListenerId, NodeId, SessionId, TaskId, TraceId, TransactionId};
 pub use value::{Digest, PublicKey, Signature};

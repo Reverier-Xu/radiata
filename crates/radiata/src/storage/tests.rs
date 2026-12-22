@@ -944,3 +944,46 @@ fn the_resource_register_is_declared_publicly_readable() {
     );
   }
 }
+
+#[test]
+fn transaction_ids_round_trip_their_canonical_shape() {
+  let id = TransactionId::from_value(7).expect("deterministic id");
+  assert!(id.as_str().starts_with("txn-"));
+  assert_eq!(id.as_str().len(), "txn-".len() + 21);
+  assert_eq!(TransactionId::parse(id.as_str()).ok(), Some(id.clone()));
+  assert_eq!(id.to_string(), id.as_str());
+}
+
+#[test]
+fn transaction_id_validation_rejects_other_families_and_malformed_suffixes() {
+  let error = TransactionId::parse("task-000000000000000000001").unwrap_err();
+  assert_eq!(error.kind(), ErrorKind::InvalidInput);
+  assert_eq!(error.context(), "transaction id");
+  for value in [
+    "txn-00000000000000000000",
+    "txn-000000000000000000001x",
+    "txn_000000000000000000001",
+    "txn-00000000000000000000A",
+  ] {
+    assert!(TransactionId::parse(value).is_err(), "{value}");
+  }
+}
+
+#[test]
+fn deterministic_transaction_values_reduce_explicitly_into_the_suffix_space() {
+  let suffix_space = 36_u128.pow(21);
+  let zero = TransactionId::from_value(0).expect("zero");
+  let wrapped = TransactionId::from_value(suffix_space).expect("wrapped");
+  assert_eq!(zero, wrapped);
+  let five = TransactionId::from_value(5).expect("five");
+  let wrapped_five = TransactionId::from_value(suffix_space + 5).expect("wrapped five");
+  assert_eq!(five, wrapped_five);
+}
+
+#[test]
+fn random_transaction_generation_produces_parseable_ids() {
+  let entropy = crate::identity::testing::SequenceEntropy::default();
+  let id = TransactionId::generate(&entropy).expect("transaction id");
+  assert_eq!(TransactionId::parse(id.as_str()).unwrap(), id);
+  assert_eq!(entropy.fills(), 1);
+}

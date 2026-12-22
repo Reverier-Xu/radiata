@@ -34,7 +34,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use super::connection::{FrameRules, Message, SharedWrite, encode_frame_into};
 use crate::{
   Error, ProviderErrorContext, ProviderErrorKind, Result,
-  identity::id::GenerationId,
+  identity::credential::GenerationId,
   protocol::{PRELUDE_LEN, Prelude, check_frame},
 };
 
@@ -257,7 +257,7 @@ mod tests {
   use super::{
     FrameRules, MergeHint, RawFrame, SharedWrite, read_frame, write_data, write_hint, write_ping,
   };
-  use crate::{Result, identity::id::GenerationId};
+  use crate::{Result, identity::credential::GenerationId};
 
   fn rules() -> FrameRules {
     FrameRules {

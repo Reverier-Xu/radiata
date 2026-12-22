@@ -1,10 +1,9 @@
 use std::{collections::BTreeMap, time::SystemTime};
 
 use crate::{
-  Digest, Endpoint, Error, ErrorKind, FeatureTag, LabelKey, LabelSet, LabelValue, NodeId,
-  PageCursor, PublicKey, QualifiedTag, ResourceLabels, ResourceName, ResourceVersion, Result,
-  TaskError, TaskId, TaskKind, TaskOrdinal, TaskOutput, TaskPhase,
-  identity::{ListenerId, SessionId},
+  Digest, Endpoint, Error, ErrorKind, FeatureTag, LabelKey, LabelSet, LabelValue, ListenerId,
+  NodeId, PageCursor, PublicKey, QualifiedTag, ResourceLabels, ResourceName, ResourceVersion,
+  Result, SessionId, TaskError, TaskId, TaskKind, TaskOrdinal, TaskOutput, TaskPhase,
   task::TaskStatusRecord,
 };
 

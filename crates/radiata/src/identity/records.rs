@@ -4,10 +4,11 @@ use minicbor::{Decode, Encode, bytes::ByteVec};
 
 use super::{
   canonical::canonical_record,
+  credential::GenerationId,
   lifecycle::LocalIdentityContext,
+  merge::MergeId,
   signature::{MERGE_GRANT_DOMAIN, signature_message, verify_strict},
 };
-pub(crate) use crate::identity::id::{GenerationId, MergeId};
 use crate::{
   BoxFuture, Error, KeyHandle, KeyOperationId, NodeId, PublicKey, Result, Signature,
   StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreRevision, StoreValue,

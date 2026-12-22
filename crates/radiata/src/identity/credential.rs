@@ -19,8 +19,16 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use secrecy::{ExposeSecret, SecretBox, SecretString};
 use zeroize::Zeroizing;
 
-use super::records::GenerationId;
+use super::id::{Id, IdFamily, IdGenerator, Sealed};
 use crate::{Error, Result, api::Entropy};
+
+pub struct GenerationFamily;
+impl Sealed for GenerationFamily {}
+impl IdFamily for GenerationFamily {
+  const GENERATOR: IdGenerator =
+    IdGenerator::new("GenerationId", "gen", "credential generation id");
+}
+pub(crate) type GenerationId = Id<GenerationFamily>;
 
 const PREFIX: &str = "join_";
 const BODY_LEN: usize = 32;

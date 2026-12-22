@@ -77,6 +77,8 @@ mod sealed {
   pub trait Sealed {}
 }
 
+pub(crate) use sealed::Sealed;
+
 /// The generation and validation policy of one identifier family.
 ///
 /// The generator owns the prefix, error context, suffix format, and
@@ -116,10 +118,11 @@ impl IdGenerator {
 /// A family of canonical prefixed identifier values.
 ///
 /// The trait is sealed: only the crate's own identifier families define
-/// a prefix and a generator. Each family declares exactly one
+/// a prefix and a generator. Each concrete family lives in the domain
+/// module that owns the identifier and declares exactly one
 /// [`IdGenerator`] constant; parsing, validation, display, ordering, and
 /// generation are implemented once on [`Id`].
-pub trait IdFamily: sealed::Sealed + 'static {
+pub trait IdFamily: Sealed + 'static {
   const GENERATOR: IdGenerator;
 }
 
@@ -226,70 +229,6 @@ impl<F: IdFamily> FromStr for Id<F> {
   }
 }
 
-pub struct NodeFamily;
-impl sealed::Sealed for NodeFamily {}
-impl IdFamily for NodeFamily {
-  const GENERATOR: IdGenerator = IdGenerator::new("NodeId", "node", "node id");
-}
-pub type NodeId = Id<NodeFamily>;
-
-pub struct TraceFamily;
-impl sealed::Sealed for TraceFamily {}
-impl IdFamily for TraceFamily {
-  const GENERATOR: IdGenerator = IdGenerator::new("TraceId", "trace", "trace id");
-}
-pub type TraceId = Id<TraceFamily>;
-
-pub struct TransactionFamily;
-impl sealed::Sealed for TransactionFamily {}
-impl IdFamily for TransactionFamily {
-  const GENERATOR: IdGenerator = IdGenerator::new("TransactionId", "txn", "transaction id");
-}
-pub type TransactionId = Id<TransactionFamily>;
-
-pub struct ListenerFamily;
-impl sealed::Sealed for ListenerFamily {}
-impl IdFamily for ListenerFamily {
-  const GENERATOR: IdGenerator = IdGenerator::new("ListenerId", "listener", "listener id");
-}
-pub type ListenerId = Id<ListenerFamily>;
-
-pub struct SessionFamily;
-impl sealed::Sealed for SessionFamily {}
-impl IdFamily for SessionFamily {
-  const GENERATOR: IdGenerator = IdGenerator::new("SessionId", "session", "session id");
-}
-pub type SessionId = Id<SessionFamily>;
-
-pub struct TaskFamily;
-impl sealed::Sealed for TaskFamily {}
-impl IdFamily for TaskFamily {
-  const GENERATOR: IdGenerator = IdGenerator::new("TaskId", "task", "task id");
-}
-pub type TaskId = Id<TaskFamily>;
-
-pub struct KeyOperationFamily;
-impl sealed::Sealed for KeyOperationFamily {}
-impl IdFamily for KeyOperationFamily {
-  const GENERATOR: IdGenerator = IdGenerator::new("KeyOperationId", "keyop", "key operation id");
-}
-pub type KeyOperationId = Id<KeyOperationFamily>;
-
-pub struct GenerationFamily;
-impl sealed::Sealed for GenerationFamily {}
-impl IdFamily for GenerationFamily {
-  const GENERATOR: IdGenerator =
-    IdGenerator::new("GenerationId", "gen", "credential generation id");
-}
-pub(crate) type GenerationId = Id<GenerationFamily>;
-
-pub struct MergeFamily;
-impl sealed::Sealed for MergeFamily {}
-impl IdFamily for MergeFamily {
-  const GENERATOR: IdGenerator = IdGenerator::new("MergeId", "merge", "merge id");
-}
-pub(crate) type MergeId = Id<MergeFamily>;
-
 /// Validates one canonical prefixed identifier: exact `prefix`, one
 /// `-` separator, and [`RANDOM_SUFFIX_LEN`] lowercase alphanumeric
 /// characters. Shared by every identifier family so the naming rules
@@ -315,53 +254,57 @@ const fn is_suffix_char(byte: u8) -> bool {
 
 #[cfg(test)]
 mod tests {
-  use super::{RANDOM_SUFFIX_LEN, SUFFIX_SPACE, TaskId, TransactionId};
+  use super::{Id, IdFamily, IdGenerator, RANDOM_SUFFIX_LEN, SUFFIX_SPACE, Sealed};
   use crate::{ErrorKind, identity::testing::SequenceEntropy};
+
+  struct TestFamily;
+  impl Sealed for TestFamily {}
+  impl IdFamily for TestFamily {
+    const GENERATOR: IdGenerator = IdGenerator::new("TestId", "test", "test id");
+  }
+  type TestId = Id<TestFamily>;
 
   #[test]
   fn ids_round_trip_their_canonical_shape() {
-    let id = TaskId::from_value(7).expect("deterministic id");
-    assert!(id.as_str().starts_with("task-"));
-    assert_eq!(id.as_str().len(), "task-".len() + RANDOM_SUFFIX_LEN);
-    assert_eq!(TaskId::parse(id.as_str()).ok(), Some(id.clone()));
+    let id = TestId::from_value(7).expect("deterministic id");
+    assert!(id.as_str().starts_with("test-"));
+    assert_eq!(id.as_str().len(), "test-".len() + RANDOM_SUFFIX_LEN);
+    assert_eq!(TestId::parse(id.as_str()).ok(), Some(id.clone()));
     assert_eq!(id.to_string(), id.as_str());
   }
 
   #[test]
   fn validation_rejects_other_families_and_malformed_suffixes() {
-    let error = TaskId::parse("txn-000000000000000000001").unwrap_err();
+    let error = TestId::parse("other-000000000000000000001").unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidInput);
-    assert_eq!(error.context(), "task id");
+    assert_eq!(error.context(), "test id");
     for value in [
-      "task-00000000000000000000",
-      "task-000000000000000000001x",
-      "task_000000000000000000001",
-      "task-00000000000000000000A",
+      "test-00000000000000000000",
+      "test-000000000000000000001x",
+      "test_000000000000000000001",
+      "test-00000000000000000000A",
     ] {
-      assert!(TaskId::parse(value).is_err(), "{value}");
+      assert!(TestId::parse(value).is_err(), "{value}");
     }
   }
 
   #[test]
   fn deterministic_values_reduce_explicitly_into_the_suffix_space() {
-    let zero = TransactionId::from_value(0).expect("zero");
-    let wrapped = TransactionId::from_value(SUFFIX_SPACE).expect("wrapped");
+    let zero = TestId::from_value(0).expect("zero");
+    let wrapped = TestId::from_value(SUFFIX_SPACE).expect("wrapped");
     assert_eq!(zero, wrapped);
-    let five = TransactionId::from_value(5).expect("five");
-    let wrapped_five = TransactionId::from_value(SUFFIX_SPACE + 5).expect("wrapped five");
+    let five = TestId::from_value(5).expect("five");
+    let wrapped_five = TestId::from_value(SUFFIX_SPACE + 5).expect("wrapped five");
     assert_eq!(five, wrapped_five);
   }
 
   #[test]
   fn random_generation_produces_parseable_ids() {
     let entropy = SequenceEntropy::default();
-    let task = TaskId::generate(&entropy).expect("task id");
-    let transaction = TransactionId::generate(&entropy).expect("transaction id");
-    assert_eq!(TaskId::parse(task.as_str()).unwrap(), task);
-    assert_eq!(
-      TransactionId::parse(transaction.as_str()).unwrap(),
-      transaction
-    );
+    let first = TestId::generate(&entropy).expect("first id");
+    let second = TestId::generate(&entropy).expect("second id");
+    assert_eq!(TestId::parse(first.as_str()).unwrap(), first);
+    assert_eq!(TestId::parse(second.as_str()).unwrap(), second);
     assert_eq!(entropy.fills(), 2);
   }
 }

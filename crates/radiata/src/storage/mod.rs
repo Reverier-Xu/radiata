@@ -11,10 +11,18 @@ use self::receipt::{
 use crate::time::HostWallClock;
 use crate::{
   CommitOutcome, CommitReceipt, Digest, Error, ErrorKind, ProviderErrorContext, ProviderErrorKind,
-  ReconcileOutcome, Result, StoreRequirements, StoreValue, TransactionId,
+  ReconcileOutcome, Result, StoreRequirements, StoreValue,
+  identity::id::{Id, IdFamily, IdGenerator, Sealed},
   provider::{Storage, StorageFactory, StoreSnapshot},
   time::WallClock,
 };
+
+pub struct TransactionFamily;
+impl Sealed for TransactionFamily {}
+impl IdFamily for TransactionFamily {
+  const GENERATOR: IdGenerator = IdGenerator::new("TransactionId", "txn", "transaction id");
+}
+pub type TransactionId = Id<TransactionFamily>;
 
 /// The bounded wait for the single commit slot: internal committers are
 /// short, so an entry wait queues a concurrent caller. Keep it well under
