@@ -189,6 +189,20 @@ impl Node {
   }
 }
 
+/// The exact-topology lane's config: `NodeConfig::new()` leaves the
+/// degree target derived, and the derived target for four members is
+/// `k(4) = 3`, the full mesh. The chain this suite builds cuts A-C and
+/// A-D, so any degree-maintenance tick inside the settle window re-dials
+/// both (the plane dials every unconnected member: an intentional
+/// disconnect is not an exclusion) and puts the mesh back. The degree
+/// cadence is quieted exactly like the other exact-topology suites, so
+/// the assertion is not a wall-clock lottery against the `{0,30}` tick.
+fn test_config() -> NodeConfig {
+  NodeConfig::new()
+    .with_degree_schedule("{*}-{*}-{*}T{0}:{0}:{0}Z")
+    .unwrap()
+}
+
 async fn start_node(seed: u64, collector: Arc<Collector>) -> Node {
   let keys = Arc::new(ScriptedKeys::full_at(1_200_000 + seed * 1_000));
   let factory: Arc<dyn radiata::extension::StorageFactory> =
@@ -206,7 +220,7 @@ async fn start_node(seed: u64, collector: Arc<Collector>) -> Node {
     .unwrap();
   let handle = NodeBuilder::new(factory)
     .keys(keys)
-    .config(NodeConfig::new())
+    .config(test_config())
     .extensions(registry)
     .start()
     .await
