@@ -223,7 +223,7 @@ pub(super) async fn sweep_trace_records(
 pub(super) async fn sweep_resource_removals(
   store: &MetadataStore, retention: Duration, cap: usize,
 ) -> Result<()> {
-  resource_retention::sweep_removed_ctx(store, &HostWallClock, retention, cap)
+  resource_retention::sweep_removed(store, &HostWallClock, retention, cap)
     .await
     .map(|_| ())
 }
@@ -241,8 +241,8 @@ pub(super) async fn sweep_receipts(store: &MetadataStore) -> Result<()> {
 pub(super) async fn sweep_collected_tombstones(
   store: &MetadataStore, entropy: &dyn Entropy,
 ) -> Result<()> {
-  match cleanup::latest_checkpoint_millis_ctx(store).await {
-    Ok(Some(watermark)) => sweep::collect_checkpoint_watermark_ctx(store, entropy, watermark)
+  match cleanup::latest_checkpoint_millis(store).await {
+    Ok(Some(watermark)) => sweep::collect_checkpoint_watermark(store, entropy, watermark)
       .await
       .map(|_| ()),
     Ok(None) => Ok(()),

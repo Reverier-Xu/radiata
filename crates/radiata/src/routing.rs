@@ -1697,7 +1697,7 @@ mod tests {
       } else {
         labels(&[("zone", "core")])
       };
-      crate::membership::store::store_descriptor_ctx(
+      crate::membership::store::store_descriptor(
         &store,
         &crate::api::SystemEntropy,
         &descriptor_with_labels(index, 1, set),

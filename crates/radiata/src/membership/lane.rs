@@ -57,12 +57,12 @@ impl Lane for DescriptorsLane {
   }
 
   fn apply<'a>(
-    &self, ctx: &'a LaneContext<'a>, rows: &'a LaneRows, _source: Option<&'a NodeId>,
+    &self, lane: &'a LaneContext<'a>, rows: &'a LaneRows, _source: Option<&'a NodeId>,
     _runtime: Option<&'a RuntimeClient>, _sessions: &'a SessionTable,
     _authorization: &'a AuthorizationBoundary,
   ) -> BoxFuture<'a, Result<LaneOutcome>> {
     Box::pin(async move {
-      let store = ctx.context.store();
+      let store = lane.identity.store();
       // Row-level fault tolerance, the scan side's corrupt-row policy:
       // one undecodable or misattributed row skips with a typed reason,
       // because a whole-batch error would wedge the derived-view repair
@@ -98,7 +98,7 @@ impl Lane for DescriptorsLane {
           None,
         )?;
         let (installed, skipped) =
-          store::apply_descriptor_batch_ctx(store, ctx.entropy.as_ref(), &page).await?;
+          store::apply_descriptor_batch(store, lane.entropy.as_ref(), &page).await?;
         skipped_ids.extend(skipped);
         for index in chunk {
           let descriptor = &decoded[*index].1;
@@ -107,7 +107,7 @@ impl Lane for DescriptorsLane {
             // descriptor exists on this peer only because these rows
             // carried it.
             descriptor_installed(descriptor.node().as_str(), descriptor.revision());
-            sync::member_changed(ctx.events, ctx.revision, descriptor.node().clone());
+            sync::member_changed(lane.events, lane.revision, descriptor.node().clone());
           }
         }
       }

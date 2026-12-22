@@ -46,7 +46,7 @@ tokio = { version = "1.54", features = ["rt-multi-thread", "macros"] }
 ```
 
 The default feature set enables the production `redb` storage adapter. `audit` (structured
-semantic-path events used by the scenario fuzz harness) is opt-in. Rust 1.99 or newer is required.
+semantic-path events used by the scenario fuzz harness) is opt-in. Rust 1.100 or newer is required.
 
 ## Quick start
 

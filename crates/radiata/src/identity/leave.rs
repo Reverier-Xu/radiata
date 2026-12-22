@@ -238,7 +238,7 @@ pub(crate) fn leave_record_key(node: &NodeId) -> StoreKey {
 /// re-exclude the node nor resurrect the old identity. A subject without
 /// a retained binding still persists (the evidence converges ahead of
 /// the binding lanes), exactly like a cleanup tombstone does.
-pub(crate) async fn persist_leave_record_ctx(
+pub(crate) async fn persist_leave_record(
   store: &MetadataStore, entropy: &dyn Entropy, record: &LeaveRecord,
 ) -> Result<()> {
   let _permit = store.write_permit().await;
@@ -268,21 +268,27 @@ pub(crate) async fn persist_leave_record_ctx(
 }
 
 /// Whether `node` has a leave record in the local store.
-pub(crate) async fn is_left_ctx(store: &MetadataStore, node: &NodeId) -> Result<bool> {
+pub(crate) async fn is_left(store: &MetadataStore, node: &NodeId) -> Result<bool> {
   records::key_present(store, &leave_namespace()?, &leave_record_key(node)).await
 }
 
 /// Every known leave record's node, for exclusion sweeps.
-pub(crate) async fn left_nodes_ctx(store: &MetadataStore) -> Result<BTreeSet<NodeId>> {
-  Ok(records::collect_subjects(
-    &known_leave_records_ctx(store, usize::MAX).await?,
+pub(crate) async fn left_nodes(store: &MetadataStore) -> Result<BTreeSet<NodeId>> {
+  records::known_subjects(
+    store,
+    leave_namespace()?,
+    intent_key_skip,
+    LeaveRecord::decode,
     LeaveRecord::node,
-  ))
+  )
+  .await
 }
 
-/// The known leave records, oldest first, bounded by `cap`. The intent
-/// singleton key never decodes as a record and is skipped.
-pub(crate) async fn known_leave_records_ctx(
+/// The known leave records, oldest first, bounded by `cap`: the
+/// test-facing view of the family's rows. The intent singleton key never
+/// decodes as a record and is skipped.
+#[cfg(test)]
+pub(crate) async fn known_leave_records(
   store: &MetadataStore, cap: usize,
 ) -> Result<Vec<LeaveRecord>> {
   records::scan_decoded_records(
@@ -352,7 +358,7 @@ pub(crate) async fn journal_leave(
   }
   let (stored, intent) = begin_intent(context, entropy).await?;
   let record = sign_leave_record(context, keys).await?;
-  persist_leave_record_ctx(store, entropy, &record).await?;
+  persist_leave_record(store, entropy, &record).await?;
   Ok(JournaledLeave {
     record,
     stored,
@@ -749,7 +755,7 @@ async fn ensure_journaled_record(
     return Err(super::lifecycle::discovery_corrupt());
   }
   let record = sign_leave_record(context, keys).await?;
-  persist_leave_record_ctx(store, entropy, &record).await
+  persist_leave_record(store, entropy, &record).await
 }
 
 #[cfg(test)]
@@ -757,9 +763,8 @@ mod tests {
   use std::{sync::Arc, time::Duration};
 
   use super::{
-    LeaveIntent, LeaveRecord, discover_leave_intent, execute, is_left_ctx, known_leave_records_ctx,
-    left_nodes_ctx, persist_leave_record_ctx, resume_if_pending, sign_leave_record,
-    wipe_namespaces,
+    LeaveIntent, LeaveRecord, discover_leave_intent, execute, is_left, known_leave_records,
+    left_nodes, persist_leave_record, resume_if_pending, sign_leave_record, wipe_namespaces,
   };
   use crate::{
     ErrorKind, Result, StoreExpectation, StoreOperation, StoreValue, TransactionId,
@@ -878,22 +883,17 @@ mod tests {
       .unwrap();
     let node = record.node().clone();
 
-    assert!(!is_left_ctx(context.store(), &node).await.unwrap());
-    persist_leave_record_ctx(context.store(), entropy.as_ref(), &record)
+    assert!(!is_left(context.store(), &node).await.unwrap());
+    persist_leave_record(context.store(), entropy.as_ref(), &record)
       .await
       .unwrap();
-    persist_leave_record_ctx(context.store(), entropy.as_ref(), &record)
+    persist_leave_record(context.store(), entropy.as_ref(), &record)
       .await
       .unwrap();
-    assert!(is_left_ctx(context.store(), &node).await.unwrap());
-    assert!(
-      left_nodes_ctx(context.store())
-        .await
-        .unwrap()
-        .contains(&node)
-    );
+    assert!(is_left(context.store(), &node).await.unwrap());
+    assert!(left_nodes(context.store()).await.unwrap().contains(&node));
     assert_eq!(
-      known_leave_records_ctx(context.store(), 64)
+      known_leave_records(context.store(), 64)
         .await
         .unwrap()
         .len(),
@@ -907,12 +907,12 @@ mod tests {
       record.timestamp_millis(),
       crate::Signature::from_bytes([0x5A; 64]),
     );
-    let error = persist_leave_record_ctx(context.store(), entropy.as_ref(), &divergent)
+    let error = persist_leave_record(context.store(), entropy.as_ref(), &divergent)
       .await
       .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::AuthenticationFailed);
     assert_eq!(
-      known_leave_records_ctx(context.store(), 64)
+      known_leave_records(context.store(), 64)
         .await
         .unwrap()
         .len(),
@@ -967,20 +967,20 @@ mod tests {
     for index in 0..batch as u128 {
       let subject = node(8_000 + index);
       let record = stamped_leave_record(&context, &keys, &subject, 9_000).await;
-      persist_leave_record_ctx(context.store(), entropy.as_ref(), &record)
+      persist_leave_record(context.store(), entropy.as_ref(), &record)
         .await
         .unwrap();
     }
     let stale_subject = node(8_000 + batch as u128);
     let stale = stamped_leave_record(&context, &keys, &stale_subject, 1_000).await;
-    persist_leave_record_ctx(context.store(), entropy.as_ref(), &stale)
+    persist_leave_record(context.store(), entropy.as_ref(), &stale)
       .await
       .unwrap();
-    assert!(is_left_ctx(context.store(), &stale_subject).await.unwrap());
+    assert!(is_left(context.store(), &stale_subject).await.unwrap());
 
     // The sweep walks past the entire fresh head (an over-window record
     // consumes no batch budget) and collects the stale tail.
-    let collected = crate::identity::sweep::collect_checkpoint_watermark_ctx(
+    let collected = crate::identity::sweep::collect_checkpoint_watermark(
       context.store(),
       entropy.as_ref(),
       5_000,
@@ -988,8 +988,8 @@ mod tests {
     .await
     .unwrap();
     assert_eq!(collected, 1);
-    assert!(!is_left_ctx(context.store(), &stale_subject).await.unwrap());
-    assert!(is_left_ctx(context.store(), &head_subject).await.unwrap());
+    assert!(!is_left(context.store(), &stale_subject).await.unwrap());
+    assert!(is_left(context.store(), &head_subject).await.unwrap());
   }
 
   /// The leave-side GC contract on one subject, end to end at the store
@@ -1008,7 +1008,7 @@ mod tests {
         merge::{MergeProposal, commit_merge},
         records::{GenerationId, MergeId},
         testing::scripted_signing,
-        trust::store::{adopt_binding_ctx, trusted_binding, trusted_bindings},
+        trust::store::{adopt_binding, trusted_binding, trusted_bindings},
       },
     };
 
@@ -1021,7 +1021,7 @@ mod tests {
     let subject = node(8_100);
     let old_signing = scripted_signing(81);
     let old_key = PublicKey::from_bytes(old_signing.verifying_key().to_bytes());
-    adopt_binding_ctx(context.store(), entropy.as_ref(), &subject, &old_key)
+    adopt_binding(context.store(), entropy.as_ref(), &subject, &old_key)
       .await
       .unwrap();
 
@@ -1040,7 +1040,7 @@ mod tests {
         crate::Signature::from_bytes(signature.to_bytes()),
       )
     };
-    persist_leave_record_ctx(context.store(), entropy.as_ref(), &record)
+    persist_leave_record(context.store(), entropy.as_ref(), &record)
       .await
       .unwrap();
 
@@ -1058,7 +1058,7 @@ mod tests {
     // subject carries neither terminal evidence nor a resolvable
     // binding.
     assert_eq!(
-      crate::identity::sweep::collect_checkpoint_watermark_ctx(
+      crate::identity::sweep::collect_checkpoint_watermark(
         context.store(),
         entropy.as_ref(),
         5_000
@@ -1067,7 +1067,7 @@ mod tests {
       .unwrap(),
       1
     );
-    assert!(!is_left_ctx(context.store(), &subject).await.unwrap());
+    assert!(!is_left(context.store(), &subject).await.unwrap());
     assert_eq!(
       trusted_binding(context.store(), &subject)
         .await
@@ -1086,10 +1086,10 @@ mod tests {
     // convergent evidence (the binding lanes may still be behind) and
     // re-collected by the next pass, never a resurrection: the old key
     // still resolves to nothing.
-    persist_leave_record_ctx(context.store(), entropy.as_ref(), &record)
+    persist_leave_record(context.store(), entropy.as_ref(), &record)
       .await
       .unwrap();
-    assert!(is_left_ctx(context.store(), &subject).await.unwrap());
+    assert!(is_left(context.store(), &subject).await.unwrap());
     assert!(
       !trusted_bindings(context.store())
         .await
@@ -1097,7 +1097,7 @@ mod tests {
         .contains_key(&subject)
     );
     assert_eq!(
-      crate::identity::sweep::collect_checkpoint_watermark_ctx(
+      crate::identity::sweep::collect_checkpoint_watermark(
         context.store(),
         entropy.as_ref(),
         5_000
@@ -1106,7 +1106,7 @@ mod tests {
       .unwrap(),
       1
     );
-    assert!(!is_left_ctx(context.store(), &subject).await.unwrap());
+    assert!(!is_left(context.store(), &subject).await.unwrap());
 
     // The revival path: a fresh merge under a new key installs the new
     // binding: the only resurrection the contract allows.
@@ -1129,13 +1129,13 @@ mod tests {
     // against the re-bound subject, refused, no re-exclusion, no
     // resurrection.
     assert_eq!(
-      persist_leave_record_ctx(context.store(), entropy.as_ref(), &record)
+      persist_leave_record(context.store(), entropy.as_ref(), &record)
         .await
         .unwrap_err()
         .kind(),
       ErrorKind::NotTrusted
     );
-    assert!(!is_left_ctx(context.store(), &subject).await.unwrap());
+    assert!(!is_left(context.store(), &subject).await.unwrap());
     assert_eq!(
       trusted_binding(context.store(), &subject).await.unwrap(),
       new_key
@@ -1343,7 +1343,7 @@ mod tests {
     // The leave is recorded, never forgotten: the former identity stays
     // terminal evidence even after the wipe spares the leave family.
     assert!(
-      is_left_ctx(context.store(), first.intent.former_node())
+      is_left(context.store(), first.intent.former_node())
         .await
         .unwrap()
     );
@@ -1702,7 +1702,7 @@ mod crash {
         let record = super::sign_leave_record(&context, &keys.as_provider())
           .await
           .unwrap();
-        let _ = super::persist_leave_record_ctx(context.store(), entropy.as_ref(), &record).await;
+        let _ = super::persist_leave_record(context.store(), entropy.as_ref(), &record).await;
         let _ = stored;
         let _ = intent;
       }

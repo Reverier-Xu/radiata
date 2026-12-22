@@ -255,12 +255,12 @@ impl radiata::DeclareInterruptedTransactionUncommitted
 pub fn radiata::DeclareInterruptedTransactionUncommitted::new() -> Self
 pub struct radiata::DefaultLoadBalancer
 impl radiata::DefaultLoadBalancer
-pub const radiata::DefaultLoadBalancer::TAG: &'static str
+pub const radiata::DefaultLoadBalancer::TAG: &str
 impl radiata::LoadBalancingPolicy for radiata::DefaultLoadBalancer
 pub fn radiata::DefaultLoadBalancer::select<'a>(&'a self, &'a radiata::Selector, &'a dyn radiata::CandidateNodeReader) -> radiata::BoxFuture<'a, radiata::Result<radiata::NodeId>>
 pub struct radiata::DefaultNextHop
 impl radiata::DefaultNextHop
-pub const radiata::DefaultNextHop::TAG: &'static str
+pub const radiata::DefaultNextHop::TAG: &str
 impl radiata::RouteNextHop for radiata::DefaultNextHop
 pub fn radiata::DefaultNextHop::plan<'a>(&'a self, radiata::NextHopView<'a>) -> radiata::BoxFuture<'a, radiata::Result<core::option::Option<alloc::vec::Vec<radiata::NodeId>>>>
 pub struct radiata::DeliveryAck
@@ -648,7 +648,7 @@ impl core::fmt::Debug for radiata::OutboundStream
 pub fn radiata::OutboundStream::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct radiata::OutcomeWeightedPolicy
 impl radiata::OutcomeWeightedPolicy
-pub const radiata::OutcomeWeightedPolicy::TAG: &'static str
+pub const radiata::OutcomeWeightedPolicy::TAG: &str
 pub fn radiata::OutcomeWeightedPolicy::tag() -> radiata::Result<radiata::QualifiedTag>
 impl radiata::EndpointSelectionPolicy for radiata::OutcomeWeightedPolicy
 pub fn radiata::OutcomeWeightedPolicy::observe_outcome(&self, &radiata::TransportName, radiata::DialObservation)
@@ -663,7 +663,7 @@ pub fn radiata::PageSpec::after(radiata::PageCursor, usize) -> radiata::Result<S
 pub fn radiata::PageSpec::first(usize) -> radiata::Result<Self>
 pub struct radiata::PreferenceOrderPolicy
 impl radiata::PreferenceOrderPolicy
-pub const radiata::PreferenceOrderPolicy::TAG: &'static str
+pub const radiata::PreferenceOrderPolicy::TAG: &str
 pub fn radiata::PreferenceOrderPolicy::new(alloc::vec::Vec<radiata::TransportName>) -> Self
 pub fn radiata::PreferenceOrderPolicy::tag() -> radiata::Result<radiata::QualifiedTag>
 impl radiata::EndpointSelectionPolicy for radiata::PreferenceOrderPolicy
@@ -692,7 +692,7 @@ impl core::fmt::Debug for radiata::PublicKey
 pub fn radiata::PublicKey::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct radiata::PublishedOrderPolicy
 impl radiata::PublishedOrderPolicy
-pub const radiata::PublishedOrderPolicy::TAG: &'static str
+pub const radiata::PublishedOrderPolicy::TAG: &str
 pub fn radiata::PublishedOrderPolicy::tag() -> radiata::Result<radiata::QualifiedTag>
 impl radiata::EndpointSelectionPolicy for radiata::PublishedOrderPolicy
 pub fn radiata::PublishedOrderPolicy::observe_outcome(&self, &radiata::TransportName, radiata::DialObservation)

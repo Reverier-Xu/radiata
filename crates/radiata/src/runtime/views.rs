@@ -24,7 +24,7 @@ use crate::{
   ObservabilitySnapshot, PageCursor, ResourceName, ResourcePage, ResourceView, ResourceWatch,
   ResourceWatchOptions, Result, Selector, SessionFeatureView, SessionPage, SessionView,
   TopologyEdgeView, TopologyPage, TrustPage, TrustStatus, TrustedIdentityView,
-  identity::{revocation::revoked_key_ctx, trust::store::paged_trust_ctx},
+  identity::{revocation::revoked_subject_key, trust::store::paged_trust},
   membership::{
     descriptor_namespace, member_connectivity, member_view, page::decode_stored_row,
     store as membership_store,
@@ -78,7 +78,7 @@ impl Supervisor {
     self.kick_self_descriptor();
     let connected = connected_peers(&self.dependencies.sessions)?.contains(&node);
     let Some(descriptor) =
-      membership_store::read_descriptor_ctx(self.context()?.store(), &node).await?
+      membership_store::read_descriptor(self.context()?.store(), &node).await?
     else {
       return Ok(None);
     };
@@ -134,8 +134,7 @@ impl Supervisor {
     // The public read seam consults the family's declared visibility
     // before reading (fail-closed; see `resource::store::require_public_read`).
     resource_store::require_public_read()?;
-    resource_select::select_page_ctx(self.context()?.store(), selector, cursor.as_ref(), limit)
-      .await
+    resource_select::select_page(self.context()?.store(), selector, cursor.as_ref(), limit).await
   }
   /// Pages every live resource winner in canonical name order:
   /// the reserved type label is always present, so its existence selector
@@ -152,7 +151,7 @@ impl Supervisor {
     // The public read seam consults the family's declared visibility
     // before reading (fail-closed; see `resource::store::require_public_read`).
     resource_store::require_public_read()?;
-    let record = resource_store::read_record_ctx(self.context()?.store(), name).await?;
+    let record = resource_store::read_record(self.context()?.store(), name).await?;
     Ok(match record {
       Some(record) if !record.removed() => Some(resource_select::resource_view(&record)),
       _ => None,
@@ -349,7 +348,7 @@ impl Supervisor {
   ) -> Result<TrustPage> {
     let limit = limit.clamp(1, MAX_VIEW_PAGE_ITEMS);
     let context = self.context()?;
-    let paged = paged_trust_ctx(
+    let paged = paged_trust(
       context.store(),
       cursor.as_ref().map(|cursor| cursor.as_bytes()),
       limit,
@@ -360,7 +359,7 @@ impl Supervisor {
       // A locally revoked binding reports its exact status; the binding
       // itself is never erased (revoke is an authorization boundary, not
       // content erasure).
-      let status = match revoked_key_ctx(context.store(), binding.node()).await? {
+      let status = match revoked_subject_key(context.store(), binding.node()).await? {
         Some(revoked) if &revoked == binding.key() => TrustStatus::Revoked,
         _ => TrustStatus::Trusted,
       };

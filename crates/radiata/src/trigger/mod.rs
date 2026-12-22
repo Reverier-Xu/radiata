@@ -472,7 +472,7 @@ const ROW_COMMIT_ATTEMPTS: usize = 4;
 /// [`ROW_COMMIT_ATTEMPTS`] and otherwise surfaces as the typed conflict:
 /// the caller's `wait()` never resolves success for a put that did
 /// not land.
-pub(crate) async fn put_trigger_row_ctx(
+pub(crate) async fn put_trigger_row(
   store: &MetadataStore, entropy: &dyn Entropy, row: &TriggerRow,
 ) -> Result<()> {
   let namespace = namespace()?;
@@ -531,7 +531,7 @@ pub(crate) async fn put_trigger_row_ctx(
 /// which is the contract). A name that keeps being re-registered under
 /// the removal re-drives within [`ROW_COMMIT_ATTEMPTS`] and then fails
 /// typed: the caller learns a live declaration still carries the name.
-pub(crate) async fn remove_trigger_ctx(
+pub(crate) async fn remove_trigger_row(
   store: &MetadataStore, entropy: &dyn Entropy, name: &str,
 ) -> Result<()> {
   TriggerRow::validate_name(name)?;
@@ -579,7 +579,7 @@ pub(crate) async fn remove_trigger_ctx(
 /// [`TRIGGER_ROW_CAP`]. A corrupt row is skipped with a warn
 /// (bounded-degrading: the declaration is unreadable, so it cannot be
 /// evaluated), never a failed pass.
-pub(crate) async fn list_trigger_rows_ctx(store: &MetadataStore) -> Result<Vec<TriggerRow>> {
+pub(crate) async fn list_trigger_rows(store: &MetadataStore) -> Result<Vec<TriggerRow>> {
   let namespace = namespace()?;
   let snapshot = store.snapshot().await?;
   let mut scan = snapshot.scan(&namespace, &[]).await?;
@@ -608,7 +608,7 @@ pub(crate) async fn list_trigger_rows_ctx(store: &MetadataStore) -> Result<Vec<T
 /// while the node was down is not replayed (the `sched` stale-tick
 /// policy).
 pub(crate) async fn evaluate_pass(store: &MetadataStore, state: &TriggerState) -> Result<()> {
-  let rows = list_trigger_rows_ctx(store).await?;
+  let rows = list_trigger_rows(store).await?;
   let mut event_rows = BTreeMap::new();
   let mut time_rows = Vec::new();
   for row in rows {
@@ -798,22 +798,22 @@ mod tests {
 
   /// Registers one trigger row over the store directly (the test-level
   /// composition of the production path's prepare + validate + persist).
-  async fn register_time_trigger_ctx(
+  async fn register_time_trigger(
     store: &MetadataStore, entropy: &dyn Entropy, extensions: &ExtensionRegistry, name: &str,
     pattern: &str, target: QualifiedTag,
   ) -> Result<()> {
     validate_trigger_target(extensions, &target)?;
     let row = prepare_time_trigger(name, pattern, target)?;
-    put_trigger_row_ctx(store, entropy, &row).await
+    put_trigger_row(store, entropy, &row).await
   }
 
-  async fn register_event_trigger_ctx(
+  async fn register_event_trigger(
     store: &MetadataStore, entropy: &dyn Entropy, extensions: &ExtensionRegistry, name: &str,
     predicate: SubscriptionPredicate, target: QualifiedTag,
   ) -> Result<()> {
     validate_trigger_target(extensions, &target)?;
     let row = prepare_event_trigger(name, predicate, target)?;
-    put_trigger_row_ctx(store, entropy, &row).await
+    put_trigger_row(store, entropy, &row).await
   }
 
   fn target() -> QualifiedTag {
@@ -958,7 +958,7 @@ mod tests {
 
     for pattern in ["not-a-pattern"] {
       assert!(
-        register_time_trigger_ctx(&store, &entropy, &extensions, "bad", pattern, target())
+        register_time_trigger(&store, &entropy, &extensions, "bad", pattern, target())
           .await
           .is_err(),
         "pattern {pattern:?} must be refused"
@@ -967,7 +967,7 @@ mod tests {
     // A builtin-domain target is refused even when a reconciler exists
     // under it, and an unregistered caller tag is refused.
     assert!(
-      register_time_trigger_ctx(
+      register_time_trigger(
         &store,
         &entropy,
         &extensions,
@@ -979,7 +979,7 @@ mod tests {
       .is_err()
     );
     assert!(
-      register_time_trigger_ctx(
+      register_time_trigger(
         &store,
         &entropy,
         &extensions,
@@ -990,15 +990,10 @@ mod tests {
       .await
       .is_err()
     );
-    assert!(
-      list_trigger_rows_ctx(&store)
-        .await
-        .expect("rows")
-        .is_empty()
-    );
+    assert!(list_trigger_rows(&store).await.expect("rows").is_empty());
 
     // A valid registration with a registered target succeeds.
-    register_time_trigger_ctx(
+    register_time_trigger(
       &store,
       &entropy,
       &extensions,
@@ -1008,7 +1003,7 @@ mod tests {
     )
     .await
     .expect("register");
-    assert_eq!(list_trigger_rows_ctx(&store).await.expect("rows").len(), 1);
+    assert_eq!(list_trigger_rows(&store).await.expect("rows").len(), 1);
   }
 
   /// Every frame is forwarded to `sched`: `Z`, a fixed offset, an IANA
@@ -1036,7 +1031,7 @@ mod tests {
     let mut extensions = registry();
     let registered = registered_target(&mut extensions);
 
-    register_time_trigger_ctx(
+    register_time_trigger(
       &store,
       &entropy,
       &extensions,
@@ -1046,13 +1041,13 @@ mod tests {
     )
     .await
     .expect("register");
-    let first = list_trigger_rows_ctx(&store).await.expect("rows");
+    let first = list_trigger_rows(&store).await.expect("rows");
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].name(), "alpha");
 
     // Re-registering replaces the declaration (a documented overwrite):
     // the new pattern takes over and there is no watermark to carry.
-    register_time_trigger_ctx(
+    register_time_trigger(
       &store,
       &entropy,
       &extensions,
@@ -1062,7 +1057,7 @@ mod tests {
     )
     .await
     .expect("re-register");
-    let rows = list_trigger_rows_ctx(&store).await.expect("rows");
+    let rows = list_trigger_rows(&store).await.expect("rows");
     assert_eq!(rows.len(), 1);
     let TriggerSource::Time { pattern } = rows[0].source() else {
       panic!("the replacement's declaration must take over");
@@ -1070,18 +1065,13 @@ mod tests {
     assert_eq!(pattern, EVERY_TEST_SECOND, "the declaration is replaced");
 
     // Removal is by name and idempotent: both removals succeed.
-    remove_trigger_ctx(&store, &entropy, "alpha")
+    remove_trigger_row(&store, &entropy, "alpha")
       .await
       .expect("remove");
-    remove_trigger_ctx(&store, &entropy, "alpha")
+    remove_trigger_row(&store, &entropy, "alpha")
       .await
       .expect("remove again");
-    assert!(
-      list_trigger_rows_ctx(&store)
-        .await
-        .expect("rows")
-        .is_empty()
-    );
+    assert!(list_trigger_rows(&store).await.expect("rows").is_empty());
   }
 
   /// The evaluation pass rebuilds the `sched` table from the durable
@@ -1095,7 +1085,7 @@ mod tests {
     let mut extensions = registry();
     let registered = registered_target(&mut extensions);
 
-    register_time_trigger_ctx(
+    register_time_trigger(
       &store,
       &entropy,
       &extensions,
@@ -1120,7 +1110,7 @@ mod tests {
     assert_eq!(fire.source, crate::TriggerSourceKind::Time);
     assert_eq!(fire.target, target());
 
-    remove_trigger_ctx(&store, &entropy, "every-second")
+    remove_trigger_row(&store, &entropy, "every-second")
       .await
       .expect("remove");
     evaluate_pass(&store, &state).await.expect("pass");
@@ -1140,7 +1130,7 @@ mod tests {
     let mut extensions = registry();
     let registered = registered_target(&mut extensions);
 
-    register_event_trigger_ctx(
+    register_event_trigger(
       &store,
       &entropy,
       &extensions,
@@ -1157,7 +1147,7 @@ mod tests {
     evaluate_pass(&store, &state).await.expect("pass");
     assert_eq!(state.event_rows().len(), 1);
 
-    remove_trigger_ctx(&store, &entropy, "on-change")
+    remove_trigger_row(&store, &entropy, "on-change")
       .await
       .expect("remove");
     evaluate_pass(&store, &state).await.expect("pass");

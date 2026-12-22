@@ -114,31 +114,6 @@ pub(crate) fn decode_stored_row(bytes: &[u8]) -> Result<NodeDescriptor> {
   crate::storage::RowEnvelope::open(bytes).and_then(|payload| decode_descriptor(&payload))
 }
 
-/// The anti-entropy apply path: the reconciliation plane's descriptors
-/// lane applies its row batches through the store's page commit (the emit
-/// side lives in `crate::reconcile::plane`).
-///
-/// Applies one received page over a standalone factory handle (unit/offline
-/// test path): the store accepts only a strictly greater revision, so
-/// stale, repeated, downgraded, and replayed descriptors cannot replace a
-/// newer record. One batched transaction for the whole page, with the
-/// per-descriptor decisions in the store module beside the
-/// single-descriptor commit they mirror, so a page costs one durable
-/// commit. Returns the installed descriptor count.
-#[cfg(test)]
-pub(crate) async fn apply_page(
-  factory: &std::sync::Arc<dyn crate::provider::StorageFactory>, page: &MembershipPage,
-) -> Result<usize> {
-  let store =
-    crate::storage::MetadataStore::open(factory, std::time::Duration::from_secs(10)).await?;
-  Ok(
-    store::apply_descriptor_batch_ctx(&store, &crate::api::SystemEntropy, page)
-      .await?
-      .0
-      .len(),
-  )
-}
-
 /// The single canonical descriptor decoder: wire rules and error strings
 /// live in exactly one place. Entries are trusted through the session
 /// that delivered them, so decoding checks only schema, version, and
@@ -248,7 +223,7 @@ fn decode_wire(
 mod tests {
   use std::sync::Arc;
 
-  use super::{MembershipPage, apply_page};
+  use super::MembershipPage;
   use crate::{Endpoint, NodeId, provider::StorageFactory};
 
   fn node(value: u8) -> NodeId {
@@ -276,13 +251,30 @@ mod tests {
     ))
   }
 
+  /// Applies one received page over a standalone factory handle: the
+  /// store accepts only a strictly greater revision, so stale, repeated,
+  /// downgraded, and replayed descriptors cannot replace a newer record.
+  /// One batched transaction for the whole page, so a page costs one
+  /// durable commit. Returns the installed descriptor count.
+  async fn apply_page(
+    factory: &Arc<dyn StorageFactory>, page: &MembershipPage,
+  ) -> crate::Result<usize> {
+    let store = crate::membership::testing::open_store(factory).await?;
+    Ok(
+      super::store::apply_descriptor_batch(&store, &crate::api::SystemEntropy, page)
+        .await?
+        .0
+        .len(),
+    )
+  }
+
   /// Repeated pages repair missing revisions and stale peers converge to
   /// the highest revision.
   #[tokio::test]
   async fn apply_pages_repairs_and_converges() {
     // A stale receiver holds revision 1; the page carries revision 2.
     let receiver = factory();
-    crate::membership::store::store_descriptor(&receiver, &descriptor(1, 1, "one"))
+    crate::membership::testing::store_descriptor(&receiver, &descriptor(1, 1, "one"))
       .await
       .unwrap();
     let fresh = crate::membership::NodeDescriptor::new(
@@ -308,7 +300,7 @@ mod tests {
       0,
       "re-applying installs nothing"
     );
-    let current = crate::membership::store::read_descriptor(&receiver, &node(1))
+    let current = crate::membership::testing::read_descriptor(&receiver, &node(1))
       .await
       .unwrap()
       .unwrap();

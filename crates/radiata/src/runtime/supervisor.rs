@@ -2464,7 +2464,7 @@ pub(crate) mod test_support {
       .collect();
     let descriptor =
       crate::membership::NodeDescriptor::new(node.clone(), member_key(seed), endpoints, 1, 1);
-    crate::membership::store::store_descriptor_ctx(
+    crate::membership::store::store_descriptor(
       supervisor.context().unwrap().store(),
       supervisor.dependencies.entropy.as_ref(),
       &descriptor,

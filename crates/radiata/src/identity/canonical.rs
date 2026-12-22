@@ -55,12 +55,12 @@
 /// - `limits`: the record's [`crate::protocol::CborLimits`] value.
 /// - `decode`: one of three flavors, preserving each family's exact error
 ///   contexts:
-///   - `canonical $ctx, schema_err $e, version_err $e` - strict canonical
+///   - `canonical $context, schema_err $e, version_err $e` - strict canonical
 ///     decode keeping its own error context, then separate
 ///     schema/version(/algorithm) checks (the identity journal records).
-///   - `strict remap $label, canonical $ctx, header_err $e` - strict canonical
-///     decode with every decode failure remapped to `$label`, then one combined
-///     schema/version check (the tombstone records).
+///   - `strict remap $label, canonical $context, header_err $e` - strict
+///     canonical decode with every decode failure remapped to `$label`, then
+///     one combined schema/version check (the tombstone records).
 ///   - `lenient remap $label, header_err $e` - canonical decode without the
 ///     re-encode byte comparison (the leave intent, whose integrity comes from
 ///     the store's digest-checked transactions).
@@ -133,8 +133,8 @@ macro_rules! canonical_record {
     (@dec str ($($args:tt)*) $w:ident . $f:ident) => {
         $w.$f
     };
-    (@dec key32 ($ctx:expr) $w:ident . $f:ident) => {
-        crate::PublicKey::from_bytes(crate::hex::fixed_bytes($w.$f.as_slice(), $ctx)?)
+    (@dec key32 ($label:expr) $w:ident . $f:ident) => {
+        crate::PublicKey::from_bytes(crate::hex::fixed_bytes($w.$f.as_slice(), $label)?)
     };
     (@dec handle ($($args:tt)*) $w:ident . $f:ident) => {
         crate::KeyHandle::from_provider_bytes(std::sync::Arc::from($w.$f.to_vec()))?
@@ -142,16 +142,16 @@ macro_rules! canonical_record {
     (@dec revision ($($args:tt)*) $w:ident . $f:ident) => {
         crate::StoreRevision::new(std::sync::Arc::from($w.$f.to_vec()))?
     };
-    (@dec oid16 ($wrap:ty, $ctx:expr) $w:ident . $f:ident) => {
+    (@dec oid16 ($wrap:ty, $label:expr) $w:ident . $f:ident) => {
         <$wrap>::from_operation(crate::OperationId::from_bytes(
-            crate::hex::fixed_bytes($w.$f.as_slice(), $ctx)?,
+            crate::hex::fixed_bytes($w.$f.as_slice(), $label)?,
         ))
     };
     (@dec stamp ($($args:tt)*) $w:ident . $f:ident) => {
         $w.$f
     };
-    (@dec sig ($ctx:expr) $w:ident . $f:ident) => {
-        crate::Signature::from_bytes(crate::hex::fixed_bytes($w.$f.as_slice(), $ctx)?)
+    (@dec sig ($label:expr) $w:ident . $f:ident) => {
+        crate::Signature::from_bytes(crate::hex::fixed_bytes($w.$f.as_slice(), $label)?)
     };
 
     // ---- decode tail: struct literal, or the validating constructor ----
@@ -165,15 +165,15 @@ macro_rules! canonical_record {
     };
 
     // ---- decode entry expressions, one per flavor ----
-    (@decode_wire $bytes:ident [canonical $cctx:expr, schema_err $serr:expr, version_err $verr:expr]
+    (@decode_wire $bytes:ident [canonical $context:expr, schema_err $serr:expr, version_err $verr:expr]
         $limits:expr
     ) => {
-        crate::protocol::decode_canonical_strict($bytes, $limits, $cctx)?
+        crate::protocol::decode_canonical_strict($bytes, $limits, $context)?
     };
-    (@decode_wire $bytes:ident [strict remap $label:expr, canonical $cctx:expr, header_err $herr:expr]
+    (@decode_wire $bytes:ident [strict remap $label:expr, canonical $context:expr, header_err $herr:expr]
         $limits:expr
     ) => {
-        crate::protocol::decode_canonical_strict($bytes, $limits, $cctx)
+        crate::protocol::decode_canonical_strict($bytes, $limits, $context)
             .map_err(|_| crate::Error::invalid_input($label))?
     };
     (@decode_wire $bytes:ident [lenient remap $label:expr, header_err $herr:expr] $limits:expr) => {
@@ -182,7 +182,7 @@ macro_rules! canonical_record {
     };
 
     // ---- header validation statements, one per flavor ----
-    (@decode_checks $w:ident [canonical $cctx:expr, schema_err $serr:expr, version_err $verr:expr]
+    (@decode_checks $w:ident [canonical $context:expr, schema_err $serr:expr, version_err $verr:expr]
         ($schema:expr) ($vty:ident, $version:expr) ($($algorithm:expr)?) ($($aerr:expr)?)
     ) => {
         if $w.schema != $schema {
@@ -195,7 +195,7 @@ macro_rules! canonical_record {
             return Err(crate::Error::invalid_input($aerr));
         })?
     };
-    (@decode_checks $w:ident [strict remap $label:expr, canonical $cctx:expr, header_err $herr:expr]
+    (@decode_checks $w:ident [strict remap $label:expr, canonical $context:expr, header_err $herr:expr]
         ($schema:expr) ($vty:ident, $version:expr) ($($algorithm:expr)?) ($($aerr:expr)?)
     ) => {
         if $w.schema != $schema

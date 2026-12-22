@@ -121,38 +121,23 @@ pub(crate) mod sync {
     pub(crate) installed: Vec<ResourceRecord>,
   }
 
-  /// Applies one received page over the running node's metadata store
-  /// and reports only the committed count, the form the test harnesses
-  /// and offline pagers consume (the production caller is the
-  /// reconciliation plane, which takes the reported form below).
+  /// Applies one received page over the running node's metadata store and
+  /// reports the committed records: the form the reconciliation plane's
+  /// resources arm and the test harnesses both consume.
   ///
   /// The row is trusted through the authenticated session that delivered
   /// it, the same stance member descriptors take: there is no per-record
   /// signature to check and no writer descriptor to resolve. Installation
   /// goes through the conditional register commit, so stale, duplicated,
   /// and losing permutations cannot replace a greater stored winner.
-  #[cfg(test)]
-  pub(crate) async fn apply_page_ctx(
-    store: &MetadataStore, entropy: &dyn Entropy, page: &ResourcePage,
-  ) -> Result<usize> {
-    Ok(
-      apply_page_reported_ctx(store, entropy, page)
-        .await?
-        .installed
-        .len(),
-    )
-  }
-
-  /// The reported form of [`apply_page_ctx`] the reconciliation plane's
-  /// resources arm consumes: the same commits plus the installed records.
-  pub(crate) async fn apply_page_reported_ctx(
+  pub(crate) async fn apply_page(
     store: &MetadataStore, entropy: &dyn Entropy, page: &ResourcePage,
   ) -> Result<PageApply> {
     // One batched register commit for the whole page: it lands in a
     // single durable transaction, so the page commits under one permit
     // hold and one fsync-bound commit.
     let records: Vec<&ResourceRecord> = page.records().iter().collect();
-    let installed = super::super::store::commit_page_batch_ctx(store, entropy, &records).await?;
+    let installed = super::super::store::commit_page_batch(store, entropy, &records).await?;
     Ok(PageApply { installed })
   }
 }
@@ -261,7 +246,7 @@ mod tests {
       truth.push(record(&name(seed), 3_000, &writer(), "u://c"));
     }
     for record in &truth {
-      match super::super::store::commit_record_ctx(&source, &SystemEntropy, record)
+      match super::super::store::commit_expected_record(&source, &SystemEntropy, record, None)
         .await
         .unwrap()
       {
@@ -293,12 +278,12 @@ mod tests {
     let (_factory_a, store_a) = open_store().await;
     let (_factory_b, store_b) = open_store().await;
     for page in &pages {
-      sync::apply_page_ctx(&store_a, &SystemEntropy, page)
+      sync::apply_page(&store_a, &SystemEntropy, page)
         .await
         .unwrap();
     }
     for page in pages.iter().rev() {
-      sync::apply_page_ctx(&store_b, &SystemEntropy, page)
+      sync::apply_page(&store_b, &SystemEntropy, page)
         .await
         .unwrap();
     }
@@ -332,9 +317,11 @@ mod tests {
       second_pass_bytes += page.encode().unwrap().len();
       second_pass_records += page.records().len();
       second_pass_pages += 1;
-      applied_second_pass += sync::apply_page_ctx(&store_a, &SystemEntropy, &page)
+      applied_second_pass += sync::apply_page(&store_a, &SystemEntropy, &page)
         .await
-        .unwrap();
+        .unwrap()
+        .installed
+        .len();
       if done {
         break;
       }
@@ -356,9 +343,7 @@ mod tests {
   }
 
   async fn read_current(store: &MetadataStore, name: &ResourceName) -> Option<ResourceRecord> {
-    super::super::store::read_record_ctx(store, name)
-      .await
-      .unwrap()
+    super::super::store::read_record(store, name).await.unwrap()
   }
 
   /// The session is the trust boundary: a row delivered over an
@@ -374,7 +359,7 @@ mod tests {
     // The receiver holds no descriptor for this writer at all.
     let delivered = record(&name(9), 5_000, &writer(), "u://delivered");
     let page = ResourcePage::new(vec![delivered.clone()], None).unwrap();
-    let outcome = sync::apply_page_reported_ctx(&receiver, &SystemEntropy, &page)
+    let outcome = sync::apply_page(&receiver, &SystemEntropy, &page)
       .await
       .unwrap();
     assert_eq!(outcome.installed.len(), 1, "the delivered row installs");
@@ -432,7 +417,7 @@ mod tests {
     let poisoned_record = record(&poisoned, 5_000, &writer(), "u://poisoned");
     let good = record(&name(8), 5_000, &writer(), "u://good");
     let page = ResourcePage::new(vec![poisoned_record.clone(), good], None).unwrap();
-    let outcome = sync::apply_page_reported_ctx(&store, &SystemEntropy, &page)
+    let outcome = sync::apply_page(&store, &SystemEntropy, &page)
       .await
       .unwrap();
     assert_eq!(
@@ -459,7 +444,7 @@ mod tests {
 
     // A second apply of the same page installs nothing: the register
     // already holds the record.
-    let outcome = sync::apply_page_reported_ctx(&store, &SystemEntropy, &page)
+    let outcome = sync::apply_page(&store, &SystemEntropy, &page)
       .await
       .unwrap();
     assert_eq!(

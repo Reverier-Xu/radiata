@@ -98,7 +98,7 @@ async fn open_store() -> (Arc<dyn StorageFactory>, MetadataStore) {
 }
 
 async fn put_resource(store: &MetadataStore, record: &ResourceRecord) {
-  match resource_store::commit_record_ctx(store, &SystemEntropy, record)
+  match resource_store::commit_expected_record(store, &SystemEntropy, record, None)
     .await
     .unwrap()
   {
@@ -108,7 +108,7 @@ async fn put_resource(store: &MetadataStore, record: &ResourceRecord) {
 }
 
 async fn put_descriptor(store: &MetadataStore, descriptor: &NodeDescriptor) {
-  descriptor_store::store_descriptor_ctx(store, &SystemEntropy, descriptor)
+  descriptor_store::store_descriptor(store, &SystemEntropy, descriptor)
     .await
     .unwrap();
 }
@@ -151,9 +151,11 @@ async fn converge(sides: [&MetadataStore; 2]) -> ConvergeCost {
         let done = page.cursor().is_none();
         cursor = page.cursor().map(|value| value.to_vec());
         total.records += page.records().len();
-        applied += resource_page::sync::apply_page_ctx(receiver, &SystemEntropy, &page)
+        applied += resource_page::sync::apply_page(receiver, &SystemEntropy, &page)
           .await
-          .unwrap();
+          .unwrap()
+          .installed
+          .len();
         if done {
           break;
         }
@@ -173,7 +175,7 @@ async fn converge(sides: [&MetadataStore; 2]) -> ConvergeCost {
       for chunk in descriptors.chunks(16) {
         let page = member_page::MembershipPage::new(chunk.to_vec(), None).unwrap();
         total.records += chunk.len();
-        applied += descriptor_store::apply_descriptor_batch_ctx(receiver, &SystemEntropy, &page)
+        applied += descriptor_store::apply_descriptor_batch(receiver, &SystemEntropy, &page)
           .await
           .unwrap()
           .0
@@ -243,20 +245,20 @@ async fn eight_plus_eight_components_merge_by_revision_and_tuple() {
   // Node records converge by strictly-increasing owner revision: the
   // bumped revisions propagate everywhere and equal-revision conflicts
   // never mutate.
-  let a_shared = descriptor_store::read_descriptor_ctx(&side_a, &shared)
+  let a_shared = descriptor_store::read_descriptor(&side_a, &shared)
     .await
     .unwrap();
-  let b_shared = descriptor_store::read_descriptor_ctx(&side_b, &shared)
+  let b_shared = descriptor_store::read_descriptor(&side_b, &shared)
     .await
     .unwrap();
   assert_eq!(a_shared.as_ref().map(|d| d.revision()), Some(2));
   assert_eq!(b_shared.as_ref().map(|d| d.revision()), Some(2));
   for (index, expected) in [(1_usize, 2_u64), (2, 2), (0, 1)] {
     let node = &a_nodes[index];
-    let a = descriptor_store::read_descriptor_ctx(&side_a, node)
+    let a = descriptor_store::read_descriptor(&side_a, node)
       .await
       .unwrap();
-    let b = descriptor_store::read_descriptor_ctx(&side_b, node)
+    let b = descriptor_store::read_descriptor(&side_b, node)
       .await
       .unwrap();
     assert_eq!(a.as_ref().map(|d| d.revision()), Some(expected));
@@ -265,21 +267,21 @@ async fn eight_plus_eight_components_merge_by_revision_and_tuple() {
 
   // Resources converge by the tuple maximum, never by causality or
   // delivery order.
-  let r1 = resource_store::read_record_ctx(&side_a, &name(1))
+  let r1 = resource_store::read_record(&side_a, &name(1))
     .await
     .unwrap()
     .unwrap();
   assert_eq!(r1.resource_uri(), &ResourceUri::parse("u://a1").unwrap());
-  let r2 = resource_store::read_record_ctx(&side_b, &name(2))
+  let r2 = resource_store::read_record(&side_b, &name(2))
     .await
     .unwrap()
     .unwrap();
   assert_eq!(r2.resource_uri(), &ResourceUri::parse("u://b2").unwrap());
   for seed in 1..=3_u8 {
-    let left = resource_store::read_record_ctx(&side_a, &name(seed))
+    let left = resource_store::read_record(&side_a, &name(seed))
       .await
       .unwrap();
-    let right = resource_store::read_record_ctx(&side_b, &name(seed))
+    let right = resource_store::read_record(&side_b, &name(seed))
       .await
       .unwrap();
     assert_eq!(
@@ -385,10 +387,10 @@ async fn one_thousand_twenty_four_profile_converges_without_a_ceiling() {
   // The two components hold identical winner sets after healing: sample
   // the register equality across every name.
   for seed in (0_u8..=250).step_by(17) {
-    let left = resource_store::read_record_ctx(&side_a, &name(seed))
+    let left = resource_store::read_record(&side_a, &name(seed))
       .await
       .unwrap();
-    let right = resource_store::read_record_ctx(&side_b, &name(seed))
+    let right = resource_store::read_record(&side_b, &name(seed))
       .await
       .unwrap();
     assert_eq!(
@@ -460,7 +462,7 @@ async fn restart_and_readdress_repair_through_ordinary_pages() {
   );
 
   // The readdressed descriptor converges at revision 2 on side A.
-  let healed = descriptor_store::read_descriptor_ctx(&side_a, &writer_b())
+  let healed = descriptor_store::read_descriptor(&side_a, &writer_b())
     .await
     .unwrap()
     .unwrap();
@@ -470,7 +472,7 @@ async fn restart_and_readdress_repair_through_ordinary_pages() {
     "readdress converges at the higher owner revision"
   );
   // The restarted side gains A's resource through ordinary pages.
-  let gained = resource_store::read_record_ctx(&side_b, &name(2))
+  let gained = resource_store::read_record(&side_b, &name(2))
     .await
     .unwrap()
     .unwrap();
@@ -480,7 +482,7 @@ async fn restart_and_readdress_repair_through_ordinary_pages() {
     "restart heals the missing resource"
   );
   // The tuple winner (lexicographic timestamp maximum) wins on side A.
-  let winner = resource_store::read_record_ctx(&side_a, &name(1))
+  let winner = resource_store::read_record(&side_a, &name(1))
     .await
     .unwrap()
     .unwrap();

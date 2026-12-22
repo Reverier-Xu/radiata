@@ -10,10 +10,10 @@
 //! recorded by its signed leave and cleanup tombstones.
 //!
 //! The two write paths heal, the read path refuses. An undecodable stored
-//! descriptor is non-evidence for [`store::store_descriptor_ctx`] and
-//! [`store::apply_descriptor_batch_ctx`]: the verified incoming descriptor
+//! descriptor is non-evidence for [`store::store_descriptor`] and
+//! [`store::apply_descriptor_batch`]: the verified incoming descriptor
 //! installs over it through the normal exact-CAS Put.
-//! [`store::read_descriptor_ctx`] reports it as an error, because the
+//! [`store::read_descriptor`] reports it as an error, because the
 //! register's content is genuinely unknown there. The accepted residual of
 //! healing: a corrupt descriptor row is replaced by the verified incoming
 //! descriptor, so a row written by a newer record version this binary
@@ -286,8 +286,6 @@ pub(crate) mod sync;
 pub(crate) mod tombstone;
 
 pub(crate) mod store {
-  #[cfg(test)]
-  use std::time::Duration;
   use std::{collections::HashMap, sync::Arc};
 
   use super::{NODE_DESCRIPTOR_NAMESPACE, NodeDescriptor, page};
@@ -305,8 +303,8 @@ pub(crate) mod store {
   }
 
   /// Reads the current descriptor for one node, if any, over the running
-  /// node's metadata store (the runtime path; never re-opens storage).
-  pub(crate) async fn read_descriptor_ctx(
+  /// node's metadata store.
+  pub(crate) async fn read_descriptor(
     store: &MetadataStore, node: &NodeId,
   ) -> Result<Option<NodeDescriptor>> {
     let namespace = super::descriptor_namespace()?;
@@ -353,7 +351,7 @@ pub(crate) mod store {
   /// over it, so a register whose stored bytes this binary cannot read
   /// stays writable. The overwrite stays atomic: the CAS expectation is the
   /// raw stored value's digest.
-  pub(crate) async fn store_descriptor_ctx(
+  pub(crate) async fn store_descriptor(
     store: &MetadataStore, entropy: &dyn Entropy, descriptor: &NodeDescriptor,
   ) -> Result<()> {
     let _permit = store.write_permit().await;
@@ -448,7 +446,7 @@ pub(crate) mod store {
   /// never downgrades published endpoints and never bumps the revision;
   /// an unchanged set is a no-op; a change rewrites at the next revision
   /// carrying the descriptor's existing capability labels), stores
-  /// through [`store_descriptor_ctx`], and recovers the raced writer's
+  /// through [`store_descriptor`], and recovers the raced writer's
   /// conflict in one place. The single owner of the ensure semantics: the
   /// maintenance tick, the listener transition, and the read views' lazy
   /// publication all drive their rewrites through here, so the
@@ -457,11 +455,11 @@ pub(crate) mod store {
   /// changed (a first install or an endpoint-set move): the caller fires
   /// the paired member-set notification so a watcher that subscribes
   /// before acting never misses the bump.
-  pub(crate) async fn ensure_local_descriptor_ctx(
+  pub(crate) async fn ensure_local_descriptor(
     store: &MetadataStore, entropy: &dyn Entropy, node: &NodeId, public_key: &PublicKey,
     endpoints: Vec<Endpoint>,
   ) -> Result<bool> {
-    let existing = read_descriptor_ctx(store, node).await?;
+    let existing = read_descriptor(store, node).await?;
     let changed = match &existing {
       Some(current) => {
         let same_endpoints = current.endpoints().len() == endpoints.len()
@@ -514,14 +512,14 @@ pub(crate) mod store {
       1,
     )
     .with_labels(labels);
-    if let Err(error) = store_descriptor_ctx(store, entropy, &descriptor).await {
+    if let Err(error) = store_descriptor(store, entropy, &descriptor).await {
       // A concurrent caller may have installed the same descriptor between
       // the read and the commit (every public operation ensures the local
       // descriptor first). The ensure is idempotent: the conflict is
       // acceptable only when the descriptor now exists at revision >= ours
       // for this exact node and key: another writer won the race, and the
       // next maintenance tick rewrites the endpoint set.
-      let Some(current) = read_descriptor_ctx(store, node).await? else {
+      let Some(current) = read_descriptor(store, node).await? else {
         return Err(error);
       };
       if current.revision() < descriptor_revision {
@@ -575,7 +573,7 @@ pub(crate) mod store {
   }
 
   /// Applies one received descriptor page as ONE durable transaction: the
-  /// per-descriptor decisions mirror [`store_descriptor_ctx`] exactly
+  /// per-descriptor decisions mirror [`store_descriptor`] exactly
   /// (older revisions, illegal first revisions, and
   /// unadopted skipped-revision installs skip; everything else
   /// installs), and the page costs one permit hold, one snapshot, and one
@@ -589,7 +587,7 @@ pub(crate) mod store {
   /// under one of the batch's CAS expectations) landed nothing and retries
   /// once from a fresh snapshot before failing the page to the anti-entropy
   /// cadence.
-  pub(crate) async fn apply_descriptor_batch_ctx(
+  pub(crate) async fn apply_descriptor_batch(
     store: &MetadataStore, entropy: &dyn Entropy, page: &super::page::MembershipPage,
   ) -> Result<(Vec<NodeId>, Vec<NodeId>)> {
     let _permit = store.write_permit().await;
@@ -689,24 +687,40 @@ pub(crate) mod store {
       }
     }
   }
+}
 
-  /// Reads the current descriptor for one node over a standalone factory
-  /// handle (unit/offline path; the caller owns the opened store).
-  #[cfg(test)]
+/// The offline descriptor harness: one standalone store open per call, so
+/// every step re-opens storage like a fresh process. Production code
+/// always carries the running node's store; only the crate's unit tests
+/// compose the descriptor family over a bare factory handle.
+#[cfg(test)]
+pub(crate) mod testing {
+  use std::{sync::Arc, time::Duration};
+
+  use super::{NodeDescriptor, store};
+  use crate::{
+    NodeId, Result, api::SystemEntropy, provider::StorageFactory, storage::MetadataStore,
+  };
+
+  /// Opens one standalone store over `factory`.
+  pub(crate) async fn open_store(factory: &Arc<dyn StorageFactory>) -> Result<MetadataStore> {
+    MetadataStore::open(factory, Duration::from_secs(10)).await
+  }
+
+  /// Reads one node's descriptor over a standalone factory handle.
   pub(crate) async fn read_descriptor(
-    factory: &Arc<dyn crate::provider::StorageFactory>, node: &NodeId,
+    factory: &Arc<dyn StorageFactory>, node: &NodeId,
   ) -> Result<Option<NodeDescriptor>> {
-    let store = MetadataStore::open(factory, Duration::from_secs(10)).await?;
-    read_descriptor_ctx(&store, node).await
+    let store = open_store(factory).await?;
+    store::read_descriptor(&store, node).await
   }
 
   /// Stores one descriptor over a standalone factory handle.
-  #[cfg(test)]
   pub(crate) async fn store_descriptor(
-    factory: &Arc<dyn crate::provider::StorageFactory>, descriptor: &NodeDescriptor,
+    factory: &Arc<dyn StorageFactory>, descriptor: &NodeDescriptor,
   ) -> Result<()> {
-    let store = MetadataStore::open(factory, Duration::from_secs(10)).await?;
-    store_descriptor_ctx(&store, &crate::api::SystemEntropy, descriptor).await
+    let store = open_store(factory).await?;
+    store::store_descriptor(&store, &SystemEntropy, descriptor).await
   }
 }
 
@@ -717,7 +731,7 @@ mod tests {
     sync::{Arc, Mutex},
   };
 
-  use super::{NodeDescriptor, store};
+  use super::{NodeDescriptor, store, testing};
   use crate::{
     BoxFuture, CommitOutcome, Endpoint, ErrorKind, NodeId, ReconcileOutcome, StoreCapabilities,
     StoreRequirements, StoreTransaction,
@@ -898,26 +912,26 @@ mod tests {
   #[tokio::test]
   async fn descriptor_store_enforces_monotonic_revisions() {
     let factory = factory();
-    store::store_descriptor(&factory, &descriptor(1, 1, vec!["one.example"]))
+    testing::store_descriptor(&factory, &descriptor(1, 1, vec!["one.example"]))
       .await
       .unwrap();
 
     // Same revision rejected.
     assert!(
-      store::store_descriptor(&factory, &descriptor(1, 1, vec!["one.example"]))
+      testing::store_descriptor(&factory, &descriptor(1, 1, vec!["one.example"]))
         .await
         .is_err()
     );
     // Lower revision rejected (no rollback).
     let stale = descriptor(0, 1, vec!["stale.example"]);
-    assert!(store::store_descriptor(&factory, &stale).await.is_err());
+    assert!(testing::store_descriptor(&factory, &stale).await.is_err());
 
     // A skipped intermediate revision heals the gap: anti-entropy must
     // converge a peer that missed revision 2.
-    store::store_descriptor(&factory, &descriptor(3, 1, vec!["three.example"]))
+    testing::store_descriptor(&factory, &descriptor(3, 1, vec!["three.example"]))
       .await
       .unwrap();
-    let current = store::read_descriptor(&factory, &node(1))
+    let current = testing::read_descriptor(&factory, &node(1))
       .await
       .unwrap()
       .unwrap();
@@ -926,7 +940,7 @@ mod tests {
 
     // Rollback to an older revision after the heal is still rejected.
     assert!(
-      store::store_descriptor(&factory, &descriptor(2, 1, vec!["two.example"]))
+      testing::store_descriptor(&factory, &descriptor(2, 1, vec!["two.example"]))
         .await
         .is_err()
     );
@@ -944,7 +958,7 @@ mod tests {
       .unwrap();
     // A revision-2 first install is healable only for an already trusted
     // node, so adopt the binding the corrupt incumbent's row belongs to.
-    crate::identity::trust::store::adopt_binding_ctx(
+    crate::identity::trust::store::adopt_binding(
       &store,
       &crate::api::SystemEntropy,
       &node(1),
@@ -973,7 +987,7 @@ mod tests {
     let incoming = descriptor(2, 1, vec!["one.example"]);
     let page = crate::membership::page::MembershipPage::new(vec![incoming.clone()], None).unwrap();
     let (applied, skipped) =
-      store::apply_descriptor_batch_ctx(&store, &crate::api::SystemEntropy, &page)
+      store::apply_descriptor_batch(&store, &crate::api::SystemEntropy, &page)
         .await
         .unwrap();
     assert_eq!(applied, vec![node(1)]);
@@ -990,7 +1004,7 @@ mod tests {
   }
 
   /// The single-record twin of the page-batch case: the same corrupt
-  /// stored descriptor is non-evidence for `store_descriptor_ctx`, so the
+  /// stored descriptor is non-evidence for `store_descriptor`, so the
   /// verified incoming descriptor installs over it, and both write paths
   /// agree on the corrupt-row policy.
   #[tokio::test]
@@ -1000,7 +1014,7 @@ mod tests {
       .unwrap();
     // A revision-2 first install is healable only for an already trusted
     // node, so adopt the binding the corrupt incumbent's row belongs to.
-    crate::identity::trust::store::adopt_binding_ctx(
+    crate::identity::trust::store::adopt_binding(
       &store,
       &crate::api::SystemEntropy,
       &node(1),
@@ -1027,7 +1041,7 @@ mod tests {
     store.commit(transaction).await.unwrap();
 
     let incoming = descriptor(2, 1, vec!["one.example"]);
-    store::store_descriptor_ctx(&store, &crate::api::SystemEntropy, &incoming)
+    store::store_descriptor(&store, &crate::api::SystemEntropy, &incoming)
       .await
       .unwrap();
 
@@ -1041,7 +1055,7 @@ mod tests {
       incoming
     );
     assert_eq!(
-      store::read_descriptor_ctx(&store, &node(1)).await.unwrap(),
+      store::read_descriptor(&store, &node(1)).await.unwrap(),
       Some(incoming)
     );
   }
@@ -1054,10 +1068,10 @@ mod tests {
   #[tokio::test]
   async fn raced_metadata_patches_resolve_to_one_commit() {
     let factory = factory();
-    store::store_descriptor(&factory, &descriptor(1, 1, vec!["one.example"]))
+    testing::store_descriptor(&factory, &descriptor(1, 1, vec!["one.example"]))
       .await
       .unwrap();
-    let observed = store::read_descriptor(&factory, &node(1))
+    let observed = testing::read_descriptor(&factory, &node(1))
       .await
       .unwrap()
       .unwrap();
@@ -1083,15 +1097,15 @@ mod tests {
     assert_eq!(first.revision(), 2);
     assert_eq!(second.revision(), 2);
 
-    store::store_descriptor(&factory, &first).await.unwrap();
-    let error = store::store_descriptor(&factory, &second)
+    testing::store_descriptor(&factory, &first).await.unwrap();
+    let error = testing::store_descriptor(&factory, &second)
       .await
       .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Conflict);
 
     // The register holds exactly the first patch; the loser's labels
     // never landed.
-    let stored = store::read_descriptor(&factory, &node(1))
+    let stored = testing::read_descriptor(&factory, &node(1))
       .await
       .unwrap()
       .unwrap();
@@ -1109,7 +1123,7 @@ mod tests {
     let store = crate::storage::MetadataStore::open(&factory(), std::time::Duration::from_secs(10))
       .await
       .unwrap();
-    crate::identity::trust::store::adopt_binding_ctx(
+    crate::identity::trust::store::adopt_binding(
       &store,
       &crate::api::SystemEntropy,
       &node(3),
@@ -1118,7 +1132,7 @@ mod tests {
     .await
     .unwrap();
 
-    let error = store::store_descriptor_ctx(
+    let error = store::store_descriptor(
       &store,
       &crate::api::SystemEntropy,
       &descriptor(0, 3, vec!["zero.example"]),
@@ -1127,7 +1141,7 @@ mod tests {
     .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Conflict);
     assert!(
-      store::read_descriptor_ctx(&store, &node(3))
+      store::read_descriptor(&store, &node(3))
         .await
         .unwrap()
         .is_none(),
@@ -1146,7 +1160,7 @@ mod tests {
     let store = crate::storage::MetadataStore::open(&factory, std::time::Duration::from_secs(10))
       .await
       .unwrap();
-    let error = store::store_descriptor_ctx(
+    let error = store::store_descriptor(
       &store,
       &crate::api::SystemEntropy,
       &descriptor(1, 1, vec!["one.example"]),
@@ -1156,7 +1170,7 @@ mod tests {
     assert_eq!(error.kind(), ErrorKind::Conflict);
     // The aborted write never landed.
     assert!(
-      store::read_descriptor_ctx(&store, &node(1))
+      store::read_descriptor(&store, &node(1))
         .await
         .unwrap()
         .is_none()

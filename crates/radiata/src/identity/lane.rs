@@ -54,12 +54,12 @@ impl Lane for TrustLane {
   }
 
   fn apply<'a>(
-    &self, ctx: &'a LaneContext<'a>, rows: &'a LaneRows, _source: Option<&'a NodeId>,
+    &self, lane: &'a LaneContext<'a>, rows: &'a LaneRows, _source: Option<&'a NodeId>,
     _runtime: Option<&'a RuntimeClient>, _sessions: &'a SessionTable,
     _authorization: &'a AuthorizationBoundary,
   ) -> BoxFuture<'a, Result<LaneOutcome>> {
     Box::pin(async move {
-      let store = ctx.context.store();
+      let store = lane.identity.store();
       // The same row-level policy as the descriptors lane: a corrupt or
       // misattributed binding row skips; adoption failures keep the
       // snapshot-accept semantics (transient contention skips one binding,
@@ -81,9 +81,9 @@ impl Lane for TrustLane {
         // honest input, so an abort here would wedge the repair on every
         // re-delivery). Everything else, provider faults above all, is a
         // real write fault and propagates.
-        if let Err(error) = trust_store::adopt_binding_ctx(
+        if let Err(error) = trust_store::adopt_binding(
           store,
-          ctx.entropy.as_ref(),
+          lane.entropy.as_ref(),
           binding.node(),
           binding.public_key(),
         )

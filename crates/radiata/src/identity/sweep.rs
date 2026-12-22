@@ -237,7 +237,7 @@ fn row_policy_class(envelope: &RowEnvelope, declared: FamilyCleanup) -> Option<F
 /// family by [`TOMBSTONE_GC_BATCH`]; a raced delete conflicts and stays
 /// for the next pass (hygiene, never security). Holds the writer permit
 /// across each family's sweep like every identity phase.
-pub(crate) async fn collect_checkpoint_watermark_ctx(
+pub(crate) async fn collect_checkpoint_watermark(
   store: &MetadataStore, entropy: &dyn Entropy, watermark: i64,
 ) -> Result<usize> {
   let probes = pin_probes()?;
@@ -431,14 +431,13 @@ mod tests {
     StoreValue,
     identity::{
       cleanup::{
-        CLEANUP_RECORD_DOMAIN, CleanupRecord, is_cleaned_ctx, issue_checkpoint_ctx,
-        persist_cleanup_record_ctx,
+        CLEANUP_RECORD_DOMAIN, CleanupRecord, is_cleaned, issue_checkpoint, persist_cleanup_record,
       },
       leave::wipe_namespaces,
       lifecycle::{LocalIdentityContext, ensure_self_binding},
       signature::signature_message,
       testing::{ScriptedKeys, SequenceEntropy, fresh_reference, node, open_context},
-      trust::store::adopt_binding_ctx,
+      trust::store::adopt_binding,
     },
     keys::metadata::MetadataKeyStore,
     provider::KeyProvider as _,
@@ -569,7 +568,7 @@ mod tests {
   #[tokio::test]
   async fn a_revoked_subjects_binding_is_retained_by_declared_policy() {
     use crate::identity::revocation::{
-      REVOCATION_RECORD_DOMAIN, RevocationRecord, persist_revocation_ctx,
+      REVOCATION_RECORD_DOMAIN, RevocationRecord, persist_revocation_record,
     };
 
     let factory = reference_factory();
@@ -597,7 +596,7 @@ mod tests {
       (&revoked, &revoked_key),
       (&collected_subject, &collected_key),
     ] {
-      adopt_binding_ctx(store, entropy.as_ref(), subject, key)
+      adopt_binding(store, entropy.as_ref(), subject, key)
         .await
         .unwrap();
     }
@@ -612,7 +611,7 @@ mod tests {
       )
       .await
       .unwrap();
-    persist_revocation_ctx(
+    persist_revocation_record(
       store,
       entropy.as_ref(),
       &RevocationRecord::new(
@@ -629,15 +628,13 @@ mod tests {
       (&collected_subject, &collected_key),
     ] {
       let tombstone = stamped_tombstone(&context, &keys, subject, key, 1_000).await;
-      persist_cleanup_record_ctx(store, entropy.as_ref(), &tombstone)
+      persist_cleanup_record(store, entropy.as_ref(), &tombstone)
         .await
         .unwrap();
     }
-    issue_checkpoint_ctx(&context, entropy.as_ref())
-      .await
-      .unwrap();
+    issue_checkpoint(&context, entropy.as_ref()).await.unwrap();
 
-    let collected = collect_checkpoint_watermark_ctx(store, entropy.as_ref(), 5_000)
+    let collected = collect_checkpoint_watermark(store, entropy.as_ref(), 5_000)
       .await
       .unwrap();
     assert_eq!(collected, 2);
@@ -691,22 +688,22 @@ mod tests {
       (&relabeled, &relabeled_key),
       (&collected, &collected_key),
     ] {
-      adopt_binding_ctx(store, entropy.as_ref(), subject, key)
+      adopt_binding(store, entropy.as_ref(), subject, key)
         .await
         .unwrap();
     }
     let unknown_tombstone = stamped_tombstone(&context, &keys, &unknown, &unknown_key, 1_000).await;
-    persist_cleanup_record_ctx(store, entropy.as_ref(), &unknown_tombstone)
+    persist_cleanup_record(store, entropy.as_ref(), &unknown_tombstone)
       .await
       .unwrap();
     let relabeled_tombstone =
       stamped_tombstone(&context, &keys, &relabeled, &relabeled_key, 1_000).await;
-    persist_cleanup_record_ctx(store, entropy.as_ref(), &relabeled_tombstone)
+    persist_cleanup_record(store, entropy.as_ref(), &relabeled_tombstone)
       .await
       .unwrap();
     let collected_tombstone =
       stamped_tombstone(&context, &keys, &collected, &collected_key, 1_000).await;
-    persist_cleanup_record_ctx(store, entropy.as_ref(), &collected_tombstone)
+    persist_cleanup_record(store, entropy.as_ref(), &collected_tombstone)
       .await
       .unwrap();
     relabel_tombstone_row(store, entropy.as_ref(), &unknown_tombstone, "future-class").await;
@@ -720,20 +717,20 @@ mod tests {
 
     // The default-labeled tombstone is collected; the unknown-vocabulary
     // and relabeled rows are retained, however stale their stamps.
-    let collected_count = collect_checkpoint_watermark_ctx(store, entropy.as_ref(), 5_000)
+    let collected_count = collect_checkpoint_watermark(store, entropy.as_ref(), 5_000)
       .await
       .unwrap();
     assert_eq!(collected_count, 1);
     assert!(
-      is_cleaned_ctx(store, &unknown).await.unwrap(),
+      is_cleaned(store, &unknown).await.unwrap(),
       "the unknown-vocabulary row stays"
     );
     assert!(
-      is_cleaned_ctx(store, &relabeled).await.unwrap(),
+      is_cleaned(store, &relabeled).await.unwrap(),
       "the relabeled row stays"
     );
     assert!(
-      !is_cleaned_ctx(store, &collected).await.unwrap(),
+      !is_cleaned(store, &collected).await.unwrap(),
       "the declared row is collected"
     );
   }
@@ -780,17 +777,15 @@ mod tests {
           .verifying_key()
           .to_bytes(),
       );
-      adopt_binding_ctx(store, entropy.as_ref(), &subject, &subject_key)
+      adopt_binding(store, entropy.as_ref(), &subject, &subject_key)
         .await
         .unwrap();
       let tombstone = stamped_tombstone(&context, &keys, &subject, &subject_key, 1_000).await;
-      persist_cleanup_record_ctx(store, entropy.as_ref(), &tombstone)
+      persist_cleanup_record(store, entropy.as_ref(), &tombstone)
         .await
         .unwrap();
-      issue_checkpoint_ctx(&context, entropy.as_ref())
-        .await
-        .unwrap();
-      let collected = collect_checkpoint_watermark_ctx(store, entropy.as_ref(), 5_000)
+      issue_checkpoint(&context, entropy.as_ref()).await.unwrap();
+      let collected = collect_checkpoint_watermark(store, entropy.as_ref(), 5_000)
         .await
         .unwrap();
       assert_eq!(collected, 1);

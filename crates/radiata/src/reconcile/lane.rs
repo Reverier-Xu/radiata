@@ -65,7 +65,7 @@ pub(crate) struct LaneOutcome {
 /// [`SweptBasis`], and the tombstones lane self-serves its checkpoint
 /// watermark from its own scan snapshot.
 pub(crate) struct LaneContext<'a> {
-  pub(crate) context: &'a Arc<LocalIdentityContext>,
+  pub(crate) identity: &'a Arc<LocalIdentityContext>,
   pub(crate) entropy: &'a Arc<dyn Entropy>,
   pub(crate) events: &'a Arc<EventHub>,
   pub(crate) revision: &'a MemberRevisionSignal,
@@ -114,7 +114,7 @@ pub(crate) trait Lane: Debug + Send + Sync + 'static {
   /// `basis` is the pass's swept-predicate basis, one instant for every
   /// row the filter judges.
   fn receive<'a>(
-    &self, _ctx: &'a LaneContext<'a>, _basis: &'a SweptBasis, _rows: &'a mut LaneRows,
+    &self, _lane: &'a LaneContext<'a>, _basis: &'a SweptBasis, _rows: &'a mut LaneRows,
   ) -> BoxFuture<'a, Result<()>> {
     Box::pin(async { Ok(()) })
   }
@@ -126,7 +126,7 @@ pub(crate) trait Lane: Debug + Send + Sync + 'static {
   /// against them name them, so adding a lane input never widens this
   /// seam for every other lane.
   fn apply<'a>(
-    &self, ctx: &'a LaneContext<'a>, rows: &'a LaneRows, source: Option<&'a NodeId>,
+    &self, lane: &'a LaneContext<'a>, rows: &'a LaneRows, source: Option<&'a NodeId>,
     runtime: Option<&'a RuntimeClient>, sessions: &'a SessionTable,
     authorization: &'a AuthorizationBoundary,
   ) -> BoxFuture<'a, Result<LaneOutcome>>;
