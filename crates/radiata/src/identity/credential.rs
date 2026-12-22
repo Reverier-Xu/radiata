@@ -26,7 +26,6 @@ const PREFIX: &str = "join_";
 const BODY_LEN: usize = 32;
 const CREDENTIAL_LEN: usize = PREFIX.len() + 43;
 const LIFETIME: Duration = Duration::from_secs(600);
-pub(crate) const GENERATION_ID_LEN: usize = 16;
 
 /// A receiver-issued join credential secret.
 ///
@@ -127,7 +126,7 @@ impl fmt::Debug for IssuedMergeCredential {
 
 struct ActiveGeneration {
   credential: MergeCredential,
-  generation_id: [u8; GENERATION_ID_LEN],
+  generation_id: GenerationId,
   expires_at: SystemTime,
 }
 
@@ -185,13 +184,13 @@ impl MergeCredentialIssuer {
     self.replace(entropy, now)
   }
 
-  /// The non-secret 16-byte generation ID of the current generation. It may
+  /// The non-secret generation ID of the current generation. It may
   /// be persisted for idempotence and audit correlation.
-  pub(crate) fn generation_id(&self) -> Option<[u8; GENERATION_ID_LEN]> {
+  pub(crate) fn generation_id(&self) -> Option<GenerationId> {
     self
       .generation
       .as_ref()
-      .map(|generation| generation.generation_id)
+      .map(|generation| generation.generation_id.clone())
   }
 
   /// The live credential secret for proof derivation and verification.
@@ -209,7 +208,7 @@ impl MergeCredentialIssuer {
   fn replace(&mut self, entropy: &dyn Entropy, now: SystemTime) -> Result<IssuedMergeCredential> {
     let mut body = Zeroizing::new([0_u8; BODY_LEN]);
     entropy.fill(body.as_mut())?;
-    let generation_id = *GenerationId::generate(entropy)?.as_bytes();
+    let generation_id = GenerationId::generate(entropy)?;
     let expires_at = now
       .checked_add(LIFETIME)
       .ok_or_else(|| Error::internal("join credential expiry"))?;
@@ -246,7 +245,7 @@ mod tests {
   };
 
   use super::{
-    BODY_LEN, CREDENTIAL_LEN, GENERATION_ID_LEN, LIFETIME, MergeCredential, MergeCredentialIssuer,
+    BODY_LEN, CREDENTIAL_LEN, GenerationId, LIFETIME, MergeCredential, MergeCredentialIssuer,
   };
   use crate::{Error, ErrorKind, Result, api::Entropy};
 
@@ -348,11 +347,12 @@ mod tests {
 
     assert_eq!(issued.credential().expose_secret(), SAMPLE_TEXT);
     assert_eq!(issued.expires_at(), ISSUED_AT + LIFETIME);
-    let mut generation = [0_u8; GENERATION_ID_LEN];
-    for (index, byte) in generation.iter_mut().enumerate() {
-      *byte = 1 + u8::try_from(index).unwrap();
-    }
-    assert_eq!(issuer.generation_id(), Some(generation));
+    let generation = issuer.generation_id().unwrap();
+    assert!(generation.as_str().starts_with("gen-"));
+    assert_eq!(
+      GenerationId::parse(generation.as_str()).unwrap(),
+      generation
+    );
     assert_eq!(
       issuer
         .active_credential(at(599))
@@ -433,7 +433,7 @@ mod tests {
       second.credential().expose_secret(),
       first.credential().expose_secret()
     );
-    assert_eq!(issuer.generation_id(), Some(first_generation));
+    assert_eq!(issuer.generation_id(), Some(first_generation.clone()));
 
     // The credential stays derivable for the whole lifetime (no consume
     // step retires it).

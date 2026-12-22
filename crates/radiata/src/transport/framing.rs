@@ -24,7 +24,8 @@
 //!   headers provide.
 //!
 //! All bounds are fixed: data frames cannot exceed the aggregate WS
-//! message ceiling, and the hint payload is a fixed 17 bytes.
+//! message ceiling, and the hint payload carries one present flag plus
+//! one canonical generation identifier text.
 
 use std::{io, sync::Arc};
 
@@ -33,6 +34,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use super::connection::{FrameRules, Message, SharedWrite, encode_frame_into};
 use crate::{
   Error, ProviderErrorContext, ProviderErrorKind, Result,
+  identity::id::GenerationId,
   protocol::{PRELUDE_LEN, Prelude, check_frame},
 };
 
@@ -58,15 +60,15 @@ const HINT_PRESENT: u8 = 0x01;
 /// admit mergers publishes no hint, and a merge dial fails typed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct MergeHint {
-  generation: [u8; 16],
+  generation: GenerationId,
 }
 
 impl MergeHint {
-  pub(crate) const fn new(generation: [u8; 16]) -> Self {
+  pub(crate) const fn new(generation: GenerationId) -> Self {
     Self { generation }
   }
 
-  pub(crate) const fn generation(&self) -> &[u8; 16] {
+  pub(crate) const fn generation(&self) -> &GenerationId {
     &self.generation
   }
 }
@@ -110,9 +112,10 @@ where
   let Some(hint) = hint else {
     return write_all(write, &[TAG_HINT, 0x00, 0x00]).await;
   };
-  let mut payload = Vec::with_capacity(1 + hint.generation().len());
+  let generation = hint.generation().as_str().as_bytes();
+  let mut payload = Vec::with_capacity(1 + generation.len());
   payload.push(HINT_PRESENT);
-  payload.extend_from_slice(hint.generation());
+  payload.extend_from_slice(generation);
   let mut bytes = Vec::with_capacity(3 + payload.len());
   bytes.push(TAG_HINT);
   bytes.extend_from_slice(&(payload.len() as u16).to_be_bytes());
@@ -202,10 +205,10 @@ async fn read_hint(read: &mut (dyn AsyncRead + Unpin + Send)) -> Result<RawFrame
   let mut payload = vec![0_u8; payload_len as usize];
   read_exact(read, &mut payload).await?;
   match payload.split_first() {
-    Some((&HINT_PRESENT, rest)) if rest.len() == 16 => {
-      let generation: [u8; 16] = rest
-        .try_into()
-        .map_err(|_| Error::invalid_input("transport hint"))?;
+    Some((&HINT_PRESENT, rest)) => {
+      let text = std::str::from_utf8(rest).map_err(|_| Error::invalid_input("transport hint"))?;
+      let generation =
+        GenerationId::parse(text).map_err(|_| Error::invalid_input("transport hint"))?;
       Ok(RawFrame::Hint(Some(MergeHint::new(generation))))
     }
     _ => Err(Error::invalid_input("transport hint")),
@@ -254,7 +257,7 @@ mod tests {
   use super::{
     FrameRules, MergeHint, RawFrame, SharedWrite, read_frame, write_data, write_hint, write_ping,
   };
-  use crate::Result;
+  use crate::{Result, identity::id::GenerationId};
 
   fn rules() -> FrameRules {
     FrameRules {
@@ -345,16 +348,19 @@ mod tests {
   }
 
   /// The hint frame carries exactly the present flag and the credential
-  /// generation: a 17-byte payload with no leaf SPKI tail. The regression
-  /// this guards is a leaf SPKI tail riding along with every join hint.
+  /// generation text: no leaf SPKI tail rides along with the join hint.
   #[tokio::test]
   async fn a_hint_frame_carries_only_the_generation() -> Result<()> {
-    let hint = MergeHint::new([0x5A; 16]);
+    let hint = MergeHint::new(GenerationId::parse("gen-000000000000000000005").unwrap());
     let mut wire = Vec::new();
     write_hint(&mut wire, Some(&hint)).await?;
 
-    let mut expected = vec![super::TAG_HINT, 0x00, 0x11, super::HINT_PRESENT];
-    expected.extend_from_slice(&[0x5A; 16]);
+    let text = hint.generation().as_str().as_bytes();
+    let payload_len = u16::try_from(1 + text.len()).unwrap();
+    let mut expected = vec![super::TAG_HINT];
+    expected.extend_from_slice(&payload_len.to_be_bytes());
+    expected.push(super::HINT_PRESENT);
+    expected.extend_from_slice(text);
     assert_eq!(wire, expected);
 
     let mut read = wire.as_slice();

@@ -73,8 +73,8 @@ pub use endpoint_selection::{
 pub use error::{Error, ErrorKind, ProviderErrorContext, ProviderErrorKind, Result};
 pub use extension_registry::{ExtensionRegistry, PacketConsumer, ProtocolDefinition};
 pub use identity::{
-  Digest, IssuedMergeCredential, ListenerId, MergeCredential, NodeId, OperationId, PublicKey,
-  SessionId, Signature, TaskId, TraceId, TransactionId,
+  Digest, IssuedMergeCredential, ListenerId, MergeCredential, NodeId, PublicKey, SessionId,
+  Signature, TaskId, TraceId, TransactionId,
 };
 pub use label::{LabelKey, LabelSet, LabelValue};
 pub use node::{
@@ -112,7 +112,8 @@ pub use routing::{
 };
 pub use task::{
   ActionHook, CredentialIssued, CustomTaskSpec, ReconcileContext, ReconcileDecision, ResourceHook,
-  Task, TaskError, TaskKind, TaskOutput, TaskPhase, TaskReconciler, TaskStatus, TaskTransition,
+  Task, TaskError, TaskKind, TaskOrdinal, TaskOutput, TaskPhase, TaskReconciler, TaskStatus,
+  TaskTransition,
 };
 pub use transport::{
   AcceptedStream, Endpoint, PageCursor, ProviderListener, TransportAdmission, TransportName,

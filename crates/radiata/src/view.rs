@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, time::SystemTime};
 use crate::{
   Digest, Endpoint, Error, ErrorKind, FeatureTag, LabelKey, LabelSet, LabelValue, NodeId,
   PageCursor, PublicKey, QualifiedTag, ResourceLabels, ResourceName, ResourceVersion, Result,
-  TaskError, TaskId, TaskKind, TaskOutput, TaskPhase,
+  TaskError, TaskId, TaskKind, TaskOrdinal, TaskOutput, TaskPhase,
   identity::{ListenerId, SessionId},
   task::TaskStatusRecord,
 };
@@ -869,6 +869,7 @@ pub struct TaskView {
   kind: TaskKind,
   phase: TaskPhase,
   attempts: u32,
+  ordinal: TaskOrdinal,
   created: SystemTime,
   started: Option<SystemTime>,
   finished: Option<SystemTime>,
@@ -877,7 +878,7 @@ pub struct TaskView {
 }
 
 impl TaskView {
-  /// The task's admission-ordered id.
+  /// The task's identity.
   pub const fn id(&self) -> &TaskId {
     &self.id
   }
@@ -896,6 +897,12 @@ impl TaskView {
   /// The number of reconcile attempts spent (1 once running).
   pub const fn attempts(&self) -> u32 {
     self.attempts
+  }
+
+  /// The monotonic admission ordinal: the authoritative creation order
+  /// within this node incarnation (independent of the id and wall clock).
+  pub const fn ordinal(&self) -> TaskOrdinal {
+    self.ordinal
   }
 
   /// The host wall clock at admission (observability only).
@@ -938,6 +945,7 @@ impl TaskView {
       kind,
       phase: record.phase,
       attempts: record.attempts,
+      ordinal: record.ordinal,
       created: record.created,
       started: record.started,
       finished: record.finished,
@@ -948,8 +956,8 @@ impl TaskView {
 }
 
 page_view!(
-  /// One bounded page of task observations, in canonical id order
-  /// (= admission order, newest last).
+  /// One bounded page of task observations, in admission ordinal order
+  /// (newest last).
   TaskPage,
   TaskView
 );

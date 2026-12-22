@@ -1,15 +1,11 @@
-use std::{fmt, str::FromStr, sync::Arc};
+use std::{fmt, sync::Arc};
 
 use sha2::{Digest as ShaDigest, Sha256};
 
+pub use crate::identity::id::KeyOperationId;
 use crate::{
   BoxFuture, Digest, Error, ProviderErrorContext, ProviderErrorKind, PublicKey, QualifiedTag,
   Result, Signature, TransactionId,
-  api::Entropy,
-  identity::{
-    id::{canonical_id, generated_id, random_prefixed_id},
-    validate_id,
-  },
 };
 
 const STORE_VALUE_DOMAIN: &str = "radiata/store-value/v1";
@@ -54,9 +50,6 @@ impl KeyCapabilities {
     self.deletion
   }
 }
-
-canonical_id!(KeyOperationId, "keyop", "key operation id");
-generated_id!(KeyOperationId, "keyop");
 
 #[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct KeyHandle(Arc<[u8]>);

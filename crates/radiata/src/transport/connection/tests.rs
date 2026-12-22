@@ -18,6 +18,7 @@ use tokio_tungstenite::{WebSocketStream, tungstenite::Message as WsMessage};
 use super::{CHANNEL_BINDING_LEN, Connection, EXPORTER_LABEL, FrameRules};
 use crate::{
   ErrorKind, Result,
+  identity::id::GenerationId,
   transport::{
     cert::EphemeralCertificate,
     framing::MergeHint,
@@ -46,7 +47,7 @@ async fn loopback_pair() -> (Connection, Connection) {
 
 #[tokio::test]
 async fn tls_transport_merge_hint_round_trips_inside_the_tls_channel() {
-  let hint = MergeHint::new([0x5A; 16]);
+  let hint = MergeHint::new(GenerationId::parse("gen-000000000000000000005").unwrap());
   let config = server_config(&certificate(23)).unwrap();
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let address = listener.local_addr().unwrap();

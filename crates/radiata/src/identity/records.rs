@@ -7,8 +7,9 @@ use super::{
   lifecycle::LocalIdentityContext,
   signature::{MERGE_GRANT_DOMAIN, signature_message, verify_strict},
 };
+pub(crate) use crate::identity::id::{GenerationId, MergeId};
 use crate::{
-  BoxFuture, Error, KeyHandle, KeyOperationId, NodeId, OperationId, PublicKey, Result, Signature,
+  BoxFuture, Error, KeyHandle, KeyOperationId, NodeId, PublicKey, Result, Signature,
   StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreRevision, StoreValue,
   TransactionId,
   api::Entropy,
@@ -42,16 +43,12 @@ pub(crate) enum JournalPurpose {
 }
 
 impl JournalPurpose {
-  /// The durable purpose text; the hex-suffixed variants share the crate
-  /// codec so wire and persisted values cannot drift in formatting.
+  /// The durable purpose text; the family ids render their canonical
+  /// prefixed text while key deletion keeps the handle hex encoding.
   pub(crate) fn text(&self) -> String {
     match self {
-      Self::Merge(generation) => {
-        format!("merge-{}", hex::encode(generation.as_bytes()))
-      }
-      Self::MergeAdoption(merge) => {
-        format!("merge-adoption-{}", hex::encode(merge.as_bytes()))
-      }
+      Self::Merge(generation) => format!("merge-{}", generation.as_str()),
+      Self::MergeAdoption(merge) => format!("merge-adoption-{}", merge.as_str()),
       Self::KeyDeletion(handle) => {
         format!(
           "key-delete-{}",
@@ -130,17 +127,19 @@ pub(crate) fn identity_binding_key(node: &NodeId) -> Result<(StoreNamespace, Sto
 pub(crate) fn credential_use_key(
   issuer: &NodeId, generation: &GenerationId, subject: &NodeId,
 ) -> Result<(StoreNamespace, StoreKey)> {
-  // No separator: `NodeId` is fixed-width (lowercase base-36, exactly
-  // `NodeId` text length characters) and `GenerationId` is a fixed 16
-  // bytes, so the issuer/generation/subject split is unambiguous by
-  // position. The subject scopes the record: one credential generation
-  // may admit many subjects, but each (generation, subject) pair commits
-  // at most one merge (replay is idempotent, conflicting reuse fails).
+  // The NUL separator is outside every identifier alphabet, so the
+  // issuer/generation/subject split is unambiguous regardless of each
+  // family's text width. The subject scopes the record: one credential
+  // generation may admit many subjects, but each (generation, subject)
+  // pair commits at most one merge (replay is idempotent, conflicting
+  // reuse fails).
   let mut key = Vec::with_capacity(
-    issuer.as_str().len() + generation.as_bytes().len() + subject.as_str().len(),
+    issuer.as_str().len() + generation.as_str().len() + subject.as_str().len() + 2,
   );
   key.extend_from_slice(issuer.as_str().as_bytes());
-  key.extend_from_slice(generation.as_bytes());
+  key.push(0);
+  key.extend_from_slice(generation.as_str().as_bytes());
+  key.push(0);
   key.extend_from_slice(subject.as_str().as_bytes());
   Ok((
     metadata_namespace(CREDENTIAL_USE_NAMESPACE)?,
@@ -151,7 +150,7 @@ pub(crate) fn credential_use_key(
 pub(crate) fn merge_grant_key(admission: &MergeId) -> Result<(StoreNamespace, StoreKey)> {
   Ok((
     metadata_namespace(MERGE_GRANT_NAMESPACE)?,
-    store_key(admission.as_bytes()),
+    store_key(admission.as_str().as_bytes()),
   ))
 }
 
@@ -491,59 +490,6 @@ pub(crate) async fn known_subjects<T: Send>(
       .map(|record| subject(record).clone())
       .collect(),
   )
-}
-
-#[derive(Clone, Eq, PartialEq)]
-pub(crate) struct GenerationId(OperationId);
-
-impl GenerationId {
-  pub(crate) fn generate(entropy: &dyn Entropy) -> Result<Self> {
-    OperationId::generate(entropy).map(Self)
-  }
-
-  /// Rebuilds a generation from its raw 16 bytes (e.g. the join
-  /// credential's reserved generation) without laundering the value
-  /// through an unrelated operation id at the call site.
-  pub(crate) const fn from_bytes(value: [u8; 16]) -> Self {
-    Self(OperationId::from_bytes(value))
-  }
-
-  pub(crate) const fn from_operation(operation: OperationId) -> Self {
-    Self(operation)
-  }
-
-  pub(crate) const fn as_bytes(&self) -> &[u8; 16] {
-    self.0.as_bytes()
-  }
-}
-
-impl std::fmt::Debug for GenerationId {
-  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    formatter.write_str("GenerationId(..)")
-  }
-}
-
-#[derive(Clone, Eq, PartialEq)]
-pub(crate) struct MergeId(OperationId);
-
-impl MergeId {
-  pub(crate) fn generate(entropy: &dyn Entropy) -> Result<Self> {
-    OperationId::generate(entropy).map(Self)
-  }
-
-  pub(crate) const fn from_operation(operation: OperationId) -> Self {
-    Self(operation)
-  }
-
-  pub(crate) const fn as_bytes(&self) -> &[u8; 16] {
-    self.0.as_bytes()
-  }
-}
-
-impl std::fmt::Debug for MergeId {
-  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    formatter.write_str("MergeId(..)")
-  }
 }
 
 canonical_record! {
@@ -908,8 +854,8 @@ canonical_record! {
     decode [canonical "identity record canonical form", schema_err "identity record schema", version_err "identity record version"]
     fields {
       #[n(2)] issuer = issuer_id: String => node()
-      #[n(3)] generation = generation_id: ByteVec => oid16(GenerationId, "credential generation id")
-      #[n(4)] merge = merge_id: ByteVec => oid16(MergeId, "merge id")
+      #[n(3)] generation = generation_id: String => text(GenerationId)
+      #[n(4)] merge = merge_id: String => text(MergeId)
       #[n(5)] subject = subject_id: String => node()
       #[n(6)] subject_key = subject_key: ByteVec => key32("identity public key")
     }
@@ -967,19 +913,19 @@ canonical_record! {
     limits RECORD_LIMITS,
     decode [canonical "identity record canonical form", schema_err "identity record schema", version_err "identity record version"]
     fields {
-      #[n(2)] merge = merge_id: ByteVec => oid16(MergeId, "merge id")
+      #[n(2)] merge = merge_id: String => text(MergeId)
       #[n(3)] subject = subject_id: String => node()
       #[n(4)] subject_key = subject_key: ByteVec => key32("identity public key")
       #[n(5)] issuer = issuer_id: String => node()
-      #[n(6)] generation = generation_id: ByteVec => oid16(GenerationId, "credential generation id")
+      #[n(6)] generation = generation_id: String => text(GenerationId)
       #[n(7)] signature = signature: ByteVec => sig("identity signature")
     }
     signed_body wire MergeGrantBodyWire fn encode_signed_body {
-      #[n(2)] merge: &MergeId as merge_id: ByteVec => oid16(MergeId, "merge id")
+      #[n(2)] merge: &MergeId as merge_id: String => text(MergeId)
       #[n(3)] subject: &NodeId as subject_id: String => node()
       #[n(4)] subject_key: &PublicKey as subject_key: ByteVec => key32("identity public key")
       #[n(5)] issuer: &NodeId as issuer_id: String => node()
-      #[n(6)] generation: &GenerationId as generation_id: ByteVec => oid16(GenerationId, "credential generation id")
+      #[n(6)] generation: &GenerationId as generation_id: String => text(GenerationId)
     }
   }
 }
@@ -1069,8 +1015,8 @@ mod tests {
   const SIGNING_SEED: [u8; 32] = [0x42; 32];
   const SUBJECT_KEY: [u8; 32] = [0xA1; 32];
   const HANDLE_BYTES: &[u8] = b"opaque-handle-01";
-  const GENERATION_BYTES: [u8; 16] = [0xC3; 16];
-  const ADMISSION_BYTES: [u8; 16] = [0xD4; 16];
+  const GENERATION: &str = "gen-300000000000000000000";
+  const ADMISSION: &str = "merge-400000000000000000000";
 
   fn node(value: &str) -> NodeId {
     NodeId::parse(value).unwrap()
@@ -1093,11 +1039,11 @@ mod tests {
   }
 
   fn generation() -> GenerationId {
-    GenerationId::from_operation(OperationId::from_bytes(GENERATION_BYTES))
+    GenerationId::parse(GENERATION).unwrap()
   }
 
   fn merge() -> MergeId {
-    MergeId::from_operation(OperationId::from_bytes(ADMISSION_BYTES))
+    MergeId::parse(ADMISSION).unwrap()
   }
 
   fn issuer_signing_key() -> SigningKey {
@@ -1412,8 +1358,8 @@ mod tests {
         schema: CREDENTIAL_USE_SCHEMA.to_owned(),
         record_version: RECORD_VERSION,
         issuer_id: ISSUER_NODE.to_owned(),
-        generation_id: ByteVec::from(vec![0xC3; 15]),
-        merge_id: ByteVec::from(ADMISSION_BYTES.to_vec()),
+        generation_id: "gen-short".to_owned(),
+        merge_id: ADMISSION.to_owned(),
         subject_id: SUBJECT_NODE.to_owned(),
         subject_key: ByteVec::from(SUBJECT_KEY.to_vec()),
       },
@@ -1429,8 +1375,8 @@ mod tests {
     grant.verify(&issuer_key()).unwrap();
 
     let signature = grant_signature(&grant);
-    let other_merge = MergeId::from_operation(OperationId::from_bytes([0xE5; 16]));
-    let other_generation = GenerationId::from_operation(OperationId::from_bytes([0xE5; 16]));
+    let other_merge = MergeId::parse("merge-500000000000000000000").unwrap();
+    let other_generation = GenerationId::parse("gen-500000000000000000000").unwrap();
     let other_node = node("node-900000000000000000000");
     let other_key = PublicKey::from_bytes([0xB2; 32]);
 
@@ -1496,7 +1442,7 @@ mod tests {
   }
 
   #[test]
-  fn identity_records_debug_redacts_handles_signatures_and_operation_bytes() {
+  fn identity_records_debug_redacts_handles_and_signatures_and_shows_ids() {
     let identity_debug = format!("{:?}", local_identity());
     assert!(!identity_debug.contains("opaque-handle-01"));
     let handle_hex: String = HANDLE_BYTES
@@ -1516,26 +1462,24 @@ mod tests {
     assert!(grant_debug.contains("Signature(..)"));
 
     let use_debug = format!("{:?}", credential_use());
-    let generation_hex: String = GENERATION_BYTES
-      .iter()
-      .map(|byte| format!("{byte:02x}"))
-      .collect();
-    let admission_hex: String = ADMISSION_BYTES
-      .iter()
-      .map(|byte| format!("{byte:02x}"))
-      .collect();
-    assert!(!use_debug.contains(&generation_hex));
-    assert!(!use_debug.contains(&admission_hex));
-    assert!(use_debug.contains("GenerationId(..)"));
-    assert!(use_debug.contains("MergeId(..)"));
+    assert!(use_debug.contains(GENERATION));
+    assert!(use_debug.contains(ADMISSION));
+    assert!(use_debug.contains("GenerationId(\"gen-"));
+    assert!(use_debug.contains("MergeId(\"merge-"));
 
     let grant_debug = format!("{:?}", merge_grant());
-    assert!(!grant_debug.contains(&generation_hex));
-    assert!(!grant_debug.contains(&admission_hex));
+    assert!(grant_debug.contains(GENERATION));
+    assert!(grant_debug.contains(ADMISSION));
     assert!(!grant_debug.contains(&signature_hex));
 
-    assert_eq!(format!("{:?}", generation()), "GenerationId(..)");
-    assert_eq!(format!("{:?}", merge()), "MergeId(..)");
+    assert_eq!(
+      format!("{:?}", generation()),
+      format!("GenerationId(\"{GENERATION}\")")
+    );
+    assert_eq!(
+      format!("{:?}", merge()),
+      format!("MergeId(\"{ADMISSION}\")")
+    );
   }
 
   #[test]
@@ -1577,13 +1521,15 @@ mod tests {
       credential_use_key(&node(ISSUER_NODE), &generation(), &node(SUBJECT_NODE)).unwrap();
     assert_eq!(use_namespace.as_str(), CREDENTIAL_USE_NAMESPACE);
     let mut expected_use_key = ISSUER_NODE.as_bytes().to_vec();
-    expected_use_key.extend_from_slice(&GENERATION_BYTES);
+    expected_use_key.push(0);
+    expected_use_key.extend_from_slice(GENERATION.as_bytes());
+    expected_use_key.push(0);
     expected_use_key.extend_from_slice(SUBJECT_NODE.as_bytes());
     assert_eq!(use_key.as_bytes(), expected_use_key.as_slice());
 
     let (grant_namespace, grant_key) = merge_grant_key(&merge()).unwrap();
     assert_eq!(grant_namespace.as_str(), MERGE_GRANT_NAMESPACE);
-    assert_eq!(grant_key.as_bytes(), &ADMISSION_BYTES);
+    assert_eq!(grant_key.as_bytes(), ADMISSION.as_bytes());
   }
 
   #[test]
@@ -1829,21 +1775,24 @@ mod tests {
     assert!(NodeId::generate(&FailingEntropy).is_err());
     assert!(TransactionId::generate(&FailingEntropy).is_err());
     assert!(KeyOperationId::generate(&FailingEntropy).is_err());
-    assert!(OperationId::generate(&FailingEntropy).is_err());
     assert!(GenerationId::generate(&FailingEntropy).is_err());
     assert!(MergeId::generate(&FailingEntropy).is_err());
   }
 
   #[test]
-  fn identity_records_operation_id_generation_is_deterministic_and_redacted() {
-    let entropy = ScriptedEntropy::new(vec![GENERATION_BYTES.to_vec()]);
-    let operation = OperationId::generate(&entropy).unwrap();
-    assert_eq!(operation.as_bytes(), &GENERATION_BYTES);
-    assert_eq!(format!("{operation:?}"), "OperationId(..)");
+  fn identity_records_generation_and_merge_ids_use_canonical_text_families() {
+    let entropy = ScriptedEntropy::new(vec![entropy_word(1)]);
+    let generation = GenerationId::generate(&entropy).unwrap();
+    assert_eq!(generation.as_str(), "gen-000000000000000000001");
+    assert_eq!(
+      GenerationId::parse(generation.as_str()).unwrap(),
+      generation
+    );
 
-    let entropy = ScriptedEntropy::new(vec![ADMISSION_BYTES.to_vec()]);
-    let wrapper = MergeId::generate(&entropy).unwrap();
-    assert_eq!(wrapper, merge());
+    let entropy = ScriptedEntropy::new(vec![entropy_word(1)]);
+    let merge = MergeId::generate(&entropy).unwrap();
+    assert_eq!(merge.as_str(), "merge-000000000000000000001");
+    assert_eq!(MergeId::parse(merge.as_str()).unwrap(), merge);
   }
 
   /// The convergent terminal-record install is deterministic regardless

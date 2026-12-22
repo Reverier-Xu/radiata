@@ -884,9 +884,9 @@ fn retention_deadline(anchored_at: SystemTime, retention: Duration) -> Option<Sy
 /// retried sweep replays the same cleanup as an idempotent no-op while
 /// no other transaction can collide with it.
 fn retention_sweep_operation_id(target: &TransactionId) -> crate::Result<TransactionId> {
-  TransactionId::parse(&crate::identity::id::prefixed_id(
-    "txn",
-    super::deterministic_transaction_value(RETENTION_SWEEP_DOMAIN, &[target.as_str().as_bytes()])?,
+  TransactionId::from_value(super::deterministic_transaction_value(
+    RETENTION_SWEEP_DOMAIN,
+    &[target.as_str().as_bytes()],
   )?)
 }
 
@@ -896,12 +896,9 @@ fn retention_sweep_operation_id(target: &TransactionId) -> crate::Result<Transac
 /// anchored one, so the two state-machine steps never collide on one
 /// transaction id.
 fn eligibility_sweep_operation_id(target: &TransactionId) -> crate::Result<TransactionId> {
-  TransactionId::parse(&crate::identity::id::prefixed_id(
-    "txn",
-    super::deterministic_transaction_value(
-      ELIGIBILITY_SWEEP_DOMAIN,
-      &[target.as_str().as_bytes()],
-    )?,
+  TransactionId::from_value(super::deterministic_transaction_value(
+    ELIGIBILITY_SWEEP_DOMAIN,
+    &[target.as_str().as_bytes()],
   )?)
 }
 
@@ -909,12 +906,9 @@ fn eligibility_sweep_operation_id(target: &TransactionId) -> crate::Result<Trans
 /// candidate marker, so a retried consumption replays as an idempotent
 /// no-op.
 fn orphaned_candidate_operation_id(target: &TransactionId) -> crate::Result<TransactionId> {
-  TransactionId::parse(&crate::identity::id::prefixed_id(
-    "txn",
-    super::deterministic_transaction_value(
-      ORPHANED_CANDIDATE_DOMAIN,
-      &[target.as_str().as_bytes()],
-    )?,
+  TransactionId::from_value(super::deterministic_transaction_value(
+    ORPHANED_CANDIDATE_DOMAIN,
+    &[target.as_str().as_bytes()],
   )?)
 }
 

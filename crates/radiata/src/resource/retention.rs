@@ -20,7 +20,6 @@ use std::{
 
 use crate::{
   CommitOutcome, Digest, Result, StoreKey, StoreOperation, TransactionId,
-  identity::id as identity_id,
   storage::{MetadataStore, deterministic_transaction_value, receipt::RETENTION_SWEEP_BOUND},
   time::WallClock,
 };
@@ -232,9 +231,9 @@ pub(crate) async fn sweep_removed(
   // receipt sweep's derivation contract): a retried pass on the same
   // revision replays the same id as an idempotent no-op, and no other
   // transaction can collide with it.
-  let transaction = TransactionId::parse(&identity_id::prefixed_id(
-    "txn",
-    deterministic_transaction_value(REMOVAL_SWEEP_DOMAIN, &[snapshot.revision().as_bytes()])?,
+  let transaction = TransactionId::from_value(deterministic_transaction_value(
+    REMOVAL_SWEEP_DOMAIN,
+    &[snapshot.revision().as_bytes()],
   )?)?;
   let removed = due.len();
   let transaction = store.prepare_transaction(transaction, snapshot.revision().clone(), due)?;

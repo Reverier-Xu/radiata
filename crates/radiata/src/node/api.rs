@@ -419,7 +419,7 @@ impl Tasks {
     self.runtime.get_task(id)
   }
 
-  /// Tasks in canonical id order (= admission order, newest last).
+  /// Tasks in admission ordinal order (newest last).
   /// Local read like [`Tasks::get`]; see its shutdown note.
   pub async fn list(&self, page: PageSpec) -> Result<TaskPage> {
     let cursor = page.cursor().cloned();

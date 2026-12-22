@@ -685,13 +685,33 @@ impl TaskStatus {
   }
 }
 
+/// A task's admission ordinal: the monotonic creation order within one
+/// node incarnation. Ordinal order is admission order; it is independent
+/// of the task's identity and wall-clock timestamps.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct TaskOrdinal(u64);
+
+impl TaskOrdinal {
+  pub(crate) const fn new(value: u64) -> Self {
+    Self(value)
+  }
+
+  /// The ordinal's numeric value within its node incarnation.
+  pub const fn as_u64(self) -> u64 {
+    self.0
+  }
+}
+
 /// The full status record carried by each task's watch channel: the
-/// [`TaskStatus`] triple plus the observability timestamps.
+/// [`TaskStatus`] triple plus the admission ordinal and observability
+/// timestamps.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct TaskStatusRecord {
   pub(crate) phase: TaskPhase,
   pub(crate) attempts: u32,
   pub(crate) error: Option<TaskError>,
+  /// The monotonic admission ordinal: the authoritative creation order.
+  pub(crate) ordinal: TaskOrdinal,
   /// Host wall clock at admission (observability only).
   pub(crate) created: SystemTime,
   /// Host wall clock at the first reconcile spawn (observability only).
@@ -701,11 +721,12 @@ pub(crate) struct TaskStatusRecord {
 }
 
 impl TaskStatusRecord {
-  pub(crate) const fn pending(created: SystemTime) -> Self {
+  pub(crate) const fn pending(ordinal: TaskOrdinal, created: SystemTime) -> Self {
     Self {
       phase: TaskPhase::Pending,
       attempts: 0,
       error: None,
+      ordinal,
       created,
       started: None,
       finished: None,
@@ -741,12 +762,19 @@ impl Debug for TaskEntry {
   }
 }
 
-/// The shared in-memory task table: admission-ordered by [`TaskId`],
-/// readable without a runtime round trip, and mutated only by the task
-/// manager's admission and reconcile futures.
+/// The shared in-memory task table: id-indexed for point reads and
+/// ordinal-ordered for paging and eviction, readable without a runtime
+/// round trip, and mutated only by the task manager's admission and
+/// reconcile futures.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TaskTable {
-  entries: Arc<Mutex<BTreeMap<TaskId, TaskEntry>>>,
+  inner: Arc<Mutex<TaskTableInner>>,
+}
+
+#[derive(Debug, Default)]
+struct TaskTableInner {
+  entries: BTreeMap<TaskId, TaskEntry>,
+  order: BTreeMap<TaskOrdinal, TaskId>,
 }
 
 impl TaskTable {
@@ -754,30 +782,29 @@ impl TaskTable {
     Self::default()
   }
 
-  fn lock(&self) -> Result<MutexGuard<'_, BTreeMap<TaskId, TaskEntry>>, Error> {
-    self
-      .entries
-      .lock()
-      .map_err(|_| Error::poisoned("task table"))
+  fn lock(&self) -> Result<MutexGuard<'_, TaskTableInner>, Error> {
+    self.inner.lock().map_err(|_| Error::poisoned("task table"))
   }
 
   /// Inserts one admitted task's `Pending` entry, carrying the
   /// execution policy admission resolved from the kind's registration
   /// (the single resolution point: every later consumer (the slot
   /// channel, the shutdown drain, the wait arbitration) reads the
-  /// entry, never the registry). `false` when the id already exists (an
-  /// admission invariant violation, never a caller path).
+  /// entry, never the registry) and its monotonic admission ordinal.
+  /// `false` when the id or ordinal already exists (an admission
+  /// invariant violation, never a caller path).
   pub(crate) fn insert_pending(
-    &self, id: &TaskId, kind: TaskKind, policy: TaskReconcilePolicy, created: SystemTime,
+    &self, id: &TaskId, ordinal: TaskOrdinal, kind: TaskKind, policy: TaskReconcilePolicy,
+    created: SystemTime,
   ) -> bool {
-    let Ok(mut entries) = self.lock() else {
+    let Ok(mut inner) = self.lock() else {
       return false;
     };
-    if entries.contains_key(id) {
+    if inner.entries.contains_key(id) || inner.order.contains_key(&ordinal) {
       return false;
     }
-    let (status, _) = watch::channel(TaskStatusRecord::pending(created));
-    entries.insert(
+    let (status, _) = watch::channel(TaskStatusRecord::pending(ordinal, created));
+    inner.entries.insert(
       id.clone(),
       TaskEntry {
         kind,
@@ -787,6 +814,7 @@ impl TaskTable {
         secret: None,
       },
     );
+    inner.order.insert(ordinal, id.clone());
     true
   }
 
@@ -794,10 +822,12 @@ impl TaskTable {
   /// shutdown drain, read off the admission-resolved registration
   /// policy. `None` for an unknown or evicted id.
   pub(crate) fn drains_on_shutdown(&self, id: &TaskId) -> Option<bool> {
-    self
-      .lock()
-      .ok()
-      .and_then(|entries| entries.get(id).map(|entry| entry.policy.drains_on_shutdown))
+    self.lock().ok().and_then(|inner| {
+      inner
+        .entries
+        .get(id)
+        .map(|entry| entry.policy.drains_on_shutdown)
+    })
   }
 
   /// The per-task status watch, when the id is live or inside the
@@ -806,13 +836,14 @@ impl TaskTable {
     self
       .lock()
       .ok()
-      .and_then(|entries| entries.get(id).map(|entry| entry.status.subscribe()))
+      .and_then(|inner| inner.entries.get(id).map(|entry| entry.status.subscribe()))
   }
 
   /// The kind and current cheap status of one task.
   pub(crate) fn status(&self, id: &TaskId) -> Option<(TaskKind, TaskStatus)> {
-    self.lock().ok().and_then(|entries| {
-      entries
+    self.lock().ok().and_then(|inner| {
+      inner
+        .entries
         .get(id)
         .map(|entry| (entry.kind.clone(), entry.status.borrow().status()))
     })
@@ -822,8 +853,8 @@ impl TaskTable {
   /// consumed-once credential slot is deliberately unread here), when
   /// the id is live or inside the bounded terminal history.
   pub(crate) fn view(&self, id: &TaskId) -> Option<TaskView> {
-    self.lock().ok().and_then(|entries| {
-      entries.get(id).map(|entry| {
+    self.lock().ok().and_then(|inner| {
+      inner.entries.get(id).map(|entry| {
         TaskView::from_record(
           id.clone(),
           entry.kind.clone(),
@@ -834,29 +865,32 @@ impl TaskTable {
     })
   }
 
-  /// Pages the task views in canonical id order (= admission order,
-  /// newest last), keyset-paginated on the id like every other view.
+  /// Pages the task views in admission ordinal order (newest last),
+  /// keyset-paginated on the ordinal like every other view.
   pub(crate) fn page_views(&self, cursor: Option<&[u8]>, limit: usize) -> Result<TaskPage> {
     let limit = limit.clamp(1, MAX_VIEW_PAGE_ITEMS);
-    // Collect the (id bytes, view) pairs under the lock, then page them
-    // through the shared in-memory keyset loop; the guard drops before
-    // the page is assembled.
-    let entries = self
-      .lock()?
+    // Collect the (ordinal bytes, view) pairs under the lock, then page
+    // them through the shared in-memory keyset loop; the guard drops
+    // before the page is assembled.
+    let inner = self.lock()?;
+    let views = inner
+      .order
       .iter()
-      .map(|(id, entry)| {
-        (
-          id.as_str().as_bytes().to_vec(),
+      .filter_map(|(ordinal, id)| {
+        let entry = inner.entries.get(id)?;
+        Some((
+          ordinal.as_u64().to_be_bytes().to_vec(),
           TaskView::from_record(
             id.clone(),
             entry.kind.clone(),
             &entry.status.borrow(),
             entry.output.clone(),
           ),
-        )
+        ))
       })
       .collect::<Vec<_>>();
-    finish_page(page_keys(entries, cursor, limit), TaskPage::new)
+    drop(inner);
+    finish_page(page_keys(views, cursor, limit), TaskPage::new)
   }
 
   /// Runs one mutation over the entry: the single lock discipline for
@@ -865,8 +899,8 @@ impl TaskTable {
   pub(crate) fn update<R>(
     &self, id: &TaskId, mutate: impl FnOnce(&mut TaskEntry) -> R,
   ) -> Result<Option<R>> {
-    let mut entries = self.lock()?;
-    Ok(entries.get_mut(id).map(mutate))
+    let mut inner = self.lock()?;
+    Ok(inner.entries.get_mut(id).map(mutate))
   }
 
   /// Whether any non-terminal (admitted, unsettled) task of `kind` is
@@ -874,8 +908,9 @@ impl TaskTable {
   /// whose previous pass still holds a slot skips the new pass. Terminal
   /// entries never count.
   pub(crate) fn has_non_terminal(&self, kind: &TaskKind) -> bool {
-    self.lock().is_ok_and(|entries| {
-      entries
+    self.lock().is_ok_and(|inner| {
+      inner
+        .entries
         .values()
         .any(|entry| &entry.kind == kind && !entry.status.borrow().phase.is_terminal())
     })
@@ -883,12 +918,12 @@ impl TaskTable {
 
   /// Evicts oldest-terminal entries beyond `keep` (the bounded
   /// terminal history), dropping each evicted entry's consumed-once
-  /// secret with it. Id order is admission order, so the first terminal
-  /// entries encountered are the oldest; non-terminal entries are never
-  /// evicted. Called by the manager's retention pass after each
-  /// terminal transition.
+  /// secret with it. Admission ordinal order is creation order, so the
+  /// first terminal entries encountered are the oldest; non-terminal
+  /// entries are never evicted. Called by the manager's retention pass
+  /// after each terminal transition.
   pub(crate) fn retain_terminal_history(&self, keep: usize, controller_keep: usize) {
-    let Ok(mut entries) = self.lock() else {
+    let Ok(mut inner) = self.lock() else {
       return;
     };
     // Controller runs recur on the runtime cadence, so they get their
@@ -897,7 +932,8 @@ impl TaskTable {
     // tasks from the observation surface within minutes.
     let is_terminal_controller =
       |entry: &TaskEntry| entry.policy.slot_class == SlotClass::Controller;
-    let verb_excess = entries
+    let verb_excess = inner
+      .entries
       .values()
       .filter(|entry| {
         let terminal = entry.status.borrow().phase.is_terminal();
@@ -905,7 +941,8 @@ impl TaskTable {
       })
       .count()
       .saturating_sub(keep);
-    let controller_excess = entries
+    let controller_excess = inner
+      .entries
       .values()
       .filter(|entry| {
         let terminal = entry.status.borrow().phase.is_terminal();
@@ -916,29 +953,29 @@ impl TaskTable {
     if verb_excess == 0 && controller_excess == 0 {
       return;
     }
-    let evicted: Vec<TaskId> = entries
-      .iter()
-      .filter(|(_, entry)| {
-        let terminal = entry.status.borrow().phase.is_terminal();
-        terminal && !is_terminal_controller(entry)
-      })
-      .take(verb_excess)
-      .chain(
-        // Separate pass: the controller window is independent, so a
-        // verb eviction can never consume a controller slot and vice
-        // versa. Id order keeps oldest-first within each class.
-        entries
-          .iter()
-          .filter(|(_, entry)| {
-            let terminal = entry.status.borrow().phase.is_terminal();
-            terminal && is_terminal_controller(entry)
-          })
-          .take(controller_excess),
-      )
-      .map(|(id, _)| id.clone())
-      .collect();
-    for id in evicted {
-      entries.remove(&id);
+    let mut verb_evicted = Vec::with_capacity(verb_excess);
+    let mut controller_evicted = Vec::with_capacity(controller_excess);
+    for (ordinal, id) in &inner.order {
+      if verb_evicted.len() >= verb_excess && controller_evicted.len() >= controller_excess {
+        break;
+      }
+      let Some(entry) = inner.entries.get(id) else {
+        continue;
+      };
+      if !entry.status.borrow().phase.is_terminal() {
+        continue;
+      }
+      if is_terminal_controller(entry) {
+        if controller_evicted.len() < controller_excess {
+          controller_evicted.push((*ordinal, id.clone()));
+        }
+      } else if verb_evicted.len() < verb_excess {
+        verb_evicted.push((*ordinal, id.clone()));
+      }
+    }
+    for (ordinal, id) in verb_evicted.into_iter().chain(controller_evicted) {
+      inner.order.remove(&ordinal);
+      inner.entries.remove(&id);
     }
   }
 
@@ -950,8 +987,9 @@ impl TaskTable {
   /// workers are each bounded by it. Terminal entries (the bounded
   /// history) never count: they are observations, not work.
   pub(crate) fn non_terminal_count(&self, class: SlotClass) -> usize {
-    self.lock().map_or(0, |entries| {
-      entries
+    self.lock().map_or(0, |inner| {
+      inner
+        .entries
         .values()
         .filter(|entry| {
           entry.policy.slot_class == class && !entry.status.borrow().phase.is_terminal()
@@ -1715,8 +1753,8 @@ mod tests {
 
   use super::{
     CORE_TASK_KINDS, Coalescing, CoreTaskKind, ObservationLanes, ResourceHook, RetryClass,
-    SlotClass, TASK_OBSERVATION_INBOX, TaskKind, TaskReconcilePolicy, TaskTable,
-    core_task_policies, lane_of, notify_resource_observers,
+    SlotClass, TASK_OBSERVATION_INBOX, TaskKind, TaskOrdinal, TaskPhase, TaskReconcilePolicy,
+    TaskTable, core_task_policies, lane_of, notify_resource_observers,
   };
   use crate::{ErrorKind, NodeId, Result, TaskId};
 
@@ -1806,10 +1844,12 @@ mod tests {
     }
 
     fn admit(&mut self, kind: TaskKind) -> TaskId {
-      let id = TaskId::compose(0, self.next).expect("composition");
+      let ordinal = TaskOrdinal::new(self.next);
+      let id = TaskId::from_value(u128::from(self.next)).expect("id");
       self.next += 1;
       assert!(self.table.insert_pending(
         &id,
+        ordinal,
         kind,
         super::TaskReconcilePolicy::EXTENSION,
         SystemTime::UNIX_EPOCH
@@ -1834,7 +1874,7 @@ mod tests {
     // Two ids pinned to the same lane: with 64 ids over the lane count
     // the pigeonhole principle guarantees a pair.
     let ids: Vec<TaskId> = (0..64)
-      .map(|counter| TaskId::compose(0, counter).expect("id"))
+      .map(|counter| TaskId::from_value(counter).expect("id"))
       .collect();
     let (parker, queued) = ids
       .iter()
@@ -2006,6 +2046,51 @@ mod tests {
         "file:///commit-two".to_owned()
       ]
     );
+  }
+
+  /// Paging and terminal-history eviction follow the admission ordinal,
+  /// not the id's lexicographic order: ids are opaque identities.
+  #[test]
+  fn table_order_follows_ordinals_not_id_lexicographic_order() {
+    let table = TaskTable::new();
+    let older = TaskId::parse("task-zzzzzzzzzzzzzzzzzzzzz").expect("older id");
+    let newer = TaskId::parse("task-000000000000000000001").expect("newer id");
+    assert!(older > newer, "the fixture pins reversed id order");
+    assert!(table.insert_pending(
+      &older,
+      TaskOrdinal::new(0),
+      TaskKind::SYNC_ROUND,
+      TaskReconcilePolicy::EXTENSION,
+      SystemTime::UNIX_EPOCH,
+    ));
+    assert!(table.insert_pending(
+      &newer,
+      TaskOrdinal::new(1),
+      TaskKind::SYNC_ROUND,
+      TaskReconcilePolicy::EXTENSION,
+      SystemTime::UNIX_EPOCH,
+    ));
+
+    let page = table.page_views(None, 8).expect("page views");
+    let items = page.items();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].id(), &older);
+    assert_eq!(items[1].id(), &newer);
+    assert!(items[0].ordinal() < items[1].ordinal());
+
+    for id in [&older, &newer] {
+      table
+        .update(id, |entry| {
+          entry
+            .status
+            .send_modify(|record| record.phase = TaskPhase::Succeeded);
+        })
+        .expect("update")
+        .expect("present entry");
+    }
+    table.retain_terminal_history(1, 32);
+    assert!(table.view(&older).is_none(), "the older ordinal is evicted");
+    assert!(table.view(&newer).is_some(), "the newer ordinal survives");
   }
 
   /// A table whose lock was poisoned reports the typed internal error:

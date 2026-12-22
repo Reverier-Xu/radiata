@@ -25,7 +25,8 @@ use tokio_tungstenite::{
 
 use super::{connection::ws_io_error, framing::MergeHint};
 use crate::{
-  Error, ProviderErrorContext, Result, hex,
+  Error, ProviderErrorContext, Result,
+  identity::id::GenerationId,
   protocol::{MAX_BODY_BYTES, PRELUDE_LEN},
 };
 
@@ -33,11 +34,11 @@ use crate::{
 pub(crate) const WS_PATH: &str = "/mrly";
 
 /// The response header carrying the listener's non-secret merge credential
-/// generation ID hint (32 lowercase hexadecimal characters).
+/// generation ID hint (one canonical generation identifier).
 pub(crate) const GENERATION_HINT_HEADER: &str = "mrly-generation";
 
-fn parse_generation_hex(text: &str) -> Result<[u8; 16]> {
-  hex::decode_array(text, "websocket hint")
+fn parse_generation(text: &str) -> Result<GenerationId> {
+  GenerationId::parse(text).map_err(|_| Error::invalid_input("websocket hint"))
 }
 
 /// The aggregate WebSocket message limit: the protocol handshake/control
@@ -102,7 +103,7 @@ fn parse_hint(
   if generations.len() != 1 {
     return Err(error());
   }
-  let generation = parse_generation_hex(generations[0].to_str().map_err(|_| error())?)?;
+  let generation = parse_generation(generations[0].to_str().map_err(|_| error())?)?;
   Ok(Some(MergeHint::new(generation)))
 }
 
@@ -118,7 +119,7 @@ fn check_path(
       // The hint value is canonical ASCII by construction; a failure to
       // encode it is an internal bug and rejects the upgrade outright, so
       // no partial hint is emitted.
-      let Ok(generation) = HeaderValue::from_str(&hex::encode(hint.generation())) else {
+      let Ok(generation) = HeaderValue::from_str(hint.generation().as_str()) else {
         let mut rejection = ErrorResponse::new(Some("invalid merge hint".to_owned()));
         *rejection.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
         return Err(rejection);

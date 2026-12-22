@@ -38,7 +38,7 @@ use tokio::{
 
 use crate::{
   BoxFuture, Endpoint, Error, ExtensionRegistry, IssuedMergeCredential, NodeId, PublicKey, Result,
-  TaskChanged, TaskId, TaskKind, TaskOutput, TaskPhase,
+  TaskChanged, TaskId, TaskKind, TaskOrdinal, TaskOutput, TaskPhase,
   api::Entropy,
   node::EventHub,
   task::{
@@ -450,6 +450,9 @@ pub(crate) struct TaskManagerDeps {
 /// The per-incarnation state shared with every worker future.
 struct ManagerShared {
   table: TaskTable,
+  /// The node's entropy source: task admission draws one fresh task id
+  /// per admitted task.
+  entropy: Arc<dyn Entropy>,
   clock: Arc<dyn WallClock>,
   /// The node-shared operation handles every effect reads.
   operations: Arc<super::task_effects::OperationDeps>,
@@ -623,11 +626,9 @@ impl ManagerShared {
   }
 }
 
-/// Spawns the task manager. The startup id-base draw is the single new
-/// startup entropy fill (pinned by the lifecycle entropy-sequence
-/// test).
+/// Spawns the task manager. Admission draws one fresh task id per
+/// admitted task from the node entropy source.
 pub(crate) fn spawn_task_manager(deps: TaskManagerDeps) -> Result<(TaskClient, TaskManagerHandle)> {
-  let base = TaskId::draw_base(deps.entropy.as_ref())?;
   let (submit, submissions) = mpsc::channel(TASK_CHANNEL_CAPACITY);
   let (cancel, cancel_rx) = watch::channel(false);
   let table = TaskTable::new();
@@ -646,6 +647,7 @@ pub(crate) fn spawn_task_manager(deps: TaskManagerDeps) -> Result<(TaskClient, T
   );
   let shared = Arc::new(ManagerShared {
     table,
+    entropy: deps.entropy,
     clock: deps.clock,
     operations: Arc::clone(&deps.operations),
     leave_signal: deps.leave_signal,
@@ -667,7 +669,6 @@ pub(crate) fn spawn_task_manager(deps: TaskManagerDeps) -> Result<(TaskClient, T
     submissions,
     reports_tx,
     reports_rx,
-    base,
     cancel.clone(),
     cancel_rx,
   ));
@@ -748,7 +749,7 @@ enum LoopEvent {
 async fn run_manager(
   shared: Arc<ManagerShared>, mut submissions: mpsc::Receiver<Submission>,
   reports_tx: mpsc::UnboundedSender<WorkerReport>,
-  mut reports: mpsc::UnboundedReceiver<WorkerReport>, base: u128, cancel: watch::Sender<bool>,
+  mut reports: mpsc::UnboundedReceiver<WorkerReport>, cancel: watch::Sender<bool>,
   cancel_watch: watch::Receiver<bool>,
 ) {
   // A dedicated listener clone backs the select arm; the manager's own
@@ -756,7 +757,7 @@ async fn run_manager(
   // sequence as an explicit begin_shutdown.
   let mut cancel_listener = cancel_watch.clone();
   let mut retry_timer: Pin<Box<Sleep>> = Box::pin(tokio::time::sleep(RETRY_TIMER_IDLE));
-  // The per-incarnation admission counter: id order == admission order.
+  // The per-incarnation admission counter: ordinal order == admission order.
   let mut counter: u64 = 0;
   // The retry schedule: deadline to due tickets (one shared timer at
   // the earliest deadline).
@@ -783,7 +784,6 @@ async fn run_manager(
           &mut coalescing,
           &mut leave_task,
           &cancel_watch,
-          base,
           submission,
           &reports_tx,
           &mut outstanding,
@@ -908,8 +908,8 @@ async fn run_manager(
 fn admit(
   shared: &Arc<ManagerShared>, counter: &mut u64,
   coalescing: &mut BTreeMap<(TaskKind, NodeId), (TaskId, TaskSpec)>,
-  leave_task: &mut Option<TaskId>, cancel_watch: &watch::Receiver<bool>, base: u128,
-  submission: Submission, reports: &mpsc::UnboundedSender<WorkerReport>, outstanding: &mut usize,
+  leave_task: &mut Option<TaskId>, cancel_watch: &watch::Receiver<bool>, submission: Submission,
+  reports: &mpsc::UnboundedSender<WorkerReport>, outstanding: &mut usize,
 ) {
   let Submission {
     spec,
@@ -923,7 +923,6 @@ fn admit(
     coalescing,
     leave_task,
     cancel_watch,
-    base,
     &spec,
     effect,
     from_class,
@@ -937,9 +936,9 @@ fn admit(
 fn admit_inner(
   shared: &Arc<ManagerShared>, counter: &mut u64,
   coalescing: &mut BTreeMap<(TaskKind, NodeId), (TaskId, TaskSpec)>,
-  leave_task: &mut Option<TaskId>, cancel_watch: &watch::Receiver<bool>, base: u128,
-  spec: &TaskSpec, effect: TaskEffect, from_class: Option<SlotClass>,
-  reports: &mpsc::UnboundedSender<WorkerReport>, outstanding: &mut usize,
+  leave_task: &mut Option<TaskId>, cancel_watch: &watch::Receiver<bool>, spec: &TaskSpec,
+  effect: TaskEffect, from_class: Option<SlotClass>, reports: &mpsc::UnboundedSender<WorkerReport>,
+  outstanding: &mut usize,
 ) -> Result<TaskId> {
   if *cancel_watch.borrow() {
     return Err(Error::shutting_down("task admission"));
@@ -1015,13 +1014,21 @@ fn admit_inner(
   *counter = next
     .checked_add(1)
     .ok_or_else(|| Error::resource_exhausted("task admission"))?;
-  let id = TaskId::compose(base, next)?;
-  if !shared
-    .table
-    .insert_pending(&id, kind.clone(), policy, shared.clock.now())
-  {
-    return Err(Error::internal("task admission"));
-  }
+  let ordinal = TaskOrdinal::new(next);
+  let mut attempts = 0;
+  let id = loop {
+    let id = TaskId::generate(shared.entropy.as_ref())?;
+    if shared
+      .table
+      .insert_pending(&id, ordinal, kind.clone(), policy, shared.clock.now())
+    {
+      break id;
+    }
+    attempts += 1;
+    if attempts >= 4 {
+      return Err(Error::internal("task admission"));
+    }
+  };
   // The admission transition is an event only: the action hooks first
   // observe at `Running`, because no caller code ever runs on the
   // manager task (the admission is crate-side bookkeeping).
@@ -1328,7 +1335,8 @@ mod tests {
   };
   use crate::{
     ActionHook, BoxFuture, Error, ErrorKind, ExtensionRegistry, MergeView, NodeId, QualifiedTag,
-    ReconcileDecision, Result, TaskId, TaskKind, TaskOutput, TaskPhase, TaskTransition,
+    ReconcileDecision, Result, TaskId, TaskKind, TaskOrdinal, TaskOutput, TaskPhase,
+    TaskTransition,
     identity::testing::SequenceEntropy,
     runtime::{LifecycleSnapshot, RuntimeClient},
     task::Task,
@@ -2187,16 +2195,18 @@ mod tests {
   #[test]
   fn the_leave_signal_is_read_off_the_table_not_the_exclusivity_slot() {
     let table = crate::task::TaskTable::new();
-    let leave = TaskId::compose(0, 0).expect("id");
-    let other = TaskId::compose(0, 1).expect("id");
+    let leave = TaskId::from_value(0).expect("id");
+    let other = TaskId::from_value(1).expect("id");
     table.insert_pending(
       &leave,
+      TaskOrdinal::new(0),
       TaskKind::LEAVE,
       crate::task::TaskReconcilePolicy::EXTENSION,
       std::time::SystemTime::now(),
     );
     table.insert_pending(
       &other,
+      TaskOrdinal::new(1),
       TaskKind::SYNC_ROUND,
       crate::task::TaskReconcilePolicy::EXTENSION,
       std::time::SystemTime::now(),
@@ -2217,7 +2227,7 @@ mod tests {
       super::leave_signal_for(&table, &leave),
       Some(super::super::lifecycle::LeaveSignal::Complete)
     );
-    let unknown = TaskId::compose(0, 99).expect("id");
+    let unknown = TaskId::from_value(99).expect("id");
     assert_eq!(super::leave_signal_for(&table, &unknown), None);
   }
 
@@ -2621,7 +2631,7 @@ mod tests {
       .expect("list");
     assert!(page.items().iter().any(|view| view.id() == &id));
     // An unknown id reads as absent.
-    let unknown = TaskId::compose(0, 99_999).expect("composition");
+    let unknown = TaskId::from_value(99_999).expect("id");
     assert!(tasks.get(unknown.clone()).await.expect("get").is_none());
     assert_eq!(
       tasks.wait(unknown).await.expect_err("unknown id").kind(),

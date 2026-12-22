@@ -34,7 +34,7 @@ use crate::{
   api::Entropy,
   config::MergeAdmissionLimits,
   identity::{
-    credential::{GENERATION_ID_LEN, MergeCredentialIssuer},
+    credential::MergeCredentialIssuer,
     lifecycle::LocalIdentityContext,
     merge::{MergeProposal, adopt_merge, commit_merge},
     merge_rate::{AdmissionPool, MergeLimiter, MergeSource},
@@ -277,7 +277,7 @@ impl SessionDriver {
           let active_generation = issuer
             .generation_id()
             .ok_or_else(|| Error::authentication_failed("join credential"))?;
-          if peek.generation != Some(active_generation) {
+          if peek.generation.as_ref() != Some(&active_generation) {
             return Err(Error::authentication_failed("join credential generation"));
           }
           let credential = issuer
@@ -310,7 +310,7 @@ impl SessionDriver {
         local_id: identity.node().clone(),
         local_key: identity.public_key().clone(),
         expected_peer,
-        generation,
+        generation: generation.clone(),
         credential,
         local_nonce: nonce,
         local_offer: self.offer.clone(),
@@ -369,8 +369,7 @@ impl SessionDriver {
   /// Commits the join admission and delivers the signed grant at protocol
   /// position six.
   async fn commit_and_deliver(
-    &self, handshake: &mut Handshake, connection: &mut Connection,
-    generation: Option<[u8; GENERATION_ID_LEN]>,
+    &self, handshake: &mut Handshake, connection: &mut Connection, generation: Option<GenerationId>,
   ) -> Result<()> {
     let (peer_id, peer_key) = handshake
       .peer_identity()
@@ -379,7 +378,7 @@ impl SessionDriver {
     let proposal = MergeProposal::new(
       peer_id.clone(),
       peer_key.clone(),
-      GenerationId::from_bytes(generation),
+      generation,
       MergeId::generate(self.entropy.as_ref())?,
     );
     let grant = commit_merge(&self.context, &self.keys, self.entropy.as_ref(), &proposal).await?;
@@ -419,7 +418,7 @@ impl SessionDriver {
         local_id: identity.node().clone(),
         local_key: identity.public_key().clone(),
         expected_peer: None,
-        generation: Some(*hint.generation()),
+        generation: Some(hint.generation().clone()),
         credential: Some(credential),
         local_nonce: nonce,
         local_offer: self.offer.clone(),

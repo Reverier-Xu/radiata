@@ -401,17 +401,6 @@ pub fn radiata::KeyHandle::expose_provider_handle(&self) -> &[u8]
 pub fn radiata::KeyHandle::from_provider_bytes(alloc::rcs::arc::Arc<[u8]>) -> radiata::Result<Self>
 impl core::fmt::Debug for radiata::KeyHandle
 pub fn radiata::KeyHandle::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-pub struct radiata::KeyOperationId(_)
-impl radiata::KeyOperationId
-pub fn radiata::KeyOperationId::as_str(&self) -> &str
-pub fn radiata::KeyOperationId::parse(&str) -> radiata::Result<Self>
-impl core::fmt::Debug for radiata::KeyOperationId
-pub fn radiata::KeyOperationId::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::fmt::Display for radiata::KeyOperationId
-pub fn radiata::KeyOperationId::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::str::traits::FromStr for radiata::KeyOperationId
-pub type radiata::KeyOperationId::Err = radiata::Error
-pub fn radiata::KeyOperationId::from_str(&str) -> radiata::Result<Self>
 pub struct radiata::LabelKey(_)
 impl radiata::LabelKey
 pub fn radiata::LabelKey::as_str(&self) -> &str
@@ -443,17 +432,6 @@ pub struct radiata::LeaveOutcome
 impl radiata::LeaveOutcome
 pub fn radiata::LeaveOutcome::former_identity(&self) -> &radiata::NodeId
 pub fn radiata::LeaveOutcome::replacement_identity(&self) -> &radiata::NodeId
-pub struct radiata::ListenerId(_)
-impl radiata::ListenerId
-pub fn radiata::ListenerId::as_str(&self) -> &str
-pub fn radiata::ListenerId::parse(&str) -> radiata::Result<Self>
-impl core::fmt::Debug for radiata::ListenerId
-pub fn radiata::ListenerId::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::fmt::Display for radiata::ListenerId
-pub fn radiata::ListenerId::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::str::traits::FromStr for radiata::ListenerId
-pub type radiata::ListenerId::Err = radiata::Error
-pub fn radiata::ListenerId::from_str(&str) -> radiata::Result<Self>
 pub struct radiata::ListenerPage
 impl radiata::ListenerPage
 pub fn radiata::ListenerPage::items(&self) -> &[radiata::ListenerView]
@@ -597,17 +575,6 @@ pub async fn radiata::NodeHandle::watch_resources_with(&self, radiata::ResourceW
 impl radiata::NodeHandle
 pub fn radiata::NodeHandle::member_revision(&self) -> radiata::MemberRevision
 pub fn radiata::NodeHandle::open_stream(&self, radiata::StreamTarget, radiata::ProtocolTag, radiata::StreamPolicy, radiata::StreamMetadata) -> radiata::Result<radiata::OutboundStream>
-pub struct radiata::NodeId(_)
-impl radiata::NodeId
-pub fn radiata::NodeId::as_str(&self) -> &str
-pub fn radiata::NodeId::parse(&str) -> radiata::Result<Self>
-impl core::fmt::Debug for radiata::NodeId
-pub fn radiata::NodeId::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::fmt::Display for radiata::NodeId
-pub fn radiata::NodeId::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::str::traits::FromStr for radiata::NodeId
-pub type radiata::NodeId::Err = radiata::Error
-pub fn radiata::NodeId::from_str(&str) -> radiata::Result<Self>
 pub struct radiata::NodeMetadataPatch
 impl radiata::NodeMetadataPatch
 pub fn radiata::NodeMetadataPatch::add_endpoint(self, radiata::Endpoint) -> radiata::Result<Self>
@@ -633,12 +600,6 @@ pub const radiata::ObservabilitySnapshot::TRACE_RECORDS: &str
 pub const radiata::ObservabilitySnapshot::TRACE_RECORDS_DROPPED: &str
 pub fn radiata::ObservabilitySnapshot::captured_at(&self) -> std::time::SystemTime
 pub fn radiata::ObservabilitySnapshot::counter(&self, &radiata::QualifiedTag) -> core::option::Option<u64>
-pub struct radiata::OperationId(_)
-impl radiata::OperationId
-pub const fn radiata::OperationId::as_bytes(&self) -> &[u8; 16]
-pub const fn radiata::OperationId::from_bytes([u8; 16]) -> Self
-impl core::fmt::Debug for radiata::OperationId
-pub fn radiata::OperationId::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct radiata::OutboundStream
 impl radiata::OutboundStream
 pub fn radiata::OutboundStream::send_async<S>(self, S) -> radiata::Result<radiata::RouteHandle> where S: futures_core::stream::Stream<Item = radiata::Result<alloc::rcs::arc::Arc<[u8]>>> + core::marker::Send + 'static
@@ -880,17 +841,6 @@ pub struct radiata::SessionFeatureView
 impl radiata::SessionFeatureView
 pub fn radiata::SessionFeatureView::definition_digest(&self) -> &radiata::Digest
 pub fn radiata::SessionFeatureView::feature(&self) -> &radiata::FeatureTag
-pub struct radiata::SessionId(_)
-impl radiata::SessionId
-pub fn radiata::SessionId::as_str(&self) -> &str
-pub fn radiata::SessionId::parse(&str) -> radiata::Result<Self>
-impl core::fmt::Debug for radiata::SessionId
-pub fn radiata::SessionId::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::fmt::Display for radiata::SessionId
-pub fn radiata::SessionId::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::str::traits::FromStr for radiata::SessionId
-pub type radiata::SessionId::Err = radiata::Error
-pub fn radiata::SessionId::from_str(&str) -> radiata::Result<Self>
 pub struct radiata::SessionPage
 impl radiata::SessionPage
 pub fn radiata::SessionPage::items(&self) -> &[radiata::SessionView]
@@ -1015,17 +965,6 @@ impl radiata::TaskError
 pub fn radiata::TaskError::as_str(&self) -> &str
 pub fn radiata::TaskError::from_error(radiata::Error) -> Self
 pub const fn radiata::TaskError::kind(&self) -> radiata::ErrorKind
-pub struct radiata::TaskId(_)
-impl radiata::TaskId
-pub fn radiata::TaskId::as_str(&self) -> &str
-pub fn radiata::TaskId::parse(&str) -> radiata::Result<Self>
-impl core::fmt::Debug for radiata::TaskId
-pub fn radiata::TaskId::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::fmt::Display for radiata::TaskId
-pub fn radiata::TaskId::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::str::traits::FromStr for radiata::TaskId
-pub type radiata::TaskId::Err = radiata::Error
-pub fn radiata::TaskId::from_str(&str) -> radiata::Result<Self>
 pub struct radiata::TaskKind(_)
 impl radiata::TaskKind
 pub const radiata::TaskKind::APPLY_RECEIPT_RETENTION: Self
@@ -1063,6 +1002,9 @@ impl core::fmt::Debug for radiata::TaskKind
 pub fn radiata::TaskKind::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::fmt::Display for radiata::TaskKind
 pub fn radiata::TaskKind::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct radiata::TaskOrdinal(_)
+impl radiata::TaskOrdinal
+pub const fn radiata::TaskOrdinal::as_u64(self) -> u64
 pub struct radiata::TaskOutput
 impl radiata::TaskOutput
 pub fn radiata::TaskOutput::bytes(&self) -> &[u8]
@@ -1091,6 +1033,7 @@ pub fn radiata::TaskView::error(&self) -> core::option::Option<radiata::TaskErro
 pub const fn radiata::TaskView::finished(&self) -> core::option::Option<std::time::SystemTime>
 pub const fn radiata::TaskView::id(&self) -> &radiata::TaskId
 pub const fn radiata::TaskView::kind(&self) -> &radiata::TaskKind
+pub const fn radiata::TaskView::ordinal(&self) -> radiata::TaskOrdinal
 pub const fn radiata::TaskView::output(&self) -> core::option::Option<&radiata::TaskOutput>
 pub const fn radiata::TaskView::phase(&self) -> radiata::TaskPhase
 pub const fn radiata::TaskView::started(&self) -> core::option::Option<std::time::SystemTime>
@@ -1113,33 +1056,11 @@ pub struct radiata::TopologyPage
 impl radiata::TopologyPage
 pub fn radiata::TopologyPage::items(&self) -> &[radiata::TopologyEdgeView]
 pub fn radiata::TopologyPage::next(&self) -> core::option::Option<&radiata::PageCursor>
-pub struct radiata::TraceId(_)
-impl radiata::TraceId
-pub fn radiata::TraceId::as_str(&self) -> &str
-pub fn radiata::TraceId::parse(&str) -> radiata::Result<Self>
-impl core::fmt::Debug for radiata::TraceId
-pub fn radiata::TraceId::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::fmt::Display for radiata::TraceId
-pub fn radiata::TraceId::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::str::traits::FromStr for radiata::TraceId
-pub type radiata::TraceId::Err = radiata::Error
-pub fn radiata::TraceId::from_str(&str) -> radiata::Result<Self>
 pub struct radiata::TraceMetadataLimits
 impl radiata::TraceMetadataLimits
 pub fn radiata::TraceMetadataLimits::new(usize, usize, core::time::Duration) -> radiata::Result<Self>
 impl core::default::Default for radiata::TraceMetadataLimits
 pub fn radiata::TraceMetadataLimits::default() -> Self
-pub struct radiata::TransactionId(_)
-impl radiata::TransactionId
-pub fn radiata::TransactionId::as_str(&self) -> &str
-pub fn radiata::TransactionId::parse(&str) -> radiata::Result<Self>
-impl core::fmt::Debug for radiata::TransactionId
-pub fn radiata::TransactionId::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::fmt::Display for radiata::TransactionId
-pub fn radiata::TransactionId::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::str::traits::FromStr for radiata::TransactionId
-pub type radiata::TransactionId::Err = radiata::Error
-pub fn radiata::TransactionId::from_str(&str) -> radiata::Result<Self>
 pub struct radiata::TransportName
 impl radiata::TransportName
 pub fn radiata::TransportName::as_str(&self) -> &str
@@ -1241,4 +1162,11 @@ pub fn radiata::commit_precheck(&radiata::StoreTransaction, impl core::ops::func
 pub fn radiata::condition_matches(impl core::ops::function::FnMut(&radiata::StoreNamespace, &radiata::StoreKey) -> radiata::Result<core::option::Option<radiata::Digest>>, impl core::ops::function::FnMut(&radiata::TransactionId) -> radiata::Result<core::option::Option<radiata::Digest>>, &radiata::StoreOperation) -> radiata::Result<bool>
 pub fn radiata::store_scan_stream(alloc::boxed::Box<(dyn radiata::extension::StoreScan + '_)>) -> futures_core::stream::BoxStream<'_, radiata::Result<radiata::StoreEntry>>
 pub type radiata::BoxFuture<'a, T> = core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = T> + core::marker::Send + 'a)>>
+pub type radiata::KeyOperationId = radiata::identity::id::Id<radiata::identity::id::KeyOperationFamily>
+pub type radiata::ListenerId = radiata::identity::id::Id<radiata::identity::id::ListenerFamily>
+pub type radiata::NodeId = radiata::identity::id::Id<radiata::identity::id::NodeFamily>
 pub type radiata::Result<T, E> = core::result::Result<T, E>
+pub type radiata::SessionId = radiata::identity::id::Id<radiata::identity::id::SessionFamily>
+pub type radiata::TaskId = radiata::identity::id::Id<radiata::identity::id::TaskFamily>
+pub type radiata::TraceId = radiata::identity::id::Id<radiata::identity::id::TraceFamily>
+pub type radiata::TransactionId = radiata::identity::id::Id<radiata::identity::id::TransactionFamily>

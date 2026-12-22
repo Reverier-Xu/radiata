@@ -853,7 +853,8 @@ mod tests {
     assert_eq!(bound.selector().as_str(), "tls");
     assert_ne!(bound.port(), Some(0));
 
-    let generation_hint = super::MergeHint::new([0x42; 16]);
+    let generation = crate::identity::id::GenerationId::parse("gen-000000000000000000042").unwrap();
+    let generation_hint = super::MergeHint::new(generation.clone());
     let hint_provider = move || Some(generation_hint.clone());
     let (client, accepted) =
       tokio::join!(transport.connect(bound), listener.accept(&hint_provider),);
@@ -863,7 +864,7 @@ mod tests {
     // The exporter binding matches across the real TLS session, and the
     // hint frame carried the listener's generation to the dialer.
     assert_eq!(client.channel_binding(), accepted.channel_binding());
-    assert_eq!(client.merge_hint().unwrap().generation(), &[0x42; 16]);
+    assert_eq!(client.merge_hint().unwrap().generation(), &generation);
     // The listener side never reads a hint.
     assert!(accepted.merge_hint().is_none());
     // The accepted side reports the raw peer address; dialers carry none.

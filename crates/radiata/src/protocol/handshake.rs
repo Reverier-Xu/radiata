@@ -64,6 +64,7 @@ use super::{
 };
 use crate::{
   Digest, Error, FeatureTag, NodeId, PublicKey, Signature, hex,
+  identity::id::GenerationId,
   protocol::{
     signature::{body_digest, signature_message, verify_strict},
     wire::MAGIC as PROTOCOL_MAGIC,
@@ -71,7 +72,6 @@ use crate::{
 };
 const BASE_SCHEMA_ID: u64 = super::wire::BASE_SCHEMA_ID as u64;
 const PROTOCOL_POSITIONS: u8 = 5;
-const GENERATION_LEN: usize = 16;
 const NONCE_LEN: usize = 32;
 const PUBLIC_KEY_LEN: usize = 32;
 const SIGNATURE_LEN: usize = 64;
@@ -191,7 +191,7 @@ pub(crate) struct HandshakeConfig {
   /// The trusted peer binding; required in member mode, absent for merge.
   pub(crate) expected_peer: Option<(NodeId, PublicKey)>,
   /// The non-secret merge credential generation ID (merge mode only).
-  pub(crate) generation: Option<[u8; GENERATION_LEN]>,
+  pub(crate) generation: Option<GenerationId>,
   /// The join credential body both endpoints derive and verify
   /// role-separated proofs from (join mode only). Never logged, persisted,
   /// or sent on the wire.
@@ -318,7 +318,8 @@ impl Handshake {
       generation: self
         .config
         .generation
-        .map(|generation| ByteVec::from(generation.to_vec())),
+        .as_ref()
+        .map(|generation| generation.as_str().to_owned()),
       node_id: self.config.local_id.as_str().to_owned(),
       public_key: ByteVec::from(self.config.local_key.as_bytes().to_vec()),
       nonce: ByteVec::from(self.config.local_nonce.to_vec()),
@@ -556,7 +557,7 @@ impl Handshake {
         context: "handshake mode",
       });
     }
-    let generation = optional_bytes::<GENERATION_LEN>(wire.generation, "handshake generation")?;
+    let generation = optional_generation(wire.generation, "handshake generation")?;
     match (self.config.mode, &generation, &self.config.generation) {
       (HandshakeMode::Merge, Some(actual), Some(expected)) if actual == expected => {}
       (HandshakeMode::Member, None, None) => {}
@@ -622,7 +623,7 @@ impl Handshake {
     };
     let transcript = assemble_transcript(
       self.config.mode,
-      self.config.generation,
+      self.config.generation.clone(),
       initiator,
       responder,
       selection.bytes(),
@@ -730,7 +731,7 @@ impl Handshake {
 #[derive(Clone, Debug)]
 pub(crate) struct InitiatorHelloPeek {
   pub(crate) mode: HandshakeMode,
-  pub(crate) generation: Option<[u8; GENERATION_LEN]>,
+  pub(crate) generation: Option<GenerationId>,
   pub(crate) node_id: NodeId,
   pub(crate) public_key: PublicKey,
 }
@@ -745,7 +746,7 @@ pub(crate) fn peek_initiator_hello(bytes: &[u8]) -> Result<InitiatorHelloPeek, H
     });
   }
   let mode = HandshakeMode::parse(&wire.mode)?;
-  let generation = optional_bytes::<GENERATION_LEN>(wire.generation, "handshake generation")?;
+  let generation = optional_generation(wire.generation, "handshake generation")?;
   let node_id = NodeId::parse(&wire.node_id).map_err(|_| HandshakeError::Malformed {
     context: "handshake node id",
   })?;
@@ -824,8 +825,16 @@ fn optional_bytes<const LENGTH: usize>(
     .transpose()
 }
 
+fn optional_generation(
+  value: Option<String>, context: &'static str,
+) -> Result<Option<GenerationId>, HandshakeError> {
+  value
+    .map(|text| GenerationId::parse(&text).map_err(|_| HandshakeError::Malformed { context }))
+    .transpose()
+}
+
 fn assemble_transcript(
-  mode: HandshakeMode, generation: Option<[u8; GENERATION_LEN]>, initiator: &HelloView,
+  mode: HandshakeMode, generation: Option<GenerationId>, initiator: &HelloView,
   responder: &HelloView, selection: &[u8], channel_binding: &[u8; 32],
 ) -> Result<Vec<u8>, HandshakeError> {
   let identity = |view: &HelloView| IdentityWire {
@@ -836,7 +845,7 @@ fn assemble_transcript(
     magic: PROTOCOL_MAGIC.to_owned(),
     schema: BASE_SCHEMA_ID,
     mode: mode.as_str().to_owned(),
-    generation: generation.map(|value| ByteVec::from(value.to_vec())),
+    generation: generation.map(|value| value.as_str().to_owned()),
     roles: vec![
       Role::Initiator.as_str().to_owned(),
       Role::Responder.as_str().to_owned(),
@@ -866,7 +875,7 @@ struct InitiatorHelloWire {
   #[n(1)]
   mode: String,
   #[n(2)]
-  generation: Option<ByteVec>,
+  generation: Option<String>,
   #[n(3)]
   node_id: String,
   #[n(4)]
@@ -941,7 +950,7 @@ struct TranscriptWire {
   #[n(2)]
   mode: String,
   #[n(3)]
-  generation: Option<ByteVec>,
+  generation: Option<String>,
   #[n(4)]
   roles: Vec<String>,
   #[n(5)]
@@ -974,7 +983,9 @@ mod tests {
   const INITIATOR_SEED: [u8; 32] = [0x11; 32];
   const RESPONDER_SEED: [u8; 32] = [0x22; 32];
   const WRONG_SEED: [u8; 32] = [0x33; 32];
-  const GENERATION: [u8; GENERATION_LEN] = [0x77; GENERATION_LEN];
+  fn generation() -> GenerationId {
+    GenerationId::parse("gen-000000000000000000007").unwrap()
+  }
   const INITIATOR_NONCE: [u8; NONCE_LEN] = [0x10; NONCE_LEN];
   const RESPONDER_NONCE: [u8; NONCE_LEN] = [0x20; NONCE_LEN];
   const CHANNEL_BINDING: [u8; 32] = [0xCB; 32];
@@ -1022,7 +1033,7 @@ mod tests {
           local_id: node_id(1),
           local_key: public_key(&INITIATOR_SEED),
           expected_peer: None,
-          generation: Some(GENERATION),
+          generation: Some(generation()),
           credential: Some(credential()),
           local_nonce: INITIATOR_NONCE,
           local_offer: initiator_offer(&registry),
@@ -1037,7 +1048,7 @@ mod tests {
           local_id: node_id(2),
           local_key: public_key(&RESPONDER_SEED),
           expected_peer: None,
-          generation: Some(GENERATION),
+          generation: Some(generation()),
           credential: Some(credential()),
           local_nonce: RESPONDER_NONCE,
           local_offer: responder_offer(&registry),
@@ -1611,7 +1622,7 @@ mod tests {
     #[n(1)]
     mode: String,
     #[n(2)]
-    generation: Option<ByteVec>,
+    generation: Option<String>,
     #[n(3)]
     node_id: String,
     #[n(4)]
@@ -1632,7 +1643,7 @@ mod tests {
     #[n(1)]
     mode: String,
     #[n(2)]
-    generation: Option<ByteVec>,
+    generation: Option<String>,
     #[n(3)]
     node_id: String,
     #[n(4)]

@@ -235,7 +235,7 @@ impl RuntimeClient {
     Ok(self.task_client()?.observer.table.view(&id))
   }
 
-  /// Tasks in canonical id order (= admission order, newest last). Local
+  /// Tasks in admission ordinal order (newest last). Local
   /// read like [`Self::get_task`]; see its shutdown note.
   pub(crate) fn page_tasks(&self, cursor: Option<&PageCursor>, limit: usize) -> Result<TaskPage> {
     self.require_running_tasks()?;

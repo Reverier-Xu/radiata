@@ -87,8 +87,6 @@
 ///   `KeyHandle::from_provider_bytes(Arc::from(..)?)`.
 /// - `revision`: encode `field.as_bytes().to_vec()`, decode
 ///   `StoreRevision::new(Arc::from(..)?)`.
-/// - `oid16(W, ctx)`: encode `field.as_bytes().to_vec()`, decode
-///   `W::from_operation(OperationId::from_bytes(..)?)`.
 /// - `stamp`: passthrough integer (the record declares the wire type; stamps
 ///   are signed `i64` milliseconds).
 /// - `sig(ctx)`: encode `field.as_bytes().to_vec()`, decode
@@ -111,9 +109,6 @@ macro_rules! canonical_record {
         ::minicbor::bytes::ByteVec::from($source.expose_provider_handle().to_vec())
     };
     (@enc revision ($($args:tt)*) $source:expr) => {
-        ::minicbor::bytes::ByteVec::from($source.as_bytes().to_vec())
-    };
-    (@enc oid16 ($($args:tt)*) $source:expr) => {
         ::minicbor::bytes::ByteVec::from($source.as_bytes().to_vec())
     };
     (@enc stamp ($($args:tt)*) $source:expr) => {
@@ -141,11 +136,6 @@ macro_rules! canonical_record {
     };
     (@dec revision ($($args:tt)*) $w:ident . $f:ident) => {
         crate::StoreRevision::new(std::sync::Arc::from($w.$f.to_vec()))?
-    };
-    (@dec oid16 ($wrap:ty, $label:expr) $w:ident . $f:ident) => {
-        <$wrap>::from_operation(crate::OperationId::from_bytes(
-            crate::hex::fixed_bytes($w.$f.as_slice(), $label)?,
-        ))
     };
     (@dec stamp ($($args:tt)*) $w:ident . $f:ident) => {
         $w.$f

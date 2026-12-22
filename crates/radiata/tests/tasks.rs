@@ -273,7 +273,7 @@ async fn a_custom_reconcilers_output_bytes_reach_the_task_view() {
 }
 
 /// A second admission while the first runs lists after it, in admission
-/// (id) order, and the page cursor walks the same order.
+/// ordinal order, and the page cursor walks the same order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn list_reports_admission_order_with_keyset_pages() {
   common::init_tracing();
@@ -283,13 +283,24 @@ async fn list_reports_admission_order_with_keyset_pages() {
   first.clone().wait().await.unwrap();
   let second = node.tasks().submit(probe_spec()).await.unwrap();
   second.clone().wait().await.unwrap();
-  assert!(second.id() > first.id(), "admission order must be id order");
+  let first_view = node.tasks().get(first.id().clone()).await.unwrap().unwrap();
+  let second_view = node
+    .tasks()
+    .get(second.id().clone())
+    .await
+    .unwrap()
+    .unwrap();
+  assert!(
+    second_view.ordinal() > first_view.ordinal(),
+    "admission order must be ordinal order"
+  );
 
   // The core's controller passes now share the task surface by design,
   // so the page carries their records too; the pinned invariants are
-  // the page's own contract: ids strictly ascending across pages
-  // (admission order == id order), the two probe tasks present in
+  // the page's own contract: ordinals strictly ascending across pages
+  // (admission order == ordinal order), the two probe tasks present in
   // order, and the keyset pagination terminating exactly once.
+  let mut ordinals = Vec::new();
   let mut ids = Vec::new();
   let mut cursor = None;
   loop {
@@ -306,14 +317,15 @@ async fn list_reports_admission_order_with_keyset_pages() {
         .unwrap(),
     };
     ids.extend(page.items().iter().map(|view| view.id().clone()));
+    ordinals.extend(page.items().iter().map(|view| view.ordinal()));
     match page.next() {
       Some(next) => cursor = Some(next.clone()),
       None => break,
     }
   }
   assert!(
-    ids.windows(2).all(|pair| pair[0] < pair[1]),
-    "ids stay in admission order"
+    ordinals.windows(2).all(|pair| pair[0] < pair[1]),
+    "ordinals stay in admission order"
   );
   let first_index = ids
     .iter()

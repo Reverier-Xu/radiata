@@ -1,4 +1,10 @@
-use std::{fmt, str, str::FromStr};
+use std::{
+  fmt,
+  hash::{Hash, Hasher},
+  marker::PhantomData,
+  str,
+  str::FromStr,
+};
 
 use crate::{Error, Result, api::Entropy};
 
@@ -26,7 +32,7 @@ const fn suffix_space() -> u128 {
   space
 }
 
-pub(crate) fn encode_suffix(mut value: u128) -> Result<String> {
+fn encode_suffix(mut value: u128) -> Result<String> {
   let alphabet = SUFFIX_ALPHABET.as_bytes();
   let mut suffix = [0_u8; RANDOM_SUFFIX_LEN];
   let mut index = RANDOM_SUFFIX_LEN;
@@ -46,7 +52,7 @@ pub(crate) fn encode_suffix(mut value: u128) -> Result<String> {
 /// derived identifier families (migration and receipt transactions);
 /// random identifiers compose through [`random_prefixed_id`], and both
 /// share this exact shape.
-pub(crate) fn prefixed_id(prefix: &str, value: u128) -> Result<String> {
+fn prefixed_id(prefix: &str, value: u128) -> Result<String> {
   Ok(format!("{prefix}{SEPARATOR}{}", encode_suffix(value)?))
 }
 
@@ -54,7 +60,7 @@ pub(crate) fn prefixed_id(prefix: &str, value: u128) -> Result<String> {
 /// `{prefix}-{suffix}`: 112-bit rejection sampling below the exact
 /// suffix space, so every generated identifier validates and every
 /// valid suffix is equally likely.
-pub(crate) fn random_prefixed_id(prefix: &str, entropy: &dyn Entropy) -> Result<String> {
+fn random_prefixed_id(prefix: &str, entropy: &dyn Entropy) -> Result<String> {
   loop {
     let mut draw = [0_u8; SUFFIX_DRAW_BYTES];
     entropy.fill(&mut draw)?;
@@ -67,165 +73,228 @@ pub(crate) fn random_prefixed_id(prefix: &str, entropy: &dyn Entropy) -> Result<
   }
 }
 
-macro_rules! canonical_id {
-  ($name:ident, $prefix:literal, $context:literal) => {
-    #[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
-    pub struct $name(String);
-
-    impl $name {
-      pub fn parse(value: &str) -> Result<Self> {
-        validate_id(value, $prefix, $context)?;
-        Ok(Self(value.to_owned()))
-      }
-
-      pub fn as_str(&self) -> &str {
-        &self.0
-      }
-    }
-
-    impl FromStr for $name {
-      type Err = Error;
-
-      fn from_str(value: &str) -> Result<Self> {
-        Self::parse(value)
-      }
-    }
-
-    impl fmt::Display for $name {
-      fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-      }
-    }
-
-    impl fmt::Debug for $name {
-      fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-          .debug_tuple(stringify!($name))
-          .field(&self.0)
-          .finish()
-      }
-    }
-  };
+mod sealed {
+  pub trait Sealed {}
 }
 
-// The canonical identifier generator, importable by the other modules
-// that own one identifier family (`provider::KeyOperationId`).
-pub(crate) use canonical_id;
+/// The generation and validation policy of one identifier family.
+///
+/// The generator owns the prefix, error context, suffix format, and
+/// deterministic mapping; identifier families only declare one
+/// `IdGenerator` constant inside their [`IdFamily`] implementation.
+#[doc(hidden)]
+pub struct IdGenerator {
+  name: &'static str,
+  prefix: &'static str,
+  context: &'static str,
+}
 
-canonical_id!(NodeId, "node", "node id");
-canonical_id!(TraceId, "trace", "trace id");
-canonical_id!(TransactionId, "txn", "transaction id");
-canonical_id!(ListenerId, "listener", "listener id");
-canonical_id!(SessionId, "session", "session id");
-canonical_id!(TaskId, "task", "task id");
-
-/// The task-id admission-counter space: the low [`TASK_COUNTER_BITS`]
-/// bits of a composed [`TaskId`]. The bound is admissions per node
-/// incarnation, never anything durable: task ids are in-memory
-/// observations of admitted intent and do not outlive the process.
-const TASK_COUNTER_BITS: u32 = 40;
-/// One past the largest admissible admission counter (`2^40`).
-const TASK_COUNTER_LIMIT: u128 = 1_u128 << TASK_COUNTER_BITS;
-/// The per-incarnation base mask: bits `[40, 108)`. The 21-character
-/// base36 suffix space is `36^21` (about `2^108.57`), so a base whose top
-/// bits reach above `2^108` lets `base | counter` overflow the suffix
-/// space: `encode_suffix` would silently drop the high bits and break the
-/// id-ordering contract. Masking the draw into bits `[40, 108)` keeps
-/// every composition inside the space (`base | counter <= 2^108 - 1 <
-/// 36^21`); the 68 remaining base bits are per-incarnation entropy only,
-/// which is the whole durability class of a task id.
-const TASK_BASE_MASK: u128 = ((1_u128 << 108) - 1) & !(TASK_COUNTER_LIMIT - 1);
-
-impl TaskId {
-  /// Composes one per-incarnation task id: the startup base with its
-  /// counter space (and the overflow bits above the suffix space) masked
-  /// out, OR'd with the monotonic admission counter. The suffix encoding
-  /// is fixed-width big-endian base36, so lexicographic id order equals
-  /// admission order within one incarnation, and a `BTreeMap<TaskId, _>`
-  /// iterates the manager's deterministic queue order for free.
-  ///
-  /// The counter bound is the admission count per incarnation: past
-  /// `2^40` admissions the composition is refused typed.
-  pub(crate) fn compose(base: u128, counter: u64) -> Result<Self> {
-    let counter = u128::from(counter);
-    if counter >= TASK_COUNTER_LIMIT {
-      return Err(Error::resource_exhausted("task id counter"));
+impl IdGenerator {
+  pub(crate) const fn new(name: &'static str, prefix: &'static str, context: &'static str) -> Self {
+    Self {
+      name,
+      prefix,
+      context,
     }
-    Self::parse(&prefixed_id("task", (base & TASK_BASE_MASK) | counter)?)
   }
 
-  /// Draws the per-incarnation id base: exactly one 14-byte fill,
-  /// right-aligned into the 112-bit composition space. The counter and
-  /// overflow masks are applied by [`TaskId::compose`], so the draw needs
-  /// no rejection loop and the startup entropy budget gains exactly one
-  /// fill (pinned by the lifecycle entropy-sequence test).
-  pub(crate) fn draw_base(entropy: &dyn Entropy) -> Result<u128> {
-    let mut draw = [0_u8; SUFFIX_DRAW_BYTES];
-    entropy.fill(&mut draw)?;
-    let mut candidate = [0_u8; 16];
-    candidate[16 - SUFFIX_DRAW_BYTES..].copy_from_slice(&draw);
-    Ok(u128::from_be_bytes(candidate))
+  fn generate(&self, entropy: &dyn Entropy) -> Result<String> {
+    random_prefixed_id(self.prefix, entropy)
+  }
+
+  fn encode_value(&self, value: u128) -> Result<String> {
+    // The suffix space is `36^21 < 2^128`: an arbitrary 128-bit input is
+    // reduced explicitly rather than silently truncated by the encoder.
+    prefixed_id(self.prefix, value % SUFFIX_SPACE)
+  }
+
+  fn validate(&self, value: &str) -> Result<()> {
+    validate_id(value, self.prefix, self.context)
   }
 }
 
-macro_rules! generated_id {
-  ($name:ident, $prefix:literal) => {
-    impl $name {
-      pub(crate) fn generate(entropy: &dyn Entropy) -> Result<Self> {
-        Ok(Self(random_prefixed_id($prefix, entropy)?))
-      }
-    }
-  };
+/// A family of canonical prefixed identifier values.
+///
+/// The trait is sealed: only the crate's own identifier families define
+/// a prefix and a generator. Each family declares exactly one
+/// [`IdGenerator`] constant; parsing, validation, display, ordering, and
+/// generation are implemented once on [`Id`].
+pub trait IdFamily: sealed::Sealed + 'static {
+  const GENERATOR: IdGenerator;
 }
 
-// The random identifier generator, importable by the other modules that
-// own one identifier family (`provider::KeyOperationId`).
-pub(crate) use generated_id;
+/// One validated identifier of family `F`.
+///
+/// The value is always the canonical `{prefix}-{suffix}` text of its
+/// family: the only constructors validate (or generate) against
+/// [`IdFamily::GENERATOR`], so inner code can rely on the family
+/// invariant without re-checking. Distinct families are distinct types
+/// and cannot be substituted for one another.
+pub struct Id<F: IdFamily> {
+  value: String,
+  _family: PhantomData<fn() -> F>,
+}
 
-generated_id!(NodeId, "node");
-generated_id!(TraceId, "trace");
-generated_id!(TransactionId, "txn");
-generated_id!(ListenerId, "listener");
-generated_id!(SessionId, "session");
-
-#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct OperationId([u8; 16]);
-
-impl OperationId {
-  /// Rebuilds one operation id from its exact 16-byte representation.
-  ///
-  /// The bytes are the whole value: this is the only construction path
-  /// outside the crate, so a caller can round-trip an id it observed
-  /// without the crate's generation policy (entropy source, draw width)
-  /// becoming part of the public contract.
-  pub const fn from_bytes(value: [u8; 16]) -> Self {
-    Self(value)
+impl<F: IdFamily> Id<F> {
+  /// Parses and validates one canonical identifier of this family.
+  pub fn parse(value: &str) -> Result<Self> {
+    F::GENERATOR.validate(value)?;
+    Ok(Self {
+      value: value.to_owned(),
+      _family: PhantomData,
+    })
   }
 
-  /// The exact 16-byte representation of this operation id.
-  pub const fn as_bytes(&self) -> &[u8; 16] {
-    &self.0
+  /// The canonical text form of this identifier.
+  pub fn as_str(&self) -> &str {
+    &self.value
   }
 
+  /// Draws one fresh random identifier of this family.
   pub(crate) fn generate(entropy: &dyn Entropy) -> Result<Self> {
-    let mut value = [0_u8; 16];
-    entropy.fill(&mut value)?;
-    Ok(Self(value))
+    Ok(Self {
+      value: F::GENERATOR.generate(entropy)?,
+      _family: PhantomData,
+    })
+  }
+
+  /// Builds one deterministic identifier of this family from `value`,
+  /// explicitly reduced into the suffix space.
+  pub(crate) fn from_value(value: u128) -> Result<Self> {
+    Ok(Self {
+      value: F::GENERATOR.encode_value(value)?,
+      _family: PhantomData,
+    })
   }
 }
 
-impl fmt::Debug for OperationId {
-  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-    formatter.write_str("OperationId(..)")
+impl<F: IdFamily> Clone for Id<F> {
+  fn clone(&self) -> Self {
+    Self {
+      value: self.value.clone(),
+      _family: PhantomData,
+    }
   }
 }
+
+impl<F: IdFamily> PartialEq for Id<F> {
+  fn eq(&self, other: &Self) -> bool {
+    self.value == other.value
+  }
+}
+
+impl<F: IdFamily> Eq for Id<F> {}
+
+impl<F: IdFamily> PartialOrd for Id<F> {
+  fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    Some(self.cmp(other))
+  }
+}
+
+impl<F: IdFamily> Ord for Id<F> {
+  fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+    self.value.cmp(&other.value)
+  }
+}
+
+impl<F: IdFamily> Hash for Id<F> {
+  fn hash<H: Hasher>(&self, state: &mut H) {
+    self.value.hash(state);
+  }
+}
+
+impl<F: IdFamily> fmt::Display for Id<F> {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    formatter.write_str(&self.value)
+  }
+}
+
+impl<F: IdFamily> fmt::Debug for Id<F> {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    formatter
+      .debug_tuple(F::GENERATOR.name)
+      .field(&self.value)
+      .finish()
+  }
+}
+
+impl<F: IdFamily> FromStr for Id<F> {
+  type Err = Error;
+
+  fn from_str(value: &str) -> Result<Self> {
+    Self::parse(value)
+  }
+}
+
+pub struct NodeFamily;
+impl sealed::Sealed for NodeFamily {}
+impl IdFamily for NodeFamily {
+  const GENERATOR: IdGenerator = IdGenerator::new("NodeId", "node", "node id");
+}
+pub type NodeId = Id<NodeFamily>;
+
+pub struct TraceFamily;
+impl sealed::Sealed for TraceFamily {}
+impl IdFamily for TraceFamily {
+  const GENERATOR: IdGenerator = IdGenerator::new("TraceId", "trace", "trace id");
+}
+pub type TraceId = Id<TraceFamily>;
+
+pub struct TransactionFamily;
+impl sealed::Sealed for TransactionFamily {}
+impl IdFamily for TransactionFamily {
+  const GENERATOR: IdGenerator = IdGenerator::new("TransactionId", "txn", "transaction id");
+}
+pub type TransactionId = Id<TransactionFamily>;
+
+pub struct ListenerFamily;
+impl sealed::Sealed for ListenerFamily {}
+impl IdFamily for ListenerFamily {
+  const GENERATOR: IdGenerator = IdGenerator::new("ListenerId", "listener", "listener id");
+}
+pub type ListenerId = Id<ListenerFamily>;
+
+pub struct SessionFamily;
+impl sealed::Sealed for SessionFamily {}
+impl IdFamily for SessionFamily {
+  const GENERATOR: IdGenerator = IdGenerator::new("SessionId", "session", "session id");
+}
+pub type SessionId = Id<SessionFamily>;
+
+pub struct TaskFamily;
+impl sealed::Sealed for TaskFamily {}
+impl IdFamily for TaskFamily {
+  const GENERATOR: IdGenerator = IdGenerator::new("TaskId", "task", "task id");
+}
+pub type TaskId = Id<TaskFamily>;
+
+pub struct KeyOperationFamily;
+impl sealed::Sealed for KeyOperationFamily {}
+impl IdFamily for KeyOperationFamily {
+  const GENERATOR: IdGenerator = IdGenerator::new("KeyOperationId", "keyop", "key operation id");
+}
+pub type KeyOperationId = Id<KeyOperationFamily>;
+
+pub struct GenerationFamily;
+impl sealed::Sealed for GenerationFamily {}
+impl IdFamily for GenerationFamily {
+  const GENERATOR: IdGenerator =
+    IdGenerator::new("GenerationId", "gen", "credential generation id");
+}
+pub(crate) type GenerationId = Id<GenerationFamily>;
+
+pub struct MergeFamily;
+impl sealed::Sealed for MergeFamily {}
+impl IdFamily for MergeFamily {
+  const GENERATOR: IdGenerator = IdGenerator::new("MergeId", "merge", "merge id");
+}
+pub(crate) type MergeId = Id<MergeFamily>;
 
 /// Validates one canonical prefixed identifier: exact `prefix`, one
 /// `-` separator, and [`RANDOM_SUFFIX_LEN`] lowercase alphanumeric
-/// characters. Shared by every identifier family (operation,
-/// key-operation, credential, trace) so the naming rules cannot
-/// diverge between callers.
-pub(crate) fn validate_id(value: &str, prefix: &str, context: &'static str) -> Result<()> {
+/// characters. Shared by every identifier family so the naming rules
+/// cannot diverge between callers.
+fn validate_id(value: &str, prefix: &str, context: &'static str) -> Result<()> {
   let bytes = value.as_bytes();
   let separator = prefix.len();
   let expected_len = separator + 1 + RANDOM_SUFFIX_LEN;
@@ -245,86 +314,54 @@ const fn is_suffix_char(byte: u8) -> bool {
 }
 
 #[cfg(test)]
-mod task_id_tests {
-  use super::{SUFFIX_DRAW_BYTES, TASK_BASE_MASK, TaskId};
+mod tests {
+  use super::{RANDOM_SUFFIX_LEN, SUFFIX_SPACE, TaskId, TransactionId};
   use crate::{ErrorKind, identity::testing::SequenceEntropy};
 
-  fn compose(base: u128, counter: u64) -> TaskId {
-    TaskId::compose(base, counter).expect("composition inside the bound")
-  }
-
-  /// The composed form is exactly the canonical family shape:
-  /// `task-` plus the fixed 21-character suffix, parse-round-trippable.
   #[test]
-  fn task_ids_round_trip_through_parse() {
-    let id = compose(0, 0);
+  fn ids_round_trip_their_canonical_shape() {
+    let id = TaskId::from_value(7).expect("deterministic id");
     assert!(id.as_str().starts_with("task-"));
-    assert_eq!(id.as_str().len(), "task-".len() + 21);
+    assert_eq!(id.as_str().len(), "task-".len() + RANDOM_SUFFIX_LEN);
     assert_eq!(TaskId::parse(id.as_str()).ok(), Some(id.clone()));
     assert_eq!(id.to_string(), id.as_str());
   }
 
-  /// The ordering property the manager's queue relies on: within one
-  /// base, id order equals admission-counter order, both lexicographically
-  /// and through a `BTreeMap`'s key iteration.
   #[test]
-  fn fixed_base_ids_order_by_admission_counter() {
-    let ids: Vec<TaskId> = (0..64).map(|counter| compose(u128::MAX, counter)).collect();
-    let mut sorted = ids.clone();
-    sorted.sort();
-    assert_eq!(ids, sorted, "lexicographic order == admission order");
-    let table: std::collections::BTreeMap<TaskId, u64> = ids.iter().cloned().zip(0..).collect();
-    assert!(table.into_keys().eq(ids));
-  }
-
-  /// Distinct bases stay distinct after masking and keep base-major
-  /// ordering ahead of the counter.
-  #[test]
-  fn distinct_bases_order_ahead_of_counters() {
-    let high = compose((1_u128 << 107) | (1_u128 << 50), 0);
-    let low = compose(1_u128 << 50, (1_u64 << 40) - 1);
-    assert!(high > low, "a higher masked base outranks any counter");
-  }
-
-  /// The counter bound is `2^40`: the last admissible counter composes,
-  /// the bound itself is a typed resource exhaustion.
-  #[test]
-  fn the_counter_bound_is_refused_typed() {
-    assert!(TaskId::compose(0, (1_u64 << 40) - 1).is_ok());
-    let error = TaskId::compose(0, 1_u64 << 40).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::ResourceExhausted);
-    assert_eq!(error.context(), "task id counter");
-  }
-
-  /// The mask owns the suffix-space invariant, not the caller: any base
-  /// (including ones above the space and ones with counter-space bits
-  /// set) composes to a valid parseable id, and stray counter-space bits
-  /// never leak into the counter.
-  #[test]
-  fn masking_keeps_every_composition_inside_the_suffix_space() {
-    for base in [
-      0,
-      u128::MAX,
-      u128::MAX >> 4,
-      (1_u128 << 108) - 1,
-      1_u128 << 108,
+  fn validation_rejects_other_families_and_malformed_suffixes() {
+    let error = TaskId::parse("txn-000000000000000000001").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert_eq!(error.context(), "task id");
+    for value in [
+      "task-00000000000000000000",
+      "task-000000000000000000001x",
+      "task_000000000000000000001",
+      "task-00000000000000000000A",
     ] {
-      let id = TaskId::compose(base, 123).expect("masked composition");
-      assert!(TaskId::parse(id.as_str()).is_ok(), "{base}");
+      assert!(TaskId::parse(value).is_err(), "{value}");
     }
-    assert_eq!(compose(u128::MAX, 7), compose(TASK_BASE_MASK, 7));
-    assert_eq!(compose(0xFFFF_FFFF, 7), compose(0, 7));
   }
 
-  /// The startup draw is exactly one 14-byte fill: the lifecycle
-  /// entropy-sequence test budgets precisely that one addition.
   #[test]
-  fn draw_base_is_one_fourteen_byte_fill() {
+  fn deterministic_values_reduce_explicitly_into_the_suffix_space() {
+    let zero = TransactionId::from_value(0).expect("zero");
+    let wrapped = TransactionId::from_value(SUFFIX_SPACE).expect("wrapped");
+    assert_eq!(zero, wrapped);
+    let five = TransactionId::from_value(5).expect("five");
+    let wrapped_five = TransactionId::from_value(SUFFIX_SPACE + 5).expect("wrapped five");
+    assert_eq!(five, wrapped_five);
+  }
+
+  #[test]
+  fn random_generation_produces_parseable_ids() {
     let entropy = SequenceEntropy::default();
-    let base = TaskId::draw_base(&entropy).expect("draw");
-    assert_eq!(entropy.fills(), 1);
-    assert_eq!(base, 1);
-    assert!(TaskId::compose(base, 0).is_ok());
-    assert_eq!(SUFFIX_DRAW_BYTES, 14);
+    let task = TaskId::generate(&entropy).expect("task id");
+    let transaction = TransactionId::generate(&entropy).expect("transaction id");
+    assert_eq!(TaskId::parse(task.as_str()).unwrap(), task);
+    assert_eq!(
+      TransactionId::parse(transaction.as_str()).unwrap(),
+      transaction
+    );
+    assert_eq!(entropy.fills(), 2);
   }
 }
