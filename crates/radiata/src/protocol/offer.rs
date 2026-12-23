@@ -279,7 +279,7 @@ pub(crate) mod fixtures {
     FeatureOffer::new(
       supported(registry, &BUILTIN_FEATURES),
       vec![
-        feature("auth-ed25519-session"),
+        feature("auth-signature-session"),
         feature("session-core"),
         feature("data-messages"),
         feature("direct-request"),
@@ -356,7 +356,7 @@ mod tests {
   #[test]
   fn handshake_offer_caps_and_membership_are_enforced() {
     let registry = registry();
-    let tag = fixtures::feature("auth-ed25519-session");
+    let tag = fixtures::feature("auth-signature-session");
     let digest = registry.get(&tag).unwrap().fingerprint().clone();
 
     let over_supported = vec![(tag.clone(), digest.clone()); 2];

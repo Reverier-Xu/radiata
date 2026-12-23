@@ -23,7 +23,10 @@ use std::sync::Arc;
 use rustls::{
   ClientConfig, ServerConfig,
   client::Resumption,
-  crypto::{CryptoProvider, aws_lc_rs::default_provider},
+  crypto::{
+    CryptoProvider,
+    aws_lc_rs::{default_provider, kx_group::X25519MLKEM768},
+  },
   server::NoServerSessionStorage,
   version::TLS13,
 };
@@ -31,9 +34,12 @@ use rustls::{
 use super::{cert::EphemeralCertificate, verify::BootstrapCertVerifier};
 use crate::{Error, Result, api::Entropy};
 
-/// The aws-lc-rs-backed TLS 1.3-only provider.
+/// The aws-lc-rs-backed TLS 1.3-only provider pinned to the hybrid
+/// `X25519MLKEM768` key exchange group.
 pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
-  Arc::new(default_provider())
+  let mut provider = default_provider();
+  provider.kx_groups = vec![X25519MLKEM768];
+  Arc::new(provider)
 }
 
 /// Builds the listener-side TLS configuration for one ephemeral
@@ -104,6 +110,11 @@ mod tests {
         "suite: {suite:?}"
       );
     }
+    assert_eq!(provider.kx_groups.len(), 1);
+    assert_eq!(
+      provider.kx_groups[0].name(),
+      rustls::NamedGroup::X25519MLKEM768
+    );
   }
 
   #[tokio::test]

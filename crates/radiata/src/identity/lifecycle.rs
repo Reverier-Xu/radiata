@@ -7,8 +7,8 @@
 //! 1. open the metadata store classified by the `local-identity` pending
 //!    journal; a recovered journal must reconcile to `Committed` and is then
 //!    cleaned up with at most one retry under a fresh transaction ID;
-//! 2. refuse key providers without ed25519, reconciliation, and deletion
-//!    capabilities before any key operation;
+//! 2. refuse key providers without the configured signature algorithm,
+//!    reconciliation, and deletion capabilities before any key operation;
 //! 3. discover the exact local-identity singleton and at most one key-creation
 //!    intent, failing closed on multiples, malformed values, or a local record
 //!    coexisting with an intent;
@@ -36,9 +36,9 @@ use super::{
   },
 };
 use crate::{
-  CommitOutcome, CreatedKey, Error, KeyCreateState, KeyHandle, KeyOperationId, LabelSet, NodeId,
-  ProviderErrorContext, ProviderErrorKind, PublicKey, ReconcileOutcome, Result, StoreExpectation,
-  StoreOperation, StoreValue, TransactionId,
+  CommitOutcome, CreatedKey, CryptoRegistry, Error, KeyCreateState, KeyHandle, KeyOperationId,
+  LabelSet, NodeId, ProviderErrorContext, ProviderErrorKind, PublicKey, ReconcileOutcome, Result,
+  SignatureAlgorithmId, StoreExpectation, StoreOperation, StoreValue, TransactionId,
   api::Entropy,
   identity::records::LOCAL_IDENTITY_PURPOSE_TEXT as LOCAL_IDENTITY_PURPOSE,
   keys,
@@ -66,6 +66,8 @@ pub(crate) struct LocalIdentityContext {
   /// store's own storage handle. Every signature and key operation on
   /// this identity flows through it.
   keys: Arc<dyn KeyProvider>,
+  /// The node's algorithm registry used to verify signed records.
+  crypto: CryptoRegistry,
 }
 
 impl LocalIdentityContext {
@@ -85,6 +87,10 @@ impl LocalIdentityContext {
 
   pub(crate) const fn keys(&self) -> &Arc<dyn KeyProvider> {
     &self.keys
+  }
+
+  pub(crate) const fn crypto(&self) -> &CryptoRegistry {
+    &self.crypto
   }
 
   /// Replaces the in-memory identity after a startup leave resume swapped
@@ -176,18 +182,36 @@ fn expect_exact_self_binding(bytes: &[u8], identity: &LocalIdentity) -> Result<(
 /// `keys` is the caller's custody injection; `None` assembles the default
 /// [`MetadataKeyStore`](crate::keys::metadata::MetadataKeyStore) over the
 /// opened store's own storage handle, so identity and its key share one durable
-/// root. Either way the provider must report ed25519, reconciliation,
+/// root. Either way the provider must report the configured signature
+/// algorithm, reconciliation,
 /// and deletion capabilities before any key operation runs. `entropy`
 /// supplies every generated node, operation, and transaction ID.
 /// `receipt_retention` is forwarded to the metadata store's
 /// receipt-retention policy.
+#[cfg_attr(not(any(test, fuzzing)), allow(dead_code))]
 pub(crate) async fn open_local_identity(
   factory: &Arc<dyn StorageFactory>, keys: Option<&Arc<dyn KeyProvider>>, entropy: &dyn Entropy,
   receipt_retention: Duration,
 ) -> Result<LocalIdentityContext> {
-  let (store, recovered) =
+  open_local_identity_with_crypto(
+    factory,
+    keys,
+    entropy,
+    receipt_retention,
+    CryptoRegistry::builtin(),
+    SignatureAlgorithmId::ml_dsa_65(),
+  )
+  .await
+}
+
+pub(crate) async fn open_local_identity_with_crypto(
+  factory: &Arc<dyn StorageFactory>, keys: Option<&Arc<dyn KeyProvider>>, entropy: &dyn Entropy,
+  receipt_retention: Duration, crypto: CryptoRegistry, signature_algorithm: SignatureAlgorithmId,
+) -> Result<LocalIdentityContext> {
+  let (mut store, recovered) =
     MetadataStore::open_pending_recovered(factory, receipt_retention, LOCAL_IDENTITY_PURPOSE)
       .await?;
+  store.set_crypto(crypto);
   let store = Arc::new(store);
   if recovered.is_some() {
     reconcile_recovered_journal(&store).await?;
@@ -206,7 +230,7 @@ pub(crate) async fn open_local_identity(
     Some(keys) => keys.clone(),
     None => Arc::new(keys::metadata::MetadataKeyStore::new(store.provider())),
   };
-  require_key_capabilities(&keys)?;
+  require_key_capabilities(&keys, &signature_algorithm)?;
 
   let snapshot = store.snapshot().await?;
   let local = discover_local_identity(snapshot.as_ref()).await?;
@@ -214,9 +238,9 @@ pub(crate) async fn open_local_identity(
   let context = match (local, intent) {
     (Some(_), Some(_)) => Err(discovery_corrupt()),
     (Some((_, identity)), None) => load_existing_identity(store, &keys, identity).await,
-    (None, None) => create_identity(store, &keys, entropy, snapshot).await,
+    (None, None) => create_identity(store, &keys, entropy, snapshot, signature_algorithm).await,
     (None, Some((stored, intent))) => {
-      resume_identity_creation(store, &keys, entropy, stored, intent).await
+      resume_identity_creation(store, &keys, entropy, stored, intent, signature_algorithm).await
     }
   }?;
   // A pending leave-intent resumes and completes before the node serves:
@@ -294,9 +318,11 @@ pub(crate) async fn cleanup_pending_exact(
   }
 }
 
-fn require_key_capabilities(keys: &Arc<dyn KeyProvider>) -> Result<()> {
+fn require_key_capabilities(
+  keys: &Arc<dyn KeyProvider>, algorithm: &SignatureAlgorithmId,
+) -> Result<()> {
   let capabilities = keys.capabilities();
-  if !capabilities.has_ed25519()
+  if !capabilities.has_signature_algorithm(algorithm)
     || !capabilities.has_reconciliation()
     || !capabilities.has_deletion()
   {
@@ -371,10 +397,12 @@ async fn load_existing_identity(
   store: Arc<MetadataStore>, keys: &Arc<dyn KeyProvider>, identity: LocalIdentity,
 ) -> Result<LocalIdentityContext> {
   verify_provider_key(keys, identity.handle(), identity.public_key()).await?;
+  let crypto = store.crypto().clone();
   Ok(LocalIdentityContext {
     store,
     identity,
     keys: keys.clone(),
+    crypto,
   })
 }
 
@@ -383,7 +411,7 @@ async fn load_existing_identity(
 /// exactly once, then ask the provider to create the key.
 async fn create_identity(
   store: Arc<MetadataStore>, keys: &Arc<dyn KeyProvider>, entropy: &dyn Entropy,
-  snapshot: Box<dyn StoreSnapshot>,
+  snapshot: Box<dyn StoreSnapshot>, signature_algorithm: SignatureAlgorithmId,
 ) -> Result<LocalIdentityContext> {
   let node = NodeId::generate(entropy)?;
   let operation = KeyOperationId::generate(entropy)?;
@@ -426,7 +454,7 @@ async fn create_identity(
     CommitWithReconcile::Committed => {}
     CommitWithReconcile::Aborted => return Err(Error::conflict("local identity intent commit")),
   }
-  let created = create_key_exact(keys, intent.operation()).await?;
+  let created = create_key_exact(keys, intent.operation(), &signature_algorithm).await?;
   finalize_identity(store, keys.clone(), entropy, intent, value, created).await
 }
 
@@ -434,14 +462,22 @@ async fn create_identity(
 /// operation first, creating only when the provider proves the key absent.
 async fn resume_identity_creation(
   store: Arc<MetadataStore>, keys: &Arc<dyn KeyProvider>, entropy: &dyn Entropy,
-  stored: StoreValue, intent: KeyCreationIntent,
+  stored: StoreValue, intent: KeyCreationIntent, signature_algorithm: SignatureAlgorithmId,
 ) -> Result<LocalIdentityContext> {
   let created = match keys.reconcile_create(intent.operation()).await? {
     KeyCreateState::Present(created) => {
       verify_provider_key(keys, created.handle(), created.public_key()).await?;
+      if created.public_key().algorithm() != &signature_algorithm {
+        return Err(Error::provider(
+          ProviderErrorKind::Internal,
+          ProviderErrorContext::KeyPublicKey,
+        ));
+      }
       created
     }
-    KeyCreateState::Absent => create_key_exact(keys, intent.operation()).await?,
+    KeyCreateState::Absent => {
+      create_key_exact(keys, intent.operation(), &signature_algorithm).await?
+    }
     KeyCreateState::Unknown => {
       return Err(Error::provider(
         ProviderErrorKind::CommitUnknown,
@@ -453,9 +489,9 @@ async fn resume_identity_creation(
 }
 
 async fn create_key_exact(
-  keys: &Arc<dyn KeyProvider>, operation: &KeyOperationId,
+  keys: &Arc<dyn KeyProvider>, operation: &KeyOperationId, algorithm: &SignatureAlgorithmId,
 ) -> Result<CreatedKey> {
-  match keys.create_ed25519(operation).await? {
+  match keys.create(operation, algorithm.clone()).await? {
     KeyCreateState::Present(created) => {
       verify_provider_key(keys, created.handle(), created.public_key()).await?;
       Ok(created)
@@ -520,6 +556,7 @@ async fn finalize_identity(
   let reuse_guards = [deletion_check, deleted_check];
   let local_token = ReceiptReferenceToken::for_record(&local_namespace, &local_key);
   let intent_token = ReceiptReferenceToken::for_record(&intent_namespace, &intent_key);
+  let crypto = store.crypto().clone();
   let identity_value = RowEnvelope::seal(
     &local_namespace,
     &local_key,
@@ -575,6 +612,7 @@ async fn finalize_identity(
     store,
     identity,
     keys,
+    crypto,
   })
 }
 
@@ -645,16 +683,17 @@ mod tests {
 
   use super::*;
   use crate::{
-    BoxFuture, Digest, ErrorKind, KeyCapabilities, KeyHandle, PublicKey, QualifiedTag,
-    StoreCapabilities, StoreKey, StoreNamespace, StoreRequirements, StoreRevision,
-    StoreTransaction,
+    BoxFuture, Digest, ErrorKind, KeyCapabilities, KeyHandle, QualifiedTag, StoreCapabilities,
+    StoreKey, StoreNamespace, StoreRequirements, StoreRevision, StoreTransaction,
     provider::{KeyProvider, Storage},
     storage::contract::{ReferenceFactory, required_capabilities},
   };
 
   const RETENTION: Duration = Duration::from_secs(3_600);
   use crate::{
-    identity::testing::{CreateScript, KeyCall, ScriptedKeys, SequenceEntropy, scripted_signing},
+    identity::testing::{
+      CreateScript, KeyCall, ScriptedKeys, SequenceEntropy, scripted_public_key,
+    },
     storage::pending::PENDING_NAMESPACE,
   };
 
@@ -1024,9 +1063,7 @@ mod tests {
     drop(first);
 
     let mismatched = ScriptedKeys::full();
-    mismatched.set_public_key_override(PublicKey::from_bytes(
-      scripted_signing(9_999).verifying_key().to_bytes(),
-    ));
+    mismatched.set_public_key_override(scripted_public_key(9_999));
 
     let error = open_with(factory, mismatched.clone(), entropy)
       .await
@@ -1048,15 +1085,15 @@ mod tests {
   async fn identity_records_lifecycle_missing_capabilities_refused_before_key_mutation() {
     for capabilities in [
       KeyCapabilities::new()
-        .ed25519(false)
+        .with_signature_algorithm(SignatureAlgorithmId::ml_dsa_65(), false)
         .reconciliation(true)
         .deletion(true),
       KeyCapabilities::new()
-        .ed25519(true)
+        .signature_algorithm(SignatureAlgorithmId::ml_dsa_65())
         .reconciliation(false)
         .deletion(true),
       KeyCapabilities::new()
-        .ed25519(true)
+        .signature_algorithm(SignatureAlgorithmId::ml_dsa_65())
         .reconciliation(true)
         .deletion(false),
       KeyCapabilities::new(),
@@ -1522,7 +1559,7 @@ mod tests {
   }
 
   fn valid_local_bytes() -> Vec<u8> {
-    let public_key = PublicKey::from_bytes(scripted_signing(7).verifying_key().to_bytes());
+    let public_key = scripted_public_key(7);
     let handle =
       KeyHandle::from_provider_bytes(Arc::from(b"scripted-handle-x".as_slice())).unwrap();
     let (namespace, key) = local_identity_key().unwrap();

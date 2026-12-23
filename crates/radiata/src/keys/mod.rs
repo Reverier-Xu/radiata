@@ -7,6 +7,10 @@
 //! id's own UTF-8 bytes), so every durable or in-memory artifact is
 //! self-describing after a restart and a retried operation resolves to
 //! the same key forever.
+//!
+//! The built-in adapters implement the default ML-DSA-65 signing scheme.
+//! Custom algorithms are plugged through [`crate::extension::KeyProvider`]
+//! (and their matching [`crate::extension::SignatureScheme`]).
 
 pub(crate) mod ephemeral;
 pub(crate) mod file;
@@ -14,29 +18,55 @@ pub(crate) mod metadata;
 
 use std::{io, str, sync::Arc};
 
-use ed25519_dalek::SigningKey;
 use zeroize::Zeroizing;
 
 use crate::{
   CreatedKey, Error, KeyHandle, KeyOperationId, ProviderErrorContext, ProviderErrorKind, PublicKey,
-  Result,
+  Result, Signature, SignatureAlgorithmId,
   api::{Entropy, SystemEntropy},
+  crypto::CryptoRegistry,
   storage,
 };
+
+/// The ML-DSA-65 seed length every built-in adapter stores and loads.
+pub(crate) const SECRET_LEN: usize = 32;
+
+/// Resolves the built-in software scheme for one signature algorithm.
+pub(crate) fn signature_scheme(
+  algorithm: &SignatureAlgorithmId,
+) -> Result<Arc<dyn crate::extension::SignatureScheme>> {
+  CryptoRegistry::builtin()
+    .signature_scheme(algorithm)
+    .map_err(|_| {
+      Error::provider(
+        ProviderErrorKind::UnsupportedCapability,
+        ProviderErrorContext::KeyCreate,
+      )
+    })
+}
 
 /// Builds the create outcome for one minted or proven signing key: the
 /// handle it is filed under and its verifying public key. Every built-in
 /// adapter shares this one construction so the handle/public-key pairing
 /// cannot drift per adapter.
-pub(crate) fn created_key(handle: &KeyHandle, signing: &SigningKey) -> CreatedKey {
-  CreatedKey::new(
-    handle.clone(),
-    PublicKey::from_bytes(signing.verifying_key().to_bytes()),
-  )
+pub(crate) fn created_key(
+  handle: &KeyHandle, algorithm: &SignatureAlgorithmId, secret: &[u8],
+) -> Result<CreatedKey> {
+  let public_key = signature_scheme(algorithm)?.public_key(secret)?;
+  Ok(CreatedKey::new(handle.clone(), public_key))
 }
 
-/// The Ed25519 seed length every built-in adapter stores and loads.
-pub(crate) const SECRET_LEN: usize = 32;
+/// Computes the public key for one stored secret under one algorithm.
+pub(crate) fn public_key(algorithm: &SignatureAlgorithmId, secret: &[u8]) -> Result<PublicKey> {
+  signature_scheme(algorithm)?.public_key(secret)
+}
+
+/// Signs one message with one stored secret under one algorithm.
+pub(crate) fn sign(
+  algorithm: &SignatureAlgorithmId, secret: &[u8], message: &[u8],
+) -> Result<Signature> {
+  signature_scheme(algorithm)?.sign(secret, message)
+}
 
 /// Draws one fresh seed from the host entropy source, zeroized on drop.
 /// Both the built-in adapters and the default store-backed custody share

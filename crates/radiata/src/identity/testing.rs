@@ -15,15 +15,15 @@ use std::{
   time::Duration,
 };
 
-use ed25519_dalek::{Signer, SigningKey};
+use zeroize::Zeroizing;
 
 use super::lifecycle::{LocalIdentityContext, open_local_identity};
 use crate::{
-  BoxFuture, CommitOutcome, CreatedKey, Digest, Error, KeyCapabilities, KeyCreateState,
-  KeyDeleteState, KeyHandle, KeyOperationId, LabelSet, NodeId, ProviderErrorContext,
-  ProviderErrorKind, PublicKey, QualifiedTag, ReconcileOutcome, Result, Signature,
-  StoreCapabilities, StoreKey, StoreNamespace, StoreOperation, StoreRequirements, StoreRevision,
-  StoreTransaction, StoreValue, TransactionId,
+  BoxFuture, CommitOutcome, CreatedKey, CryptoRegistry, Digest, Error, KeyCapabilities,
+  KeyCreateState, KeyDeleteState, KeyHandle, KeyOperationId, LabelSet, NodeId,
+  ProviderErrorContext, ProviderErrorKind, PublicKey, QualifiedTag, ReconcileOutcome, Result,
+  Signature, SignatureAlgorithmId, StoreCapabilities, StoreKey, StoreNamespace, StoreOperation,
+  StoreRequirements, StoreRevision, StoreTransaction, StoreValue, TransactionId,
   api::Entropy,
   provider::{KeyProvider, Storage, StorageFactory, StoreSnapshot},
   storage::{
@@ -115,7 +115,7 @@ impl fmt::Debug for ScriptedKeys {
 
 #[derive(Debug)]
 struct ScriptedKeyInner {
-  records: Mutex<BTreeMap<Vec<u8>, SigningKey>>,
+  records: Mutex<BTreeMap<Vec<u8>, ScriptedSigningKey>>,
   operations: Mutex<BTreeMap<KeyOperationId, Vec<u8>>>,
   calls: Mutex<Vec<KeyCall>>,
   delete_script: Mutex<VecDeque<DeleteScript>>,
@@ -125,10 +125,59 @@ struct ScriptedKeyInner {
   next_handle: AtomicUsize,
 }
 
-pub(crate) fn scripted_signing(index: u64) -> SigningKey {
+#[derive(Clone)]
+pub(crate) struct ScriptedSigningKey {
+  secret: Zeroizing<Vec<u8>>,
+  public: PublicKey,
+}
+
+impl fmt::Debug for ScriptedSigningKey {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    formatter.write_str("ScriptedSigningKey(..)")
+  }
+}
+
+impl ScriptedSigningKey {
+  pub(crate) fn from_seed(seed: [u8; 32]) -> Self {
+    let scheme = builtin_signature_scheme();
+    let secret = Zeroizing::new(seed.to_vec());
+    let public = scheme.public_key(&secret).unwrap();
+    Self { secret, public }
+  }
+
+  pub(crate) fn public_key(&self) -> PublicKey {
+    self.public.clone()
+  }
+
+  pub(crate) fn sign(&self, message: &[u8]) -> Signature {
+    builtin_signature_scheme()
+      .sign(&self.secret, message)
+      .unwrap()
+  }
+}
+
+fn builtin_signature_scheme() -> Arc<dyn crate::extension::SignatureScheme> {
+  CryptoRegistry::builtin()
+    .signature_scheme(&SignatureAlgorithmId::ml_dsa_65())
+    .unwrap()
+}
+
+pub(crate) fn scripted_signing(index: u64) -> ScriptedSigningKey {
   let mut seed = [0_u8; 32];
   seed[..8].copy_from_slice(&index.to_be_bytes());
-  SigningKey::from_bytes(&seed)
+  ScriptedSigningKey::from_seed(seed)
+}
+
+pub(crate) fn scripted_public_key(index: u64) -> PublicKey {
+  scripted_signing(index).public_key()
+}
+
+pub(crate) fn forged_signature() -> Signature {
+  Signature::from_bytes(SignatureAlgorithmId::ml_dsa_65(), vec![0x5A; 64]).unwrap()
+}
+
+pub(crate) fn scripted_public_key_from_seed(seed: [u8; 32]) -> PublicKey {
+  ScriptedSigningKey::from_seed(seed).public_key()
 }
 
 impl ScriptedKeys {
@@ -141,7 +190,7 @@ impl ScriptedKeys {
   pub(crate) fn full_at(base: u64) -> Arc<Self> {
     Arc::new(Self {
       capabilities: KeyCapabilities::new()
-        .ed25519(true)
+        .signature_algorithm(SignatureAlgorithmId::ml_dsa_65())
         .reconciliation(true)
         .deletion(true),
       inner: Arc::new(ScriptedKeyInner {
@@ -222,7 +271,7 @@ impl ScriptedKeys {
   }
 
   #[allow(dead_code)]
-  pub(crate) fn signing_key(&self, handle: &KeyHandle) -> SigningKey {
+  pub(crate) fn signing_key(&self, handle: &KeyHandle) -> ScriptedSigningKey {
     self
       .inner
       .records
@@ -267,7 +316,7 @@ impl ScriptedKeyInner {
       let signing = records.get(handle).unwrap();
       return CreatedKey::new(
         KeyHandle::from_provider_bytes(Arc::from(handle.clone())).unwrap(),
-        PublicKey::from_bytes(signing.verifying_key().to_bytes()),
+        signing.public_key(),
       );
     }
     let index = self.next_handle.fetch_add(1, Ordering::SeqCst) as u64;
@@ -275,7 +324,7 @@ impl ScriptedKeyInner {
     let handle = format!("scripted-handle-{index}").into_bytes();
     let created = CreatedKey::new(
       KeyHandle::from_provider_bytes(Arc::from(handle.clone())).unwrap(),
-      PublicKey::from_bytes(signing.verifying_key().to_bytes()),
+      signing.public_key(),
     );
     operations.insert(operation.clone(), handle.clone());
     self.records.lock().unwrap().insert(handle, signing);
@@ -288,18 +337,18 @@ impl ScriptedKeyInner {
     let signing = records.get(&handle).unwrap();
     Some(CreatedKey::new(
       KeyHandle::from_provider_bytes(Arc::from(handle)).unwrap(),
-      PublicKey::from_bytes(signing.verifying_key().to_bytes()),
+      signing.public_key(),
     ))
   }
 }
 
 impl KeyProvider for ScriptedKeys {
   fn capabilities(&self) -> KeyCapabilities {
-    self.capabilities
+    self.capabilities.clone()
   }
 
-  fn create_ed25519<'a>(
-    &'a self, operation: &'a KeyOperationId,
+  fn create<'a>(
+    &'a self, operation: &'a KeyOperationId, _algorithm: SignatureAlgorithmId,
   ) -> BoxFuture<'a, Result<KeyCreateState>> {
     self.inner.push_call(KeyCall::Create(operation.clone()));
     let script = self
@@ -360,7 +409,7 @@ impl KeyProvider for ScriptedKeys {
         .lock()
         .unwrap()
         .get(handle.expose_provider_handle())
-        .map(|signing| PublicKey::from_bytes(signing.verifying_key().to_bytes()))
+        .map(ScriptedSigningKey::public_key)
         .ok_or_else(|| {
           Error::provider(
             ProviderErrorKind::Internal,
@@ -383,8 +432,7 @@ impl KeyProvider for ScriptedKeys {
       .lock()
       .unwrap()
       .get(handle.expose_provider_handle())
-      .cloned()
-      .map(|signing| Signature::from_bytes(signing.sign(message).to_bytes()))
+      .map(|signing| signing.sign(message))
       .ok_or_else(|| Error::provider(ProviderErrorKind::Internal, ProviderErrorContext::KeySign));
     Box::pin(async move { result })
   }

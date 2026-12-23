@@ -92,8 +92,7 @@ mod tests {
   }
 
   fn key(value: u8) -> crate::PublicKey {
-    let signing = crate::identity::testing::scripted_signing(value.into());
-    crate::PublicKey::from_bytes(signing.verifying_key().to_bytes())
+    crate::identity::testing::scripted_public_key(value.into())
   }
 
   fn factory() -> std::sync::Arc<dyn crate::provider::StorageFactory> {

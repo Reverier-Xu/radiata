@@ -746,7 +746,11 @@ mod tests {
     // the leave pipeline deletes the former identity key: under the
     // create operation the intent carries.
     let operation = KeyOperationId::parse("keyop-000000000000000000077").unwrap();
-    let handle = match keys.create_ed25519(&operation).await.unwrap() {
+    let handle = match keys
+      .create(&operation, crate::SignatureAlgorithmId::ml_dsa_65())
+      .await
+      .unwrap()
+    {
       crate::KeyCreateState::Present(created) => created.handle().clone(),
       state => panic!("unexpected create state: {state:?}"),
     };

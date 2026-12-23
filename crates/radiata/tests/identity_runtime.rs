@@ -10,7 +10,7 @@ mod common;
 use common::{
   CommitFault, CreateScript, DropTracker, FaultingFactory, KEY_CREATION_INTENT_NAMESPACE, KeyCall,
   LOCAL_IDENTITY_NAMESPACE, MemoryStorageFactory, PENDING_NAMESPACE, ScriptedKeys, SequenceEntropy,
-  namespace, required_capabilities, scripted_signing,
+  namespace, required_capabilities,
 };
 
 struct Providers {
@@ -205,9 +205,7 @@ async fn identity_runtime_mismatched_public_key_stops_before_running_without_rep
   handle.shutdown().await.unwrap();
 
   let mismatched = ScriptedKeys::full();
-  mismatched.override_public_key(radiata::PublicKey::from_bytes(
-    scripted_signing(9_999).verifying_key().to_bytes(),
-  ));
+  mismatched.override_public_key(common::scripted_public_key(9_999));
   let mismatched = Arc::new(mismatched);
   let error = builder(
     factory_arc(&providers),
@@ -232,15 +230,15 @@ async fn identity_runtime_mismatched_public_key_stops_before_running_without_rep
 async fn identity_runtime_missing_key_capabilities_refused_after_storage_probe() {
   for capabilities in [
     KeyCapabilities::new()
-      .ed25519(false)
+      .with_signature_algorithm(radiata::SignatureAlgorithmId::ml_dsa_65(), false)
       .reconciliation(true)
       .deletion(true),
     KeyCapabilities::new()
-      .ed25519(true)
+      .signature_algorithm(radiata::SignatureAlgorithmId::ml_dsa_65())
       .reconciliation(false)
       .deletion(true),
     KeyCapabilities::new()
-      .ed25519(true)
+      .signature_algorithm(radiata::SignatureAlgorithmId::ml_dsa_65())
       .reconciliation(true)
       .deletion(false),
     KeyCapabilities::new(),

@@ -20,19 +20,6 @@ pub(crate) fn encode(bytes: &[u8]) -> String {
   output
 }
 
-/// Decodes an even-length lowercase-hex string into bytes.
-#[cfg(test)]
-pub(crate) fn decode(value: &str, context: &'static str) -> Result<Vec<u8>> {
-  if !value.len().is_multiple_of(2) || !value.bytes().all(is_hex_digit) {
-    return Err(Error::invalid_input(context));
-  }
-  let mut output = Vec::with_capacity(value.len() / 2);
-  for pair in value.as_bytes().as_chunks::<2>().0 {
-    output.push(hex_value(pair[0], context)? << 4 | hex_value(pair[1], context)?);
-  }
-  Ok(output)
-}
-
 /// The shared fixed-width byte-slice conversion: every wire decoder that
 /// pulls an exact-length id/key/digest field converts through this one
 /// helper so the length-mismatch error path cannot drift between sites.
@@ -40,18 +27,4 @@ pub(crate) fn fixed_bytes<const LENGTH: usize>(
   bytes: &[u8], context: &'static str,
 ) -> Result<[u8; LENGTH]> {
   <[u8; LENGTH]>::try_from(bytes).map_err(|_| Error::invalid_input(context))
-}
-
-#[cfg(test)]
-fn is_hex_digit(byte: u8) -> bool {
-  byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
-}
-
-#[cfg(test)]
-fn hex_value(byte: u8, context: &'static str) -> Result<u8> {
-  match byte {
-    b'0'..=b'9' => Ok(byte - b'0'),
-    b'a'..=b'f' => Ok(byte - b'a' + 10),
-    _ => Err(Error::invalid_input(context)),
-  }
 }

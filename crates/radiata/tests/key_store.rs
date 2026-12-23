@@ -11,11 +11,37 @@ use std::{
   path::{Path, PathBuf},
 };
 
-use ed25519_dalek::{Signature as DalekSignature, VerifyingKey};
 use radiata::{
-  ErrorKind, KeyCreateState, KeyDeleteState, KeyHandle, KeyOperationId, PublicKey, Signature,
+  BoxFuture, CryptoRegistry, ErrorKind, KeyCreateState, KeyDeleteState, KeyHandle, KeyOperationId,
+  PublicKey, Result, Signature, SignatureAlgorithmId,
   adapters::file_key_store,
+  extension::{KeyProvider, SignatureScheme},
 };
+
+fn ml_dsa_65() -> SignatureAlgorithmId {
+  SignatureAlgorithmId::ml_dsa_65()
+}
+
+fn scheme() -> std::sync::Arc<dyn SignatureScheme> {
+  CryptoRegistry::builtin()
+    .signature_scheme(&ml_dsa_65())
+    .unwrap()
+}
+
+trait TestCreate {
+  fn create_key<'a>(
+    &'a self, operation: &'a KeyOperationId,
+  ) -> BoxFuture<'a, Result<KeyCreateState>>;
+}
+
+impl TestCreate for std::sync::Arc<dyn KeyProvider> {
+  fn create_key<'a>(
+    &'a self, operation: &'a KeyOperationId,
+  ) -> BoxFuture<'a, Result<KeyCreateState>> {
+    let store = std::sync::Arc::clone(self);
+    Box::pin(async move { store.create(operation, ml_dsa_65()).await })
+  }
+}
 
 /// The create crash discipline this adapter ships, in one sentence: a
 /// create is restartable exactly while durable evidence proves no
@@ -54,10 +80,7 @@ fn assert_present(state: KeyCreateState) -> (KeyHandle, PublicKey) {
 /// (identity::signature): the raw signature bytes must verify strictly
 /// against the raw message with the provider's public key.
 fn assert_strict_verification(public_key: &PublicKey, message: &[u8], signature: &Signature) {
-  let key = VerifyingKey::from_bytes(public_key.as_bytes()).unwrap();
-  key
-    .verify_strict(message, &DalekSignature::from_bytes(signature.as_bytes()))
-    .unwrap();
+  scheme().verify(public_key, message, signature).unwrap();
 }
 
 fn read_seed(dir: &Path, handle: &KeyHandle) -> [u8; SECRET_LEN] {
@@ -66,13 +89,12 @@ fn read_seed(dir: &Path, handle: &KeyHandle) -> [u8; SECRET_LEN] {
 }
 
 fn public_key_of(secret: &[u8; SECRET_LEN]) -> PublicKey {
-  let signing = ed25519_dalek::SigningKey::from_bytes(secret);
-  PublicKey::from_bytes(signing.verifying_key().to_bytes())
+  scheme().public_key(secret).unwrap()
 }
 
 // ------------------------------------------------------------ lifecycle
 
-/// Create, sign, and verify over the real ed25519 implementation with
+/// Create, sign, and verify over the real ML-DSA-65 implementation with
 /// the runtime's strict verification; the same operation id replays to
 /// the same key within the process and after a full restart (a fresh
 /// provider over the same directory).
@@ -83,7 +105,7 @@ async fn create_sign_round_trip_replays_across_restarts() {
   let operation = new_operation(1);
   let message = b"strict-verification-message";
 
-  let (handle, public_key) = assert_present(store.create_ed25519(&operation).await.unwrap());
+  let (handle, public_key) = assert_present(store.create_key(&operation).await.unwrap());
   let reported = store.public_key(&handle).await.unwrap();
   assert_eq!(&reported, &public_key);
 
@@ -91,20 +113,17 @@ async fn create_sign_round_trip_replays_across_restarts() {
   assert_strict_verification(&public_key, message, &signature);
 
   // A wrong message or tampered bytes fail strict verification.
-  let error = VerifyingKey::from_bytes(public_key.as_bytes())
-    .unwrap()
-    .verify_strict(b"other", &DalekSignature::from_bytes(signature.as_bytes()));
-  assert!(error.is_err());
+  assert!(scheme().verify(&public_key, b"other", &signature).is_err());
 
   // Idempotent replay: same key, same signature semantics.
-  let (replayed, replayed_key) = assert_present(store.create_ed25519(&operation).await.unwrap());
+  let (replayed, replayed_key) = assert_present(store.create_key(&operation).await.unwrap());
   assert_eq!(&handle, &replayed);
   assert_eq!(&public_key, &replayed_key);
 
   // Restart: a fresh provider over the same directory custody.
   let restarted = file_key_store(dir.path().to_path_buf());
   let (restart_handle, restart_key) =
-    assert_present(restarted.create_ed25519(&operation).await.unwrap());
+    assert_present(restarted.create_key(&operation).await.unwrap());
   assert_eq!(&handle, &restart_handle);
   assert_eq!(&public_key, &restart_key);
   let restart_signature = restarted.sign(&handle, message).await.unwrap();
@@ -133,8 +152,8 @@ async fn concurrent_creates_of_one_operation_yield_one_key() {
   let second_store = file_key_store(dir.path().to_path_buf());
 
   let (first, second) = tokio::join!(
-    first_store.create_ed25519(&operation),
-    second_store.create_ed25519(&operation),
+    first_store.create_key(&operation),
+    second_store.create_key(&operation),
   );
   let (first_key, second_key) = (
     assert_present(first.unwrap()),
@@ -166,7 +185,7 @@ async fn delete_is_three_state_and_revokes_signing() {
   let dir = tempfile::tempdir().unwrap();
   let store = file_key_store(dir.path().to_path_buf());
   let operation = new_operation(4);
-  let (handle, _) = assert_present(store.create_ed25519(&operation).await.unwrap());
+  let (handle, _) = assert_present(store.create_key(&operation).await.unwrap());
 
   // Nothing to delete under a fresh operation: proven absent.
   let fresh = new_operation(5);
@@ -207,7 +226,7 @@ async fn foreign_handles_fail_typed() {
   let dir = tempfile::tempdir().unwrap();
   let store = file_key_store(dir.path().to_path_buf());
   let operation = new_operation(6);
-  let (handle, _) = assert_present(store.create_ed25519(&operation).await.unwrap());
+  let (handle, _) = assert_present(store.create_key(&operation).await.unwrap());
 
   let foreign =
     KeyHandle::from_provider_bytes(std::sync::Arc::from(b"not-a-keyop".to_vec())).unwrap();
@@ -245,7 +264,7 @@ async fn torn_create_states_resolve_by_evidence() {
     store.reconcile_create(&operation).await.unwrap(),
     KeyCreateState::Absent
   ));
-  let (handle, key) = assert_present(store.create_ed25519(&operation).await.unwrap());
+  let (handle, key) = assert_present(store.create_key(&operation).await.unwrap());
   assert_eq!(key, public_key_of(&read_seed(dir.path(), &handle)));
 
   // Crash after the key file but before the marker cleanup: the full
@@ -259,7 +278,7 @@ async fn torn_create_states_resolve_by_evidence() {
   fs::write(artifact_path(dir.path(), &handle, ".key"), first).unwrap();
   let reconciled = store.reconcile_create(&operation).await.unwrap();
   assert_eq!(assert_present(reconciled).1, public_key_of(&first));
-  let replayed = assert_present(store.create_ed25519(&operation).await.unwrap());
+  let replayed = assert_present(store.create_key(&operation).await.unwrap());
   assert_eq!(replayed.1, public_key_of(&first));
   assert!(!artifact_path(dir.path(), &handle, ".intent").exists());
 
@@ -271,7 +290,7 @@ async fn torn_create_states_resolve_by_evidence() {
       .unwrap();
   fs::write(artifact_path(dir.path(), &handle, ".key"), b"torn").unwrap();
   assert!(matches!(
-    store.create_ed25519(&operation).await.unwrap(),
+    store.create_key(&operation).await.unwrap(),
     KeyCreateState::Unknown
   ));
   assert!(matches!(
@@ -285,7 +304,7 @@ async fn torn_create_states_resolve_by_evidence() {
     KeyDeleteState::Present
   ));
   assert!(matches!(
-    store.create_ed25519(&operation).await.unwrap(),
+    store.create_key(&operation).await.unwrap(),
     KeyCreateState::Present(_)
   ));
 }
@@ -302,7 +321,7 @@ async fn torn_delete_states_resolve_by_evidence() {
   let handle =
     KeyHandle::from_provider_bytes(std::sync::Arc::from(operation.as_str().as_bytes().to_vec()))
       .unwrap();
-  assert_present(store.create_ed25519(&operation).await.unwrap());
+  assert_present(store.create_key(&operation).await.unwrap());
 
   // Crash after the marker, before the removal.
   fs::write(artifact_path(dir.path(), &handle, ".intent"), INTENT_DELETE).unwrap();
@@ -320,7 +339,7 @@ async fn torn_delete_states_resolve_by_evidence() {
   let handle =
     KeyHandle::from_provider_bytes(std::sync::Arc::from(operation.as_str().as_bytes().to_vec()))
       .unwrap();
-  assert_present(store.create_ed25519(&operation).await.unwrap());
+  assert_present(store.create_key(&operation).await.unwrap());
   fs::write(artifact_path(dir.path(), &handle, ".intent"), INTENT_DELETE).unwrap();
   fs::remove_file(artifact_path(dir.path(), &handle, ".key")).unwrap();
   assert!(matches!(
@@ -341,7 +360,7 @@ async fn key_artifact_mode_is_0600_from_creation() {
   let dir = tempfile::tempdir().unwrap();
   let store = file_key_store(dir.path().to_path_buf());
   let operation = new_operation(13);
-  let (handle, _) = assert_present(store.create_ed25519(&operation).await.unwrap());
+  let (handle, _) = assert_present(store.create_key(&operation).await.unwrap());
 
   let mode = fs::metadata(artifact_path(dir.path(), &handle, ".key"))
     .unwrap()
@@ -368,7 +387,7 @@ async fn missing_directory_reads_absent_and_creates_lazily() {
   assert!(!nested.exists(), "read paths never create");
 
   assert!(matches!(
-    store.create_ed25519(&operation).await.unwrap(),
+    store.create_key(&operation).await.unwrap(),
     KeyCreateState::Present(_)
   ));
   assert!(nested.is_dir(), "the create made its directory");

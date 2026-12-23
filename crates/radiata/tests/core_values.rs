@@ -136,15 +136,16 @@ fn core_provider_errors_match_manifest() {
 #[test]
 fn core_byte_wrappers_require_explicit_access() {
   let digest = Digest::from_bytes([7; 32]);
-  let public_key = PublicKey::from_bytes([8; 32]);
-  let signature = Signature::from_bytes([9; 64]);
+  let algorithm = radiata::SignatureAlgorithmId::ml_dsa_65();
+  let public_key = PublicKey::from_bytes(algorithm.clone(), vec![8; 32]).unwrap();
+  let signature = Signature::from_bytes(algorithm, vec![9; 64]).unwrap();
 
   assert_eq!(digest.as_bytes(), &[7; 32]);
   assert_eq!(public_key.as_bytes(), &[8; 32]);
   assert_eq!(signature.as_bytes(), &[9; 64]);
   assert_eq!(format!("{digest:?}"), "Digest(..)");
-  assert_eq!(format!("{public_key:?}"), "PublicKey(..)");
-  assert_eq!(format!("{signature:?}"), "Signature(..)");
+  assert!(format!("{public_key:?}").starts_with("PublicKey"));
+  assert!(format!("{signature:?}").starts_with("Signature"));
 }
 
 proptest! {

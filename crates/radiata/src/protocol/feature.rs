@@ -16,7 +16,7 @@
 //! The five frozen seeds are:
 //!
 //! - `radiata.woooo.tech/crypto/v1/feature-fingerprint/radiata.woooo.tech/
-//!   features/ auth-ed25519-session`
+//!   features/ auth-signature-session`
 //! - `radiata.woooo.tech/crypto/v1/feature-fingerprint/radiata.woooo.tech/
 //!   features/ session-core`
 //! - `radiata.woooo.tech/crypto/v1/feature-fingerprint/radiata.woooo.tech/
@@ -39,7 +39,8 @@ use super::{
 use crate::{Digest, Error, Result};
 const FINGERPRINT_SEED_PREFIX: &str = "radiata.woooo.tech/crypto/v1/feature-fingerprint/";
 
-pub(crate) const AUTH_ED25519_SESSION: &str = "radiata.woooo.tech/features/auth-ed25519-session";
+pub(crate) const AUTH_SIGNATURE_SESSION: &str =
+  "radiata.woooo.tech/features/auth-signature-session";
 pub(crate) const SESSION_CORE: &str = "radiata.woooo.tech/features/session-core";
 pub(crate) const DATA_MESSAGES: &str = "radiata.woooo.tech/features/data-messages";
 pub(crate) const DIRECT_REQUEST: &str = "radiata.woooo.tech/features/direct-request";
@@ -50,7 +51,7 @@ pub(crate) const ROUTED_DELIVERY: &str = "radiata.woooo.tech/features/routed-del
 /// silently desynchronize the offer and selection fixtures.
 #[cfg(test)]
 pub(crate) const BUILTIN_FEATURE_LABELS: [&str; 5] = [
-  AUTH_ED25519_SESSION,
+  AUTH_SIGNATURE_SESSION,
   SESSION_CORE,
   DATA_MESSAGES,
   DIRECT_REQUEST,
@@ -243,11 +244,11 @@ impl FeatureRegistry {
   }
 }
 
-/// The built-in features every session requires: the Ed25519 session
-/// authentication and the session core it anchors.
+/// The built-in features every session requires: the algorithm-agile
+/// signature session authentication and the session core it anchors.
 pub(crate) fn required_session_features() -> Result<[FeatureTag; 2]> {
   Ok([
-    FeatureTag::parse(AUTH_ED25519_SESSION)?,
+    FeatureTag::parse(AUTH_SIGNATURE_SESSION)?,
     FeatureTag::parse(SESSION_CORE)?,
   ])
 }
@@ -320,8 +321,8 @@ fn check_unique_ownership(definitions: &BTreeMap<FeatureTag, FeatureDefinition>)
 }
 
 pub(crate) fn builtin_definitions() -> Result<Vec<FeatureDefinition>> {
-  let auth = builtin(AUTH_ED25519_SESSION)?;
-  let session = builtin(SESSION_CORE)?.dependency(FeatureTag::parse(AUTH_ED25519_SESSION)?)?;
+  let auth = builtin(AUTH_SIGNATURE_SESSION)?;
+  let session = builtin(SESSION_CORE)?.dependency(FeatureTag::parse(AUTH_SIGNATURE_SESSION)?)?;
   let data = builtin(DATA_MESSAGES)?.dependency(FeatureTag::parse(SESSION_CORE)?)?;
   let direct = builtin(DIRECT_REQUEST)?
     .dependency(FeatureTag::parse(DATA_MESSAGES)?)?
@@ -436,14 +437,14 @@ mod tests {
     // is an ordinary definition, and the registry accepts it under the same
     // rules as a caller definition. Reservation is a registration decision.
     let official = FeatureDefinition::new(
-      FeatureTag::parse(AUTH_ED25519_SESSION).unwrap(),
+      FeatureTag::parse(AUTH_SIGNATURE_SESSION).unwrap(),
       Digest::from_bytes([7; 32]),
     )
     .unwrap();
     let official_registry = FeatureRegistry::build(vec![official]).unwrap();
     assert!(
       official_registry
-        .get(&FeatureTag::parse(AUTH_ED25519_SESSION).unwrap())
+        .get(&FeatureTag::parse(AUTH_SIGNATURE_SESSION).unwrap())
         .is_some()
     );
 
@@ -469,7 +470,7 @@ mod tests {
   #[test]
   fn mutated_builtin_definitions_change_their_digest() {
     let names = [
-      AUTH_ED25519_SESSION,
+      AUTH_SIGNATURE_SESSION,
       SESSION_CORE,
       DATA_MESSAGES,
       DIRECT_REQUEST,
@@ -481,7 +482,7 @@ mod tests {
       assert_eq!(digest, definition.definition_digest().unwrap(), "{name}");
     }
 
-    assert_mutation_changes_digest(AUTH_ED25519_SESSION, |definition| {
+    assert_mutation_changes_digest(AUTH_SIGNATURE_SESSION, |definition| {
       definition.fingerprint = Digest::from_bytes([0xFF; 32]);
     });
     assert_mutation_changes_digest(SESSION_CORE, |definition| {

@@ -30,7 +30,7 @@ use crate::{
   protocol::{
     credential::CredentialSecret,
     feature::{
-      AUTH_ED25519_SESSION, DATA_MESSAGES, DIRECT_REQUEST, FeatureRegistry, ROUTED_DELIVERY,
+      AUTH_SIGNATURE_SESSION, DATA_MESSAGES, DIRECT_REQUEST, FeatureRegistry, ROUTED_DELIVERY,
       SESSION_CORE, required_session_features,
     },
     offer::{FeatureOffer, node_offer},
@@ -476,7 +476,7 @@ fn prior_only_offer() -> FeatureOffer {
 fn prior_family_offer(prior_only: Option<(&str, [u8; 32])>) -> FeatureOffer {
   let registry = FeatureRegistry::builtin().unwrap();
   let prior_tags = [
-    AUTH_ED25519_SESSION,
+    AUTH_SIGNATURE_SESSION,
     SESSION_CORE,
     DATA_MESSAGES,
     DIRECT_REQUEST,
@@ -517,7 +517,7 @@ async fn node_with_offer(offer: FeatureOffer) -> Node {
 /// carries, in the canonical selection order.
 fn expected_mixed_selection() -> Vec<FeatureTag> {
   let mut tags: Vec<FeatureTag> = [
-    AUTH_ED25519_SESSION,
+    AUTH_SIGNATURE_SESSION,
     SESSION_CORE,
     DATA_MESSAGES,
     DIRECT_REQUEST,

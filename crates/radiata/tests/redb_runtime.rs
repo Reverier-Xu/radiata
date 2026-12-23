@@ -39,8 +39,8 @@ impl DeterministicKeys {
     }
   }
 
-  fn signing(&self) -> ed25519_dalek::SigningKey {
-    ed25519_dalek::SigningKey::from_bytes(&self.seed)
+  fn signing(&self) -> common::ScriptedSigningKey {
+    common::ScriptedSigningKey::from_seed(self.seed)
   }
 
   fn handle(&self) -> KeyHandle {
@@ -51,13 +51,13 @@ impl DeterministicKeys {
 impl KeyProvider for DeterministicKeys {
   fn capabilities(&self) -> KeyCapabilities {
     KeyCapabilities::new()
-      .ed25519(true)
+      .signature_algorithm(radiata::SignatureAlgorithmId::ml_dsa_65())
       .reconciliation(true)
       .deletion(true)
   }
 
-  fn create_ed25519<'a>(
-    &'a self, operation: &'a KeyOperationId,
+  fn create<'a>(
+    &'a self, operation: &'a KeyOperationId, _algorithm: radiata::SignatureAlgorithmId,
   ) -> BoxFuture<'a, Result<KeyCreateState>> {
     self
       .calls
@@ -65,29 +65,21 @@ impl KeyProvider for DeterministicKeys {
       .lock()
       .unwrap()
       .push(operation.as_str().to_owned());
-    let created = radiata::CreatedKey::new(
-      self.handle(),
-      PublicKey::from_bytes(self.signing().verifying_key().to_bytes()),
-    );
+    let created = radiata::CreatedKey::new(self.handle(), self.signing().public_key());
     Box::pin(async move { Ok(KeyCreateState::Present(created)) })
   }
 
   fn reconcile_create<'a>(
     &'a self, _operation: &'a KeyOperationId,
   ) -> BoxFuture<'a, Result<KeyCreateState>> {
-    let created = radiata::CreatedKey::new(
-      self.handle(),
-      PublicKey::from_bytes(self.signing().verifying_key().to_bytes()),
-    );
+    let created = radiata::CreatedKey::new(self.handle(), self.signing().public_key());
     Box::pin(async move { Ok(KeyCreateState::Present(created)) })
   }
 
   fn public_key<'a>(&'a self, handle: &'a KeyHandle) -> BoxFuture<'a, Result<PublicKey>> {
     *self.calls.public_key.lock().unwrap() += 1;
     let result = if handle.expose_provider_handle() == b"redb-runtime-handle" {
-      Ok(PublicKey::from_bytes(
-        self.signing().verifying_key().to_bytes(),
-      ))
+      Ok(self.signing().public_key())
     } else {
       Err(radiata::Error::provider(
         radiata::ProviderErrorKind::Internal,
@@ -101,9 +93,8 @@ impl KeyProvider for DeterministicKeys {
     &'a self, handle: &'a KeyHandle, message: &'a [u8],
   ) -> BoxFuture<'a, Result<Signature>> {
     let _ = handle;
-    use ed25519_dalek::Signer as _;
     let signature = self.signing().sign(message);
-    Box::pin(async move { Ok(Signature::from_bytes(signature.to_bytes())) })
+    Box::pin(async move { Ok(signature) })
   }
 
   fn delete<'a>(

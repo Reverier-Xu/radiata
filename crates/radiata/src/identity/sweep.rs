@@ -435,7 +435,9 @@ mod tests {
       leave::wipe_namespaces,
       lifecycle::{LocalIdentityContext, ensure_self_binding},
       signature::signature_message,
-      testing::{ScriptedKeys, SequenceEntropy, fresh_reference, node, open_context},
+      testing::{
+        ScriptedKeys, SequenceEntropy, fresh_reference, node, open_context, scripted_public_key,
+      },
       trust::store::adopt_binding,
     },
     keys::metadata::{KEY_SEED_NAMESPACE, MetadataKeyStore},
@@ -580,17 +582,9 @@ mod tests {
     let store = context.store();
 
     let revoked = node(9_400);
-    let revoked_key = PublicKey::from_bytes(
-      crate::identity::testing::scripted_signing(9_401)
-        .verifying_key()
-        .to_bytes(),
-    );
+    let revoked_key = scripted_public_key(9_401);
     let collected_subject = node(9_410);
-    let collected_key = PublicKey::from_bytes(
-      crate::identity::testing::scripted_signing(9_411)
-        .verifying_key()
-        .to_bytes(),
-    );
+    let collected_key = scripted_public_key(9_411);
     for (subject, key) in [
       (&revoked, &revoked_key),
       (&collected_subject, &collected_key),
@@ -665,23 +659,11 @@ mod tests {
     let store = context.store();
 
     let unknown = node(9_500);
-    let unknown_key = PublicKey::from_bytes(
-      crate::identity::testing::scripted_signing(9_501)
-        .verifying_key()
-        .to_bytes(),
-    );
+    let unknown_key = scripted_public_key(9_501);
     let relabeled = node(9_510);
-    let relabeled_key = PublicKey::from_bytes(
-      crate::identity::testing::scripted_signing(9_511)
-        .verifying_key()
-        .to_bytes(),
-    );
+    let relabeled_key = scripted_public_key(9_511);
     let collected = node(9_520);
-    let collected_key = PublicKey::from_bytes(
-      crate::identity::testing::scripted_signing(9_521)
-        .verifying_key()
-        .to_bytes(),
-    );
+    let collected_key = scripted_public_key(9_521);
     for (subject, key) in [
       (&unknown, &unknown_key),
       (&relabeled, &relabeled_key),
@@ -753,7 +735,11 @@ mod tests {
         .unwrap()
         .into();
       let seed_store = MetadataKeyStore::new(storage);
-      match seed_store.create_ed25519(&operation).await.unwrap() {
+      match seed_store
+        .create(&operation, crate::SignatureAlgorithmId::ml_dsa_65())
+        .await
+        .unwrap()
+      {
         KeyCreateState::Present(created) => created.handle().clone(),
         other => panic!("expected a created seed, got {other:?}"),
       }
@@ -771,11 +757,7 @@ mod tests {
         .unwrap();
       let store = context.store();
       let subject = node(9_600);
-      let subject_key = PublicKey::from_bytes(
-        crate::identity::testing::scripted_signing(9_601)
-          .verifying_key()
-          .to_bytes(),
-      );
+      let subject_key = scripted_public_key(9_601);
       adopt_binding(store, entropy.as_ref(), &subject, &subject_key)
         .await
         .unwrap();

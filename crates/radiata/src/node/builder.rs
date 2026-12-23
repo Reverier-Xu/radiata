@@ -70,6 +70,11 @@ impl NodeBuilder {
     // Dial and listen resolve their transport from the endpoint's
     // selector through the registry at runtime.
     extensions.register_default()?;
+    // The configured identity signature algorithm must be registered by the
+    // default pass or a caller registration before the node starts.
+    extensions
+      .crypto_registry()
+      .signature_scheme(self.config.signature_algorithm())?;
     // The effective route policy resolves in the registration channel,
     // right after the default pass installs the built-in policy: the
     // caller's selection if configured, else the default's tag. A

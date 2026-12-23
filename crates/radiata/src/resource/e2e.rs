@@ -17,10 +17,8 @@ use std::{
   time::{Duration, Instant},
 };
 
-use ed25519_dalek::SigningKey;
-
 use crate::{
-  Endpoint, LabelKey, LabelSet, LabelValue, NodeId, PublicKey, ResourceUri,
+  Endpoint, LabelKey, LabelSet, LabelValue, NodeId, ResourceUri,
   api::SystemEntropy,
   membership::{
     NODE_DESCRIPTOR_NAMESPACE, NodeDescriptor, page as member_page, store as descriptor_store,
@@ -79,7 +77,7 @@ fn resource(
 }
 
 fn descriptor(node: &NodeId, revision: u64, seed: [u8; 32]) -> NodeDescriptor {
-  let key = PublicKey::from_bytes(SigningKey::from_bytes(&seed).verifying_key().to_bytes());
+  let key = crate::identity::testing::scripted_public_key_from_seed(seed);
   NodeDescriptor::new(
     node.clone(),
     key,

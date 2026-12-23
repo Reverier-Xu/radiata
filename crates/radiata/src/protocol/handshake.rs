@@ -22,7 +22,7 @@
 //! Protocol positions (strict global lockstep, no retry fallback paths):
 //!
 //! 1. `InitiatorHello` (initiator): mode, merge-mode credential generation ID,
-//!    node ID, Ed25519 public key, 32-byte nonce, full offer.
+//!    node ID, algorithm-tagged public key, 32-byte nonce, full offer.
 //! 2. `ResponderHello` (responder): node ID, public key, nonce, full offer.
 //!    Both sides can then assemble the transcript and compute the deterministic
 //!    feature selection.
@@ -41,11 +41,11 @@
 //! The canonical, length-delimited transcript covers the fixed protocol
 //! items in order:
 //! protocol magic and base schema ID `0x0001`, mode and merge-mode
-//! generation ID, fixed initiator/responder roles, both node IDs and Ed25519
-//! public keys, both independent 32-byte nonces, both complete canonical
-//! offer byte strings, the deterministic selection bytes, and the locally
-//! supplied 32-byte channel binding. The transcript digest is SHA-256 over
-//! the canonical bytes and every validation rejection happens before the
+//! generation ID, fixed initiator/responder roles, both node IDs and
+//! algorithm-tagged public keys, both independent 32-byte nonces, both complete
+//! canonical offer byte strings, the deterministic selection bytes, and the
+//! locally supplied 32-byte channel binding. The transcript digest is SHA-256
+//! over the canonical bytes and every validation rejection happens before the
 //! caller is asked to sign or merge anything.
 
 use minicbor::{Decode, Decoder, Encode, bytes::ByteVec};
@@ -63,8 +63,11 @@ use super::{
   wire::HandshakeKind,
 };
 use crate::{
-  Digest, Error, FeatureTag, NodeId, PublicKey, Signature, hex,
-  identity::credential::GenerationId,
+  CryptoRegistry, Digest, Error, FeatureTag, NodeId, PublicKey, Signature,
+  identity::{
+    credential::GenerationId,
+    value::{decode_public_key, decode_signature, encode_tagged_bytes},
+  },
   protocol::{
     signature::{body_digest, signature_message, verify_strict},
     wire::MAGIC as PROTOCOL_MAGIC,
@@ -73,8 +76,6 @@ use crate::{
 const BASE_SCHEMA_ID: u64 = super::wire::BASE_SCHEMA_ID as u64;
 const PROTOCOL_POSITIONS: u8 = 5;
 const NONCE_LEN: usize = 32;
-const PUBLIC_KEY_LEN: usize = 32;
-const SIGNATURE_LEN: usize = 64;
 
 const KIND_INITIATOR_HELLO: u64 = HandshakeKind::InitiatorHello.kind_id() as u64;
 const KIND_RESPONDER_HELLO: u64 = HandshakeKind::ResponderHello.kind_id() as u64;
@@ -143,7 +144,7 @@ pub(crate) enum HandshakeError {
   ProofMismatch,
   /// The local credential proof derivation failed.
   Derivation,
-  /// Strict Ed25519 session-signature verification failed.
+  /// Strict session-signature verification failed.
   InvalidSignature,
   /// The confirmed selection bytes differ from the local computation.
   SelectionBytesMismatch,
@@ -198,6 +199,8 @@ pub(crate) struct HandshakeConfig {
   pub(crate) credential: Option<CredentialSecret>,
   pub(crate) local_nonce: [u8; NONCE_LEN],
   pub(crate) local_offer: FeatureOffer,
+  /// The node's algorithm registry used to verify the peer signature.
+  pub(crate) crypto: CryptoRegistry,
   /// Locally derived channel binding placeholder; the real RFC 9266 exporter
   /// value is supplied by the transport connection layer and is never a wire
   /// field.
@@ -321,7 +324,7 @@ impl Handshake {
         .as_ref()
         .map(|generation| generation.as_str().to_owned()),
       node_id: self.config.local_id.as_str().to_owned(),
-      public_key: ByteVec::from(self.config.local_key.as_bytes().to_vec()),
+      public_key: encode_public_key(&self.config.local_key),
       nonce: ByteVec::from(self.config.local_nonce.to_vec()),
       offer: ByteVec::from(self.local_view.offer_bytes.clone()),
     };
@@ -334,7 +337,7 @@ impl Handshake {
     let wire = ResponderHelloWire {
       kind: KIND_RESPONDER_HELLO,
       node_id: self.config.local_id.as_str().to_owned(),
-      public_key: ByteVec::from(self.config.local_key.as_bytes().to_vec()),
+      public_key: encode_public_key(&self.config.local_key),
       nonce: ByteVec::from(self.config.local_nonce.to_vec()),
       offer: ByteVec::from(self.local_view.offer_bytes.clone()),
     };
@@ -350,7 +353,7 @@ impl Handshake {
     let wire = ProofWire {
       kind: KIND_RESPONDER_PROOF,
       proof: proof.map(|proof| ByteVec::from(proof.as_bytes().to_vec())),
-      signature: ByteVec::from(signature.as_bytes().to_vec()),
+      signature: encode_signature(&signature),
     };
     self.finish_send(wire)
   }
@@ -365,7 +368,7 @@ impl Handshake {
     let wire = ProofWire {
       kind: KIND_INITIATOR_PROOF,
       proof: proof.map(|proof| ByteVec::from(proof.as_bytes().to_vec())),
-      signature: ByteVec::from(signature.as_bytes().to_vec()),
+      signature: encode_signature(&signature),
     };
     self.finish_send(wire)
   }
@@ -581,13 +584,15 @@ impl Handshake {
     let node_id = NodeId::parse(&node_id).map_err(|_| HandshakeError::Malformed {
       context: "handshake node id",
     })?;
-    let public_key = fixed_bytes::<PUBLIC_KEY_LEN>(&public_key, "handshake public key")?;
+    let public_key = decode_public_key(&public_key).map_err(|_| HandshakeError::Malformed {
+      context: "handshake public key",
+    })?;
     let nonce = fixed_bytes::<NONCE_LEN>(&nonce, "handshake nonce")?;
-    if node_id == self.config.local_id || public_key == *self.config.local_key.as_bytes() {
+    if node_id == self.config.local_id || public_key == self.config.local_key {
       return Err(HandshakeError::IdentityEqual);
     }
     if let Some((expected_id, expected_key)) = &self.config.expected_peer
-      && (expected_id != &node_id || expected_key.as_bytes() != &public_key)
+      && (expected_id != &node_id || expected_key != &public_key)
     {
       return Err(HandshakeError::ExpectedKeyConflict);
     }
@@ -597,7 +602,7 @@ impl Handshake {
       })?;
     self.peer_hello = Some(HelloView {
       node_id,
-      public_key: PublicKey::from_bytes(public_key),
+      public_key,
       nonce,
       offer_bytes: offer_bytes.to_vec(),
       offer,
@@ -670,7 +675,9 @@ impl Handshake {
         });
       }
     }
-    let signature = fixed_bytes::<SIGNATURE_LEN>(&wire.signature, "handshake signature")?;
+    let signature = decode_signature(&wire.signature).map_err(|_| HandshakeError::Malformed {
+      context: "handshake signature",
+    })?;
     let peer = self.peer_hello.as_ref().ok_or(HandshakeError::State {
       context: "handshake peer hello",
     })?;
@@ -681,8 +688,9 @@ impl Handshake {
       domain,
       transcript,
       &peer.public_key,
-      &Signature::from_bytes(signature),
+      &signature,
       "handshake session signature",
+      &self.config.crypto,
     )
     .map_err(|_| HandshakeError::InvalidSignature)
   }
@@ -750,12 +758,14 @@ pub(crate) fn peek_initiator_hello(bytes: &[u8]) -> Result<InitiatorHelloPeek, H
   let node_id = NodeId::parse(&wire.node_id).map_err(|_| HandshakeError::Malformed {
     context: "handshake node id",
   })?;
-  let public_key = fixed_bytes::<PUBLIC_KEY_LEN>(&wire.public_key, "handshake public key")?;
+  let public_key = decode_public_key(&wire.public_key).map_err(|_| HandshakeError::Malformed {
+    context: "handshake public key",
+  })?;
   Ok(InitiatorHelloPeek {
     mode,
     generation,
     node_id,
-    public_key: PublicKey::from_bytes(public_key),
+    public_key,
   })
 }
 
@@ -814,7 +824,22 @@ where
 fn fixed_bytes<const LENGTH: usize>(
   bytes: &ByteVec, context: &'static str,
 ) -> Result<[u8; LENGTH], HandshakeError> {
-  hex::fixed_bytes(bytes.as_slice(), context).map_err(|_| HandshakeError::Malformed { context })
+  crate::hex::fixed_bytes(bytes.as_slice(), context)
+    .map_err(|_| HandshakeError::Malformed { context })
+}
+
+fn encode_public_key(public_key: &PublicKey) -> ByteVec {
+  ByteVec::from(encode_tagged_bytes(
+    public_key.algorithm(),
+    public_key.as_bytes(),
+  ))
+}
+
+fn encode_signature(signature: &Signature) -> ByteVec {
+  ByteVec::from(encode_tagged_bytes(
+    signature.algorithm(),
+    signature.as_bytes(),
+  ))
 }
 
 fn optional_bytes<const LENGTH: usize>(
@@ -839,7 +864,7 @@ fn assemble_transcript(
 ) -> Result<Vec<u8>, HandshakeError> {
   let identity = |view: &HelloView| IdentityWire {
     node_id: view.node_id.as_str().to_owned(),
-    public_key: ByteVec::from(view.public_key.as_bytes().to_vec()),
+    public_key: encode_public_key(&view.public_key),
   };
   let wire = TranscriptWire {
     magic: PROTOCOL_MAGIC.to_owned(),
@@ -967,7 +992,6 @@ struct TranscriptWire {
 
 #[cfg(test)]
 mod tests {
-  use ed25519_dalek::{Signer, SigningKey};
   use sha2::{Digest as ShaDigest, Sha256};
 
   use super::{
@@ -978,7 +1002,10 @@ mod tests {
     },
     *,
   };
-  use crate::ErrorKind;
+  use crate::{
+    ErrorKind,
+    identity::testing::{ScriptedSigningKey, scripted_public_key_from_seed},
+  };
 
   const INITIATOR_SEED: [u8; 32] = [0x11; 32];
   const RESPONDER_SEED: [u8; 32] = [0x22; 32];
@@ -1005,12 +1032,11 @@ mod tests {
   }
 
   fn public_key(seed: &[u8; 32]) -> PublicKey {
-    PublicKey::from_bytes(SigningKey::from_bytes(seed).verifying_key().to_bytes())
+    scripted_public_key_from_seed(*seed)
   }
 
   fn sign(seed: &[u8; 32], message: &[u8]) -> Signature {
-    let signature = SigningKey::from_bytes(seed).sign(message);
-    Signature::from_bytes(signature.to_bytes())
+    ScriptedSigningKey::from_seed(*seed).sign(message)
   }
 
   struct TestEndpoint {
@@ -1037,6 +1063,7 @@ mod tests {
           credential: Some(credential()),
           local_nonce: INITIATOR_NONCE,
           local_offer: initiator_offer(&registry),
+          crypto: CryptoRegistry::builtin(),
           channel_binding: CHANNEL_BINDING,
         },
         seed: INITIATOR_SEED,
@@ -1052,6 +1079,7 @@ mod tests {
           credential: Some(credential()),
           local_nonce: RESPONDER_NONCE,
           local_offer: responder_offer(&registry),
+          crypto: CryptoRegistry::builtin(),
           channel_binding: CHANNEL_BINDING,
         },
         seed: RESPONDER_SEED,
@@ -1087,6 +1115,7 @@ mod tests {
           credential: None,
           local_nonce: INITIATOR_NONCE,
           local_offer: initiator_offer(&registry),
+          crypto: CryptoRegistry::builtin(),
           channel_binding: CHANNEL_BINDING,
         },
         seed: INITIATOR_SEED,
@@ -1102,6 +1131,7 @@ mod tests {
           credential: None,
           local_nonce: RESPONDER_NONCE,
           local_offer: responder_offer(&registry),
+          crypto: CryptoRegistry::builtin(),
           channel_binding: CHANNEL_BINDING,
         },
         seed: RESPONDER_SEED,
@@ -1274,7 +1304,7 @@ mod tests {
       &ProofWire {
         kind: KIND_RESPONDER_PROOF,
         proof: Some(ByteVec::from([0x55; PROOF_LEN].to_vec())),
-        signature: ByteVec::from([0x00; SIGNATURE_LEN].to_vec()),
+        signature: ByteVec::from(vec![0x00; 64]),
       },
       CONTROL_CBOR_LIMITS,
     )

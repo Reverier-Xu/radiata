@@ -268,7 +268,10 @@ page_view!(
 pub(crate) fn encode_member(view: &MemberView) -> Result<TaskOutput> {
   encode(&MemberViewWire {
     node_id: view.node_id().as_str().to_owned(),
-    public_key: view.public_key().as_bytes().to_vec(),
+    public_key: crate::identity::value::encode_tagged_bytes(
+      view.public_key().algorithm(),
+      view.public_key().as_bytes(),
+    ),
     owner_revision: view.owner_revision(),
     digest: view.digest().as_bytes().to_vec(),
     connectivity: connectivity_code(view.connectivity()),
@@ -362,10 +365,8 @@ fn digest(bytes: &[u8]) -> Result<Digest> {
 }
 
 fn public_key(bytes: &[u8]) -> Result<PublicKey> {
-  let bytes: [u8; 32] = bytes
-    .try_into()
-    .map_err(|_| Error::internal(crate::task::output::DECODE_FAILURE))?;
-  Ok(PublicKey::from_bytes(bytes))
+  crate::identity::value::decode_public_key(bytes)
+    .map_err(|_| Error::internal(crate::task::output::DECODE_FAILURE))
 }
 
 /// The connectivity codes: the wire is the closed set's index, so a
@@ -543,7 +544,10 @@ impl NodeDescriptor {
       // labels and decode to an empty label set.
       record_version: 2,
       node: self.node.as_str().to_owned(),
-      public_key: ByteVec::from(self.public_key.as_bytes().to_vec()),
+      public_key: ByteVec::from(crate::identity::value::encode_tagged_bytes(
+        self.public_key.algorithm(),
+        self.public_key.as_bytes(),
+      )),
       endpoints: self
         .endpoints
         .iter()
@@ -1155,8 +1159,7 @@ mod tests {
   }
 
   fn key(value: u8) -> crate::PublicKey {
-    let signing = crate::identity::testing::scripted_signing(value.into());
-    crate::PublicKey::from_bytes(signing.verifying_key().to_bytes())
+    crate::identity::testing::scripted_public_key(value.into())
   }
 
   fn endpoint(host: &str) -> Endpoint {

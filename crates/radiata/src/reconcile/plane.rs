@@ -1562,7 +1562,7 @@ mod tests {
   use super::{super::wire::LaneId, active_lanes, lane_of_namespace, scan_lanes};
   use crate::{
     Endpoint, EventOptions, EventReceive, LabelSet, LabelValue, NodeId, PublicKey, ResourceChanged,
-    ResourceName, ResourceOrigin, ResourceUri, Signature, StoreKey,
+    ResourceName, ResourceOrigin, ResourceUri, StoreKey,
     api::SystemEntropy,
     identity::{
       leave::{is_left, sign_leave_record},
@@ -1571,7 +1571,6 @@ mod tests {
       revocation::{REVOCATION_NAMESPACE, RevocationRecord},
       testing::{
         ScriptedKeys, SequenceEntropy, fresh_reference, inject_enveloped_entry, open_context,
-        scripted_signing,
       },
       trust::store::{adopt_binding, trusted_bindings},
     },
@@ -1625,8 +1624,7 @@ mod tests {
   }
 
   fn key(value: u64) -> PublicKey {
-    let signing = scripted_signing(value);
-    PublicKey::from_bytes(signing.verifying_key().to_bytes())
+    crate::identity::testing::scripted_public_key(value)
   }
 
   async fn context_with_bindings(bindings: &[u64]) -> Arc<LocalIdentityContext> {
@@ -1939,7 +1937,7 @@ mod tests {
       revoked.clone(),
       key(61),
       context.identity().node().clone(),
-      Signature::from_bytes([0_u8; 64]),
+      crate::identity::testing::forged_signature(),
     );
     let (namespace, store_key) = (
       namespace(REVOCATION_NAMESPACE).unwrap(),
@@ -3072,7 +3070,7 @@ mod tests {
       revoked.clone(),
       key(61),
       context.identity().node().clone(),
-      Signature::from_bytes([0_u8; 64]),
+      crate::identity::testing::forged_signature(),
     );
     let (namespace, store_key) = (
       namespace(REVOCATION_NAMESPACE).unwrap(),

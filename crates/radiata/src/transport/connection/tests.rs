@@ -287,7 +287,7 @@ impl SigningKey for Pkcs1SchemeKey {
     let _ = offered;
     self
       .inner
-      .choose_scheme(&[SignatureScheme::ED25519])
+      .choose_scheme(&[SignatureScheme::ML_DSA_65])
       .map(|signer| Box::new(Pkcs1SchemeSigner { inner: signer }) as Box<dyn Signer>)
   }
 

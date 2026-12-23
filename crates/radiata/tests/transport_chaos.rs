@@ -248,7 +248,7 @@ impl ProviderListener for UnixListener {
 /// One node slot's key custody: deterministic seeds, working deletion.
 #[derive(Debug, Default)]
 struct ChaosKeys {
-  records: Mutex<std::collections::BTreeMap<Vec<u8>, ed25519_dalek::SigningKey>>,
+  records: Mutex<std::collections::BTreeMap<Vec<u8>, common::ScriptedSigningKey>>,
   operations: Mutex<std::collections::BTreeMap<Vec<u8>, Vec<u8>>>,
   deleted: Mutex<Vec<Vec<u8>>>,
   next: AtomicUsize,
@@ -263,18 +263,18 @@ impl ChaosKeys {
     keys
   }
 
-  fn seed_for(index: usize) -> ed25519_dalek::SigningKey {
-    ed25519_dalek::SigningKey::from_bytes(
-      &(index as u64).to_le_bytes().repeat(4)[..32]
+  fn seed_for(index: usize) -> common::ScriptedSigningKey {
+    common::ScriptedSigningKey::from_seed(
+      (index as u64).to_le_bytes().repeat(4)[..32]
         .try_into()
         .expect("fixed size"),
     )
   }
 
-  fn created(handle: &[u8], signing: &ed25519_dalek::SigningKey) -> radiata::KeyCreateState {
+  fn created(handle: &[u8], signing: &common::ScriptedSigningKey) -> radiata::KeyCreateState {
     radiata::KeyCreateState::Present(radiata::CreatedKey::new(
       radiata::KeyHandle::from_provider_bytes(Arc::from(handle.to_vec())).expect("valid handle"),
-      radiata::PublicKey::from_bytes(signing.verifying_key().to_bytes()),
+      signing.public_key(),
     ))
   }
 
@@ -298,13 +298,13 @@ impl ChaosKeys {
 impl radiata::extension::KeyProvider for ChaosKeys {
   fn capabilities(&self) -> radiata::KeyCapabilities {
     radiata::KeyCapabilities::new()
-      .ed25519(true)
+      .signature_algorithm(radiata::SignatureAlgorithmId::ml_dsa_65())
       .reconciliation(true)
       .deletion(true)
   }
 
-  fn create_ed25519<'a>(
-    &'a self, operation: &'a radiata::KeyOperationId,
+  fn create<'a>(
+    &'a self, operation: &'a radiata::KeyOperationId, _algorithm: radiata::SignatureAlgorithmId,
   ) -> BoxFuture<'a, Result<radiata::KeyCreateState>> {
     Box::pin(async move { Ok(self.create_at(operation)) })
   }
@@ -333,7 +333,7 @@ impl radiata::extension::KeyProvider for ChaosKeys {
       .lock()
       .unwrap()
       .get(handle.expose_provider_handle())
-      .map(|signing| radiata::PublicKey::from_bytes(signing.verifying_key().to_bytes()))
+      .map(|signing| signing.public_key())
       .ok_or_else(|| {
         Error::provider(
           radiata::ProviderErrorKind::Internal,
@@ -346,13 +346,12 @@ impl radiata::extension::KeyProvider for ChaosKeys {
   fn sign<'a>(
     &'a self, handle: &'a radiata::KeyHandle, message: &'a [u8],
   ) -> BoxFuture<'a, Result<radiata::Signature>> {
-    use ed25519_dalek::Signer as _;
     let result = self
       .records
       .lock()
       .unwrap()
       .get(handle.expose_provider_handle())
-      .map(|signing| radiata::Signature::from_bytes(signing.sign(message).to_bytes()))
+      .map(|signing| signing.sign(message))
       .ok_or_else(|| {
         Error::provider(
           radiata::ProviderErrorKind::Internal,

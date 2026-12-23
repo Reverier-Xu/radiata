@@ -23,6 +23,7 @@ use crate::{
   IncomingStream, LoadBalancingPolicy, ProtocolTag, QualifiedTag, ResourceHook, Result,
   RouteNextHop, TaskKind, TaskReconciler,
   api::{BoxFuture, insert_once},
+  crypto::{CryptoRegistry, KemScheme, SignatureScheme},
   endpoint_selection::{OutcomeWeightedPolicy, PreferenceOrderPolicy, PublishedOrderPolicy},
   protocol::{feature::builtin_definitions, tag::require_caller_domain},
   routing::{DefaultLoadBalancer, DefaultNextHop, RoutingRegistry},
@@ -88,6 +89,7 @@ pub struct ExtensionRegistry {
   resource_hooks: Mutex<BTreeMap<QualifiedTag, Arc<dyn ResourceHook>>>,
   action_hooks: Mutex<BTreeMap<QualifiedTag, Arc<dyn ActionHook>>>,
   task_reconcilers: Mutex<BTreeMap<QualifiedTag, TaskReconcilerRegistration>>,
+  crypto: CryptoRegistry,
 }
 
 impl Default for ExtensionRegistry {
@@ -107,6 +109,7 @@ impl Default for ExtensionRegistry {
       resource_hooks: Mutex::new(BTreeMap::new()),
       action_hooks: Mutex::new(BTreeMap::new()),
       task_reconcilers: Mutex::new(BTreeMap::new()),
+      crypto: CryptoRegistry::new(),
     }
   }
 }
@@ -129,6 +132,7 @@ impl ExtensionRegistry {
   pub fn register_default(&mut self) -> Result<&mut Self> {
     self.transports.register_default()?;
     self.routing.register_default()?;
+    self.crypto.register_default()?;
     {
       let mut balancers = self
         .load_balancers
@@ -170,6 +174,28 @@ impl ExtensionRegistry {
       )?;
     }
     Ok(self)
+  }
+
+  /// Registers one caller-provided signature algorithm implementation under
+  /// its own algorithm identifier. The official `radiata.woooo.tech/`
+  /// algorithm domain is reserved for the crate's built-in schemes.
+  pub fn register_signature_scheme(
+    &mut self, value: Arc<dyn SignatureScheme>,
+  ) -> Result<&mut Self> {
+    self.crypto.register_signature_scheme(value)?;
+    Ok(self)
+  }
+
+  /// Registers one caller-provided key-encapsulation algorithm implementation.
+  pub fn register_kem_scheme(&mut self, value: Arc<dyn KemScheme>) -> Result<&mut Self> {
+    self.crypto.register_kem_scheme(value)?;
+    Ok(self)
+  }
+
+  /// The node-local crypto registry shared by identity, handshake, and
+  /// record verification.
+  pub fn crypto_registry(&self) -> CryptoRegistry {
+    self.crypto.clone()
   }
 
   /// Registers one core (runtime-owned) feature definition. Crate-private:

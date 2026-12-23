@@ -98,10 +98,10 @@ impl KeyProvider for GatedKeys {
     self.inner.capabilities()
   }
 
-  fn create_ed25519<'a>(
-    &'a self, operation: &'a KeyOperationId,
+  fn create<'a>(
+    &'a self, operation: &'a KeyOperationId, algorithm: radiata::SignatureAlgorithmId,
   ) -> BoxFuture<'a, Result<KeyCreateState>> {
-    self.inner.create_ed25519(operation)
+    self.inner.create(operation, algorithm)
   }
 
   fn reconcile_create<'a>(

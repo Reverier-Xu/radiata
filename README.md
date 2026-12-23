@@ -32,8 +32,12 @@ application owns the semantics that ride on top — the crate never interprets p
 - **Crash-safe storage** — journaled conditional transactions over a pluggable provider SPI with a
   production [redb](https://github.com/cberner/redb) adapter, a test-only JSON adapter, and a
   backend-neutral contract suite both adapters must satisfy byte-for-byte.
-- **Extension points** — `KeyProvider` (your keystore), `StorageFactory` (your backend),
-  `PacketConsumer` (your wire protocol), `RouteNextHop` / `LoadBalancingPolicy` (your routing).
+- **Post-quantum public-key cryptography** — ML-DSA-65 signatures for identity records and
+  session authentication (FIPS 204), ML-KEM-768 key encapsulation (FIPS 203), TLS 1.3 with
+  the hybrid `X25519MLKEM768` key exchange, and caller-registerable signature/KEM schemes.
+- **Extension points** — `KeyProvider` (your keystore), `SignatureScheme` / `KemScheme`
+  (your algorithms), `StorageFactory` (your backend), `PacketConsumer` (your wire protocol),
+  `RouteNextHop` / `LoadBalancingPolicy` (your routing).
 
 ## Installation
 
@@ -124,8 +128,9 @@ cannot corrupt message boundaries; the medium contributes no confidentiality by 
 ## Security and trust model
 
 radiata defends the **wire**, not the members. Every session authenticates through its handshake
-transcript, merge credentials, and signature verification against retained identity bindings;
-TLS-class endpoints (`tls://`, `wss://`) carry TLS 1.3 with exporter binding, and a
+transcript, merge credentials, and ML-DSA-65 signature verification against retained identity
+bindings; TLS-class endpoints (`tls://`, `wss://`) carry TLS 1.3 with ephemeral ML-DSA-65
+certificates, the hybrid `X25519MLKEM768` key exchange, and exporter binding, and a
 plaintext-class endpoint leaves channel confidentiality to the operator and the medium. What the
 crate deliberately does not defend against is a member that is hostile despite being properly
 admitted. The peer-trust model asks the deployment for three guarantees:

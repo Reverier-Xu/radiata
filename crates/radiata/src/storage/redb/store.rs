@@ -10,7 +10,7 @@
 //! scans stream one ordered redb range without materializing the namespace.
 //!
 //! The database file may host key custody: the default key store persists
-//! raw Ed25519 seed rows into the same metadata store that journals the
+//! raw ML-DSA-65 seed rows into the same metadata store that journals the
 //! key intents referring to them (see `crate::keys::metadata`). The file
 //! therefore carries its final 0600 mode from creation and is tightened
 //! back to 0600 on every open, warning once when an existing file was

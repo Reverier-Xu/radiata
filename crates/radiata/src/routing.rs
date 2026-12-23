@@ -1667,9 +1667,7 @@ mod tests {
   fn descriptor_with_labels(
     node_index: u8, revision: u64, set: LabelSet,
   ) -> crate::membership::NodeDescriptor {
-    use crate::identity::testing::scripted_signing;
-    let signing = scripted_signing(u64::from(node_index));
-    let public_key = crate::PublicKey::from_bytes(signing.verifying_key().to_bytes());
+    let public_key = crate::identity::testing::scripted_public_key(u64::from(node_index));
     crate::membership::NodeDescriptor::new(
       node(node_index),
       public_key,

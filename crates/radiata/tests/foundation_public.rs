@@ -4,8 +4,8 @@ use radiata::{
   BoxFuture, CommitOutcome, CommitReceipt, CreatedKey, Digest, DurabilityLevel, Error,
   KeyCapabilities, KeyCreateState, KeyDeleteState, KeyHandle, KeyOperationId, ProviderErrorContext,
   ProviderErrorKind, PublicKey, QualifiedTag, ReconcileOutcome, Result, Signature,
-  StoreCapabilities, StoreEntry, StoreExpectation, StoreKey, StoreNamespace, StoreOperation,
-  StoreRequirements, StoreRevision, StoreTransaction, StoreValue, TransactionId,
+  SignatureAlgorithmId, StoreCapabilities, StoreEntry, StoreExpectation, StoreKey, StoreNamespace,
+  StoreOperation, StoreRequirements, StoreRevision, StoreTransaction, StoreValue, TransactionId,
   extension::{KeyProvider, Storage, StorageFactory, StoreScan, StoreSnapshot},
 };
 
@@ -15,13 +15,13 @@ struct DummyKeys;
 impl KeyProvider for DummyKeys {
   fn capabilities(&self) -> KeyCapabilities {
     KeyCapabilities::new()
-      .ed25519(true)
+      .signature_algorithm(SignatureAlgorithmId::ml_dsa_65())
       .reconciliation(true)
       .deletion(true)
   }
 
-  fn create_ed25519<'a>(
-    &'a self, _operation: &'a KeyOperationId,
+  fn create<'a>(
+    &'a self, _operation: &'a KeyOperationId, _algorithm: SignatureAlgorithmId,
   ) -> BoxFuture<'a, Result<KeyCreateState>> {
     Box::pin(async { Ok(KeyCreateState::Absent) })
   }
@@ -33,13 +33,17 @@ impl KeyProvider for DummyKeys {
   }
 
   fn public_key<'a>(&'a self, _handle: &'a KeyHandle) -> BoxFuture<'a, Result<PublicKey>> {
-    Box::pin(async { Ok(PublicKey::from_bytes([3; 32])) })
+    Box::pin(async {
+      Ok(PublicKey::from_bytes(SignatureAlgorithmId::ml_dsa_65(), vec![3; 32]).unwrap())
+    })
   }
 
   fn sign<'a>(
     &'a self, _handle: &'a KeyHandle, _message: &'a [u8],
   ) -> BoxFuture<'a, Result<Signature>> {
-    Box::pin(async { Ok(Signature::from_bytes([4; 64])) })
+    Box::pin(async {
+      Ok(Signature::from_bytes(SignatureAlgorithmId::ml_dsa_65(), vec![4; 64]).unwrap())
+    })
   }
 
   fn delete<'a>(
@@ -139,10 +143,10 @@ impl StorageFactory for DummyFactory {
 #[test]
 fn core_key_boundary_is_constructible_inspectable_and_redacted() {
   let capabilities = KeyCapabilities::new()
-    .ed25519(true)
+    .signature_algorithm(SignatureAlgorithmId::ml_dsa_65())
     .reconciliation(true)
     .deletion(true);
-  assert!(capabilities.has_ed25519());
+  assert!(capabilities.has_signature_algorithm(&SignatureAlgorithmId::ml_dsa_65()));
   assert!(capabilities.has_reconciliation());
   assert!(capabilities.has_deletion());
 
@@ -160,7 +164,7 @@ fn core_key_boundary_is_constructible_inspectable_and_redacted() {
   assert_eq!(format!("{handle:?}"), "KeyHandle(..)");
   assert!(KeyHandle::from_provider_bytes(Arc::from([])).is_err());
 
-  let public_key = PublicKey::from_bytes([7; 32]);
+  let public_key = PublicKey::from_bytes(SignatureAlgorithmId::ml_dsa_65(), vec![7; 32]).unwrap();
   let created = CreatedKey::new(handle.clone(), public_key.clone());
   assert_eq!(created.handle(), &handle);
   assert_eq!(created.public_key(), &public_key);

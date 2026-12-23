@@ -20,11 +20,6 @@ aws-lc-rs         = { version = "1.20", default-features = false, features = [
   "prebuilt-nasm",
 ] }
 base64            = { version = "0.23", default-features = false, features = ["std"] }
-ed25519-dalek     = { version = "3.0", default-features = false, features = [
-  "fast",
-  "rand_core",
-  "zeroize",
-] }
 futures-core      = { version = "0.3", default-features = false, features = ["std"] }
 futures-util      = { version = "0.3", default-features = false, features = [
   "std",

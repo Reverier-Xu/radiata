@@ -19,6 +19,7 @@
 mod api;
 mod audit;
 mod config;
+mod crypto;
 mod endpoint_selection;
 mod error;
 mod extension_registry;
@@ -66,6 +67,10 @@ mod simulation;
 
 pub use api::BoxFuture;
 pub use config::{MergeAdmissionLimits, NodeConfig, RecoveryConfig, TraceMetadataLimits};
+pub use crypto::{
+  CryptoRegistry, KemAlgorithmId, KemCiphertext, KemPublicKey, KemSecretKey, ML_DSA_65_ALGORITHM,
+  ML_KEM_768_ALGORITHM, SharedSecret, SignatureAlgorithmId,
+};
 pub use endpoint_selection::{
   DialObservation, EndpointSelectionPolicy, EndpointSelector, OutcomeWeightedPolicy,
   PreferenceOrderPolicy, PublishedOrderPolicy,
@@ -151,6 +156,7 @@ pub mod contract {
 pub mod extension {
   pub use crate::{
     api::Entropy,
+    crypto::{KemKeyPair, KemScheme, SignatureScheme},
     provider::{KeyProvider, Storage, StorageFactory, StoreScan, StoreSnapshot},
   };
 }
@@ -200,7 +206,7 @@ pub mod adapters {
     ))
   }
 
-  /// Creates a durable file-backed Ed25519 key store rooted at the
+  /// Creates a durable file-backed ML-DSA-65 key store rooted at the
   /// directory `path` (created lazily on the first mutating operation).
   ///
   /// Custody for keys that must live outside the node's metadata
@@ -231,7 +237,7 @@ pub mod adapters {
     Arc::new(crate::keys::file::FileKeyStore::new(path))
   }
 
-  /// Creates a fully in-memory Ed25519 key store.
+  /// Creates a fully in-memory ML-DSA-65 key store.
   ///
   /// The same operation-id discipline as [`file_key_store`], held
   /// entirely in memory: every custody artifact is lost when this value

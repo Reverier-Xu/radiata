@@ -191,10 +191,8 @@ fn decode_wire(
   }
   let node =
     NodeId::parse(fields.node).map_err(|_| Error::invalid_input("node descriptor node"))?;
-  let public_key = crate::PublicKey::from_bytes(crate::hex::fixed_bytes(
-    fields.public_key.as_ref(),
-    "node descriptor key",
-  )?);
+  let public_key = crate::identity::value::decode_public_key(fields.public_key.as_ref())
+    .map_err(|_| Error::invalid_input("node descriptor key"))?;
   let mut endpoints = Vec::with_capacity(fields.endpoints.len());
   for text in fields.endpoints {
     endpoints.push(
@@ -231,8 +229,7 @@ mod tests {
   }
 
   fn key(value: u8) -> crate::PublicKey {
-    let signing = crate::identity::testing::scripted_signing(value.into());
-    crate::PublicKey::from_bytes(signing.verifying_key().to_bytes())
+    crate::identity::testing::scripted_public_key(value.into())
   }
 
   fn descriptor(node_index: u8, revision: u64, host: &str) -> crate::membership::NodeDescriptor {
@@ -356,11 +353,9 @@ mod label_fixture_tests {
   }
 
   fn base(node_index: u8) -> NodeDescriptor {
-    use crate::identity::testing::scripted_signing;
-    let signing = scripted_signing(u64::from(node_index));
     NodeDescriptor::new(
       node(node_index),
-      crate::PublicKey::from_bytes(signing.verifying_key().to_bytes()),
+      crate::identity::testing::scripted_public_key(u64::from(node_index)),
       vec![Endpoint::parse("wss://edge:9000").unwrap()],
       1,
       1,
@@ -396,7 +391,10 @@ mod label_fixture_tests {
       schema: NODE_DESCRIPTOR_SCHEMA.to_owned(),
       record_version: 1,
       node: previous.node().to_string(),
-      public_key: minicbor::bytes::ByteVec::from(previous.public_key().as_bytes().to_vec()),
+      public_key: minicbor::bytes::ByteVec::from(crate::identity::value::encode_tagged_bytes(
+        previous.public_key().algorithm(),
+        previous.public_key().as_bytes(),
+      )),
       endpoints: previous
         .endpoints()
         .iter()

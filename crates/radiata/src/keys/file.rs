@@ -1,8 +1,8 @@
-//! The durable file-backed Ed25519 key store behind
+//! The durable file-backed ML-DSA-65 key store behind
 //! [`crate::adapters::file_key_store`].
 //!
 //! One directory holds two artifact kinds per operation id: the key
-//! file `<handle-hex>.key` (the raw 32-byte Ed25519 seed) and the intent
+//! file `<handle-hex>.key` (the raw 32-byte ML-DSA-65 seed) and the intent
 //! marker `<handle-hex>.intent` (a content-fixed journal entry naming
 //! the in-flight operation). The crash discipline, in one sentence: a
 //! create is restartable exactly while durable evidence proves no
@@ -24,8 +24,7 @@
 //!   marker removal, each step separated by fsync + directory barrier, so
 //!   `reconcile_delete` classifies from evidence alone.
 //!
-//! The seed material is zeroized after every load, and the in-memory
-//! signing key relies on ed25519-dalek's zeroizing drop.
+//! The seed material is zeroized after every load.
 
 use std::{
   fmt,
@@ -36,20 +35,20 @@ use std::{
   time::{Duration, Instant},
 };
 
-use ed25519_dalek::{Signer as _, SigningKey};
 use tokio::time::sleep;
 use zeroize::Zeroizing;
 
 use super::{
   SECRET_LEN, created_key, custody_corrupt, fresh_secret, handle_for, io_error,
-  operation_from_handle, validate_delete_pair,
+  operation_from_handle, public_key, sign, signature_scheme, validate_delete_pair,
 };
 use crate::{
   BoxFuture, KeyCapabilities, KeyCreateState, KeyDeleteState, KeyHandle, KeyOperationId,
-  ProviderErrorContext, PublicKey, Result, Signature, hex, provider::KeyProvider,
+  ProviderErrorContext, PublicKey, Result, Signature, SignatureAlgorithmId, hex,
+  provider::KeyProvider,
 };
 
-/// Suffix of the durable key artifact: the raw 32-byte Ed25519 seed.
+/// Suffix of the durable key artifact: the raw 32-byte ML-DSA-65 seed.
 const KEY_SUFFIX: &str = ".key";
 /// Suffix of the intent marker, the content-fixed journal entry whose
 /// presence names one in-flight or interrupted operation.
@@ -268,7 +267,7 @@ impl FileKeyStore {
   /// created key.
   fn seal_and_create(
     &self, handle: &KeyHandle, key_path: &Path, secret: &[u8; SECRET_LEN],
-    context: ProviderErrorContext,
+    algorithm: &SignatureAlgorithmId, context: ProviderErrorContext,
   ) -> Result<KeyCreateState> {
     self.seal(key_path, context)?;
     let intent_path = self.intent_path(handle);
@@ -280,20 +279,21 @@ impl FileKeyStore {
       self.barrier(context)?;
     }
     Ok(KeyCreateState::Present(created_key(
-      handle,
-      &SigningKey::from_bytes(secret),
-    )))
+      handle, algorithm, secret,
+    )?))
   }
 
-  /// Loads the signing key behind one handle. Strict validation first:
+  /// Loads the signing seed behind one handle. Strict validation first:
   /// only handles this provider issues (the UTF-8 bytes of a
   /// well-formed operation id) are ever looked up; anything else cannot
   /// be in this custody and fails as an input error. A missing or torn
   /// artifact fails closed; no key state is ever fabricated.
-  fn load_signing(&self, handle: &KeyHandle, context: ProviderErrorContext) -> Result<SigningKey> {
+  fn load_secret(
+    &self, handle: &KeyHandle, context: ProviderErrorContext,
+  ) -> Result<Zeroizing<[u8; SECRET_LEN]>> {
     operation_from_handle(handle)?;
     match self.load_artifact(&self.key_path(handle), context)? {
-      LoadedArtifact::Complete(secret) => Ok(SigningKey::from_bytes(&secret)),
+      LoadedArtifact::Complete(secret) => Ok(secret),
       LoadedArtifact::Missing | LoadedArtifact::Empty | LoadedArtifact::Torn => {
         Err(custody_corrupt(context))
       }
@@ -378,15 +378,16 @@ fn open_exclusive(path: &Path) -> io::Result<File> {
 impl KeyProvider for FileKeyStore {
   fn capabilities(&self) -> KeyCapabilities {
     KeyCapabilities::new()
-      .ed25519(true)
+      .signature_algorithm(SignatureAlgorithmId::ml_dsa_65())
       .reconciliation(true)
       .deletion(true)
   }
 
-  fn create_ed25519<'a>(
-    &'a self, operation: &'a KeyOperationId,
+  fn create<'a>(
+    &'a self, operation: &'a KeyOperationId, algorithm: SignatureAlgorithmId,
   ) -> BoxFuture<'a, Result<KeyCreateState>> {
     Box::pin(async move {
+      signature_scheme(&algorithm)?;
       self.ensure_dir(ProviderErrorContext::KeyCreate)?;
       let handle = handle_for(operation)?;
       let key_path = self.key_path(&handle);
@@ -399,6 +400,7 @@ impl KeyProvider for FileKeyStore {
               &handle,
               &key_path,
               &secret,
+              &algorithm,
               ProviderErrorContext::KeyCreate,
             );
           }
@@ -423,8 +425,9 @@ impl KeyProvider for FileKeyStore {
                 }
                 return Ok(KeyCreateState::Present(created_key(
                   &handle,
-                  &SigningKey::from_bytes(&secret),
-                )));
+                  &algorithm,
+                  &secret[..],
+                )?));
               }
               // Lost a concurrent mint of the same operation: the
               // winner's seed is the committed one; resolve from the
@@ -450,6 +453,7 @@ impl KeyProvider for FileKeyStore {
                   &handle,
                   &key_path,
                   &secret,
+                  &algorithm,
                   ProviderErrorContext::KeyCreate,
                 );
               }
@@ -489,6 +493,7 @@ impl KeyProvider for FileKeyStore {
           &handle,
           &key_path,
           &secret,
+          &SignatureAlgorithmId::ml_dsa_65(),
           ProviderErrorContext::KeyReconcile,
         ),
         LoadedArtifact::Missing | LoadedArtifact::Empty => Ok(KeyCreateState::Absent),
@@ -499,8 +504,8 @@ impl KeyProvider for FileKeyStore {
 
   fn public_key<'a>(&'a self, handle: &'a KeyHandle) -> BoxFuture<'a, Result<PublicKey>> {
     Box::pin(async move {
-      let signing = self.load_signing(handle, ProviderErrorContext::KeyPublicKey)?;
-      Ok(PublicKey::from_bytes(signing.verifying_key().to_bytes()))
+      let secret = self.load_secret(handle, ProviderErrorContext::KeyPublicKey)?;
+      public_key(&SignatureAlgorithmId::ml_dsa_65(), &secret[..])
     })
   }
 
@@ -508,8 +513,8 @@ impl KeyProvider for FileKeyStore {
     &'a self, handle: &'a KeyHandle, message: &'a [u8],
   ) -> BoxFuture<'a, Result<Signature>> {
     Box::pin(async move {
-      let signing = self.load_signing(handle, ProviderErrorContext::KeySign)?;
-      Ok(Signature::from_bytes(signing.sign(message).to_bytes()))
+      let secret = self.load_secret(handle, ProviderErrorContext::KeySign)?;
+      sign(&SignatureAlgorithmId::ml_dsa_65(), &secret[..], message)
     })
   }
 
@@ -576,8 +581,26 @@ mod tests {
   use super::{FileKeyStore, INTENT_DELETE, INTENT_MINT, LoadedArtifact, SECRET_LEN};
   use crate::{
     ErrorKind, KeyCreateState, KeyDeleteState, KeyHandle, KeyOperationId, ProviderErrorContext,
-    PublicKey, provider::KeyProvider as _,
+    PublicKey, SignatureAlgorithmId, provider::KeyProvider as _,
   };
+
+  fn ml_dsa_65() -> SignatureAlgorithmId {
+    SignatureAlgorithmId::ml_dsa_65()
+  }
+
+  trait TestCreate {
+    fn create_key<'a>(
+      &'a self, operation: &'a KeyOperationId,
+    ) -> crate::BoxFuture<'a, crate::Result<KeyCreateState>>;
+  }
+
+  impl TestCreate for FileKeyStore {
+    fn create_key<'a>(
+      &'a self, operation: &'a KeyOperationId,
+    ) -> crate::BoxFuture<'a, crate::Result<KeyCreateState>> {
+      self.create(operation, ml_dsa_65())
+    }
+  }
 
   fn operation(value: u128) -> KeyOperationId {
     KeyOperationId::parse(&format!("keyop-{value:021}")).unwrap()
@@ -592,8 +615,7 @@ mod tests {
   }
 
   fn public_key_of(secret: &[u8; SECRET_LEN]) -> PublicKey {
-    let signing = ed25519_dalek::SigningKey::from_bytes(secret);
-    PublicKey::from_bytes(signing.verifying_key().to_bytes())
+    super::public_key(&ml_dsa_65(), secret).unwrap()
   }
 
   fn assert_present(state: KeyCreateState) -> crate::CreatedKey {
@@ -622,7 +644,7 @@ mod tests {
     let reconciled = store.reconcile_create(&operation).await.unwrap();
     assert!(matches!(reconciled, KeyCreateState::Absent));
 
-    let created = assert_present(store.create_ed25519(&operation).await.unwrap());
+    let created = assert_present(store.create_key(&operation).await.unwrap());
     assert!(!intent_path.exists(), "restart must consume the marker");
     assert_eq!(
       created.public_key(),
@@ -659,7 +681,7 @@ mod tests {
       &public_key_of(&first)
     );
 
-    let replayed = assert_present(store.create_ed25519(&operation).await.unwrap());
+    let replayed = assert_present(store.create_key(&operation).await.unwrap());
     assert_eq!(replayed.public_key(), &public_key_of(&first));
     assert!(!intent_path.exists(), "replay finishes the epilogue");
   }
@@ -680,7 +702,7 @@ mod tests {
     let reconciled = store.reconcile_create(&operation).await.unwrap();
     assert!(matches!(reconciled, KeyCreateState::Absent));
 
-    let created = assert_present(store.create_ed25519(&operation).await.unwrap());
+    let created = assert_present(store.create_key(&operation).await.unwrap());
     let restored = match store
       .load_artifact(&key_path, ProviderErrorContext::KeyCreate)
       .unwrap()
@@ -705,7 +727,7 @@ mod tests {
     fs::create_dir_all(dir.path()).unwrap();
     fs::write(&key_path, b"0123456789").unwrap();
 
-    let created = store.create_ed25519(&operation).await.unwrap();
+    let created = store.create_key(&operation).await.unwrap();
     assert!(matches!(created, KeyCreateState::Unknown));
     let reconciled = store.reconcile_create(&operation).await.unwrap();
     assert!(matches!(reconciled, KeyCreateState::Unknown));
@@ -721,7 +743,7 @@ mod tests {
       KeyDeleteState::Absent
     ));
     assert!(matches!(
-      store.create_ed25519(&operation).await.unwrap(),
+      store.create_key(&operation).await.unwrap(),
       KeyCreateState::Present(_)
     ));
   }
@@ -739,7 +761,7 @@ mod tests {
     let intent_path = store.intent_path(&handle);
 
     assert!(matches!(
-      store.create_ed25519(&operation).await.unwrap(),
+      store.create_key(&operation).await.unwrap(),
       KeyCreateState::Present(_)
     ));
     store
@@ -774,7 +796,7 @@ mod tests {
     let intent_path = store.intent_path(&handle);
 
     assert!(matches!(
-      store.create_ed25519(&operation).await.unwrap(),
+      store.create_key(&operation).await.unwrap(),
       KeyCreateState::Present(_)
     ));
     store
@@ -801,7 +823,7 @@ mod tests {
     let key_path = store.key_path(&handle);
 
     assert!(matches!(
-      store.create_ed25519(&operation).await.unwrap(),
+      store.create_key(&operation).await.unwrap(),
       KeyCreateState::Present(_)
     ));
     fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();

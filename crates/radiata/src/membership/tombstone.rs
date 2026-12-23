@@ -272,7 +272,9 @@ enum TombstoneRow {
 /// the batch. Every `None` is a decided refusal (no retry can make the row
 /// decode, verify, or match its key), so the apply reports it to the
 /// receive boundary as a refused row.
-fn decode_tombstone_row(key: &[u8], content: &[u8]) -> Option<TombstoneRow> {
+fn decode_tombstone_row(
+  key: &[u8], content: &[u8], crypto: &crate::CryptoRegistry,
+) -> Option<TombstoneRow> {
   let Some((prefix, subject)) = key.split_first() else {
     tracing::debug!("reconcile tombstone row skipped: no kind prefix");
     return None;
@@ -313,7 +315,7 @@ fn decode_tombstone_row(key: &[u8], content: &[u8]) -> Option<TombstoneRow> {
       // record's key, NotTrusted) is a policy refusal of the same class:
       // the row is refused and the batch continues. Real store write
       // faults still propagate.
-      if let Err(error) = record.verify() {
+      if let Err(error) = record.verify_with(crypto) {
         tracing::warn!(
           node = %record.node(),
           kind = ?error.kind(),
@@ -511,7 +513,7 @@ pub(crate) async fn apply_tombstone_rows(
   // arms still propagate, because they are real write faults.
   let mut refused = LaneRows::new();
   for (key, content) in rows {
-    let Some(row) = decode_tombstone_row(key, content) else {
+    let Some(row) = decode_tombstone_row(key, content, apply.identity.crypto()) else {
       refused.push((key.clone(), content.clone()));
       continue;
     };
@@ -704,8 +706,7 @@ mod tests {
   }
 
   fn key_at(value: u64) -> crate::PublicKey {
-    let signing = crate::identity::testing::scripted_signing(value);
-    crate::PublicKey::from_bytes(signing.verifying_key().to_bytes())
+    crate::identity::testing::scripted_public_key(value)
   }
 
   /// Drains one subscription's currently available events.
@@ -747,8 +748,6 @@ mod tests {
   /// when a live session retires there.
   #[tokio::test]
   async fn replayed_tombstone_rows_notify_only_real_transitions() {
-    use ed25519_dalek::Signer as _;
-
     use crate::identity::{
       cleanup::CleanupRecord,
       revocation::{REVOCATION_RECORD_DOMAIN, RevocationRecord, revoked_subject_key},
@@ -783,14 +782,14 @@ mod tests {
         .unwrap();
     }
 
-    let revocation = |issuer: &NodeId, signing: &ed25519_dalek::SigningKey| {
+    let revocation = |issuer: &NodeId, signing: &crate::identity::testing::ScriptedSigningKey| {
       let body = RevocationRecord::encode_signed_body(&subject, &subject_key, issuer).unwrap();
       let signature = signing.sign(&signature_message(REVOCATION_RECORD_DOMAIN, &body));
       RevocationRecord::new(
         subject.clone(),
         subject_key.clone(),
         issuer.clone(),
-        crate::Signature::from_bytes(signature.to_bytes()),
+        signature,
       )
     };
     let cleanup = |stamp: i64| {
@@ -804,7 +803,7 @@ mod tests {
         subject_key.clone(),
         issuer.clone(),
         stamp,
-        crate::Signature::from_bytes(signature.to_bytes()),
+        signature,
       )
     };
     // The second delivery is the canonical winner by construction, so the
@@ -977,8 +976,6 @@ mod tests {
   /// derived-view repair on the same poison row every epoch.
   #[tokio::test]
   async fn divergent_tombstone_rows_refuse_row_wise_and_never_abort_the_batch() {
-    use ed25519_dalek::Signer as _;
-
     use crate::identity::{
       cleanup::{CleanupRecord, known_cleanup_records, persist_cleanup_record},
       leave::{LeaveRecord, is_left},
@@ -1032,7 +1029,7 @@ mod tests {
         revoked.clone(),
         subject_key.clone(),
         issuer.clone(),
-        crate::Signature::from_bytes(signature.to_bytes()),
+        signature,
       )
     };
     let cleanup_of = |subject_key: &crate::PublicKey, stamp: i64| {
@@ -1046,7 +1043,7 @@ mod tests {
         subject_key.clone(),
         issuer.clone(),
         stamp,
-        crate::Signature::from_bytes(signature.to_bytes()),
+        signature,
       )
     };
 
@@ -1064,12 +1061,7 @@ mod tests {
     let leave_signature = crate::identity::testing::scripted_signing(9_741).sign(
       &signature_message(crate::identity::leave::LEAVE_RECORD_DOMAIN, &leave_body),
     );
-    let leave = LeaveRecord::new(
-      leaver.clone(),
-      leaver_key.clone(),
-      1_000,
-      crate::Signature::from_bytes(leave_signature.to_bytes()),
-    );
+    let leave = LeaveRecord::new(leaver.clone(), leaver_key.clone(), 1_000, leave_signature);
 
     let row = |kind: u8, subject: &NodeId, encoded: Vec<u8>| {
       let mut key = Vec::with_capacity(1 + subject.as_str().len());
@@ -1157,8 +1149,6 @@ mod tests {
   /// refusals are per row, never batch-wide.
   #[tokio::test]
   async fn undecodable_and_unverifiable_rows_are_refused() {
-    use ed25519_dalek::Signer as _;
-
     use crate::{
       identity::{
         cleanup::{CleanupRecord, known_cleanup_records},
@@ -1204,7 +1194,7 @@ mod tests {
         recorded_key.clone(),
         issuer.clone(),
         stamp,
-        crate::Signature::from_bytes(signature.to_bytes()),
+        signature,
       )
     };
     let row_key = |kind: u8, of: &NodeId| {
@@ -1237,7 +1227,7 @@ mod tests {
           subject.clone(),
           subject_key.clone(),
           1_000,
-          crate::Signature::from_bytes([0_u8; 64]),
+          crate::identity::testing::forged_signature(),
         )
         .encode()
         .unwrap(),
@@ -1285,8 +1275,6 @@ mod tests {
   /// commit.
   #[tokio::test]
   async fn the_revocation_install_lands_before_the_authorization_section() {
-    use ed25519_dalek::Signer as _;
-
     use crate::identity::{
       revocation::{REVOCATION_RECORD_DOMAIN, RevocationRecord, revoked_subject_key},
       signature::signature_message,
@@ -1323,7 +1311,7 @@ mod tests {
       subject.clone(),
       subject_key.clone(),
       issuer.clone(),
-      crate::Signature::from_bytes(signature.to_bytes()),
+      signature,
     );
     let mut key = Vec::with_capacity(1 + subject.as_str().len());
     key.push(3);
@@ -1405,8 +1393,6 @@ mod tests {
   /// records nothing.
   #[tokio::test]
   async fn revocation_rows_record_the_shared_authorization_boundary() {
-    use ed25519_dalek::Signer as _;
-
     use crate::identity::{
       revocation::{REVOCATION_RECORD_DOMAIN, RevocationRecord},
       signature::signature_message,
@@ -1444,12 +1430,7 @@ mod tests {
     let revocation = |subject: &NodeId, key: &crate::PublicKey| {
       let body = RevocationRecord::encode_signed_body(subject, key, &issuer).unwrap();
       let signature = issuer_signing.sign(&signature_message(REVOCATION_RECORD_DOMAIN, &body));
-      RevocationRecord::new(
-        subject.clone(),
-        key.clone(),
-        issuer.clone(),
-        crate::Signature::from_bytes(signature.to_bytes()),
-      )
+      RevocationRecord::new(subject.clone(), key.clone(), issuer.clone(), signature)
     };
     let row = |kind: u8, subject: &NodeId, encoded: Vec<u8>| {
       let mut key = Vec::with_capacity(1 + subject.as_str().len());

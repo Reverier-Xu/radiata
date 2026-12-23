@@ -1,4 +1,4 @@
-//! The default metadata-store-backed Ed25519 key store: the runtime's
+//! The default metadata-store-backed ML-DSA-65 key store: the runtime's
 //! built-in custody when the caller does not inject a `KeyProvider`.
 //!
 //! One reserved metadata family (`metadata/v1/key-seed`) holds one seed row per
@@ -21,7 +21,7 @@
 //!   re-reads and re-decides, never as a stale overwrite.
 //!
 //! Signing never touches the store: a seed is loaded once per handle
-//! into an in-memory `SigningKey` that zeroizes on drop, and every
+//! into an in-memory zeroized seed, and every
 //! completed removal evicts the cached key. The durable seed bytes sit
 //! next to the metadata they anchor, so custody and metadata share one
 //! exclusive lifetime lock, one backup, and one restart story: the
@@ -33,22 +33,22 @@ use std::{
   sync::{Arc, Mutex, PoisonError},
 };
 
-use ed25519_dalek::{Signer as _, SigningKey};
+use zeroize::Zeroizing;
 
 use super::{
   SECRET_LEN, created_key, custody_corrupt, fresh_secret, handle_for, operation_from_handle,
-  validate_delete_pair,
+  public_key, sign, signature_scheme, validate_delete_pair,
 };
 use crate::{
   BoxFuture, Error, KeyCapabilities, KeyCreateState, KeyDeleteState, KeyHandle, KeyOperationId,
-  ProviderErrorContext, PublicKey, Result, Signature, StoreExpectation, StoreKey, StoreNamespace,
-  StoreOperation, StoreTransaction, StoreValue, TransactionId,
+  ProviderErrorContext, PublicKey, Result, Signature, SignatureAlgorithmId, StoreExpectation,
+  StoreKey, StoreNamespace, StoreOperation, StoreTransaction, StoreValue, TransactionId,
   api::SystemEntropy,
   provider::{CommitOutcome, KeyProvider, ReconcileOutcome, Storage},
   storage::{self, families},
 };
 
-/// Custodial Ed25519 seed material per custody operation: the default
+/// Custodial ML-DSA-65 seed material per custody operation: the default
 /// [`MetadataKeyStore`]'s durable artifact, one row per operation id.
 /// Swept only by the provider's own deletion flow, never by a domain wipe.
 pub(crate) const KEY_SEED_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/key-seed";
@@ -76,7 +76,7 @@ pub(crate) struct MetadataKeyStore {
   /// Loaded signing keys by handle bytes. Populated on first use, so
   /// signing never touches the store; evicted on every completed removal
   /// so a deleted key's last in-memory copy zeroizes with the entry.
-  loaded: Mutex<BTreeMap<Vec<u8>, SigningKey>>,
+  loaded: Mutex<BTreeMap<Vec<u8>, Zeroizing<[u8; SECRET_LEN]>>>,
 }
 
 impl MetadataKeyStore {
@@ -107,7 +107,7 @@ impl MetadataKeyStore {
   /// corruption that fabricates no key state.
   async fn load_seed(
     &self, handle: &KeyHandle, context: ProviderErrorContext,
-  ) -> Result<Option<SigningKey>> {
+  ) -> Result<Option<Zeroizing<[u8; SECRET_LEN]>>> {
     let namespace = Self::namespace()?;
     let snapshot = self.storage.snapshot().await?;
     let Some(value) = snapshot.get(&namespace, &Self::row_key(handle)).await? else {
@@ -117,44 +117,44 @@ impl MetadataKeyStore {
     Ok(Some(Self::seed_from_row(&value, context)?))
   }
 
-  /// Decodes one seed row into its signing key: exactly `SECRET_LEN`
-  /// seed bytes, anything else is custody corruption that fabricates no
-  /// key state. The stack copy is scrubbed before returning.
-  fn seed_from_row(value: &StoreValue, context: ProviderErrorContext) -> Result<SigningKey> {
+  /// Decodes one seed row: exactly `SECRET_LEN` seed bytes, anything
+  /// else is custody corruption that fabricates no key state.
+  fn seed_from_row(
+    value: &StoreValue, context: ProviderErrorContext,
+  ) -> Result<Zeroizing<[u8; SECRET_LEN]>> {
     let bytes = value.as_bytes();
     if bytes.len() != SECRET_LEN {
       return Err(custody_corrupt(context));
     }
-    let mut seed = [0_u8; SECRET_LEN];
+    let mut seed = Zeroizing::new([0_u8; SECRET_LEN]);
     seed.copy_from_slice(bytes);
-    let signing = SigningKey::from_bytes(&seed);
-    seed.fill(0);
-    Ok(signing)
+    Ok(seed)
   }
 
-  /// The loaded signing key for one handle: cache first, then the
-  /// durable row. The cache entry lives until eviction, so repeat
-  /// signatures and public-key reads are pure memory operations.
-  async fn signing(&self, handle: &KeyHandle, context: ProviderErrorContext) -> Result<SigningKey> {
+  /// The loaded seed for one handle: cache first, then the durable row.
+  /// The cache entry lives until eviction, so repeat signatures and
+  /// public-key reads are pure memory operations.
+  async fn secret(
+    &self, handle: &KeyHandle, context: ProviderErrorContext,
+  ) -> Result<Zeroizing<[u8; SECRET_LEN]>> {
     operation_from_handle(handle)?;
-    if let Some(signing) = self
+    if let Some(secret) = self
       .loaded
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .get(handle.expose_provider_handle())
     {
-      return Ok(signing.clone());
+      return Ok(secret.clone());
     }
-    let Some(signing) = self.load_seed(handle, context).await? else {
+    let Some(secret) = self.load_seed(handle, context).await? else {
       return Err(custody_corrupt(context));
     };
-    let shared = signing.clone();
     self
       .loaded
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
-      .insert(handle.expose_provider_handle().to_vec(), shared);
-    Ok(signing)
+      .insert(handle.expose_provider_handle().to_vec(), secret.clone());
+    Ok(secret)
   }
 
   /// Evicts one handle's cached signing key, zeroizing the last
@@ -196,20 +196,25 @@ impl MetadataKeyStore {
   /// and land it under the absent expectation. `Some` is the decided
   /// `KeyCreateState`; `None` means the attempt conflicted and the
   /// caller should re-snapshot.
-  async fn create_attempt(&self, handle: &KeyHandle) -> Result<Option<KeyCreateState>> {
+  async fn create_attempt(
+    &self, handle: &KeyHandle, algorithm: &SignatureAlgorithmId,
+  ) -> Result<Option<KeyCreateState>> {
     let namespace = Self::namespace()?;
     let snapshot = self.storage.snapshot().await?;
     if let Some(value) = snapshot.get(&namespace, &Self::row_key(handle)).await? {
       // The row exists but cannot prove a key: the create state is
       // unknown, and the store fails closed and never overwrites.
-      let Some(signing) = Self::seed_from_row(&value, ProviderErrorContext::KeyCreate).ok() else {
+      let Some(secret) = Self::seed_from_row(&value, ProviderErrorContext::KeyCreate).ok() else {
         return Ok(Some(KeyCreateState::Unknown));
       };
-      return Ok(Some(KeyCreateState::Present(created_key(handle, &signing))));
+      return Ok(Some(KeyCreateState::Present(created_key(
+        handle,
+        algorithm,
+        &secret[..],
+      )?)));
     }
     let secret = fresh_secret()?;
-    let signing = SigningKey::from_bytes(&secret);
-    let created = created_key(handle, &signing);
+    let created = created_key(handle, algorithm, &secret[..])?;
     let transaction = StoreTransaction::new(
       TransactionId::generate(&SystemEntropy)?,
       snapshot.revision().clone(),
@@ -228,14 +233,14 @@ impl MetadataKeyStore {
           .loaded
           .lock()
           .unwrap_or_else(PoisonError::into_inner)
-          .insert(handle.expose_provider_handle().to_vec(), signing);
+          .insert(handle.expose_provider_handle().to_vec(), secret);
         Ok(Some(KeyCreateState::Present(created)))
       }
       // A proven non-apply leaves nothing durable under the operation:
       // retry with a fresh snapshot (and a fresh seed, since nothing
       // ever reached storage).
       CommitOutcome::Aborted | CommitOutcome::Conflict => Ok(None),
-      // create_ed25519's contract maps an undecided create to Unknown.
+      // create's contract maps an undecided create to Unknown.
       CommitOutcome::Unknown { .. } => Ok(Some(KeyCreateState::Unknown)),
     }
   }
@@ -252,18 +257,19 @@ impl fmt::Debug for MetadataKeyStore {
 impl KeyProvider for MetadataKeyStore {
   fn capabilities(&self) -> KeyCapabilities {
     KeyCapabilities::new()
-      .ed25519(true)
+      .signature_algorithm(SignatureAlgorithmId::ml_dsa_65())
       .reconciliation(true)
       .deletion(true)
   }
 
-  fn create_ed25519<'a>(
-    &'a self, operation: &'a KeyOperationId,
+  fn create<'a>(
+    &'a self, operation: &'a KeyOperationId, algorithm: SignatureAlgorithmId,
   ) -> BoxFuture<'a, Result<KeyCreateState>> {
     Box::pin(async move {
+      signature_scheme(&algorithm)?;
       let handle = handle_for(operation)?;
       for _ in 0..COMMIT_ATTEMPTS {
-        if let Some(decided) = self.create_attempt(&handle).await? {
+        if let Some(decided) = self.create_attempt(&handle, &algorithm).await? {
           return Ok(decided);
         }
       }
@@ -285,7 +291,11 @@ impl KeyProvider for MetadataKeyStore {
         // undecodable row is foreign corruption that proves nothing,
         // so the state is unknown: fail closed, never overwrite.
         Some(value) => match Self::seed_from_row(&value, ProviderErrorContext::KeyReconcile) {
-          Ok(signing) => Ok(KeyCreateState::Present(created_key(&handle, &signing))),
+          Ok(secret) => Ok(KeyCreateState::Present(created_key(
+            &handle,
+            &SignatureAlgorithmId::ml_dsa_65(),
+            &secret[..],
+          )?)),
           Err(_) => Ok(KeyCreateState::Unknown),
         },
         // An absent row provably never received a seed under this
@@ -297,10 +307,10 @@ impl KeyProvider for MetadataKeyStore {
 
   fn public_key<'a>(&'a self, handle: &'a KeyHandle) -> BoxFuture<'a, Result<PublicKey>> {
     Box::pin(async move {
-      let signing = self
-        .signing(handle, ProviderErrorContext::KeyPublicKey)
+      let secret = self
+        .secret(handle, ProviderErrorContext::KeyPublicKey)
         .await?;
-      Ok(PublicKey::from_bytes(signing.verifying_key().to_bytes()))
+      public_key(&SignatureAlgorithmId::ml_dsa_65(), &secret[..])
     })
   }
 
@@ -308,8 +318,8 @@ impl KeyProvider for MetadataKeyStore {
     &'a self, handle: &'a KeyHandle, message: &'a [u8],
   ) -> BoxFuture<'a, Result<Signature>> {
     Box::pin(async move {
-      let signing = self.signing(handle, ProviderErrorContext::KeySign).await?;
-      Ok(Signature::from_bytes(signing.sign(message).to_bytes()))
+      let secret = self.secret(handle, ProviderErrorContext::KeySign).await?;
+      sign(&SignatureAlgorithmId::ml_dsa_65(), &secret[..], message)
     })
   }
 
@@ -401,17 +411,31 @@ mod tests {
     MetadataKeyStore::new(fresh_storage().await)
   }
 
+  trait TestCreate {
+    fn create_key<'a>(
+      &'a self, operation: &'a KeyOperationId,
+    ) -> crate::BoxFuture<'a, crate::Result<KeyCreateState>>;
+  }
+
+  impl TestCreate for MetadataKeyStore {
+    fn create_key<'a>(
+      &'a self, operation: &'a KeyOperationId,
+    ) -> crate::BoxFuture<'a, crate::Result<KeyCreateState>> {
+      self.create(operation, SignatureAlgorithmId::ml_dsa_65())
+    }
+  }
+
   /// Creates the same operation twice and through the reconcile path:
   /// one durable seed wins, and every later answer resolves to it.
   #[tokio::test]
   async fn create_is_idempotent_per_operation_id() {
     let keys = store().await;
     let op = operation(1);
-    let first = match keys.create_ed25519(&op).await.unwrap() {
+    let first = match keys.create_key(&op).await.unwrap() {
       KeyCreateState::Present(created) => created,
       other => panic!("expected Present, got {other:?}"),
     };
-    let second = match keys.create_ed25519(&op).await.unwrap() {
+    let second = match keys.create_key(&op).await.unwrap() {
       KeyCreateState::Present(created) => created,
       other => panic!("expected Present, got {other:?}"),
     };
@@ -437,12 +461,12 @@ mod tests {
     // The winner lands a seed out-of-band (any other creator).
     let winner = {
       let rival = MetadataKeyStore::new(storage);
-      match rival.create_ed25519(&op).await.unwrap() {
+      match rival.create_key(&op).await.unwrap() {
         KeyCreateState::Present(created) => created,
         other => panic!("expected Present, got {other:?}"),
       }
     };
-    match keys.create_ed25519(&op).await.unwrap() {
+    match keys.create_key(&op).await.unwrap() {
       KeyCreateState::Present(created) => assert_eq!(created, winner),
       other => panic!("expected Present, got {other:?}"),
     }
@@ -455,7 +479,7 @@ mod tests {
   async fn delete_follows_the_tri_state_contract() {
     let keys = store().await;
     let op = operation(4);
-    let handle = match keys.create_ed25519(&op).await.unwrap() {
+    let handle = match keys.create_key(&op).await.unwrap() {
       KeyCreateState::Present(created) => created.handle().clone(),
       other => panic!("expected Present, got {other:?}"),
     };
@@ -489,7 +513,7 @@ mod tests {
     let storage = fresh_storage().await;
     let op = operation(5);
     let created = match MetadataKeyStore::new(Arc::clone(&storage))
-      .create_ed25519(&op)
+      .create_key(&op)
       .await
       .unwrap()
     {
@@ -502,13 +526,11 @@ mod tests {
       *created.public_key()
     );
     let signature = reopened.sign(created.handle(), b"message").await.unwrap();
-    let verified = ed25519_dalek::VerifyingKey::from_bytes(created.public_key().as_bytes())
+    crate::CryptoRegistry::builtin()
+      .signature_scheme(&SignatureAlgorithmId::ml_dsa_65())
       .unwrap()
-      .verify_strict(
-        b"message",
-        &ed25519_dalek::Signature::from_bytes(signature.as_bytes()),
-      );
-    assert!(verified.is_ok());
+      .verify(created.public_key(), b"message", &signature)
+      .unwrap();
   }
 
   /// A handle issued by another provider is a caller error, never a
@@ -520,7 +542,7 @@ mod tests {
     assert!(keys.public_key(&foreign).await.is_err());
     assert!(keys.sign(&foreign, b"message").await.is_err());
     let op = operation(6);
-    let handle = match keys.create_ed25519(&op).await.unwrap() {
+    let handle = match keys.create_key(&op).await.unwrap() {
       KeyCreateState::Present(created) => created.handle().clone(),
       other => panic!("expected Present, got {other:?}"),
     };
@@ -568,7 +590,7 @@ mod tests {
       KeyCreateState::Unknown
     ));
     assert!(matches!(
-      keys.create_ed25519(&op).await.unwrap(),
+      keys.create_key(&op).await.unwrap(),
       KeyCreateState::Unknown
     ));
     assert!(keys.public_key(&handle).await.is_err());

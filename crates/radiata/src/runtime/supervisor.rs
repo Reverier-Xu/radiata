@@ -25,7 +25,7 @@ use crate::{
   extension_registry::ExtensionRegistry,
   identity::{
     credential::MergeCredentialIssuer,
-    lifecycle::{LocalIdentityContext, ensure_self_binding, open_local_identity},
+    lifecycle::{LocalIdentityContext, ensure_self_binding, open_local_identity_with_crypto},
   },
   membership::{
     recovery::RecoveryController,
@@ -282,11 +282,13 @@ pub(crate) async fn spawn_runtime(
   // tags merged with caller registrations), so configured attempts stay
   // observable at one boundary per transport.
   let receipt_retention = dependencies.config.receipt_retention();
-  let context = open_local_identity(
+  let context = open_local_identity_with_crypto(
     &dependencies.storage_factory,
     dependencies.keys.as_ref(),
     dependencies.entropy.as_ref(),
     receipt_retention,
+    dependencies.extensions.crypto_registry(),
+    dependencies.config.signature_algorithm().clone(),
   )
   .await?;
   let context = {
@@ -2419,8 +2421,7 @@ pub(crate) mod test_support {
   }
 
   pub(crate) fn member_key(seed: u64) -> crate::PublicKey {
-    let signing = crate::identity::testing::scripted_signing(seed);
-    crate::PublicKey::from_bytes(signing.verifying_key().to_bytes())
+    crate::identity::testing::scripted_public_key(seed)
   }
 
   /// Installs one active member: trusted binding (injected) plus

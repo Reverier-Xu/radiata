@@ -75,7 +75,7 @@ mod tests {
 
   use crate::{
     ConnectivityStatus, Digest, Endpoint, LabelKey, LabelSet, LabelValue, LeaveOutcome, ListenerId,
-    MemberStatus, MemberView, MergeView, NodeId, PublicKey, ReceiptRetentionReport, RecoveryView,
+    MemberStatus, MemberView, MergeView, NodeId, ReceiptRetentionReport, RecoveryView,
     ResourceLabels, ResourceMutationView, ResourceName, ResourceUri, ResourceVersion, ResourceView,
     RevokeOutcome,
     identity::{
@@ -139,7 +139,7 @@ mod tests {
   fn member() -> MemberView {
     MemberView::new(
       node('b'),
-      PublicKey::from_bytes([5; 32]),
+      crate::identity::testing::scripted_public_key_from_seed([5; 32]),
       9,
       Digest::from_bytes([7; 32]),
       ConnectivityStatus::Reachable,
@@ -281,7 +281,7 @@ mod tests {
 
     let member = MemberView::new(
       node('b'),
-      PublicKey::from_bytes([5; 32]),
+      crate::identity::testing::scripted_public_key_from_seed([5; 32]),
       9,
       Digest::from_bytes([7; 32]),
       ConnectivityStatus::Reachable,

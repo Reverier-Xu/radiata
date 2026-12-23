@@ -507,8 +507,7 @@ mod tests {
   }
 
   fn key_at(value: u64) -> crate::PublicKey {
-    let signing = crate::identity::testing::scripted_signing(value);
-    crate::PublicKey::from_bytes(signing.verifying_key().to_bytes())
+    crate::identity::testing::scripted_public_key(value)
   }
 
   /// The leave-applied receipt carries one subject only: the applying
@@ -796,7 +795,7 @@ mod tests {
       record.node().clone(),
       record.public_key().clone(),
       record.timestamp_millis(),
-      crate::Signature::from_bytes([0x5A; 64]),
+      crate::identity::testing::forged_signature(),
     );
     let payload = SyncPayload::Leave(minicbor::bytes::ByteVec::from(divergent.encode().unwrap()));
 

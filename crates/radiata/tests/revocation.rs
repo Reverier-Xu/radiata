@@ -324,7 +324,7 @@ async fn revoke_is_exact_and_idempotent() {
     ErrorKind::NotFound
   );
   // Substituted key: the exact-binding condition fails closed.
-  let wrong_key = radiata::PublicKey::from_bytes([0xEE; 32]);
+  let wrong_key = common::scripted_public_key_from_seed([0xEE; 32]);
   assert_eq!(
     issuer
       .handle

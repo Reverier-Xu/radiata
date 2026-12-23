@@ -4,7 +4,7 @@ use sha2::{Digest as ShaDigest, Sha256};
 
 use crate::{
   BoxFuture, Digest, Error, ProviderErrorContext, ProviderErrorKind, PublicKey, QualifiedTag,
-  Result, Signature, TransactionId,
+  Result, Signature, SignatureAlgorithmId, TransactionId,
   identity::id::{Id, IdFamily, IdGenerator, Sealed},
 };
 
@@ -18,9 +18,9 @@ impl IdFamily for KeyOperationFamily {
 }
 pub type KeyOperationId = Id<KeyOperationFamily>;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct KeyCapabilities {
-  ed25519: bool,
+  signature_algorithms: Vec<SignatureAlgorithmId>,
   reconciliation: bool,
   deletion: bool,
 }
@@ -30,9 +30,21 @@ impl KeyCapabilities {
     Self::default()
   }
 
-  pub fn ed25519(mut self, supported: bool) -> Self {
-    self.ed25519 = supported;
+  /// Advertises support for one signature algorithm.
+  pub fn signature_algorithm(mut self, algorithm: SignatureAlgorithmId) -> Self {
+    if !self.signature_algorithms.contains(&algorithm) {
+      self.signature_algorithms.push(algorithm);
+    }
     self
+  }
+
+  /// Advertises support for one signature algorithm when `supported` is true.
+  pub fn with_signature_algorithm(self, algorithm: SignatureAlgorithmId, supported: bool) -> Self {
+    if supported {
+      self.signature_algorithm(algorithm)
+    } else {
+      self
+    }
   }
 
   pub fn reconciliation(mut self, supported: bool) -> Self {
@@ -45,8 +57,12 @@ impl KeyCapabilities {
     self
   }
 
-  pub fn has_ed25519(&self) -> bool {
-    self.ed25519
+  pub fn signature_algorithms(&self) -> &[SignatureAlgorithmId] {
+    &self.signature_algorithms
+  }
+
+  pub fn has_signature_algorithm(&self, algorithm: &SignatureAlgorithmId) -> bool {
+    self.signature_algorithms.contains(algorithm)
   }
 
   pub fn has_reconciliation(&self) -> bool {
@@ -132,9 +148,11 @@ pub enum KeyDeleteState {
 /// cannot prove (`Present`/`Absent`) is reported as `Unknown`, because
 /// the node's identity survives crashes only if custody is exact:
 ///
-/// - `create_ed25519` keyed by one operation id must never mint two different
-///   secrets across retries: the first secret that reaches durable storage
-///   wins, and every later call with the same id returns that same key.
+/// - `create` keyed by one operation id must never mint two different secrets
+///   across retries: the first secret that reaches durable storage wins, and
+///   every later call with the same id returns that same key. The requested
+///   signature algorithm is part of the operation: a provider that already
+///   holds the operation for a different algorithm fails typed.
 /// - `reconcile_create` reports what is on disk without creating: it is how a
 ///   restarted node resolves an intent whose outcome it never observed.
 /// - `delete` removes the key named by the handle; `reconcile_delete` reports
@@ -147,8 +165,8 @@ pub enum KeyDeleteState {
 pub trait KeyProvider: fmt::Debug + Send + Sync + 'static {
   fn capabilities(&self) -> KeyCapabilities;
 
-  fn create_ed25519<'a>(
-    &'a self, operation: &'a KeyOperationId,
+  fn create<'a>(
+    &'a self, operation: &'a KeyOperationId, algorithm: SignatureAlgorithmId,
   ) -> BoxFuture<'a, Result<KeyCreateState>>;
 
   fn reconcile_create<'a>(

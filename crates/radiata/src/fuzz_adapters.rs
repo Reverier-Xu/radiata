@@ -147,17 +147,15 @@ pub fn selector_parse(input: &[u8]) -> Option<String> {
 use std::{collections::BTreeSet, sync::Arc as SharedArc};
 
 use crate::{
-  ErrorKind, NodeId, PublicKey, TraceId,
+  ErrorKind, NodeId, TraceId,
   identity::{
     credential::GenerationId,
     merge::{MergeId, MergeProposal, MergeState, commit_merge, merge_state},
-    testing::{
-      ScriptedKeys, SequenceEntropy, fresh_reference, node, open_context, scripted_signing,
-    },
+    testing::{ScriptedKeys, SequenceEntropy, fresh_reference, node, open_context},
   },
   protocol::{
     feature::{
-      AUTH_ED25519_SESSION, DATA_MESSAGES, DIRECT_REQUEST, FeatureRegistry, ROUTED_DELIVERY,
+      AUTH_SIGNATURE_SESSION, DATA_MESSAGES, DIRECT_REQUEST, FeatureRegistry, ROUTED_DELIVERY,
       SESSION_CORE,
     },
     offer::FeatureOffer,
@@ -169,7 +167,7 @@ use crate::{
 /// The builtin feature labels in wire order; the bitmask derivations index
 /// into this frozen list.
 const STATE_FEATURES: [&str; 5] = [
-  AUTH_ED25519_SESSION,
+  AUTH_SIGNATURE_SESSION,
   SESSION_CORE,
   DATA_MESSAGES,
   DIRECT_REQUEST,
@@ -334,7 +332,7 @@ pub fn admission(input: &[u8]) {
             };
             let proposal = MergeProposal::new(
               node(u128::from(subject_index) + 1_000),
-              PublicKey::from_bytes(scripted_signing(subject_index).verifying_key().to_bytes()),
+              crate::identity::testing::scripted_public_key(subject_index),
               generation,
               merge_id,
             );
@@ -389,11 +387,7 @@ pub fn admission(input: &[u8]) {
               };
               let double = MergeProposal::new(
                 proposal.subject().clone(),
-                PublicKey::from_bytes(
-                  scripted_signing(subject_index + 4)
-                    .verifying_key()
-                    .to_bytes(),
-                ),
+                crate::identity::testing::scripted_public_key(subject_index + 4),
                 proposal.generation().clone(),
                 merge_id,
               );
@@ -416,11 +410,7 @@ pub fn admission(input: &[u8]) {
             if let Some((proposal, _)) = &last {
               let wrong = MergeProposal::new(
                 proposal.subject().clone(),
-                PublicKey::from_bytes(
-                  scripted_signing(subject_index + 8)
-                    .verifying_key()
-                    .to_bytes(),
-                ),
+                crate::identity::testing::scripted_public_key(subject_index + 8),
                 proposal.generation().clone(),
                 proposal.merge().clone(),
               );

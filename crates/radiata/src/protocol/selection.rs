@@ -188,7 +188,7 @@ mod tests {
   use super::{
     super::{
       feature::{
-        AUTH_ED25519_SESSION, DATA_MESSAGES, DIRECT_REQUEST, FeatureRegistry, ROUTED_DELIVERY,
+        AUTH_SIGNATURE_SESSION, DATA_MESSAGES, DIRECT_REQUEST, FeatureRegistry, ROUTED_DELIVERY,
         SESSION_CORE,
       },
       offer::fixtures::{self, initiator_offer, responder_offer},
@@ -228,7 +228,7 @@ mod tests {
         .map(|tag| tag.as_str())
         .collect::<Vec<_>>(),
       [
-        AUTH_ED25519_SESSION,
+        AUTH_SIGNATURE_SESSION,
         DATA_MESSAGES,
         DIRECT_REQUEST,
         ROUTED_DELIVERY,
@@ -273,7 +273,7 @@ mod tests {
     assert_eq!(
       error,
       SelectionError::DigestMismatch {
-        label: AUTH_ED25519_SESSION.to_owned(),
+        label: AUTH_SIGNATURE_SESSION.to_owned(),
       }
     );
 
@@ -298,18 +298,18 @@ mod tests {
     assert_eq!(
       error,
       SelectionError::DigestMismatch {
-        label: AUTH_ED25519_SESSION.to_owned(),
+        label: AUTH_SIGNATURE_SESSION.to_owned(),
       }
     );
 
     // Step 3: dependency fixed point prunes unsatisfiable labels.
     let partial = FeatureOffer::new(
       vec![
-        supported_entry(&registry, AUTH_ED25519_SESSION),
+        supported_entry(&registry, AUTH_SIGNATURE_SESSION),
         supported_entry(&registry, SESSION_CORE),
         supported_entry(&registry, DIRECT_REQUEST),
       ],
-      vec![fixtures::feature("auth-ed25519-session")],
+      vec![fixtures::feature("auth-signature-session")],
     )
     .unwrap();
     let error = select(

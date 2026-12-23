@@ -29,7 +29,7 @@ mod common;
 /// leave's custody lane needs its own).
 #[derive(Debug, Default)]
 struct LeaveKeys {
-  records: Mutex<BTreeMap<Vec<u8>, ed25519_dalek::SigningKey>>,
+  records: Mutex<BTreeMap<Vec<u8>, common::ScriptedSigningKey>>,
   operations: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
   deleted: Mutex<Vec<Vec<u8>>>,
   next: Mutex<u64>,
@@ -44,8 +44,8 @@ impl LeaveKeys {
     provider
   }
 
-  fn seed_for(base: u64) -> ed25519_dalek::SigningKey {
-    ed25519_dalek::SigningKey::from_bytes(&base.to_le_bytes().repeat(4)[..32].try_into().unwrap())
+  fn seed_for(base: u64) -> common::ScriptedSigningKey {
+    common::ScriptedSigningKey::from_seed(base.to_le_bytes().repeat(4)[..32].try_into().unwrap())
   }
 
   fn create_at(&self, operation: &KeyOperationId) -> KeyCreateState {
@@ -55,7 +55,7 @@ impl LeaveKeys {
       let signing = &records[handle];
       return KeyCreateState::Present(radiata::CreatedKey::new(
         KeyHandle::from_provider_bytes(Arc::from(handle.clone())).unwrap(),
-        PublicKey::from_bytes(signing.verifying_key().to_bytes()),
+        signing.public_key(),
       ));
     }
     let mut next = self.next.lock().unwrap();
@@ -65,7 +65,7 @@ impl LeaveKeys {
     let handle = format!("leave-handle-{index}").into_bytes();
     let created = radiata::CreatedKey::new(
       KeyHandle::from_provider_bytes(Arc::from(handle.clone())).unwrap(),
-      PublicKey::from_bytes(signing.verifying_key().to_bytes()),
+      signing.public_key(),
     );
     operations.insert(operation.as_str().as_bytes().to_vec(), handle.clone());
     self.records.lock().unwrap().insert(handle, signing);
@@ -81,13 +81,13 @@ impl LeaveKeys {
 impl KeyProvider for LeaveKeys {
   fn capabilities(&self) -> KeyCapabilities {
     KeyCapabilities::new()
-      .ed25519(true)
+      .signature_algorithm(radiata::SignatureAlgorithmId::ml_dsa_65())
       .reconciliation(true)
       .deletion(true)
   }
 
-  fn create_ed25519<'a>(
-    &'a self, operation: &'a KeyOperationId,
+  fn create<'a>(
+    &'a self, operation: &'a KeyOperationId, _algorithm: radiata::SignatureAlgorithmId,
   ) -> BoxFuture<'a, Result<KeyCreateState>> {
     Box::pin(async move { Ok(self.create_at(operation)) })
   }
@@ -106,7 +106,7 @@ impl KeyProvider for LeaveKeys {
       };
       Ok(KeyCreateState::Present(radiata::CreatedKey::new(
         KeyHandle::from_provider_bytes(Arc::from(handle.clone())).unwrap(),
-        PublicKey::from_bytes(signing.verifying_key().to_bytes()),
+        signing.public_key(),
       )))
     })
   }
@@ -117,7 +117,7 @@ impl KeyProvider for LeaveKeys {
       .lock()
       .unwrap()
       .get(handle.expose_provider_handle())
-      .map(|signing| PublicKey::from_bytes(signing.verifying_key().to_bytes()))
+      .map(|signing| signing.public_key())
       .ok_or_else(|| {
         Error::provider(
           radiata::ProviderErrorKind::Internal,
@@ -130,13 +130,12 @@ impl KeyProvider for LeaveKeys {
   fn sign<'a>(
     &'a self, handle: &'a KeyHandle, message: &'a [u8],
   ) -> BoxFuture<'a, Result<Signature>> {
-    use ed25519_dalek::Signer as _;
     let result = self
       .records
       .lock()
       .unwrap()
       .get(handle.expose_provider_handle())
-      .map(|signing| Signature::from_bytes(signing.sign(message).to_bytes()))
+      .map(|signing| signing.sign(message))
       .ok_or_else(|| {
         Error::provider(
           radiata::ProviderErrorKind::Internal,

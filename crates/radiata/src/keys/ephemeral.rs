@@ -1,4 +1,4 @@
-//! The in-memory ephemeral Ed25519 key store behind
+//! The in-memory ephemeral ML-DSA-65 key store behind
 //! [`crate::adapters::ephemeral_key_store`].
 //!
 //! The same operation-id discipline as the file-backed adapter, held
@@ -8,9 +8,8 @@
 //! mutation is atomic under the store lock), so the reconcile methods
 //! never report `Unknown` here.
 //!
-//! Zeroization by construction: a seed exists in exactly one place, an
-//! [`ed25519_dalek::SigningKey`], whose drop zeroizes it (the dalek
-//! `zeroize` feature); no secret clone ever leaves the store, and a
+//! Zeroization by construction: a seed exists in exactly one place, a
+//! `Zeroizing<Vec<u8>>`; no secret clone ever leaves the store, and a
 //! removed or dropped key is zeroized by that drop.
 
 use std::{
@@ -19,21 +18,21 @@ use std::{
   sync::{Mutex, MutexGuard, PoisonError},
 };
 
-use ed25519_dalek::{Signer as _, SigningKey};
+use zeroize::Zeroizing;
 
 use super::{
-  created_key, custody_corrupt, fresh_secret, handle_for, operation_from_handle,
-  validate_delete_pair,
+  created_key, custody_corrupt, fresh_secret, handle_for, operation_from_handle, public_key, sign,
+  signature_scheme, validate_delete_pair,
 };
 use crate::{
   BoxFuture, KeyCapabilities, KeyCreateState, KeyDeleteState, KeyHandle, KeyOperationId,
-  ProviderErrorContext, PublicKey, Result, Signature, provider::KeyProvider,
+  ProviderErrorContext, PublicKey, Result, Signature, SignatureAlgorithmId, provider::KeyProvider,
 };
 
 /// The process-lifetime key store: all custody is lost when the value
 /// is dropped, by design and by documentation.
 pub(crate) struct EphemeralKeyStore {
-  records: Mutex<BTreeMap<Vec<u8>, SigningKey>>,
+  records: Mutex<BTreeMap<Vec<u8>, Zeroizing<Vec<u8>>>>,
 }
 
 impl EphemeralKeyStore {
@@ -43,16 +42,23 @@ impl EphemeralKeyStore {
     }
   }
 
-  fn create_sync(&self, operation: &KeyOperationId) -> Result<KeyCreateState> {
+  fn create_sync(
+    &self, operation: &KeyOperationId, algorithm: &SignatureAlgorithmId,
+  ) -> Result<KeyCreateState> {
+    signature_scheme(algorithm)?;
     let handle = handle_for(operation)?;
     let mut records = self.lock();
-    if let Some(signing) = records.get(handle.expose_provider_handle()) {
-      return Ok(KeyCreateState::Present(created_key(&handle, signing)));
+    if let Some(secret) = records.get(handle.expose_provider_handle()) {
+      return Ok(KeyCreateState::Present(created_key(
+        &handle, algorithm, secret,
+      )?));
     }
     let secret = fresh_secret()?;
-    let signing = SigningKey::from_bytes(&secret);
-    let created = created_key(&handle, &signing);
-    records.insert(handle.expose_provider_handle().to_vec(), signing);
+    let created = created_key(&handle, algorithm, &secret[..])?;
+    records.insert(
+      handle.expose_provider_handle().to_vec(),
+      Zeroizing::new(secret.to_vec()),
+    );
     Ok(KeyCreateState::Present(created))
   }
 
@@ -60,14 +66,18 @@ impl EphemeralKeyStore {
     let handle = handle_for(operation)?;
     let records = self.lock();
     match records.get(handle.expose_provider_handle()) {
-      Some(signing) => Ok(KeyCreateState::Present(created_key(&handle, signing))),
+      Some(secret) => Ok(KeyCreateState::Present(created_key(
+        &handle,
+        &SignatureAlgorithmId::ml_dsa_65(),
+        &secret[..],
+      )?)),
       // Within one process lifetime an absent record is provable; the
       // file-backed store's torn states do not exist here.
       None => Ok(KeyCreateState::Absent),
     }
   }
 
-  fn load(&self, handle: &KeyHandle, context: ProviderErrorContext) -> Result<SigningKey> {
+  fn load(&self, handle: &KeyHandle, context: ProviderErrorContext) -> Result<Zeroizing<Vec<u8>>> {
     operation_from_handle(handle)?;
     self
       .lock()
@@ -76,7 +86,7 @@ impl EphemeralKeyStore {
       .ok_or_else(|| custody_corrupt(context))
   }
 
-  fn lock(&self) -> MutexGuard<'_, BTreeMap<Vec<u8>, SigningKey>> {
+  fn lock(&self) -> MutexGuard<'_, BTreeMap<Vec<u8>, Zeroizing<Vec<u8>>>> {
     self.records.lock().unwrap_or_else(PoisonError::into_inner)
   }
 }
@@ -92,15 +102,15 @@ impl fmt::Debug for EphemeralKeyStore {
 impl KeyProvider for EphemeralKeyStore {
   fn capabilities(&self) -> KeyCapabilities {
     KeyCapabilities::new()
-      .ed25519(true)
+      .signature_algorithm(SignatureAlgorithmId::ml_dsa_65())
       .reconciliation(true)
       .deletion(true)
   }
 
-  fn create_ed25519<'a>(
-    &'a self, operation: &'a KeyOperationId,
+  fn create<'a>(
+    &'a self, operation: &'a KeyOperationId, algorithm: SignatureAlgorithmId,
   ) -> BoxFuture<'a, Result<KeyCreateState>> {
-    Box::pin(async move { self.create_sync(operation) })
+    Box::pin(async move { self.create_sync(operation, &algorithm) })
   }
 
   fn reconcile_create<'a>(
@@ -111,8 +121,8 @@ impl KeyProvider for EphemeralKeyStore {
 
   fn public_key<'a>(&'a self, handle: &'a KeyHandle) -> BoxFuture<'a, Result<PublicKey>> {
     Box::pin(async move {
-      let signing = self.load(handle, ProviderErrorContext::KeyPublicKey)?;
-      Ok(PublicKey::from_bytes(signing.verifying_key().to_bytes()))
+      let secret = self.load(handle, ProviderErrorContext::KeyPublicKey)?;
+      public_key(&SignatureAlgorithmId::ml_dsa_65(), &secret)
     })
   }
 
@@ -120,13 +130,13 @@ impl KeyProvider for EphemeralKeyStore {
     &'a self, handle: &'a KeyHandle, message: &'a [u8],
   ) -> BoxFuture<'a, Result<Signature>> {
     Box::pin(async move {
-      let signing = self.load(handle, ProviderErrorContext::KeySign)?;
-      Ok(Signature::from_bytes(signing.sign(message).to_bytes()))
+      let secret = self.load(handle, ProviderErrorContext::KeySign)?;
+      sign(&SignatureAlgorithmId::ml_dsa_65(), &secret, message)
     })
   }
 
   /// Removes the key from custody. A returned secret is destroyed, not
-  /// archived: the signing key drops and zeroizes here.
+  /// archived: the secret drops and zeroizes here.
   fn delete<'a>(
     &'a self, operation: &'a KeyOperationId, handle: &'a KeyHandle,
   ) -> BoxFuture<'a, Result<KeyDeleteState>> {
@@ -162,12 +172,16 @@ impl KeyProvider for EphemeralKeyStore {
 mod tests {
   use super::EphemeralKeyStore;
   use crate::{
-    ErrorKind, KeyCreateState, KeyDeleteState, KeyOperationId, PublicKey, Signature,
-    provider::KeyProvider as _,
+    CryptoRegistry, ErrorKind, KeyCreateState, KeyDeleteState, KeyOperationId, PublicKey,
+    Signature, SignatureAlgorithmId, provider::KeyProvider as _,
   };
 
   fn new_operation(value: u128) -> KeyOperationId {
     KeyOperationId::parse(&format!("keyop-{value:021}")).unwrap()
+  }
+
+  fn ml_dsa_65() -> SignatureAlgorithmId {
+    SignatureAlgorithmId::ml_dsa_65()
   }
 
   fn assert_present(state: KeyCreateState) -> (crate::KeyHandle, PublicKey) {
@@ -189,8 +203,9 @@ mod tests {
       store.reconcile_create(&operation).await.unwrap(),
       KeyCreateState::Absent
     ));
-    let (handle, public_key) = assert_present(store.create_ed25519(&operation).await.unwrap());
-    let (replayed, replayed_key) = assert_present(store.create_ed25519(&operation).await.unwrap());
+    let (handle, public_key) = assert_present(store.create(&operation, ml_dsa_65()).await.unwrap());
+    let (replayed, replayed_key) =
+      assert_present(store.create(&operation, ml_dsa_65()).await.unwrap());
     assert_eq!(&handle, &replayed);
     assert_eq!(&public_key, &replayed_key);
     assert!(matches!(
@@ -199,12 +214,10 @@ mod tests {
     ));
 
     let signature: Signature = store.sign(&handle, message).await.unwrap();
-    let verifying = ed25519_dalek::VerifyingKey::from_bytes(public_key.as_bytes()).unwrap();
-    verifying
-      .verify_strict(
-        message,
-        &ed25519_dalek::Signature::from_bytes(signature.as_bytes()),
-      )
+    CryptoRegistry::builtin()
+      .signature_scheme(&ml_dsa_65())
+      .unwrap()
+      .verify(&public_key, message, &signature)
       .unwrap();
 
     assert!(matches!(
@@ -224,7 +237,8 @@ mod tests {
     // A fresh operation id mints a different key; the deleted key is
     // destroyed, not archived.
     let fresh = new_operation(2);
-    let (fresh_handle, fresh_key) = assert_present(store.create_ed25519(&fresh).await.unwrap());
+    let (fresh_handle, fresh_key) =
+      assert_present(store.create(&fresh, ml_dsa_65()).await.unwrap());
     assert_ne!(&handle, &fresh_handle);
     assert_ne!(&public_key, &fresh_key);
   }
@@ -239,7 +253,7 @@ mod tests {
     assert_eq!(error.kind(), ErrorKind::InvalidInput);
 
     let operation = new_operation(3);
-    let (handle, _) = assert_present(store.create_ed25519(&operation).await.unwrap());
+    let (handle, _) = assert_present(store.create(&operation, ml_dsa_65()).await.unwrap());
     let other = new_operation(4);
     let error = store.delete(&other, &handle).await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidInput);

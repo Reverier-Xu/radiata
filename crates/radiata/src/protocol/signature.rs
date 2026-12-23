@@ -3,13 +3,13 @@
 //! `SHA-256(canonical body)`.
 //!
 //! One home for the body digest, the message construction, and strict
-//! Ed25519 verification, so the domain-boundary framing cannot drift
-//! between the handshake, the credential proof, and the identity
+//! algorithm-dispatched verification, so the domain-boundary framing cannot
+//! drift between the handshake, the credential proof, and the identity
 //! records. The concrete domain labels stay with their owning modules.
 
 use sha2::{Digest as ShaDigest, Sha256};
 
-use crate::{Digest, Error, PublicKey, Result, Signature};
+use crate::{CryptoRegistry, Digest, Error, PublicKey, Result, Signature};
 
 pub(crate) fn body_digest(canonical_body: &[u8]) -> Digest {
   Digest::from_bytes(Sha256::digest(canonical_body).into())
@@ -25,37 +25,66 @@ pub(crate) fn signature_message(domain: &str, canonical_body: &[u8]) -> Vec<u8> 
 
 pub(crate) fn verify_strict(
   domain: &str, canonical_body: &[u8], public_key: &PublicKey, signature: &Signature,
-  context: &'static str,
+  context: &'static str, crypto: &CryptoRegistry,
 ) -> Result<()> {
   // The signature message concatenates the domain and the digest, for
   // callers that hold a digest already proven to bind the body.
-  let key = ed25519_dalek::VerifyingKey::from_bytes(public_key.as_bytes())
+  if public_key.algorithm() != signature.algorithm() {
+    return Err(Error::authentication_failed(context));
+  }
+  let scheme = crypto
+    .signature_scheme(public_key.algorithm())
     .map_err(|_| Error::authentication_failed(context))?;
-  let signature = ed25519_dalek::Signature::from_bytes(signature.as_bytes());
-  key
-    .verify_strict(&signature_message(domain, canonical_body), &signature)
+  if public_key.as_bytes().len() != scheme.public_key_len()
+    || signature.as_bytes().len() != scheme.signature_len()
+  {
+    return Err(Error::authentication_failed(context));
+  }
+  scheme
+    .verify(
+      public_key,
+      &signature_message(domain, canonical_body),
+      signature,
+    )
     .map_err(|_| Error::authentication_failed(context))
 }
 
 #[cfg(test)]
 mod tests {
-  use ed25519_dalek::{Signer, SigningKey};
-
   use super::{body_digest, signature_message, verify_strict};
-  use crate::{ErrorKind, PublicKey, Signature};
+  use crate::{
+    CryptoRegistry, ErrorKind, PublicKey, Result, Signature, SignatureAlgorithmId, api::Entropy,
+  };
 
   const BODY: &[u8] = b"\x85\x01\x02\x03\x04\x05";
-  const SIGNING_SEED: [u8; 32] = [7; 32];
   const MERGE_DOMAIN: &str = "radiata.woooo.tech/crypto/v1/merge-grant";
   const OTHER_DOMAIN: &str = "radiata.woooo.tech/crypto/v1/leave-record";
 
-  fn signed(body: &[u8], domain: &str) -> (PublicKey, Signature) {
-    let signing_key = SigningKey::from_bytes(&SIGNING_SEED);
-    let signature = signing_key.sign(&signature_message(domain, body));
-    (
-      PublicKey::from_bytes(signing_key.verifying_key().to_bytes()),
-      Signature::from_bytes(signature.to_bytes()),
-    )
+  #[derive(Debug)]
+  struct FixedEntropy(u8);
+
+  impl Entropy for FixedEntropy {
+    fn fill(&self, output: &mut [u8]) -> Result<()> {
+      output.fill(self.0);
+      Ok(())
+    }
+  }
+
+  fn crypto() -> CryptoRegistry {
+    CryptoRegistry::builtin()
+  }
+
+  fn signed(body: &[u8], domain: &str, seed: u8) -> (PublicKey, Signature) {
+    let crypto = crypto();
+    let scheme = crypto
+      .signature_scheme(&SignatureAlgorithmId::ml_dsa_65())
+      .unwrap();
+    let secret = scheme.generate_secret(&FixedEntropy(seed)).unwrap();
+    let public_key = scheme.public_key(&secret).unwrap();
+    let signature = scheme
+      .sign(&secret, &signature_message(domain, body))
+      .unwrap();
+    (public_key, signature)
   }
 
   #[test]
@@ -69,7 +98,7 @@ mod tests {
 
   #[test]
   fn strict_verification_accepts_valid_signature() {
-    let (public_key, signature) = signed(BODY, MERGE_DOMAIN);
+    let (public_key, signature) = signed(BODY, MERGE_DOMAIN, 7);
 
     verify_strict(
       MERGE_DOMAIN,
@@ -77,13 +106,15 @@ mod tests {
       &public_key,
       &signature,
       "merge grant signature",
+      &crypto(),
     )
     .unwrap();
   }
 
   #[test]
   fn strict_verification_rejects_wrong_domain_body_and_key() {
-    let (public_key, signature) = signed(BODY, MERGE_DOMAIN);
+    let (public_key, signature) = signed(BODY, MERGE_DOMAIN, 7);
+    let (other_public_key, _) = signed(BODY, MERGE_DOMAIN, 9);
 
     let wrong_domain = verify_strict(
       OTHER_DOMAIN,
@@ -91,6 +122,7 @@ mod tests {
       &public_key,
       &signature,
       "merge grant signature",
+      &crypto(),
     );
     let wrong_body = verify_strict(
       MERGE_DOMAIN,
@@ -98,14 +130,15 @@ mod tests {
       &public_key,
       &signature,
       "merge grant signature",
+      &crypto(),
     );
-    let other_key = SigningKey::from_bytes(&[9; 32]).verifying_key();
     let wrong_key = verify_strict(
       MERGE_DOMAIN,
       BODY,
-      &PublicKey::from_bytes(other_key.to_bytes()),
+      &other_public_key,
       &signature,
       "merge grant signature",
+      &crypto(),
     );
 
     for result in [wrong_domain, wrong_body, wrong_key] {
@@ -115,9 +148,9 @@ mod tests {
   }
 
   #[test]
-  fn strict_verification_rejects_noncanonical_signature_scalar() {
-    let (public_key, signature) = signed(BODY, MERGE_DOMAIN);
-    let mut malleated = *signature.as_bytes();
+  fn strict_verification_rejects_mutated_signature() {
+    let (public_key, signature) = signed(BODY, MERGE_DOMAIN, 7);
+    let mut malleated = signature.as_bytes().to_vec();
     for byte in &mut malleated[32..] {
       *byte = 0xFF;
     }
@@ -126,23 +159,27 @@ mod tests {
       MERGE_DOMAIN,
       BODY,
       &public_key,
-      &Signature::from_bytes(malleated),
+      &Signature::from_bytes(signature.algorithm().clone(), malleated).unwrap(),
       "merge grant signature",
+      &crypto(),
     )
     .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::AuthenticationFailed);
   }
 
   #[test]
-  fn strict_verification_rejects_undecompressible_public_key() {
-    let (_, signature) = signed(BODY, MERGE_DOMAIN);
+  fn strict_verification_rejects_malformed_public_key() {
+    let (_, signature) = signed(BODY, MERGE_DOMAIN, 7);
+    let public_key =
+      PublicKey::from_bytes(SignatureAlgorithmId::ml_dsa_65(), vec![0xFF; 32]).unwrap();
 
     let error = verify_strict(
       MERGE_DOMAIN,
       BODY,
-      &PublicKey::from_bytes([0xFF; 32]),
+      &public_key,
       &signature,
       "merge grant signature",
+      &crypto(),
     )
     .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::AuthenticationFailed);

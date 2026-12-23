@@ -1,7 +1,8 @@
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use crate::{
-  Error, FeatureTag, QualifiedTag, Result, TransportName, resource::retention as resource_retention,
+  Error, FeatureTag, QualifiedTag, Result, SignatureAlgorithmId, TransportName,
+  resource::retention as resource_retention,
 };
 
 /// The default anti-entropy cadence: every second. One fixed per-node
@@ -120,6 +121,7 @@ pub struct NodeConfig {
   resource_removal_retention: Duration,
   resource_removal_cap: usize,
   required_features: BTreeSet<FeatureTag>,
+  signature_algorithm: SignatureAlgorithmId,
   merge_admission: MergeAdmissionLimits,
   connection_degree: usize,
   // The task manager's local-class execution-slot budget: the resource
@@ -601,6 +603,18 @@ impl NodeConfig {
     &self.required_features
   }
 
+  /// The identity signature algorithm used when creating a new identity.
+  pub(crate) fn signature_algorithm(&self) -> &SignatureAlgorithmId {
+    &self.signature_algorithm
+  }
+
+  /// Selects the signature algorithm used for a newly created identity.
+  /// The algorithm must be registered in the node's extension registry.
+  pub fn with_signature_algorithm(mut self, algorithm: SignatureAlgorithmId) -> Self {
+    self.signature_algorithm = algorithm;
+    self
+  }
+
   /// The configured merge admission limits (consumed by the session
   /// driver's limiter).
   pub(crate) const fn merge_admission(&self) -> MergeAdmissionLimits {
@@ -710,6 +724,7 @@ impl Default for NodeConfig {
       resource_removal_retention: resource_retention::RESOURCE_REMOVAL_RETENTION,
       resource_removal_cap: resource_retention::RESOURCE_REGISTER_CAP,
       required_features: BTreeSet::new(),
+      signature_algorithm: SignatureAlgorithmId::ml_dsa_65(),
       merge_admission: MergeAdmissionLimits::default(),
       connection_degree: 0,
       // Two plus two: one shared semaphore of four permits would let a

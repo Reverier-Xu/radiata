@@ -33,7 +33,6 @@
 ///     wire CleanupRecordWire for CleanupRecord vis [pub(crate)] {
 ///         schema CLEANUP_RECORD_SCHEMA,
 ///         version u16 1,
-///         algorithm #[n(4)] (String) ED25519_ALGORITHM, algorithm_err "identity record algorithm",
 ///         limits CLEANUP_LIMITS,
 ///         decode [strict remap "cleanup record", canonical "cleanup record canonical form", header_err "cleanup record schema"]
 ///         construct new,
@@ -48,10 +47,10 @@
 /// }
 /// ```
 ///
-/// - `schema`/`version`/`algorithm`: the constant header fields. The version
-///   type token (`u64` or `u16`) is the wire field's type; the algorithm clause
-///   carries its explicit wire index and wire type (always `String` here)
-///   because each record places the algorithm at a different position.
+/// - `schema`/`version`: the constant header fields. The version type token
+///   (`u64` or `u16`) is the wire field's type. Signature algorithms travel
+///   self-describing inside the tagged public-key/signature byte strings, so
+///   records need no separate algorithm header field.
 /// - `limits`: the record's [`crate::protocol::CborLimits`] value.
 /// - `decode`: one of three flavors, preserving each family's exact error
 ///   contexts:
@@ -81,16 +80,17 @@
 /// - `node`: encode `field.as_str().to_owned()`, decode `NodeId::parse`.
 /// - `text(T)`: encode `field.as_str().to_owned()`, decode `T::parse`.
 /// - `str`: encode `field.clone()`, decode passthrough.
-/// - `key32(ctx)`: encode `field.as_bytes().to_vec()`, decode
-///   `PublicKey::from_bytes(fixed_bytes(.., ctx)?)`.
+/// - `key32(ctx)`: encode the algorithm-tagged public key bytes, decode a
+///   tagged `PublicKey` (the algorithm identifier is embedded in the byte
+///   string).
 /// - `handle`: encode `field.expose_provider_handle().to_vec()`, decode
 ///   `KeyHandle::from_provider_bytes(Arc::from(..)?)`.
 /// - `revision`: encode `field.as_bytes().to_vec()`, decode
 ///   `StoreRevision::new(Arc::from(..)?)`.
 /// - `stamp`: passthrough integer (the record declares the wire type; stamps
 ///   are signed `i64` milliseconds).
-/// - `sig(ctx)`: encode `field.as_bytes().to_vec()`, decode
-///   `Signature::from_bytes(fixed_bytes(.., ctx)?)`.
+/// - `sig(ctx)`: encode the algorithm-tagged signature bytes, decode a tagged
+///   `Signature`.
 macro_rules! canonical_record {
     // ---- per-kind encode conversions: source expression -> wire value ----
     (@enc node ($($args:tt)*) $source:expr) => {
@@ -103,7 +103,9 @@ macro_rules! canonical_record {
         $source.clone()
     };
     (@enc key32 ($($args:tt)*) $source:expr) => {
-        ::minicbor::bytes::ByteVec::from($source.as_bytes().to_vec())
+        ::minicbor::bytes::ByteVec::from(
+            crate::identity::value::encode_tagged_bytes($source.algorithm(), $source.as_bytes()),
+        )
     };
     (@enc handle ($($args:tt)*) $source:expr) => {
         ::minicbor::bytes::ByteVec::from($source.expose_provider_handle().to_vec())
@@ -115,7 +117,9 @@ macro_rules! canonical_record {
         $source
     };
     (@enc sig ($($args:tt)*) $source:expr) => {
-        ::minicbor::bytes::ByteVec::from($source.as_bytes().to_vec())
+        ::minicbor::bytes::ByteVec::from(
+            crate::identity::value::encode_tagged_bytes($source.algorithm(), $source.as_bytes()),
+        )
     };
 
     // ---- per-kind decode conversions: wire field -> typed value ----
@@ -129,7 +133,8 @@ macro_rules! canonical_record {
         $w.$f
     };
     (@dec key32 ($label:expr) $w:ident . $f:ident) => {
-        crate::PublicKey::from_bytes(crate::hex::fixed_bytes($w.$f.as_slice(), $label)?)
+        crate::identity::value::decode_public_key($w.$f.as_slice())
+            .map_err(|_| crate::Error::invalid_input($label))?
     };
     (@dec handle ($($args:tt)*) $w:ident . $f:ident) => {
         crate::KeyHandle::from_provider_bytes(std::sync::Arc::from($w.$f.to_vec()))?
@@ -141,7 +146,8 @@ macro_rules! canonical_record {
         $w.$f
     };
     (@dec sig ($label:expr) $w:ident . $f:ident) => {
-        crate::Signature::from_bytes(crate::hex::fixed_bytes($w.$f.as_slice(), $label)?)
+        crate::identity::value::decode_signature($w.$f.as_slice())
+            .map_err(|_| crate::Error::invalid_input($label))?
     };
 
     // ---- decode tail: struct literal, or the validating constructor ----

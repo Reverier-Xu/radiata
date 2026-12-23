@@ -16,7 +16,7 @@ pub(crate) mod sweep;
 #[cfg_attr(fuzzing, allow(dead_code))]
 pub(crate) mod testing;
 pub(crate) mod trust;
-mod value;
+pub(crate) mod value;
 
 pub use credential::{CredentialIssued, IssuedMergeCredential, MergeCredential};
 pub use value::{Digest, PublicKey, Signature};

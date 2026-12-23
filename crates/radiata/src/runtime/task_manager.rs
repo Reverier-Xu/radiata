@@ -1973,7 +1973,7 @@ mod tests {
     let subject = node('p');
     let revoke = |key: u8| TaskPayload::Revoke {
       subject: subject.clone(),
-      expected_key: crate::PublicKey::from_bytes([key; 32]),
+      expected_key: crate::identity::testing::scripted_public_key_from_seed([key; 32]),
     };
     let spec = TaskSpec::new(TaskKind::REVOKE, revoke(0x11));
     let first = client
@@ -2011,7 +2011,7 @@ mod tests {
     let subject = node('p');
     let payload = TaskPayload::Revoke {
       subject: subject.clone(),
-      expected_key: crate::PublicKey::from_bytes([0x33; 32]),
+      expected_key: crate::identity::testing::scripted_public_key_from_seed([0x33; 32]),
     };
     let outcome = crate::RevokeOutcome::new(subject, false);
     let expected = outcome.clone();

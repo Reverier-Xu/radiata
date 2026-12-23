@@ -119,9 +119,9 @@ pub(crate) const FAMILIES: &[crate::storage::families::MetadataFamily] =
     .with_pin(crate::storage::families::FamilyPin::PermanentSubject),
   )];
 use crate::{
-  CommitOutcome, CommitReceipt, Error, LabelSet, NodeId, ProviderErrorContext, ProviderErrorKind,
-  PublicKey, Result, Signature, StoreExpectation, StoreKey, StoreNamespace, StoreOperation,
-  TaskOutput, TransactionId,
+  CommitOutcome, CommitReceipt, CryptoRegistry, Error, LabelSet, NodeId, ProviderErrorContext,
+  ProviderErrorKind, PublicKey, Result, Signature, StoreExpectation, StoreKey, StoreNamespace,
+  StoreOperation, TaskOutput, TransactionId,
   api::Entropy,
   identity::{records, signature::verify_strict, trust::store::trusted_bindings},
   provider::KeyProvider,
@@ -189,13 +189,19 @@ impl RevocationRecord {
 
   /// Verifies the issuer signature against `issuer_key` (the issuer's
   /// permanently retained binding).
+  #[allow(dead_code)]
   pub(crate) fn verify(&self, issuer_key: &PublicKey) -> Result<()> {
+    self.verify_with(issuer_key, &CryptoRegistry::builtin())
+  }
+
+  pub(crate) fn verify_with(&self, issuer_key: &PublicKey, crypto: &CryptoRegistry) -> Result<()> {
     verify_strict(
       REVOCATION_RECORD_DOMAIN,
       &Self::encode_signed_body(&self.subject, &self.subject_key, &self.issuer)?,
       issuer_key,
       &self.signature,
       "revocation record signature",
+      crypto,
     )
   }
 }
@@ -216,8 +222,8 @@ impl records::IssuerSignedTombstone for RevocationRecord {
     self.subject_key()
   }
 
-  fn verify_issuer_signature(&self, issuer_key: &PublicKey) -> Result<()> {
-    self.verify(issuer_key)
+  fn verify_issuer_signature(&self, issuer_key: &PublicKey, crypto: &CryptoRegistry) -> Result<()> {
+    self.verify_with(issuer_key, crypto)
   }
 }
 
@@ -558,18 +564,17 @@ pub(crate) async fn purge_revocation_record(
 mod tests {
   use std::{sync::Arc, time::Duration};
 
-  use ed25519_dalek::Signer as _;
-
   use super::{
     REVOCATION_RECORD_DOMAIN, RevocationRecord, RevocationTransition, RevokeStoreOutcome,
     is_revoked, persist_revocation_record, revoke_trusted_binding, revoked_subject_key,
   };
   use crate::{
-    ErrorKind, NodeId, PublicKey, Signature, StoreExpectation,
+    ErrorKind, NodeId, PublicKey, StoreExpectation,
     api::SystemEntropy,
     identity::{
       records::{self, IdentityBinding},
       signature::signature_message,
+      testing::{ScriptedSigningKey, scripted_public_key_from_seed},
     },
     provider::StorageFactory,
     storage::MetadataStore,
@@ -580,7 +585,7 @@ mod tests {
   }
 
   fn key(seed: u8) -> PublicKey {
-    PublicKey::from_bytes([seed; 32])
+    scripted_public_key_from_seed([seed; 32])
   }
 
   /// The fixed test issuer: a distinct node whose deterministic signing
@@ -589,8 +594,8 @@ mod tests {
     NodeId::parse("node-000000000000000000091").unwrap()
   }
 
-  fn issuer_signing() -> ed25519_dalek::SigningKey {
-    ed25519_dalek::SigningKey::from_bytes(&[0x2A; 32])
+  fn issuer_signing() -> ScriptedSigningKey {
+    ScriptedSigningKey::from_seed([0x2A; 32])
   }
 
   /// Builds the exact issuer-signed tombstone the store-level revoke
@@ -599,12 +604,7 @@ mod tests {
   fn signed_record(subject: &NodeId, subject_key: &PublicKey) -> RevocationRecord {
     let body = RevocationRecord::encode_signed_body(subject, subject_key, &issuer()).unwrap();
     let signature = issuer_signing().sign(&signature_message(REVOCATION_RECORD_DOMAIN, &body));
-    RevocationRecord::new(
-      subject.clone(),
-      subject_key.clone(),
-      issuer(),
-      Signature::from_bytes(signature.to_bytes()),
-    )
+    RevocationRecord::new(subject.clone(), subject_key.clone(), issuer(), signature)
   }
 
   async fn open_store() -> MetadataStore {
@@ -657,7 +657,8 @@ mod tests {
     let store = open_store().await;
     trust(&store, &subject(), &key(7)).await;
 
-    let first = revoke_trusted_binding(&store, &SystemEntropy, &signed_record(&subject(), &key(7)))
+    let record = signed_record(&subject(), &key(7));
+    let first = revoke_trusted_binding(&store, &SystemEntropy, &record)
       .await
       .unwrap();
     assert!(matches!(
@@ -687,10 +688,9 @@ mod tests {
     assert_eq!(known[0].subject(), &subject());
 
     // Idempotent: the same exact revocation reports no new transition.
-    let replay =
-      revoke_trusted_binding(&store, &SystemEntropy, &signed_record(&subject(), &key(7)))
-        .await
-        .unwrap();
+    let replay = revoke_trusted_binding(&store, &SystemEntropy, &record)
+      .await
+      .unwrap();
     assert!(matches!(replay, RevokeStoreOutcome::AlreadyRevoked));
     assert_eq!(replay.transition(), RevocationTransition::Unchanged);
     assert!(!replay.transition().changed_authorization());
@@ -731,24 +731,18 @@ mod tests {
   /// One deterministic foreign issuer on each side of the fixed test
   /// issuer's encoding, so both merge branches are exercised by
   /// construction: `...001` encodes before `...091`, `...092` after it.
-  fn foreign_issuer(text: &str, seed: u8) -> (NodeId, ed25519_dalek::SigningKey, PublicKey) {
-    let signing = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
-    let public = PublicKey::from_bytes(signing.verifying_key().to_bytes());
+  fn foreign_issuer(text: &str, seed: u8) -> (NodeId, ScriptedSigningKey, PublicKey) {
+    let signing = ScriptedSigningKey::from_seed([seed; 32]);
+    let public = signing.public_key();
     (NodeId::parse(text).unwrap(), signing, public)
   }
 
   fn foreign_signed_record(
-    issuer: &NodeId, signing: &ed25519_dalek::SigningKey, subject_key: &PublicKey,
+    issuer: &NodeId, signing: &ScriptedSigningKey, subject_key: &PublicKey,
   ) -> RevocationRecord {
-    use ed25519_dalek::Signer as _;
     let body = RevocationRecord::encode_signed_body(&subject(), subject_key, issuer).unwrap();
     let signature = signing.sign(&signature_message(REVOCATION_RECORD_DOMAIN, &body));
-    RevocationRecord::new(
-      subject(),
-      subject_key.clone(),
-      issuer.clone(),
-      Signature::from_bytes(signature.to_bytes()),
-    )
+    RevocationRecord::new(subject(), subject_key.clone(), issuer.clone(), signature)
   }
 
   async fn stored_bytes(store: &MetadataStore) -> Vec<u8> {
@@ -901,12 +895,7 @@ mod tests {
     // Only the issuer is trusted; the subject carries no local binding,
     // so both records pass the subject-binding gate and the divergence
     // is decided inside the merge itself.
-    trust(
-      &store,
-      &issuer(),
-      &PublicKey::from_bytes(issuer_signing().verifying_key().to_bytes()),
-    )
-    .await;
+    trust(&store, &issuer(), &issuer_signing().public_key()).await;
     persist_revocation_record(&store, &SystemEntropy, &signed_record(&subject(), &key(7)))
       .await
       .unwrap();
@@ -967,16 +956,13 @@ mod crash {
 
   use tempfile::TempDir;
 
-  use super::{
-    REVOCATION_RECORD_DOMAIN, RevocationRecord, RevokeStoreOutcome, revoke_trusted_binding,
-    revoked_subject_key,
-  };
+  use super::{RevocationRecord, RevokeStoreOutcome, revoke_trusted_binding, revoked_subject_key};
   use crate::{
     CommitReceipt, NodeId, PublicKey, ReconcileOutcome, Signature, StoreExpectation,
     api::SystemEntropy,
     identity::{
       records::{self, IdentityBinding},
-      signature::signature_message,
+      testing::scripted_public_key_from_seed,
     },
     provider::StorageFactory,
     storage::{MetadataStore, test_util},
@@ -989,20 +975,13 @@ mod crash {
     NodeId::parse("node-000000000000000000091").unwrap()
   }
 
-  fn issuer_signing() -> ed25519_dalek::SigningKey {
-    ed25519_dalek::SigningKey::from_bytes(&[0x2A; 32])
-  }
-
   fn signed_record(subject: &NodeId, subject_key: &PublicKey) -> RevocationRecord {
-    use ed25519_dalek::Signer as _;
-    let body = RevocationRecord::encode_signed_body(subject, subject_key, &issuer()).unwrap();
-    let signature = issuer_signing().sign(&signature_message(REVOCATION_RECORD_DOMAIN, &body));
-    RevocationRecord::new(
-      subject.clone(),
-      subject_key.clone(),
-      issuer(),
-      Signature::from_bytes(signature.to_bytes()),
-    )
+    // The crash matrix needs byte-identical records across parent and
+    // child processes; ML-DSA signing is hedged, so this path (which
+    // never verifies signatures) uses a fixed opaque signature field.
+    let signature =
+      Signature::from_bytes(crate::SignatureAlgorithmId::ml_dsa_65(), vec![0x5A; 3_309]).unwrap();
+    RevocationRecord::new(subject.clone(), subject_key.clone(), issuer(), signature)
   }
 
   const CRASH_DIR_ENV: &str = "RADIATA_REVOKE_CRASH_DIR";
@@ -1022,7 +1001,7 @@ mod crash {
   }
 
   fn key() -> PublicKey {
-    PublicKey::from_bytes([7; 32])
+    scripted_public_key_from_seed([7; 32])
   }
 
   fn factory(backend: &str, directory: &std::path::Path) -> Arc<dyn StorageFactory> {

@@ -422,7 +422,7 @@ pub(crate) async fn adopt_merge(
   {
     return Err(Error::authentication_failed("adoption grant subject"));
   }
-  grant.verify(issuer_key)?;
+  grant.verify_with(issuer_key, context.crypto())?;
 
   let snapshot = store.snapshot().await?;
   let local = discover_local_identity(snapshot.as_ref())
@@ -583,7 +583,7 @@ async fn merge_adoption_state(
         return Err(Error::conflict("adoption grant"));
       }
       record
-        .verify(issuer_key)
+        .verify_with(issuer_key, context.crypto())
         .map_err(|_| Error::conflict("adoption grant"))?;
       Ok(record)
     })
@@ -646,7 +646,7 @@ async fn re_admission(
     return Err(discovery_corrupt());
   }
   grant
-    .verify(identity.public_key())
+    .verify_with(identity.public_key(), context.crypto())
     .map_err(|_| discovery_corrupt())?;
   let (binding_namespace, binding_key) = identity_binding_key(&proposal.subject)?;
   let binding_value = snapshot
@@ -709,7 +709,7 @@ pub(crate) async fn merge_state(
         return Err(Error::conflict("merge grant"));
       }
       record
-        .verify(identity.public_key())
+        .verify_with(identity.public_key(), context.crypto())
         .map_err(|_| Error::conflict("merge grant"))?;
       Ok(record)
     })
@@ -762,9 +762,9 @@ mod tests {
       },
       signature::MERGE_GRANT_DOMAIN,
       testing::{
-        CommitFault, CommitFault::Pass, FaultingFactory, ScriptedKeys, SequenceEntropy,
-        assert_never_deleted, commit_calls, entry, fresh_reference, node, open_context,
-        pending_keys, remove_entry, scripted_signing,
+        CommitFault, CommitFault::Pass, FaultingFactory, ScriptedKeys, ScriptedSigningKey,
+        SequenceEntropy, assert_never_deleted, commit_calls, entry, fresh_reference, node,
+        open_context, pending_keys, remove_entry, scripted_public_key, scripted_signing,
       },
     },
     provider::KeyProvider,
@@ -802,7 +802,7 @@ mod tests {
 
   fn proposal(seed: u64, entropy: &SequenceEntropy) -> MergeProposal {
     let subject = node(u128::from(seed) + 1_000);
-    let subject_key = PublicKey::from_bytes(scripted_signing(seed).verifying_key().to_bytes());
+    let subject_key = scripted_public_key(seed);
     MergeProposal::new(
       subject,
       subject_key,
@@ -1051,7 +1051,7 @@ mod tests {
 
     let issuer_signing = scripted_signing(177);
     let issuer = node(177_000);
-    let issuer_key = PublicKey::from_bytes(issuer_signing.verifying_key().to_bytes());
+    let issuer_key = scripted_public_key(177);
     let first = signed_grant(
       &issuer_signing,
       issuer.clone(),
@@ -1539,7 +1539,7 @@ mod tests {
     let fixture = bound().await;
     let issuer_signing = scripted_signing(77);
     let issuer = node(77_000);
-    let issuer_key = PublicKey::from_bytes(issuer_signing.verifying_key().to_bytes());
+    let issuer_key = scripted_public_key(77);
     let grant = signed_grant(
       &issuer_signing,
       issuer.clone(),
@@ -1572,10 +1572,9 @@ mod tests {
     assert_eq!(commit_calls(&fixture.reference), commits_before);
 
     // A grant for another subject is never adopted locally.
-    let foreign_signing = scripted_signing(78);
     let foreign_identity = crate::identity::records::LocalIdentity::new(
       node(78_000),
-      PublicKey::from_bytes(foreign_signing.verifying_key().to_bytes()),
+      scripted_public_key(78),
       crate::KeyOperationId::parse("keyop-500000000000000000000").unwrap(),
       crate::KeyHandle::from_provider_bytes(Arc::from(&b"foreign-handle"[..])).unwrap(),
     );
@@ -1599,7 +1598,7 @@ mod tests {
     );
 
     // The issuer rebinding to a different key fails closed.
-    let other_key = PublicKey::from_bytes(scripted_signing(79).verifying_key().to_bytes());
+    let other_key = scripted_public_key(79);
     let rebound = signed_grant(
       &issuer_signing,
       issuer,
@@ -1623,10 +1622,9 @@ mod tests {
 
   /// A grant signed by the issuer over (subject = local identity).
   fn signed_grant(
-    issuer_signing: &ed25519_dalek::SigningKey, issuer: crate::NodeId,
+    issuer_signing: &ScriptedSigningKey, issuer: crate::NodeId,
     identity: &crate::identity::records::LocalIdentity, entropy: &SequenceEntropy,
   ) -> MergeGrant {
-    use ed25519_dalek::Signer as _;
     let merge = MergeId::generate(entropy).unwrap();
     let generation = GenerationId::generate(entropy).unwrap();
     let body = MergeGrant::encode_signed_body(
@@ -1647,7 +1645,7 @@ mod tests {
       identity.public_key().clone(),
       issuer,
       generation,
-      crate::Signature::from_bytes(signature.to_bytes()),
+      signature,
     )
   }
 

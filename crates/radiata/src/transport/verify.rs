@@ -83,23 +83,13 @@ impl ServerCertVerifier for BootstrapCertVerifier {
   }
 
   fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-    // TLS 1.3 CertificateVerify schemes only; TLS 1.2 RSA-PKCS1 and SHA-1
-    // schemes are never advertised even though the provider lists them.
+    // The listener leaf certificate is ML-DSA-65: advertise only the
+    // matching TLS 1.3 signature scheme and refuse every classical scheme.
     self
       .supported
       .supported_schemes()
       .into_iter()
-      .filter(|scheme| {
-        matches!(
-          scheme,
-          SignatureScheme::ED25519
-            | SignatureScheme::ECDSA_NISTP256_SHA256
-            | SignatureScheme::ECDSA_NISTP384_SHA384
-            | SignatureScheme::RSA_PSS_SHA256
-            | SignatureScheme::RSA_PSS_SHA384
-            | SignatureScheme::RSA_PSS_SHA512
-        )
-      })
+      .filter(|scheme| matches!(scheme, SignatureScheme::ML_DSA_65))
       .collect()
   }
 }
@@ -185,12 +175,16 @@ mod tests {
           | SignatureScheme::RSA_PKCS1_SHA512
           | SignatureScheme::ECDSA_SHA1_Legacy
           | SignatureScheme::RSA_PKCS1_SHA1
+          | SignatureScheme::ECDSA_NISTP256_SHA256
+          | SignatureScheme::ECDSA_NISTP384_SHA384
+          | SignatureScheme::RSA_PSS_SHA256
+          | SignatureScheme::RSA_PSS_SHA384
+          | SignatureScheme::RSA_PSS_SHA512
       ));
     }
-    assert!(
-      verifier
-        .supported_verify_schemes()
-        .contains(&SignatureScheme::ED25519)
+    assert_eq!(
+      verifier.supported_verify_schemes(),
+      vec![SignatureScheme::ML_DSA_65]
     );
   }
 }

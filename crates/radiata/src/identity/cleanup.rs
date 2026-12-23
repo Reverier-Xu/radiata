@@ -77,8 +77,9 @@ pub(crate) const FAMILIES: &[crate::storage::families::MetadataFamily] = &[
   ),
 ];
 use crate::{
-  CommitOutcome, Error, LabelSet, NodeId, ProviderErrorContext, ProviderErrorKind, PublicKey,
-  Result, Signature, StoreKey, StoreNamespace, StoreOperation, TaskOutput, TransactionId,
+  CommitOutcome, CryptoRegistry, Error, LabelSet, NodeId, ProviderErrorContext, ProviderErrorKind,
+  PublicKey, Result, Signature, StoreKey, StoreNamespace, StoreOperation, TaskOutput,
+  TransactionId,
   api::Entropy,
   identity::{records::skip_none, trust::store::trusted_bindings},
   provider::{KeyProvider, StoreSnapshot, commit_verdict, snapshot_expectation},
@@ -156,7 +157,12 @@ impl CleanupRecord {
 
   /// Verifies the issuer signature against `issuer_key` (the issuer's
   /// permanently retained binding).
+  #[cfg_attr(not(any(test, fuzzing)), allow(dead_code))]
   pub(crate) fn verify(&self, issuer_key: &PublicKey) -> Result<()> {
+    self.verify_with(issuer_key, &CryptoRegistry::builtin())
+  }
+
+  pub(crate) fn verify_with(&self, issuer_key: &PublicKey, crypto: &CryptoRegistry) -> Result<()> {
     verify_strict(
       CLEANUP_RECORD_DOMAIN,
       &Self::encode_signed_body(
@@ -168,6 +174,7 @@ impl CleanupRecord {
       issuer_key,
       &self.signature,
       "cleanup record signature",
+      crypto,
     )
   }
 }
@@ -187,8 +194,8 @@ impl records::IssuerSignedTombstone for CleanupRecord {
     self.subject_key()
   }
 
-  fn verify_issuer_signature(&self, issuer_key: &PublicKey) -> Result<()> {
-    self.verify(issuer_key)
+  fn verify_issuer_signature(&self, issuer_key: &PublicKey, crypto: &CryptoRegistry) -> Result<()> {
+    self.verify_with(issuer_key, crypto)
   }
 }
 
@@ -517,11 +524,14 @@ mod tests {
     persist_cleanup_record, sign_cleanup_record,
   };
   use crate::{
-    ErrorKind, NodeId, PublicKey, Signature,
+    ErrorKind, NodeId, PublicKey, Signature, SignatureAlgorithmId,
     identity::{
       lifecycle::{self, ensure_self_binding},
       signature::signature_message,
-      testing::{ScriptedKeys, SequenceEntropy, node, scripted_signing},
+      testing::{
+        ScriptedKeys, ScriptedSigningKey, SequenceEntropy, node, scripted_public_key,
+        scripted_signing,
+      },
       trust::store::adopt_binding,
     },
     provider::StorageFactory,
@@ -530,6 +540,10 @@ mod tests {
       families,
     },
   };
+
+  fn forged_signature() -> Signature {
+    Signature::from_bytes(SignatureAlgorithmId::ml_dsa_65(), vec![0x5A; 64]).unwrap()
+  }
 
   fn reference_factory() -> Arc<dyn StorageFactory> {
     Arc::new(ReferenceFactory::new(required_capabilities()))
@@ -634,7 +648,7 @@ mod tests {
       .await
       .unwrap();
     let subject = node(7_000);
-    let subject_key = PublicKey::from_bytes(scripted_signing(7).verifying_key().to_bytes());
+    let subject_key = scripted_public_key(7);
     adopt_binding(context.store(), entropy.as_ref(), &subject, &subject_key)
       .await
       .unwrap();
@@ -654,7 +668,7 @@ mod tests {
       subject_key.clone(),
       record.issuer().clone(),
       record.timestamp_millis(),
-      Signature::from_bytes([0x5A; 64]),
+      forged_signature(),
     );
     assert!(forged.verify(context.identity().public_key()).is_err());
   }
@@ -679,7 +693,7 @@ mod tests {
       .await
       .unwrap();
     let subject = node(7_100);
-    let subject_key = PublicKey::from_bytes(scripted_signing(71).verifying_key().to_bytes());
+    let subject_key = scripted_public_key(71);
     adopt_binding(context.store(), entropy.as_ref(), &subject, &subject_key)
       .await
       .unwrap();
@@ -715,7 +729,7 @@ mod tests {
       subject_key.clone(),
       record.issuer().clone(),
       record.timestamp_millis(),
-      Signature::from_bytes([0x5A; 64]),
+      forged_signature(),
     );
     let error = persist_cleanup_record(context.store(), entropy.as_ref(), &divergent)
       .await
@@ -728,10 +742,9 @@ mod tests {
   /// binding, exactly what a partitioned cleanup produces. The issuer's
   /// binding must be retained for the record to verify.
   fn foreign_tombstone(
-    issuer: &NodeId, signing: &ed25519_dalek::SigningKey, subject: &NodeId,
-    subject_key: &PublicKey, stamp: i64,
+    issuer: &NodeId, signing: &ScriptedSigningKey, subject: &NodeId, subject_key: &PublicKey,
+    stamp: i64,
   ) -> CleanupRecord {
-    use ed25519_dalek::Signer as _;
     let body = CleanupRecord::encode_signed_body(subject, subject_key, issuer, stamp).unwrap();
     let signature = signing.sign(&signature_message(CLEANUP_RECORD_DOMAIN, &body));
     CleanupRecord::new(
@@ -739,7 +752,7 @@ mod tests {
       subject_key.clone(),
       issuer.clone(),
       stamp,
-      Signature::from_bytes(signature.to_bytes()),
+      signature,
     )
   }
 
@@ -765,7 +778,7 @@ mod tests {
       .unwrap();
 
     let subject = node(7_600);
-    let subject_key = PublicKey::from_bytes(scripted_signing(76).verifying_key().to_bytes());
+    let subject_key = scripted_public_key(76);
     adopt_binding(context.store(), entropy.as_ref(), &subject, &subject_key)
       .await
       .unwrap();
@@ -775,7 +788,7 @@ mod tests {
       context.store(),
       entropy.as_ref(),
       &foreign,
-      &PublicKey::from_bytes(foreign_signing.verifying_key().to_bytes()),
+      &foreign_signing.public_key(),
     )
     .await
     .unwrap();
@@ -806,7 +819,7 @@ mod tests {
 
     // Delivery order two (a fresh subject, reversed): the same winner.
     let subject_two = node(7_620);
-    let subject_two_key = PublicKey::from_bytes(scripted_signing(762).verifying_key().to_bytes());
+    let subject_two_key = scripted_public_key(762);
     adopt_binding(
       context.store(),
       entropy.as_ref(),
@@ -860,8 +873,8 @@ mod tests {
     // subject-binding gate and the divergence is decided inside the
     // merge itself.
     let subject = node(7_700);
-    let bound = PublicKey::from_bytes(scripted_signing(77).verifying_key().to_bytes());
-    let other = PublicKey::from_bytes(scripted_signing(78).verifying_key().to_bytes());
+    let bound = scripted_public_key(77);
+    let other = scripted_public_key(78);
     let first = stamped_tombstone(&context, &keys, &subject, &bound, 1_000).await;
     let divergent = stamped_tombstone(&context, &keys, &subject, &other, 1_000).await;
     persist_cleanup_record(context.store(), entropy.as_ref(), &first)
@@ -904,9 +917,9 @@ mod tests {
 
     // Two cleaned subjects: one stamped before the watermark, one after.
     let stale_subject = node(7_200);
-    let stale_key = PublicKey::from_bytes(scripted_signing(72).verifying_key().to_bytes());
+    let stale_key = scripted_public_key(72);
     let fresh_subject = node(7_300);
-    let fresh_key = PublicKey::from_bytes(scripted_signing(73).verifying_key().to_bytes());
+    let fresh_key = scripted_public_key(73);
     adopt_binding(
       context.store(),
       entropy.as_ref(),
@@ -940,7 +953,7 @@ mod tests {
     // collected cleanup tombstone, so the GC's binding-retirement policy
     // meets the permanent class head-on below.
     let expelled = node(7_400);
-    let expelled_key = PublicKey::from_bytes(scripted_signing(74).verifying_key().to_bytes());
+    let expelled_key = scripted_public_key(74);
     adopt_binding(context.store(), entropy.as_ref(), &expelled, &expelled_key)
       .await
       .unwrap();
@@ -1003,7 +1016,7 @@ mod tests {
     assert_eq!(bindings.get(&expelled), Some(&expelled_key));
     let rebind = crate::identity::merge::MergeProposal::new(
       expelled.clone(),
-      PublicKey::from_bytes(scripted_signing(741).verifying_key().to_bytes()),
+      scripted_public_key(741),
       crate::identity::credential::GenerationId::generate(entropy.as_ref()).unwrap(),
       crate::identity::merge::MergeId::generate(entropy.as_ref()).unwrap(),
     );
@@ -1059,11 +1072,7 @@ mod tests {
     let head_subject = node(7_500);
     for index in 0..batch as u128 {
       let subject = node(7_500 + index);
-      let subject_key = PublicKey::from_bytes(
-        scripted_signing(80 + index as u64)
-          .verifying_key()
-          .to_bytes(),
-      );
+      let subject_key = scripted_public_key(80 + index as u64);
       let fresh = stamped_tombstone(&context, &keys, &subject, &subject_key, 9_000).await;
       persist_cleanup_record(context.store(), entropy.as_ref(), &fresh)
         .await
@@ -1073,11 +1082,7 @@ mod tests {
     // The stale tail: one tombstone stamped before the watermark under
     // the next-larger subject key, behind the entire fresh head.
     let stale_subject = node(7_500 + batch as u128);
-    let stale_key = PublicKey::from_bytes(
-      scripted_signing(80 + batch as u64)
-        .verifying_key()
-        .to_bytes(),
-    );
+    let stale_key = scripted_public_key(80 + batch as u64);
     let stale = stamped_tombstone(&context, &keys, &stale_subject, &stale_key, 1_000).await;
     persist_cleanup_record(context.store(), entropy.as_ref(), &stale)
       .await
@@ -1127,7 +1132,7 @@ mod tests {
       .unwrap();
 
     let subject = node(7_800);
-    let old_key = PublicKey::from_bytes(scripted_signing(78).verifying_key().to_bytes());
+    let old_key = scripted_public_key(78);
     adopt_binding(context.store(), entropy.as_ref(), &subject, &old_key)
       .await
       .unwrap();
@@ -1173,7 +1178,7 @@ mod tests {
     // The revival path: a fresh merge (the join credential's durable
     // commit) installs the new binding and the node authenticates under
     // it: the only resurrection the contract allows.
-    let new_key = PublicKey::from_bytes(scripted_signing(79).verifying_key().to_bytes());
+    let new_key = scripted_public_key(79);
     let rebind = MergeProposal::new(
       subject.clone(),
       new_key.clone(),
@@ -1235,9 +1240,9 @@ mod tests {
     // both families.
     let leaver = node(7_850);
     let leaver_signing = scripted_signing(785);
-    let leaver_key = PublicKey::from_bytes(leaver_signing.verifying_key().to_bytes());
+    let leaver_key = leaver_signing.public_key();
     let cleaned = node(7_860);
-    let cleaned_key = PublicKey::from_bytes(scripted_signing(786).verifying_key().to_bytes());
+    let cleaned_key = scripted_public_key(786);
     adopt_binding(context.store(), entropy.as_ref(), &leaver, &leaver_key)
       .await
       .unwrap();
@@ -1245,7 +1250,6 @@ mod tests {
       .await
       .unwrap();
     let leave_record = {
-      use ed25519_dalek::Signer as _;
       let body =
         crate::identity::leave::LeaveRecord::encode_signed_body(&leaver, &leaver_key, 1_000)
           .unwrap();
@@ -1253,12 +1257,7 @@ mod tests {
         crate::identity::leave::LEAVE_RECORD_DOMAIN,
         &body,
       ));
-      crate::identity::leave::LeaveRecord::new(
-        leaver.clone(),
-        leaver_key.clone(),
-        1_000,
-        crate::Signature::from_bytes(signature.to_bytes()),
-      )
+      crate::identity::leave::LeaveRecord::new(leaver.clone(), leaver_key.clone(), 1_000, signature)
     };
     crate::identity::leave::persist_leave_record(context.store(), entropy.as_ref(), &leave_record)
       .await

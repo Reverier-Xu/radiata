@@ -313,6 +313,7 @@ impl SessionDriver {
         credential,
         local_nonce: nonce,
         local_offer: self.offer.clone(),
+        crypto: self.context.crypto().clone(),
         channel_binding: *connection.channel_binding(),
       },
       self.handshake_registry()?,
@@ -421,6 +422,7 @@ impl SessionDriver {
         credential: Some(credential),
         local_nonce: nonce,
         local_offer: self.offer.clone(),
+        crypto: self.context.crypto().clone(),
         channel_binding: *connection.channel_binding(),
       },
       self.handshake_registry()?,
@@ -441,6 +443,7 @@ impl SessionDriver {
       identity.public_key(),
       issuer,
       issuer_key,
+      self.context.crypto(),
     )?;
     // A newly presented raw grant whose issuer is already locally revoked
     // is rejected even when its signature verifies; bindings accepted
@@ -495,6 +498,7 @@ impl SessionDriver {
         credential: None,
         local_nonce: nonce,
         local_offer: self.offer.clone(),
+        crypto: self.context.crypto().clone(),
         channel_binding: *connection.channel_binding(),
       },
       self.handshake_registry()?,
@@ -585,7 +589,7 @@ async fn receive_kind(connection: &mut Connection, expected: HandshakeKind) -> R
 /// signature must verify against the peer's session key.
 fn decode_grant_payload(
   payload: &[u8], subject: &NodeId, subject_key: &PublicKey, issuer: &NodeId,
-  issuer_key: &PublicKey,
+  issuer_key: &PublicKey, crypto: &crate::CryptoRegistry,
 ) -> Result<MergeGrant> {
   let grant =
     MergeGrant::decode(payload).map_err(|_| Error::authentication_failed("merge grant"))?;
@@ -596,7 +600,7 @@ fn decode_grant_payload(
   {
     return Err(Error::authentication_failed("merge grant"));
   }
-  grant.verify(issuer_key)?;
+  grant.verify_with(issuer_key, crypto)?;
   Ok(grant)
 }
 

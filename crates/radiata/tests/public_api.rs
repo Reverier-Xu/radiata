@@ -16,6 +16,8 @@ use std::{
   time::Duration,
 };
 
+mod common;
+
 use radiata::{
   BoxFuture, CommitOutcome, CommitReceipt, ConnectivityStatus, CreatedKey,
   DeclareInterruptedTransactionUncommitted, DeliveryAck, Digest, Endpoint, EventOptions,
@@ -51,10 +53,11 @@ fn boundary_values_construct_parse_and_round_trip() {
   let digest = Digest::from_bytes([7; 32]);
   assert_eq!(digest.as_bytes(), &[7; 32]);
 
-  let public_key = radiata::PublicKey::from_bytes([9; 32]);
+  let algorithm = radiata::SignatureAlgorithmId::ml_dsa_65();
+  let public_key = radiata::PublicKey::from_bytes(algorithm.clone(), vec![9; 32]).unwrap();
   assert_eq!(public_key.as_bytes(), &[9; 32]);
 
-  let signature = Signature::from_bytes([11; 64]);
+  let signature = Signature::from_bytes(algorithm, vec![11; 64]).unwrap();
   assert_eq!(signature.as_bytes(), &[11; 64]);
 
   let endpoint = Endpoint::parse("wss://127.0.0.1:0").unwrap();
@@ -147,11 +150,11 @@ fn page_specs_and_cursors() {
 // -------------------------------------------------------- provider traits
 
 /// An external key provider implementing the complete open SPI with real
-/// Ed25519 custody: deterministic keys from fixed seeds, exact handle
+/// ML-DSA-65 custody: deterministic keys from fixed seeds, exact handle
 /// records, and genuine signatures (the merge protocol verifies them).
 #[derive(Debug, Default)]
 struct PubKeys {
-  records: Mutex<std::collections::BTreeMap<Vec<u8>, ed25519_dalek::SigningKey>>,
+  records: Mutex<std::collections::BTreeMap<Vec<u8>, common::ScriptedSigningKey>>,
   counter: Mutex<u64>,
 }
 
@@ -160,7 +163,7 @@ impl PubKeys {
     Arc::new(Self::default())
   }
 
-  fn signing_for(&self, handle_bytes: &[u8]) -> ed25519_dalek::SigningKey {
+  fn signing_for(&self, handle_bytes: &[u8]) -> common::ScriptedSigningKey {
     let mut records = self.records.lock().unwrap();
     if let Some(signing) = records.get(handle_bytes) {
       return signing.clone();
@@ -169,7 +172,7 @@ impl PubKeys {
     *index += 1;
     let mut seed = [0_u8; 32];
     seed[..8].copy_from_slice(&index.to_be_bytes());
-    let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let signing = common::ScriptedSigningKey::from_seed(seed);
     records.insert(handle_bytes.to_vec(), signing.clone());
     signing
   }
@@ -178,13 +181,13 @@ impl PubKeys {
 impl KeyProvider for PubKeys {
   fn capabilities(&self) -> KeyCapabilities {
     KeyCapabilities::new()
-      .ed25519(true)
+      .signature_algorithm(radiata::SignatureAlgorithmId::ml_dsa_65())
       .reconciliation(true)
       .deletion(true)
   }
 
-  fn create_ed25519<'a>(
-    &'a self, operation: &'a KeyOperationId,
+  fn create<'a>(
+    &'a self, operation: &'a KeyOperationId, _algorithm: radiata::SignatureAlgorithmId,
   ) -> BoxFuture<'a, Result<KeyCreateState>> {
     Box::pin(async move {
       let handle_bytes = operation.as_str().as_bytes().to_vec();
@@ -192,7 +195,7 @@ impl KeyProvider for PubKeys {
       let signing = self.signing_for(&handle_bytes);
       Ok(KeyCreateState::Present(CreatedKey::new(
         handle,
-        radiata::PublicKey::from_bytes(signing.verifying_key().to_bytes()),
+        signing.public_key(),
       )))
     })
   }
@@ -210,7 +213,7 @@ impl KeyProvider for PubKeys {
       let signing = self.signing_for(operation.as_str().as_bytes());
       Ok(KeyCreateState::Present(CreatedKey::new(
         handle,
-        radiata::PublicKey::from_bytes(signing.verifying_key().to_bytes()),
+        signing.public_key(),
       )))
     })
   }
@@ -218,9 +221,7 @@ impl KeyProvider for PubKeys {
   fn public_key<'a>(&'a self, handle: &'a KeyHandle) -> BoxFuture<'a, Result<radiata::PublicKey>> {
     Box::pin(async move {
       let signing = self.signing_for(handle.expose_provider_handle());
-      Ok(radiata::PublicKey::from_bytes(
-        signing.verifying_key().to_bytes(),
-      ))
+      Ok(signing.public_key())
     })
   }
 
@@ -228,9 +229,8 @@ impl KeyProvider for PubKeys {
     &'a self, handle: &'a KeyHandle, message: &'a [u8],
   ) -> BoxFuture<'a, Result<Signature>> {
     Box::pin(async move {
-      use ed25519_dalek::Signer as _;
       let signing = self.signing_for(handle.expose_provider_handle());
-      Ok(Signature::from_bytes(signing.sign(message).to_bytes()))
+      Ok(signing.sign(message))
     })
   }
 
@@ -1034,7 +1034,7 @@ async fn facade_signatures_type_check() {
 /// The built-in file-backed key store is externally drivable: the
 /// adapter constructor hands back the open `KeyProvider` trait object,
 /// and a real directory backs create/replay/reconcile/delete plus the
-/// strict Ed25519 verification the runtime performs.
+/// strict ML-DSA-65 verification the runtime performs.
 #[cfg(unix)]
 #[tokio::test]
 async fn file_key_store_is_externally_drivable() {
@@ -1043,7 +1043,10 @@ async fn file_key_store_is_externally_drivable() {
   let operation = KeyOperationId::parse("keyop-0000000000000000000f1").unwrap();
   let message = b"built-in key store strict message";
 
-  let created = store.create_ed25519(&operation).await.unwrap();
+  let created = store
+    .create(&operation, radiata::SignatureAlgorithmId::ml_dsa_65())
+    .await
+    .unwrap();
   let created = match created {
     KeyCreateState::Present(created) => created,
     other => panic!("expected Present, got {other:?}"),
@@ -1052,15 +1055,16 @@ async fn file_key_store_is_externally_drivable() {
   assert_eq!(public_key.as_bytes(), created.public_key().as_bytes());
 
   let signature = store.sign(created.handle(), message).await.unwrap();
-  let verifying = ed25519_dalek::VerifyingKey::from_bytes(public_key.as_bytes()).unwrap();
-  verifying
-    .verify_strict(
-      message,
-      &ed25519_dalek::Signature::from_bytes(signature.as_bytes()),
-    )
+  radiata::CryptoRegistry::builtin()
+    .signature_scheme(&radiata::SignatureAlgorithmId::ml_dsa_65())
+    .unwrap()
+    .verify(&public_key, message, &signature)
     .unwrap();
 
-  let replayed = store.create_ed25519(&operation).await.unwrap();
+  let replayed = store
+    .create(&operation, radiata::SignatureAlgorithmId::ml_dsa_65())
+    .await
+    .unwrap();
   let replayed = match replayed {
     KeyCreateState::Present(replayed) => replayed,
     other => panic!("expected Present, got {other:?}"),
@@ -1091,21 +1095,25 @@ async fn ephemeral_key_store_is_externally_drivable() {
     store.reconcile_create(&operation).await.unwrap(),
     KeyCreateState::Absent
   ));
-  let created = store.create_ed25519(&operation).await.unwrap();
+  let created = store
+    .create(&operation, radiata::SignatureAlgorithmId::ml_dsa_65())
+    .await
+    .unwrap();
   let created = match created {
     KeyCreateState::Present(created) => created,
     other => panic!("expected Present, got {other:?}"),
   };
   let signature = store.sign(created.handle(), message).await.unwrap();
-  let verifying = ed25519_dalek::VerifyingKey::from_bytes(created.public_key().as_bytes()).unwrap();
-  verifying
-    .verify_strict(
-      message,
-      &ed25519_dalek::Signature::from_bytes(signature.as_bytes()),
-    )
+  radiata::CryptoRegistry::builtin()
+    .signature_scheme(&radiata::SignatureAlgorithmId::ml_dsa_65())
+    .unwrap()
+    .verify(created.public_key(), message, &signature)
     .unwrap();
 
-  let replayed = store.create_ed25519(&operation).await.unwrap();
+  let replayed = store
+    .create(&operation, radiata::SignatureAlgorithmId::ml_dsa_65())
+    .await
+    .unwrap();
   let replayed = match replayed {
     KeyCreateState::Present(replayed) => replayed,
     other => panic!("expected Present, got {other:?}"),

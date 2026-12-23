@@ -5,7 +5,7 @@
 //! conditional all-or-nothing commits, receipt reconciliation, exclusive
 //! lifetime locking, and checked revision exhaustion) so integration tests
 //! exercise the runtime through the exact provider contract. The scripted
-//! key provider derives deterministic ed25519 keys from fixed seeds and
+//! key provider derives deterministic ML-DSA-65 keys from fixed seeds and
 //! records every call for exact-order assertions.
 #![allow(dead_code)]
 
@@ -18,14 +18,16 @@ use std::{
   time::Duration,
 };
 
-use ed25519_dalek::{Signer, SigningKey};
 use radiata::{
-  BoxFuture, CommitOutcome, CommitReceipt, CreatedKey, Digest, DurabilityLevel, Error,
-  KeyCapabilities, KeyCreateState, KeyDeleteState, KeyHandle, KeyOperationId, ProviderErrorContext,
-  ProviderErrorKind, PublicKey, QualifiedTag, ReconcileOutcome, Result, Signature,
-  StoreCapabilities, StoreEntry, StoreExpectation, StoreKey, StoreNamespace, StoreOperation,
-  StoreRequirements, StoreRevision, StoreTransaction, StoreValue, TransactionId,
-  extension::{Entropy, KeyProvider, Storage, StorageFactory, StoreScan, StoreSnapshot},
+  BoxFuture, CommitOutcome, CommitReceipt, CreatedKey, CryptoRegistry, Digest, DurabilityLevel,
+  Error, KeyCapabilities, KeyCreateState, KeyDeleteState, KeyHandle, KeyOperationId,
+  ProviderErrorContext, ProviderErrorKind, PublicKey, QualifiedTag, ReconcileOutcome, Result,
+  Signature, SignatureAlgorithmId, StoreCapabilities, StoreEntry, StoreExpectation, StoreKey,
+  StoreNamespace, StoreOperation, StoreRequirements, StoreRevision, StoreTransaction, StoreValue,
+  TransactionId,
+  extension::{
+    Entropy, KeyProvider, SignatureScheme, Storage, StorageFactory, StoreScan, StoreSnapshot,
+  },
 };
 use tokio::sync::Notify;
 
@@ -920,11 +922,66 @@ pub enum CreateScript {
   ReportAbsent,
 }
 
+#[derive(Clone)]
+pub struct ScriptedSigningKey {
+  secret: Vec<u8>,
+  public: PublicKey,
+}
+
+impl std::fmt::Debug for ScriptedSigningKey {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    formatter.write_str("ScriptedSigningKey(..)")
+  }
+}
+
+impl ScriptedSigningKey {
+  pub fn from_seed(seed: [u8; 32]) -> Self {
+    let scheme = builtin_signature_scheme();
+    let public = scheme.public_key(&seed).unwrap();
+    Self {
+      secret: seed.to_vec(),
+      public,
+    }
+  }
+
+  pub fn public_key(&self) -> PublicKey {
+    self.public.clone()
+  }
+
+  pub fn sign(&self, message: &[u8]) -> Signature {
+    builtin_signature_scheme()
+      .sign(&self.secret, message)
+      .unwrap()
+  }
+}
+
+fn builtin_signature_scheme() -> Arc<dyn SignatureScheme> {
+  CryptoRegistry::builtin()
+    .signature_scheme(&SignatureAlgorithmId::ml_dsa_65())
+    .unwrap()
+}
+
 /// Derives the deterministic signing key for a fixed-seed index.
-pub fn scripted_signing(index: u64) -> SigningKey {
+pub fn scripted_signing(index: u64) -> ScriptedSigningKey {
   let mut seed = [0_u8; 32];
   seed[..8].copy_from_slice(&index.to_be_bytes());
-  SigningKey::from_bytes(&seed)
+  ScriptedSigningKey::from_seed(seed)
+}
+
+pub fn scripted_public_key(index: u64) -> PublicKey {
+  scripted_signing(index).public_key()
+}
+
+pub fn scripted_public_key_from_seed(seed: [u8; 32]) -> PublicKey {
+  ScriptedSigningKey::from_seed(seed).public_key()
+}
+
+pub fn forged_signature() -> Signature {
+  Signature::from_bytes(SignatureAlgorithmId::ml_dsa_65(), vec![0x5A; 64]).unwrap()
+}
+
+pub fn ml_dsa_65() -> SignatureAlgorithmId {
+  SignatureAlgorithmId::ml_dsa_65()
 }
 
 /// A deterministic scripted `KeyProvider` with opaque handles, configurable
@@ -937,7 +994,7 @@ pub struct ScriptedKeys {
 
 #[derive(Debug)]
 pub struct ScriptedKeyInner {
-  records: Mutex<BTreeMap<Vec<u8>, (KeyOperationId, SigningKey)>>,
+  records: Mutex<BTreeMap<Vec<u8>, (KeyOperationId, ScriptedSigningKey)>>,
   operations: Mutex<BTreeMap<KeyOperationId, Vec<u8>>>,
   calls: Mutex<Vec<KeyCall>>,
   create_script: Mutex<VecDeque<CreateScript>>,
@@ -975,7 +1032,7 @@ impl ScriptedKeys {
   pub fn full_at(base: u64) -> Self {
     let mut keys = Self::new(
       KeyCapabilities::new()
-        .ed25519(true)
+        .signature_algorithm(SignatureAlgorithmId::ml_dsa_65())
         .reconciliation(true)
         .deletion(true),
     );
@@ -1046,7 +1103,7 @@ impl ScriptedKeyInner {
       let (_, signing) = records.get(handle).unwrap();
       return CreatedKey::new(
         KeyHandle::from_provider_bytes(Arc::from(handle.clone())).unwrap(),
-        PublicKey::from_bytes(signing.verifying_key().to_bytes()),
+        signing.public_key(),
       );
     }
     let index = self.next_handle.fetch_add(1, Ordering::SeqCst) as u64;
@@ -1054,7 +1111,7 @@ impl ScriptedKeyInner {
     let handle = format!("scripted-handle-{index}").into_bytes();
     let created = CreatedKey::new(
       KeyHandle::from_provider_bytes(Arc::from(handle.clone())).unwrap(),
-      PublicKey::from_bytes(signing.verifying_key().to_bytes()),
+      signing.public_key(),
     );
     operations.insert(operation.clone(), handle.clone());
     self
@@ -1071,7 +1128,7 @@ impl ScriptedKeyInner {
     let (_, signing) = records.get(&handle).unwrap();
     Some(CreatedKey::new(
       KeyHandle::from_provider_bytes(Arc::from(handle)).unwrap(),
-      PublicKey::from_bytes(signing.verifying_key().to_bytes()),
+      signing.public_key(),
     ))
   }
 }
@@ -1079,11 +1136,11 @@ impl ScriptedKeyInner {
 impl KeyProvider for ScriptedKeys {
   fn capabilities(&self) -> KeyCapabilities {
     self.inner.push_event("key-capabilities");
-    self.capabilities
+    self.capabilities.clone()
   }
 
-  fn create_ed25519<'a>(
-    &'a self, operation: &'a KeyOperationId,
+  fn create<'a>(
+    &'a self, operation: &'a KeyOperationId, _algorithm: SignatureAlgorithmId,
   ) -> BoxFuture<'a, Result<KeyCreateState>> {
     self.inner.push_event("create");
     self.inner.push_call(KeyCall::Create(operation.clone()));
@@ -1148,7 +1205,7 @@ impl KeyProvider for ScriptedKeys {
         .lock()
         .unwrap()
         .get(handle.expose_provider_handle())
-        .map(|(_, signing)| PublicKey::from_bytes(signing.verifying_key().to_bytes()))
+        .map(|(_, signing)| signing.public_key())
         .ok_or_else(|| {
           Error::provider(
             ProviderErrorKind::Internal,
@@ -1170,7 +1227,7 @@ impl KeyProvider for ScriptedKeys {
       .lock()
       .unwrap()
       .get(handle.expose_provider_handle())
-      .map(|(_, signing)| Signature::from_bytes(signing.sign(message).to_bytes()))
+      .map(|(_, signing)| signing.sign(message))
       .ok_or_else(|| Error::provider(ProviderErrorKind::Internal, ProviderErrorContext::KeySign));
     Box::pin(async move { result })
   }

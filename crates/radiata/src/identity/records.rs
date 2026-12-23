@@ -10,8 +10,8 @@ use super::{
   signature::{MERGE_GRANT_DOMAIN, signature_message, verify_strict},
 };
 use crate::{
-  BoxFuture, Error, KeyHandle, KeyOperationId, NodeId, PublicKey, Result, Signature,
-  StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreRevision, StoreValue,
+  BoxFuture, CryptoRegistry, Error, KeyHandle, KeyOperationId, NodeId, PublicKey, Result,
+  Signature, StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreRevision, StoreValue,
   TransactionId,
   api::Entropy,
   hex,
@@ -60,8 +60,6 @@ impl JournalPurpose {
   }
 }
 
-const ED25519_ALGORITHM: &str = "radiata.woooo.tech/crypto/ed25519";
-
 pub(crate) const LOCAL_IDENTITY_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/local-identity";
 pub(crate) const KEY_CREATION_INTENT_SCHEMA: &str =
   "radiata.woooo.tech/schemas/v1/key-creation-intent";
@@ -81,7 +79,7 @@ pub(crate) const IDENTITY_BINDING_NAMESPACE: &str =
 pub(crate) const CREDENTIAL_USE_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/credential-use";
 /// Committed merge grant per credential.
 pub(crate) const MERGE_GRANT_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/merge-grant";
-/// Pending Ed25519 key creation intent per operation.
+/// Pending key creation intent per operation.
 pub(crate) const KEY_CREATION_INTENT_NAMESPACE: &str =
   "radiata.woooo.tech/metadata/v1/key-creation-intent";
 /// Pending key deletion intent per provider handle.
@@ -150,12 +148,12 @@ pub(crate) const FAMILIES: &[families::MetadataFamily] = &[
 ];
 
 const SINGLETON_KEY: &str = "self";
-const RECORD_LIMITS: CborLimits = CborLimits::new(1, 16, 1_024);
+const RECORD_LIMITS: CborLimits = CborLimits::new(1, 16, 16_384);
 
 /// Canonical-decoder bounds shared by every flat issuer-signed tombstone
 /// record (the revocation, leave, and cleanup records): one map-entry
-/// budget, eight inter-array values, 1 KiB body.
-pub(crate) const FLAT_RECORD_LIMITS: CborLimits = CborLimits::new(1, 8, 1_024);
+/// budget, eight inter-array values, 16 KiB body.
+pub(crate) const FLAT_RECORD_LIMITS: CborLimits = CborLimits::new(1, 8, 16_384);
 
 fn store_key(bytes: &[u8]) -> StoreKey {
   StoreKey::new(Arc::from(bytes))
@@ -507,7 +505,7 @@ pub(crate) trait IssuerSignedTombstone {
   /// The exact subject key the tombstone pins.
   fn pinned_subject_key(&self) -> &PublicKey;
   /// Verifies the issuer signature against `issuer_key`.
-  fn verify_issuer_signature(&self, issuer_key: &PublicKey) -> Result<()>;
+  fn verify_issuer_signature(&self, issuer_key: &PublicKey, crypto: &CryptoRegistry) -> Result<()>;
 }
 
 /// The retained-binding admission check behind the cleanup and
@@ -526,7 +524,7 @@ pub(crate) async fn verify_retained_bindings<T: IssuerSignedTombstone>(
     .get(record.issuer_node())
     .cloned()
     .ok_or_else(|| Error::not_trusted(issuer_context))?;
-  record.verify_issuer_signature(&issuer_key)?;
+  record.verify_issuer_signature(&issuer_key, store.crypto())?;
   if let Some(bound) = bindings.get(record.subject_node())
     && bound != record.pinned_subject_key()
   {
@@ -564,14 +562,13 @@ canonical_record! {
   wire LocalIdentityWire for LocalIdentity vis [pub(crate)] {
     schema LOCAL_IDENTITY_SCHEMA,
     version u64 RECORD_VERSION,
-    algorithm #[n(4)] (String) ED25519_ALGORITHM, algorithm_err "identity record algorithm",
     limits RECORD_LIMITS,
     decode [canonical "identity record canonical form", schema_err "identity record schema", version_err "identity record version"]
     fields {
       #[n(2)] node = node_id: String => node()
       #[n(3)] public_key = public_key: ByteVec => key32("identity public key")
-      #[n(5)] operation = key_operation_id: String => text(KeyOperationId)
-      #[n(6)] handle = key_handle: ByteVec => handle()
+      #[n(4)] operation = key_operation_id: String => text(KeyOperationId)
+      #[n(5)] handle = key_handle: ByteVec => handle()
     }
   }
 }
@@ -637,7 +634,6 @@ canonical_record! {
   wire KeyCreationIntentWire for KeyCreationIntent vis [pub(crate)] {
     schema KEY_CREATION_INTENT_SCHEMA,
     version u64 RECORD_VERSION,
-    algorithm #[n(5)] (String) ED25519_ALGORITHM, algorithm_err "identity record algorithm",
     limits RECORD_LIMITS,
     decode [canonical "identity record canonical form", schema_err "identity record schema", version_err "identity record version"]
     construct new,
@@ -645,8 +641,8 @@ canonical_record! {
       #[n(2)] operation = operation: String => text(KeyOperationId)
       #[n(3)] intended_node = intended_node: String => node()
       #[n(4)] purpose = purpose: String => str()
-      #[n(6)] transaction = transaction: String => text(TransactionId)
-      #[n(7)] base_revision = base_revision: ByteVec => revision()
+      #[n(5)] transaction = transaction: String => text(TransactionId)
+      #[n(6)] base_revision = base_revision: ByteVec => revision()
     }
   }
 }
@@ -884,7 +880,6 @@ canonical_record! {
   wire IdentityBindingWire for IdentityBinding vis [pub(crate)] {
     schema IDENTITY_BINDING_SCHEMA,
     version u64 RECORD_VERSION,
-    algorithm #[n(4)] (String) ED25519_ALGORITHM, algorithm_err "identity record algorithm",
     limits RECORD_LIMITS,
     decode [canonical "identity record canonical form", schema_err "identity record schema", version_err "identity record version"]
     fields {
@@ -1054,13 +1049,19 @@ impl MergeGrant {
     )
   }
 
+  #[cfg_attr(not(any(test, fuzzing)), allow(dead_code))]
   pub(crate) fn verify(&self, issuer_key: &PublicKey) -> Result<()> {
+    self.verify_with(issuer_key, &CryptoRegistry::builtin())
+  }
+
+  pub(crate) fn verify_with(&self, issuer_key: &PublicKey, crypto: &CryptoRegistry) -> Result<()> {
     verify_strict(
       MERGE_GRANT_DOMAIN,
       &self.signed_body()?,
       issuer_key,
       &self.signature,
       "merge grant signature",
+      crypto,
     )
   }
 }
@@ -1069,10 +1070,12 @@ impl MergeGrant {
 mod tests {
   use std::{collections::VecDeque, sync::Mutex};
 
-  use ed25519_dalek::{Signer, SigningKey};
-
   use super::*;
-  use crate::{ErrorKind, QualifiedTag, TransactionId, protocol::encode_canonical};
+  use crate::{
+    ErrorKind, QualifiedTag, TransactionId,
+    identity::testing::{ScriptedSigningKey, scripted_public_key_from_seed},
+    protocol::encode_canonical,
+  };
 
   const SUBJECT_NODE: &str = "node-100000000000000000000";
   const ISSUER_NODE: &str = "node-200000000000000000000";
@@ -1114,21 +1117,20 @@ mod tests {
     MergeId::parse(ADMISSION).unwrap()
   }
 
-  fn issuer_signing_key() -> SigningKey {
-    SigningKey::from_bytes(&SIGNING_SEED)
+  fn issuer_signing_key() -> ScriptedSigningKey {
+    ScriptedSigningKey::from_seed(SIGNING_SEED)
   }
 
   fn issuer_key() -> PublicKey {
-    PublicKey::from_bytes(issuer_signing_key().verifying_key().to_bytes())
+    scripted_public_key_from_seed(SIGNING_SEED)
+  }
+
+  fn subject_key() -> PublicKey {
+    scripted_public_key_from_seed(SUBJECT_KEY)
   }
 
   fn local_identity() -> LocalIdentity {
-    LocalIdentity::new(
-      node(SUBJECT_NODE),
-      PublicKey::from_bytes(SUBJECT_KEY),
-      operation(),
-      handle(),
-    )
+    LocalIdentity::new(node(SUBJECT_NODE), subject_key(), operation(), handle())
   }
 
   fn key_creation_intent() -> KeyCreationIntent {
@@ -1143,7 +1145,7 @@ mod tests {
   }
 
   fn identity_binding() -> IdentityBinding {
-    IdentityBinding::new(node(SUBJECT_NODE), PublicKey::from_bytes(SUBJECT_KEY))
+    IdentityBinding::new(node(SUBJECT_NODE), subject_key())
   }
 
   fn credential_use() -> CredentialUse {
@@ -1152,7 +1154,7 @@ mod tests {
       generation(),
       merge(),
       node(SUBJECT_NODE),
-      PublicKey::from_bytes(SUBJECT_KEY),
+      subject_key(),
     )
   }
 
@@ -1160,7 +1162,7 @@ mod tests {
     let body_bytes = MergeGrant::encode_signed_body(
       &merge(),
       &node(SUBJECT_NODE),
-      &PublicKey::from_bytes(SUBJECT_KEY),
+      &subject_key(),
       &node(ISSUER_NODE),
       &generation(),
     )
@@ -1172,10 +1174,10 @@ mod tests {
     MergeGrant::new(
       merge(),
       node(SUBJECT_NODE),
-      PublicKey::from_bytes(SUBJECT_KEY),
+      subject_key(),
       node(ISSUER_NODE),
       generation(),
-      Signature::from_bytes(signature.to_bytes()),
+      signature,
     )
   }
 
@@ -1357,26 +1359,12 @@ mod tests {
     };
     assert!(IdentityBinding::decode(&malformed_node).is_err());
 
-    let short_key = {
-      let wire_bytes = identity_binding().encode().unwrap();
-      let mut mutated = wire_bytes;
-      let key_start = mutated
-        .windows(SUBJECT_KEY.len())
-        .position(|window| window == SUBJECT_KEY)
-        .unwrap();
-      mutated[key_start] ^= 0xFF;
-      mutated
-    };
-    let decoded = IdentityBinding::decode(&short_key).unwrap();
-    assert_ne!(decoded, identity_binding());
-
     let short_public_key = encode_canonical(
       &IdentityBindingWire {
         schema: IDENTITY_BINDING_SCHEMA.to_owned(),
         record_version: RECORD_VERSION,
         node_id: SUBJECT_NODE.to_owned(),
         public_key: ByteVec::from(vec![0xA1; 31]),
-        algorithm: ED25519_ALGORITHM.to_owned(),
       },
       RECORD_LIMITS,
     )
@@ -1388,8 +1376,10 @@ mod tests {
         schema: LOCAL_IDENTITY_SCHEMA.to_owned(),
         record_version: RECORD_VERSION,
         node_id: SUBJECT_NODE.to_owned(),
-        public_key: ByteVec::from(SUBJECT_KEY.to_vec()),
-        algorithm: ED25519_ALGORITHM.to_owned(),
+        public_key: ByteVec::from(crate::identity::value::encode_tagged_bytes(
+          subject_key().algorithm(),
+          subject_key().as_bytes(),
+        )),
         key_operation_id: OPERATION.to_owned(),
         key_handle: ByteVec::from(Vec::new()),
       },
@@ -1398,18 +1388,17 @@ mod tests {
     .unwrap();
     assert!(LocalIdentity::decode(&empty_handle).is_err());
 
-    let wrong_algorithm = encode_canonical(
+    let malformed_algorithm = encode_canonical(
       &IdentityBindingWire {
         schema: IDENTITY_BINDING_SCHEMA.to_owned(),
         record_version: RECORD_VERSION,
         node_id: SUBJECT_NODE.to_owned(),
-        public_key: ByteVec::from(SUBJECT_KEY.to_vec()),
-        algorithm: "radiata.woooo.tech/crypto/ed25519ph".to_owned(),
+        public_key: ByteVec::from(vec![b'x', 0, 1]),
       },
       RECORD_LIMITS,
     )
     .unwrap();
-    assert!(IdentityBinding::decode(&wrong_algorithm).is_err());
+    assert!(IdentityBinding::decode(&malformed_algorithm).is_err());
 
     let short_generation = encode_canonical(
       &CredentialUseWire {
@@ -1419,7 +1408,10 @@ mod tests {
         generation_id: "gen-short".to_owned(),
         merge_id: ADMISSION.to_owned(),
         subject_id: SUBJECT_NODE.to_owned(),
-        subject_key: ByteVec::from(SUBJECT_KEY.to_vec()),
+        subject_key: ByteVec::from(crate::identity::value::encode_tagged_bytes(
+          subject_key().algorithm(),
+          subject_key().as_bytes(),
+        )),
       },
       RECORD_LIMITS,
     )
@@ -1436,13 +1428,13 @@ mod tests {
     let other_merge = MergeId::parse("merge-500000000000000000000").unwrap();
     let other_generation = GenerationId::parse("gen-500000000000000000000").unwrap();
     let other_node = node("node-900000000000000000000");
-    let other_key = PublicKey::from_bytes([0xB2; 32]);
+    let other_key = scripted_public_key_from_seed([0xB2; 32]);
 
     for mutated in [
       MergeGrant::new(
         other_merge,
         node(SUBJECT_NODE),
-        PublicKey::from_bytes(SUBJECT_KEY),
+        subject_key(),
         node(ISSUER_NODE),
         generation(),
         signature.clone(),
@@ -1450,7 +1442,7 @@ mod tests {
       MergeGrant::new(
         merge(),
         other_node.clone(),
-        PublicKey::from_bytes(SUBJECT_KEY),
+        subject_key(),
         node(ISSUER_NODE),
         generation(),
         signature.clone(),
@@ -1466,7 +1458,7 @@ mod tests {
       MergeGrant::new(
         merge(),
         node(SUBJECT_NODE),
-        PublicKey::from_bytes(SUBJECT_KEY),
+        subject_key(),
         other_node,
         generation(),
         signature.clone(),
@@ -1474,7 +1466,7 @@ mod tests {
       MergeGrant::new(
         merge(),
         node(SUBJECT_NODE),
-        PublicKey::from_bytes(SUBJECT_KEY),
+        subject_key(),
         node(ISSUER_NODE),
         other_generation,
         signature.clone(),
@@ -1484,11 +1476,7 @@ mod tests {
       assert_eq!(error.kind(), ErrorKind::AuthenticationFailed);
     }
 
-    let wrong_issuer_key = PublicKey::from_bytes(
-      SigningKey::from_bytes(&[0x24; 32])
-        .verifying_key()
-        .to_bytes(),
-    );
+    let wrong_issuer_key = scripted_public_key_from_seed([0x24; 32]);
     assert_eq!(
       grant.verify(&wrong_issuer_key).unwrap_err().kind(),
       ErrorKind::AuthenticationFailed

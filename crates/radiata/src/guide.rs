@@ -720,7 +720,7 @@
 //! # use radiata::extension::KeyProvider;
 //! # use radiata::{
 //! #     BoxFuture, Error, KeyCapabilities, KeyCreateState, KeyDeleteState, KeyHandle,
-//! #     KeyOperationId, PublicKey, Result, Signature,
+//! #     KeyOperationId, PublicKey, Result, Signature, SignatureAlgorithmId,
 //! # };
 //! /// A provider skeleton: replace each body with keystore calls.
 //! /// `create` is idempotent per operation id; the `reconcile_*`
@@ -730,11 +730,13 @@
 //!
 //! impl KeyProvider for MyKeyProvider {
 //!     fn capabilities(&self) -> KeyCapabilities {
-//!         KeyCapabilities::new().ed25519(true).reconciliation(true)
+//!         KeyCapabilities::new()
+//!             .signature_algorithm(SignatureAlgorithmId::ml_dsa_65())
+//!             .reconciliation(true)
 //!     }
 //!
-//!     fn create_ed25519<'a>(
-//!         &'a self, _operation: &'a KeyOperationId,
+//!     fn create<'a>(
+//!         &'a self, _operation: &'a KeyOperationId, _algorithm: SignatureAlgorithmId,
 //!     ) -> BoxFuture<'a, Result<KeyCreateState>> {
 //!         Box::pin(async { Err(Error::caller("key create not wired")) })
 //!     }
@@ -774,6 +776,27 @@
 //! must back every restart of the node, or the persisted identity cannot
 //! sign. For `file_key_store` that means the same directory,
 //! durably mounted.
+//!
+//! ## Public-key algorithms
+//!
+//! The default identity signature algorithm is ML-DSA-65
+//! (`radiata.woooo.tech/crypto/ml-dsa-65`) and the default key-encapsulation
+//! algorithm is ML-KEM-768 (`radiata.woooo.tech/crypto/ml-kem-768`), both
+//! provided by the bundled `aws-lc-rs` stack. The built-in custody adapters
+//! implement the ML-DSA-65 default; a node selects another registered
+//! algorithm with [`NodeConfig::with_signature_algorithm`].
+//!
+//! Implement [`SignatureScheme`](crate::extension::SignatureScheme) or
+//! [`KemScheme`](crate::extension::KemScheme) and register the implementation
+//! under your own algorithm domain through
+//! [`ExtensionRegistry::register_signature_scheme`](crate::ExtensionRegistry::register_signature_scheme)
+//! or
+//! [`ExtensionRegistry::register_kem_scheme`](crate::ExtensionRegistry::register_kem_scheme).
+//! The official `radiata.woooo.tech/` algorithm domain is reserved for the
+//! built-in schemes. Custom signature algorithms require a matching
+//! [`KeyProvider`](crate::extension::KeyProvider) implementation for custody;
+//! the protocol layer dispatches signature verification and record binding
+//! through the node's crypto registry.
 //!
 //! # 7. Leaving the cluster: `node.leave`
 //!

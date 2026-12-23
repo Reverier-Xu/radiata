@@ -10,8 +10,8 @@ use self::receipt::{
 #[cfg(test)]
 use crate::time::HostWallClock;
 use crate::{
-  CommitOutcome, CommitReceipt, Digest, Error, ErrorKind, ProviderErrorContext, ProviderErrorKind,
-  ReconcileOutcome, Result, StoreRequirements, StoreValue,
+  CommitOutcome, CommitReceipt, CryptoRegistry, Digest, Error, ErrorKind, ProviderErrorContext,
+  ProviderErrorKind, ReconcileOutcome, Result, StoreRequirements, StoreValue,
   identity::id::{Id, IdFamily, IdGenerator, Sealed},
   provider::{Storage, StorageFactory, StoreSnapshot},
   time::WallClock,
@@ -68,6 +68,10 @@ enum CommitState {
 #[derive(Debug)]
 pub(crate) struct MetadataStore {
   provider: Arc<dyn Storage>,
+  /// The crypto registry used to verify signed records read through this
+  /// store. Defaults to the built-in algorithms; a node installs the
+  /// registry carrying caller-registered schemes at identity open.
+  crypto: CryptoRegistry,
   state: Mutex<CommitState>,
   /// The writer exclusion: serializes every read-decide-commit section
   /// behind one permit (see [`WriterPermit`]).
@@ -226,6 +230,7 @@ impl MetadataStore {
     migration::ensure_open_schema(provider.as_ref()).await?;
     Ok(Self {
       provider,
+      crypto: CryptoRegistry::builtin(),
       state: Mutex::new(state),
       writer: tokio::sync::Mutex::new(()),
       ready_notify: tokio::sync::Notify::new(),
@@ -340,6 +345,16 @@ impl MetadataStore {
   /// store open for as long as the handle is used.
   pub(crate) fn provider(&self) -> Arc<dyn Storage> {
     self.provider.clone()
+  }
+
+  /// The store's algorithm registry for signed-record verification.
+  pub(crate) fn crypto(&self) -> &CryptoRegistry {
+    &self.crypto
+  }
+
+  /// Installs the node's algorithm registry before the store is shared.
+  pub(crate) fn set_crypto(&mut self, crypto: CryptoRegistry) {
+    self.crypto = crypto;
   }
 
   /// Acquires the writer exclusion: while held, no other caller can enter

@@ -45,10 +45,11 @@
 //!
 //! ## Deliberate exceptions
 //!
-//! - `radiata.woooo.tech/crypto/ed25519` (and the `ed25519ph` variant) names a
-//!   signature algorithm, not a versioned record contract. The algorithm
-//!   identity is part of every signed preimage; a version segment would change
-//!   the signature domain without changing the algorithm.
+//! - `radiata.woooo.tech/crypto/ml-dsa-65` and
+//!   `radiata.woooo.tech/crypto/ml-kem-768` name algorithm identities, not
+//!   versioned record contracts. The algorithm identity is part of every signed
+//!   preimage; a version segment would change the signature domain without
+//!   changing the algorithm.
 //! - Non-tag domain-separation strings keep their version in the name because
 //!   they are hashing domains, never parsed as qualified tags:
 //!   `simulation/event-stream/v2`, `failure-replay/event-stream/v2`,
@@ -107,7 +108,7 @@ use crate::{
   protocol::{
     credential::{INITIATOR_KEY_INFO, RESPONDER_KEY_INFO},
     feature::{
-      AUTH_ED25519_SESSION, DATA_MESSAGES, DIRECT_REQUEST, DIRECT_REQUEST_PROTOCOL,
+      AUTH_SIGNATURE_SESSION, DATA_MESSAGES, DIRECT_REQUEST, DIRECT_REQUEST_PROTOCOL,
       ROUTED_DELIVERY, SESSION_CORE,
     },
     handshake::{SESSION_INITIATOR_DOMAIN, SESSION_RESPONDER_DOMAIN},
@@ -251,7 +252,7 @@ pub(crate) const BUILTIN_TAGS: &[&str] = &[
   MEMBERSHIP_SYNC_PROTOCOL,
   RECONCILE_PROTOCOL,
   // features - negotiation labels (fingerprint-pinned).
-  AUTH_ED25519_SESSION,
+  AUTH_SIGNATURE_SESSION,
   DATA_MESSAGES,
   DIRECT_REQUEST,
   ROUTED_DELIVERY,
@@ -354,6 +355,7 @@ mod tests {
   /// only these: test-only modules and fixtures are out of scope by
   /// design.
   const TAG_OWNER_SOURCES: &[&str] = &[
+    "src/crypto.rs",
     "src/identity/cleanup.rs",
     "src/identity/credential.rs",
     "src/identity/leave.rs",
@@ -394,12 +396,12 @@ mod tests {
   /// production owner module, each with its documented reason.
   const UNVERSIONED_EXCEPTIONS: &[(&str, &str)] = &[
     (
-      "radiata.woooo.tech/crypto/ed25519",
+      "radiata.woooo.tech/crypto/ml-dsa-65",
       "signature algorithm identity",
     ),
     (
-      "radiata.woooo.tech/crypto/ed25519ph",
-      "signature algorithm identity",
+      "radiata.woooo.tech/crypto/ml-kem-768",
+      "key-encapsulation algorithm identity",
     ),
     (
       "radiata.woooo.tech/crypto/v1/feature-fingerprint",

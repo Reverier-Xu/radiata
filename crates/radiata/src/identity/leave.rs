@@ -39,9 +39,9 @@ use super::{
   signature::verify_strict,
 };
 use crate::{
-  CreatedKey, Error, KeyCreateState, KeyHandle, KeyOperationId, LabelSet, NodeId, PublicKey,
-  Result, Signature, StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreValue,
-  TaskOutput, TransactionId,
+  CreatedKey, CryptoRegistry, Error, KeyCreateState, KeyHandle, KeyOperationId, LabelSet, NodeId,
+  ProviderErrorContext, ProviderErrorKind, PublicKey, Result, Signature, StoreExpectation,
+  StoreKey, StoreNamespace, StoreOperation, StoreValue, TaskOutput, TransactionId,
   api::Entropy,
   protocol::CborLimits,
   provider::KeyProvider,
@@ -178,7 +178,7 @@ pub(crate) const FAMILIES: &[crate::storage::families::MetadataFamily] =
   )];
 
 /// Canonical-decoder bounds for the flat intent record.
-const INTENT_LIMITS: CborLimits = CborLimits::new(4, 8, 1024);
+const INTENT_LIMITS: CborLimits = CborLimits::new(4, 8, 16_384);
 
 const INTENT_VERSION: u16 = 1;
 const INTENT_KEY: &str = "leave";
@@ -230,7 +230,7 @@ impl LeaveIntent {
   fn new_for_test() -> Self {
     Self {
       former_node: NodeId::parse("node-000000000000000000061").unwrap(),
-      former_key: PublicKey::from_bytes([61; 32]),
+      former_key: crate::identity::testing::scripted_public_key_from_seed([61; 32]),
       former_operation: KeyOperationId::parse("keyop-000000000000000000061").unwrap(),
       former_handle: KeyHandle::from_provider_bytes(Arc::from(b"former-handle".to_vec())).unwrap(),
       replacement_node: NodeId::parse("node-000000000000000000062").unwrap(),
@@ -314,13 +314,19 @@ impl LeaveRecord {
   }
 
   /// Verifies the owner signature against the permanently retained binding.
+  #[cfg_attr(not(any(test, fuzzing)), allow(dead_code))]
   pub(crate) fn verify(&self) -> Result<()> {
+    self.verify_with(&CryptoRegistry::builtin())
+  }
+
+  pub(crate) fn verify_with(&self, crypto: &CryptoRegistry) -> Result<()> {
     verify_strict(
       LEAVE_RECORD_DOMAIN,
       &Self::encode_signed_body(&self.node, &self.public_key, self.timestamp_millis)?,
       &self.public_key,
       &self.signature,
       "leave record signature",
+      crypto,
     )
   }
 }
@@ -363,7 +369,7 @@ pub(crate) async fn persist_leave_record(
   store: &MetadataStore, entropy: &dyn Entropy, record: &LeaveRecord,
 ) -> Result<()> {
   let _permit = store.write_permit().await;
-  record.verify()?;
+  record.verify_with(store.crypto())?;
   let (binding_namespace, binding_key) = records::identity_binding_key(record.node())?;
   let snapshot = store.snapshot().await?;
   if let Some(existing) = snapshot.get(&binding_namespace, &binding_key).await? {
@@ -603,21 +609,33 @@ async fn wipe_old_metadata(
 /// id; an indeterminate provider outcome blocks pending reconciliation and
 /// never duplicates the key.
 async fn replacement_key(keys: &Arc<dyn KeyProvider>, intent: &LeaveIntent) -> Result<CreatedKey> {
+  let algorithm = intent.former_key.algorithm().clone();
   let created = match keys.reconcile_create(&intent.replacement_operation).await? {
     KeyCreateState::Present(created) => created,
-    KeyCreateState::Absent => match keys.create_ed25519(&intent.replacement_operation).await? {
-      KeyCreateState::Present(created) => created,
-      KeyCreateState::Absent => {
-        return Err(Error::not_ready("leave replacement key create"));
+    KeyCreateState::Absent => {
+      match keys
+        .create(&intent.replacement_operation, algorithm.clone())
+        .await?
+      {
+        KeyCreateState::Present(created) => created,
+        KeyCreateState::Absent => {
+          return Err(Error::not_ready("leave replacement key create"));
+        }
+        KeyCreateState::Unknown => {
+          return Err(reconcile_unknown());
+        }
       }
-      KeyCreateState::Unknown => {
-        return Err(reconcile_unknown());
-      }
-    },
+    }
     KeyCreateState::Unknown => {
       return Err(reconcile_unknown());
     }
   };
+  if created.public_key().algorithm() != &algorithm {
+    return Err(Error::provider(
+      ProviderErrorKind::Internal,
+      ProviderErrorContext::KeyPublicKey,
+    ));
+  }
   verify_provider_key(keys, created.handle(), created.public_key()).await?;
   Ok(created)
 }
@@ -872,7 +890,8 @@ mod tests {
     left_nodes, persist_leave_record, resume_if_pending, sign_leave_record, wipe_namespaces,
   };
   use crate::{
-    ErrorKind, Result, StoreExpectation, StoreOperation, StoreValue, TransactionId,
+    ErrorKind, Result, Signature, SignatureAlgorithmId, StoreExpectation, StoreOperation,
+    StoreValue, TransactionId,
     api::Entropy,
     identity::{
       lifecycle::{self, LocalIdentityContext},
@@ -881,6 +900,10 @@ mod tests {
     provider::StorageFactory,
     storage::MetadataStore,
   };
+
+  fn forged_signature() -> Signature {
+    Signature::from_bytes(SignatureAlgorithmId::ml_dsa_65(), vec![0x5A; 64]).unwrap()
+  }
 
   async fn open_store(
     factory: &Arc<dyn StorageFactory>,
@@ -971,7 +994,7 @@ mod tests {
       crate::NodeId::parse("node-000000000000000000099").unwrap(),
       record.public_key().clone(),
       record.timestamp_millis(),
-      crate::Signature::from_bytes([0x5A; 64]),
+      forged_signature(),
     );
     assert!(other.verify().is_err());
   }
@@ -1010,7 +1033,7 @@ mod tests {
       node.clone(),
       record.public_key().clone(),
       record.timestamp_millis(),
-      crate::Signature::from_bytes([0x5A; 64]),
+      forged_signature(),
     );
     let error = persist_leave_record(context.store(), entropy.as_ref(), &divergent)
       .await
@@ -1106,15 +1129,12 @@ mod tests {
   /// and never able to resurrect the old identity.
   #[tokio::test]
   async fn checkpoint_gc_retires_the_left_binding_and_refuses_late_old_key_records() {
-    use crate::{
-      PublicKey,
-      identity::{
-        credential::GenerationId,
-        lifecycle::ensure_self_binding,
-        merge::{MergeId, MergeProposal, commit_merge},
-        testing::scripted_signing,
-        trust::store::{adopt_binding, trusted_binding, trusted_bindings},
-      },
+    use crate::identity::{
+      credential::GenerationId,
+      lifecycle::ensure_self_binding,
+      merge::{MergeId, MergeProposal, commit_merge},
+      testing::{scripted_public_key, scripted_signing},
+      trust::store::{adopt_binding, trusted_binding, trusted_bindings},
     };
 
     let factory = reference_factory();
@@ -1125,25 +1145,19 @@ mod tests {
 
     let subject = node(8_100);
     let old_signing = scripted_signing(81);
-    let old_key = PublicKey::from_bytes(old_signing.verifying_key().to_bytes());
+    let old_key = old_signing.public_key();
     adopt_binding(context.store(), entropy.as_ref(), &subject, &old_key)
       .await
       .unwrap();
 
     // The owner-signed leave record pins the leaver's exact key.
     let record = {
-      use ed25519_dalek::Signer as _;
       let body = LeaveRecord::encode_signed_body(&subject, &old_key, 1_000).unwrap();
       let signature = old_signing.sign(&crate::identity::signature::signature_message(
         super::LEAVE_RECORD_DOMAIN,
         &body,
       ));
-      LeaveRecord::new(
-        subject.clone(),
-        old_key.clone(),
-        1_000,
-        crate::Signature::from_bytes(signature.to_bytes()),
-      )
+      LeaveRecord::new(subject.clone(), old_key.clone(), 1_000, signature)
     };
     persist_leave_record(context.store(), entropy.as_ref(), &record)
       .await
@@ -1215,7 +1229,7 @@ mod tests {
 
     // The revival path: a fresh merge under a new key installs the new
     // binding: the only resurrection the contract allows.
-    let new_key = PublicKey::from_bytes(scripted_signing(82).verifying_key().to_bytes());
+    let new_key = scripted_public_key(82);
     let rebind = MergeProposal::new(
       subject.clone(),
       new_key.clone(),

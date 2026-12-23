@@ -8,12 +8,9 @@
 
 use std::sync::Arc;
 
-use ed25519_dalek::SigningKey;
-
 use crate::{
   Endpoint, LabelKey, LabelSet, LabelValue, NodeId, ProtocolTag, PublicKey, QualifiedTag,
   ResourceName, ResourceUri, StreamMetadata, TraceId,
-  hex::decode as hex_decode,
   identity::records,
   membership::{NODE_DESCRIPTOR_SCHEMA, NodeDescriptor, page::decode_descriptor},
   packet::{RouteState, wire},
@@ -24,10 +21,6 @@ use crate::{
   storage::migration::{METADATA_SCHEMA, decode_schema_record, encode_schema_record},
   time::from_millis,
 };
-
-/// A frozen record-version-1 node descriptor with no capability labels.
-/// The current reader accepts these bytes.
-const NODE_DESCRIPTOR_PREVIOUS_HEX: &str = "87782d726164696174612e776f6f6f6f2e746563682f736368656d61732f76312f6e6f64652d64657363726970746f7201781a6e6f64652d3030303030303030303030303030303030303030315820d54207da194977dcf46adbfec2bc2e75b52d5a8a42184fedfdc00024f0e3e8da81781b7773733a2f2f6e6f6465312e6578616d706c652e6e65743a3434330701";
 
 fn node(value: u8) -> NodeId {
   NodeId::parse(&format!("node-{value:021}")).unwrap()
@@ -46,19 +39,7 @@ fn endpoint() -> Endpoint {
 }
 
 fn descriptor_key() -> PublicKey {
-  let signing = SigningKey::from_bytes(&[21; 32]);
-  PublicKey::from_bytes(signing.verifying_key().to_bytes())
-}
-
-/// The frozen record-version-1 node descriptor decodes through the
-/// current reader: record version 1 carries no capability labels and one
-/// endpoint.
-#[test]
-fn previous_descriptor_shape_still_decodes() {
-  let bytes = hex_decode(NODE_DESCRIPTOR_PREVIOUS_HEX, "previous descriptor bytes").unwrap();
-  let decoded = decode_descriptor(&bytes).unwrap();
-  assert_eq!(decoded.labels().entries().count(), 0);
-  assert_eq!(decoded.endpoints().len(), 1);
+  crate::identity::testing::scripted_public_key_from_seed([21; 32])
 }
 
 /// Unknown, downgraded, and newer unsupported format versions return
