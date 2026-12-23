@@ -784,7 +784,7 @@
 //! algorithm is ML-KEM-768 (`radiata.woooo.tech/crypto/ml-kem-768`), both
 //! provided by the bundled `aws-lc-rs` stack. The built-in custody adapters
 //! implement the ML-DSA-65 default; a node selects another registered
-//! algorithm with [`NodeConfig::with_signature_algorithm`].
+//! algorithm with [`crate::NodeConfig::with_signature_algorithm`].
 //!
 //! Implement [`SignatureScheme`](crate::extension::SignatureScheme) or
 //! [`KemScheme`](crate::extension::KemScheme) and register the implementation
