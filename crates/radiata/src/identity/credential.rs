@@ -43,7 +43,7 @@ crate::task::declare_core_tasks! {
 /// The non-secret observation of one issued credential generation: the
 /// expiry instant of the generation the task issued or rotated. The
 /// credential secret itself is delivered exactly once, to the first
-/// [`Task::wait`] caller: an issued credential is a value to hand out
+/// [`crate::Task::wait`] caller: an issued credential is a value to hand out
 /// once, so it never resides in the repeatedly readable table.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CredentialIssued {
