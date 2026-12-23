@@ -34,21 +34,56 @@ use std::{cmp::Ordering, collections::BTreeSet, sync::Arc};
 use minicbor::{Decode, Encode, bytes::ByteVec};
 
 use super::{
-  canonical::canonical_record,
-  lifecycle::LocalIdentityContext,
-  records,
-  records::{FLAT_RECORD_LIMITS, metadata_namespace},
-  signature::verify_strict,
+  canonical::canonical_record, lifecycle::LocalIdentityContext, records,
+  records::FLAT_RECORD_LIMITS, signature::verify_strict,
 };
 /// The durable namespace of cleanup tombstone records.
-pub(crate) use crate::storage::families::CLEANUP_NAMESPACE;
+pub(crate) const CLEANUP_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/cleanup";
+/// The durable namespace of cleanup checkpoint (GC epoch) records.
+pub(crate) const CHECKPOINT_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/cleanup-checkpoint";
+
+crate::task::declare_core_tasks! {
+  CLEANUP, TASK_CLEANUP_TAG, "radiata.woooo.tech/tasks/cleanup", Local, false, Once, Peer;
+  ISSUE_CLEANUP_CHECKPOINT, TASK_ISSUE_CLEANUP_CHECKPOINT_TAG, "radiata.woooo.tech/tasks/issue-cleanup-checkpoint", Local, false, Once, None;
+  TOMBSTONE_COLLECTION, TASK_TOMBSTONE_COLLECTION_TAG, "radiata.woooo.tech/tasks/tombstone-collection", Controller, false, Once, None;
+}
+
+/// The cleanup-checkpoint result: the issued epoch watermark.
+pub(crate) fn encode_checkpoint(watermark: i64) -> Result<TaskOutput> {
+  encode(&watermark)
+}
+
+pub(crate) fn decode_checkpoint(bytes: &[u8]) -> Result<i64> {
+  decode(bytes)
+}
+
+pub(crate) const FAMILIES: &[crate::storage::families::MetadataFamily] = &[
+  crate::storage::families::MetadataFamily::new(
+    crate::storage::families::MetadataDomain::Identity,
+    CLEANUP_NAMESPACE,
+    crate::storage::families::core_policy(
+      crate::storage::families::FamilyContest::CanonicalWinner,
+      crate::storage::families::FamilyCleanup::CheckpointCollected,
+    )
+    .with_retirement(crate::storage::families::FamilyRetirement::RetirePinnedBinding),
+  ),
+  crate::storage::families::MetadataFamily::new(
+    crate::storage::families::MetadataDomain::Identity,
+    CHECKPOINT_NAMESPACE,
+    crate::storage::families::core_policy(
+      crate::storage::families::FamilyContest::MonotoneMax,
+      crate::storage::families::FamilyCleanup::StoreHygiene,
+    ),
+  ),
+];
 use crate::{
   CommitOutcome, Error, LabelSet, NodeId, ProviderErrorContext, ProviderErrorKind, PublicKey,
-  Result, Signature, StoreKey, StoreNamespace, StoreOperation, TransactionId,
+  Result, Signature, StoreKey, StoreNamespace, StoreOperation, TaskOutput, TransactionId,
   api::Entropy,
   identity::{records::skip_none, trust::store::trusted_bindings},
   provider::{KeyProvider, StoreSnapshot, commit_verdict, snapshot_expectation},
-  storage::{MetadataStore, RowEnvelope},
+  storage::{MetadataStore, RowEnvelope, families},
+  task::output::{decode, encode},
   time::now_millis,
 };
 
@@ -233,7 +268,7 @@ pub(crate) async fn persist_cleanup_record(
   records::persist_convergent_terminal_record(
     store,
     entropy,
-    metadata_namespace(CLEANUP_NAMESPACE)?,
+    families::namespace(CLEANUP_NAMESPACE)?,
     cleanup_key(record.subject()),
     Arc::from(record.encode()?),
     "cleanup record",
@@ -246,7 +281,7 @@ pub(crate) async fn persist_cleanup_record(
 pub(crate) async fn is_cleaned(store: &MetadataStore, node: &NodeId) -> Result<bool> {
   records::key_present(
     store,
-    &metadata_namespace(CLEANUP_NAMESPACE)?,
+    &families::namespace(CLEANUP_NAMESPACE)?,
     &cleanup_key(node),
   )
   .await
@@ -260,7 +295,7 @@ pub(crate) async fn known_cleanup_records(
 ) -> Result<Vec<CleanupRecord>> {
   records::scan_decoded_records(
     store,
-    metadata_namespace(CLEANUP_NAMESPACE)?,
+    families::namespace(CLEANUP_NAMESPACE)?,
     cap,
     skip_none,
     CleanupRecord::decode,
@@ -272,7 +307,7 @@ pub(crate) async fn known_cleanup_records(
 pub(crate) async fn cleaned_nodes(store: &MetadataStore) -> Result<BTreeSet<NodeId>> {
   records::known_subjects(
     store,
-    metadata_namespace(CLEANUP_NAMESPACE)?,
+    families::namespace(CLEANUP_NAMESPACE)?,
     skip_none,
     CleanupRecord::decode,
     CleanupRecord::subject,
@@ -282,9 +317,6 @@ pub(crate) async fn cleaned_nodes(store: &MetadataStore) -> Result<BTreeSet<Node
 
 /// The durable schema of the cleanup checkpoint (GC epoch) record.
 pub(crate) const CHECKPOINT_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/cleanup-checkpoint";
-
-/// The durable namespace of cleanup checkpoint (GC epoch) records.
-pub(crate) use crate::storage::families::CHECKPOINT_NAMESPACE;
 
 canonical_record! {
   wire CheckpointWire for CleanupCheckpoint vis [pub(crate)] {
@@ -336,7 +368,7 @@ pub(crate) fn checkpoint_key() -> StoreKey {
 }
 
 fn checkpoint_namespace() -> Result<StoreNamespace> {
-  metadata_namespace(CHECKPOINT_NAMESPACE)
+  families::namespace(CHECKPOINT_NAMESPACE)
 }
 
 /// Issues a new cleanup checkpoint at the current wall clock: max-wins,
@@ -482,7 +514,7 @@ mod tests {
   use super::{
     CHECKPOINT_NAMESPACE, CLEANUP_RECORD_DOMAIN, CleanupCheckpoint, CleanupRecord, checkpoint_key,
     cleaned_nodes, is_cleaned, issue_checkpoint, known_cleanup_records, latest_checkpoint_millis,
-    metadata_namespace, persist_cleanup_record, sign_cleanup_record,
+    persist_cleanup_record, sign_cleanup_record,
   };
   use crate::{
     ErrorKind, NodeId, PublicKey, Signature,
@@ -493,7 +525,10 @@ mod tests {
       trust::store::adopt_binding,
     },
     provider::StorageFactory,
-    storage::contract::{ReferenceFactory, required_capabilities},
+    storage::{
+      contract::{ReferenceFactory, required_capabilities},
+      families,
+    },
   };
 
   fn reference_factory() -> Arc<dyn StorageFactory> {
@@ -522,7 +557,7 @@ mod tests {
     let checkpoint = CleanupCheckpoint::new(watermark, context.identity().node().clone());
     let snapshot = context.store().snapshot().await.unwrap();
     let (namespace, key) = (
-      metadata_namespace(CHECKPOINT_NAMESPACE).unwrap(),
+      families::namespace(CHECKPOINT_NAMESPACE).unwrap(),
       checkpoint_key(),
     );
     let transaction = context

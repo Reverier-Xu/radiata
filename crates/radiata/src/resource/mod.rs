@@ -27,17 +27,199 @@ use std::{cmp::Ordering, fmt, str::FromStr, sync::Arc, time::SystemTime};
 use minicbor::{Decode, Encode, bytes::ByteVec};
 
 use crate::{
-  Digest, Error, LabelKey, LabelSet, LabelValue, NodeId, QualifiedTag, Result,
+  Digest, Error, LabelKey, LabelSet, LabelValue, NodeId, PageCursor, QualifiedTag, Result,
+  TaskOutput,
   identity::signature::body_digest,
   label::validate_bounded_value,
   protocol::{
     CborLimits, decode_canonical_strict, encode_canonical,
     tag::{CATEGORY_RESOURCES, fold_tag_domain},
   },
-  time,
+  task::output::{decode, decode_field, encode},
+  time::{self, from_millis, to_millis},
+  view::page_view,
 };
 
 pub(crate) const RESOURCE_RECORD_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/resource-record";
+
+/// One public resource observation: the winning record's stable name,
+/// its reserved-plus-custom labels, and its exact tuple version.
+///
+/// A resource whose current winner is a signed removal is not observed:
+/// removal evidence stays internal, and a removed name reads as absent.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResourceView {
+  name: ResourceName,
+  labels: ResourceLabels,
+  version: ResourceVersion,
+}
+
+impl ResourceView {
+  pub fn name(&self) -> &ResourceName {
+    &self.name
+  }
+
+  pub fn labels(&self) -> &ResourceLabels {
+    &self.labels
+  }
+
+  pub fn version(&self) -> &ResourceVersion {
+    &self.version
+  }
+
+  pub(crate) fn new(name: ResourceName, labels: ResourceLabels, version: ResourceVersion) -> Self {
+    Self {
+      name,
+      labels,
+      version,
+    }
+  }
+}
+
+page_view!(
+  /// One bounded page of resource observations.
+  ResourcePage,
+  ResourceView
+);
+
+/// The outcome of one local resource mutation: the accepted
+/// signed candidate plus whether that candidate is the register's current
+/// tuple winner. Acceptance is not a promise of winning or staying
+/// current; a losing candidate stays harmless.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResourceMutationView {
+  accepted: ResourceView,
+  current_winner: bool,
+}
+
+impl ResourceMutationView {
+  /// The accepted candidate as committed (or offered) locally.
+  pub fn accepted(&self) -> &ResourceView {
+    &self.accepted
+  }
+
+  /// Whether the accepted candidate is the register's current winner.
+  pub fn is_current_winner(&self) -> bool {
+    self.current_winner
+  }
+
+  pub(crate) fn new(accepted: ResourceView, current_winner: bool) -> Self {
+    Self {
+      accepted,
+      current_winner,
+    }
+  }
+}
+
+/// The put/delete result: the accepted candidate and whether it is the
+/// register's current winner.
+pub(crate) fn encode_resource_mutation(view: &ResourceMutationView) -> Result<TaskOutput> {
+  encode(&ResourceMutationViewWire {
+    accepted: resource_view_wire(view.accepted())?,
+    current_winner: view.is_current_winner(),
+  })
+}
+
+pub(crate) fn decode_resource_mutation(bytes: &[u8]) -> Result<ResourceMutationView> {
+  let wire: ResourceMutationViewWire = decode(bytes)?;
+  Ok(ResourceMutationView::new(
+    resource_view(&wire.accepted)?,
+    wire.current_winner,
+  ))
+}
+
+#[derive(Decode, Encode)]
+#[cbor(array)]
+struct LabelWire {
+  #[n(0)]
+  key: String,
+  #[n(1)]
+  value: String,
+}
+
+#[derive(Decode, Encode)]
+#[cbor(array)]
+struct ResourceViewWire {
+  #[n(0)]
+  name: String,
+  #[n(1)]
+  resource_type: String,
+  #[n(2)]
+  uri: String,
+  #[n(3)]
+  custom: Vec<LabelWire>,
+  #[n(4)]
+  timestamp_millis: i64,
+  #[n(5)]
+  writer: String,
+  #[n(6)]
+  removal: bool,
+  #[n(7)]
+  #[cbor(with = "minicbor::bytes")]
+  digest: Vec<u8>,
+}
+
+#[derive(Decode, Encode)]
+#[cbor(array)]
+struct ResourceMutationViewWire {
+  #[n(0)]
+  accepted: ResourceViewWire,
+  #[n(1)]
+  current_winner: bool,
+}
+
+fn resource_view_wire(view: &ResourceView) -> Result<ResourceViewWire> {
+  Ok(ResourceViewWire {
+    name: view.name().as_str().to_owned(),
+    resource_type: view.labels().resource_type().as_str().to_owned(),
+    uri: view.labels().uri().as_str().to_owned(),
+    custom: label_entries(view.labels().custom_labels()),
+    timestamp_millis: to_millis(view.version().timestamp()),
+    writer: view.version().writer().as_str().to_owned(),
+    removal: view.version().is_removal(),
+    digest: view.version().digest().as_bytes().to_vec(),
+  })
+}
+
+fn resource_view(wire: &ResourceViewWire) -> Result<ResourceView> {
+  let mut labels = ResourceLabels::new(
+    decode_field(LabelValue::parse(&wire.resource_type))?,
+    decode_field(ResourceUri::parse(&wire.uri))?,
+  );
+  for entry in &wire.custom {
+    labels = decode_field(labels.custom(
+      decode_field(LabelKey::parse(&entry.key))?,
+      decode_field(LabelValue::parse(&entry.value))?,
+    ))?;
+  }
+  Ok(ResourceView::new(
+    decode_field(ResourceName::parse(&wire.name))?,
+    labels,
+    ResourceVersion::from_parts(
+      from_millis(wire.timestamp_millis),
+      decode_field(NodeId::parse(&wire.writer))?,
+      wire.removal,
+      decode_field(digest(&wire.digest))?,
+    ),
+  ))
+}
+
+fn label_entries(labels: &LabelSet) -> Vec<LabelWire> {
+  labels
+    .entries()
+    .map(|(key, value)| LabelWire {
+      key: key.as_str().to_owned(),
+      value: value.as_str().to_owned(),
+    })
+    .collect()
+}
+
+fn digest(bytes: &[u8]) -> Result<Digest> {
+  let bytes: [u8; 32] = bytes
+    .try_into()
+    .map_err(|_| Error::internal(crate::task::output::DECODE_FAILURE))?;
+  Ok(Digest::from_bytes(bytes))
+}
 
 /// The reserved label key carrying the resource type value. Core stores the
 /// caller-provided value opaquely and never assigns it meaning beyond
@@ -59,6 +241,98 @@ pub(crate) const RESERVED_RESOURCE_LABEL_KEYS: [&str; 2] =
 const RECORD_LIMITS: CborLimits = CborLimits::new(4, 256, 16 * 1024);
 
 const RECORD_VERSION: u16 = 1;
+
+/// One caller-authored resource write intent: the stable name
+/// plus its reserved and custom labels. Core stamps the wall-clock tuple
+/// and signs the candidate record when the write executes; the caller
+/// never supplies a timestamp, writer, or signature.
+pub struct ResourceWrite {
+  name: ResourceName,
+  labels: ResourceLabels,
+}
+
+impl ResourceWrite {
+  pub fn new(name: ResourceName, labels: ResourceLabels) -> Self {
+    Self { name, labels }
+  }
+
+  /// The write's stable resource name. Public so admission-time hooks
+  /// can inspect the intent before any IO runs.
+  pub const fn name(&self) -> &ResourceName {
+    &self.name
+  }
+
+  /// The write's reserved and custom labels. Public so admission-time
+  /// hooks can inspect the intent before any IO runs.
+  pub const fn labels(&self) -> &ResourceLabels {
+    &self.labels
+  }
+}
+
+/// One committed resource candidate became visible in the catalog: this
+/// node's own write or a peer-converged record applied by the reconcile
+/// plane. Emitted exactly once after the candidate's durable commit;
+/// the write's [`crate::ResourceMutationView`] reports whether a local
+/// candidate is the current winner. Aborted and indeterminate local
+/// candidates emit nothing, and restart or maintenance never replays the
+/// event. The event carries the committed record's full label space, so
+/// a subscriber (or a [`crate::SubscriptionPredicate`]) filters and
+/// reacts on labels with no register re-read.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResourceChanged {
+  resource: ResourceName,
+  labels: ResourceLabels,
+  origin: ResourceOrigin,
+  removal: bool,
+}
+
+impl ResourceChanged {
+  pub fn resource(&self) -> &ResourceName {
+    &self.resource
+  }
+
+  /// The committed record's full label space: the reserved type and URI
+  /// labels plus the custom labels.
+  pub const fn labels(&self) -> &ResourceLabels {
+    &self.labels
+  }
+
+  /// Whether this node wrote the candidate or applied it from a peer.
+  pub const fn origin(&self) -> ResourceOrigin {
+    self.origin
+  }
+
+  /// Whether the winning record is a removal.
+  pub const fn removal(&self) -> bool {
+    self.removal
+  }
+
+  pub(crate) const fn new(
+    resource: ResourceName, labels: ResourceLabels, origin: ResourceOrigin, removal: bool,
+  ) -> Self {
+    Self {
+      resource,
+      labels,
+      origin,
+      removal,
+    }
+  }
+}
+
+/// Where a committed resource candidate that produced
+/// [`ResourceChanged`] came from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ResourceOrigin {
+  /// This node's own write effect committed the candidate.
+  Local,
+  /// A peer's record applied through the reconcile plane.
+  Remote,
+}
+
+impl crate::operation::private::Sealed for ResourceChanged {}
+
+impl crate::operation::Event for ResourceChanged {}
 
 /// A stable canonical resource name (`<domain>/resources/<name>`).
 ///

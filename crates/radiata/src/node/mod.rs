@@ -19,7 +19,7 @@ pub use api::{
 };
 pub use builder::NodeBuilder;
 pub(crate) use event::EventHub;
-pub use event::{EventOptions, EventReceive, EventSubscription};
+pub use event::{EventOptions, EventReceive, EventSubscription, TaggedEvent};
 pub use handle::NodeHandle;
 pub use predicate::SubscriptionPredicate;
 pub use revision::MemberRevision;

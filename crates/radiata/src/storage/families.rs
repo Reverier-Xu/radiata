@@ -1,64 +1,12 @@
 //! The backend-neutral catalog of core metadata families.
 //!
-//! Every namespace a metadata backend must persist is defined here in one
-//! place and re-exported by the domain that owns its record encodings. The
-//! all-family storage contract lane iterates this catalog, so a family
-//! added anywhere in the crate is pulled into the shared snapshot, scan,
-//! transaction, reconcile, and capability contract as soon as its
-//! namespace appears here.
+//! Each concrete family declaration (namespace, owning domain, declared
+//! policy) lives in the module that owns the record encodings; this module
+//! provides the family/policy abstractions and composes the domain slices
+//! into one catalog for the storage contract, the write admission seam,
+//! the leave wipe, and the sweeps.
 
 use crate::{Error, QualifiedTag, Result, StoreNamespace, protocol::tag::CATEGORY_METADATA};
-
-/// Local identity singleton record.
-pub(crate) const LOCAL_IDENTITY_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/local-identity";
-/// One immutable node-to-key identity binding per node.
-pub(crate) const IDENTITY_BINDING_NAMESPACE: &str =
-  "radiata.woooo.tech/metadata/v1/identity-binding";
-/// Single-use credential use evidence per issuer generation.
-pub(crate) const CREDENTIAL_USE_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/credential-use";
-/// Committed merge grant per credential.
-pub(crate) const MERGE_GRANT_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/merge-grant";
-/// Pending Ed25519 key creation intent per operation.
-pub(crate) const KEY_CREATION_INTENT_NAMESPACE: &str =
-  "radiata.woooo.tech/metadata/v1/key-creation-intent";
-/// Pending key deletion intent per provider handle.
-pub(crate) const KEY_DELETION_INTENT_NAMESPACE: &str =
-  "radiata.woooo.tech/metadata/v1/key-deletion-intent";
-/// Committed key deletion outcome per provider handle.
-pub(crate) const KEY_DELETED_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/key-deleted";
-/// Custodial Ed25519 seed material per custody operation: the default
-/// [`crate::keys::metadata::MetadataKeyStore`]'s durable artifact, one row per
-/// operation id. Swept only by the provider's own deletion flow, never
-/// by a domain wipe.
-pub(crate) const KEY_SEED_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/key-seed";
-/// Local authorization revocation per exact subject binding.
-pub(crate) const REVOCATION_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/revocation";
-/// Cleanup checkpoint GC epoch marker, max-wins by watermark.
-pub(crate) const CHECKPOINT_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/cleanup-checkpoint";
-/// In-progress active-leave intent.
-pub(crate) const LEAVE_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/leave";
-/// One issuer-signed dead-node cleanup tombstone per subject.
-pub(crate) const CLEANUP_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/cleanup";
-/// Owner-revision-marked node descriptor per node.
-pub(crate) const NODE_DESCRIPTOR_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/node-descriptor";
-/// One multiwriter generic resource register per resource name.
-pub(crate) const RESOURCE_RECORD_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/resource-record";
-/// The durable resource change feed: one monotonic head counter plus one
-/// entry per committed resource change, in `resourceVersion` order.
-pub(crate) const RESOURCE_CHANGE_FEED_NAMESPACE: &str =
-  "radiata.woooo.tech/metadata/v1/resource-change-feed";
-/// Bounded route-trace metadata per trace.
-pub(crate) const TRACE_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/route-trace";
-/// Durable node-local trigger declarations (time and event trigger
-/// rows). Written only through the core-verb entry, and the reconcile
-/// plane owns no lane for the family, so the rows never replicate.
-pub(crate) const TRIGGER_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/trigger";
-/// Durable pending-transaction journal record per transaction.
-pub(crate) const PENDING_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/pending-transaction";
-/// Storage-internal receipt markers and reference anchors.
-pub(crate) const INTERNAL_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/receipt-internal";
-/// The store's current logical schema version record.
-pub(crate) const SCHEMA_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/store-schema";
 
 /// Parses one catalog family tag into its provider namespace: the single
 /// constant-to-namespace conversion for the catalog. The tag grammar
@@ -98,15 +46,52 @@ pub(crate) fn validate_cleanup_policy_label(value: &str) -> Result<()> {
 /// through the catalog itself (iterate [`metadata_families`]).
 pub(crate) use catalog::{
   FamilyAdmission, FamilyCleanup, FamilyContest, FamilyPin, FamilyPolicy, FamilyRetirement,
-  FamilyVisibility, MetadataDomain, MetadataFamily, metadata_families,
+  FamilyVisibility, MetadataDomain, MetadataFamily,
 };
+
+/// Shorthand for the core-verb-gated, core-only policy every
+/// non-register family shares; each domain declaration names its contest
+/// and cleanup class explicitly.
+pub(crate) const fn core_policy(contest: FamilyContest, cleanup: FamilyCleanup) -> FamilyPolicy {
+  FamilyPolicy::new(
+    contest,
+    FamilyAdmission::CoreVerbGated,
+    FamilyVisibility::CoreOnly,
+    cleanup,
+  )
+}
+
+/// Every core metadata family, composed from the domain-owned declarations
+/// in domain order and then declaration order.
+pub(crate) fn families() -> impl Iterator<Item = &'static MetadataFamily> {
+  [
+    crate::identity::records::FAMILIES,
+    crate::identity::revocation::FAMILIES,
+    crate::identity::leave::FAMILIES,
+    crate::identity::cleanup::FAMILIES,
+    crate::keys::metadata::FAMILIES,
+    crate::membership::FAMILIES,
+    crate::resource::store::FAMILIES,
+    crate::resource::feed::FAMILIES,
+    crate::routing::trace::FAMILIES,
+    crate::trigger::FAMILIES,
+    crate::storage::pending::FAMILIES,
+    crate::storage::receipt::FAMILIES,
+    crate::storage::migration::FAMILIES,
+  ]
+  .into_iter()
+  .flatten()
+}
+
+pub(crate) fn metadata_families() -> Vec<MetadataFamily> {
+  families().copied().collect()
+}
 
 /// The declared policy of one catalog family, resolved by namespace: the
 /// single policy lookup for the catalog. An unknown namespace fails
 /// closed: only catalog families carry rows.
 pub(crate) fn family_policy(namespace: &StoreNamespace) -> Result<FamilyPolicy> {
-  metadata_families()
-    .iter()
+  families()
     .find(|family| family.namespace_tag() == namespace.as_str())
     .map(MetadataFamily::policy)
     .ok_or_else(|| Error::invalid_input("metadata family policy"))
@@ -377,6 +362,7 @@ mod catalog {
       }
     }
 
+    #[cfg(test)]
     pub(crate) const fn domain(&self) -> MetadataDomain {
       self.domain
     }
@@ -410,199 +396,30 @@ mod catalog {
     }
   }
 
-  use super::{
-    CHECKPOINT_NAMESPACE, CLEANUP_NAMESPACE, CREDENTIAL_USE_NAMESPACE, IDENTITY_BINDING_NAMESPACE,
-    INTERNAL_NAMESPACE, KEY_CREATION_INTENT_NAMESPACE, KEY_DELETED_NAMESPACE,
-    KEY_DELETION_INTENT_NAMESPACE, KEY_SEED_NAMESPACE, LEAVE_NAMESPACE, LOCAL_IDENTITY_NAMESPACE,
-    MERGE_GRANT_NAMESPACE, NODE_DESCRIPTOR_NAMESPACE, PENDING_NAMESPACE,
-    RESOURCE_CHANGE_FEED_NAMESPACE, RESOURCE_RECORD_NAMESPACE, REVOCATION_NAMESPACE,
-    SCHEMA_NAMESPACE, TRACE_NAMESPACE, TRIGGER_NAMESPACE,
-  };
-
-  /// Shorthand for the core-verb-gated, core-only policy every
-  /// non-register family shares; the row names its contest and cleanup
-  /// class explicitly.
-  const fn core_policy(contest: FamilyContest, cleanup: FamilyCleanup) -> FamilyPolicy {
-    FamilyPolicy::new(
-      contest,
-      FamilyAdmission::CoreVerbGated,
-      FamilyVisibility::CoreOnly,
-      cleanup,
-    )
-  }
-
-  /// Every core metadata family, in domain order and then declaration order.
-  pub(crate) fn metadata_families() -> Vec<MetadataFamily> {
-    vec![
-      // The old identity itself: the local singleton is swapped, never
-      // wiped; the trust and admission evidence is wiped with it; the
-      // terminal tombstones are GC-collected; the checkpoint is hygiene.
-      MetadataFamily::new(
-        MetadataDomain::Identity,
-        LOCAL_IDENTITY_NAMESPACE,
-        core_policy(
-          FamilyContest::GuardedSingleRecord,
-          FamilyCleanup::StoreHygiene,
-        ),
-      ),
-      MetadataFamily::new(
-        MetadataDomain::Identity,
-        IDENTITY_BINDING_NAMESPACE,
-        core_policy(FamilyContest::GuardedSingleRecord, FamilyCleanup::LeaveWipe),
-      ),
-      MetadataFamily::new(
-        MetadataDomain::Identity,
-        CREDENTIAL_USE_NAMESPACE,
-        core_policy(FamilyContest::GuardedSingleRecord, FamilyCleanup::LeaveWipe),
-      ),
-      MetadataFamily::new(
-        MetadataDomain::Identity,
-        MERGE_GRANT_NAMESPACE,
-        core_policy(FamilyContest::GuardedSingleRecord, FamilyCleanup::LeaveWipe),
-      ),
-      MetadataFamily::new(
-        MetadataDomain::Identity,
-        REVOCATION_NAMESPACE,
-        // The permanent-exclusion declaration: a live revocation row
-        // permanently pins its subject, so the sweep engine keeps the
-        // subject's binding even when a collected tombstone pins it too.
-        core_policy(FamilyContest::CanonicalWinner, FamilyCleanup::LeaveWipe)
-          .with_pin(FamilyPin::PermanentSubject),
-      ),
-      MetadataFamily::new(
-        MetadataDomain::Identity,
-        LEAVE_NAMESPACE,
-        core_policy(
-          FamilyContest::GuardedSingleRecord,
-          FamilyCleanup::CheckpointCollected,
-        )
-        .with_retirement(FamilyRetirement::RetirePinnedBinding),
-      ),
-      MetadataFamily::new(
-        MetadataDomain::Identity,
-        CLEANUP_NAMESPACE,
-        core_policy(
-          FamilyContest::CanonicalWinner,
-          FamilyCleanup::CheckpointCollected,
-        )
-        .with_retirement(FamilyRetirement::RetirePinnedBinding),
-      ),
-      MetadataFamily::new(
-        MetadataDomain::Identity,
-        CHECKPOINT_NAMESPACE,
-        core_policy(FamilyContest::MonotoneMax, FamilyCleanup::StoreHygiene),
-      ),
-      // Key custody: intents, outcomes, and seed material leave through
-      // the provider's own deletion flow, never a domain wipe.
-      MetadataFamily::new(
-        MetadataDomain::KeyIntent,
-        KEY_CREATION_INTENT_NAMESPACE,
-        core_policy(
-          FamilyContest::GuardedSingleRecord,
-          FamilyCleanup::ProviderDeletionFlow,
-        ),
-      ),
-      MetadataFamily::new(
-        MetadataDomain::KeyIntent,
-        KEY_DELETION_INTENT_NAMESPACE,
-        core_policy(
-          FamilyContest::GuardedSingleRecord,
-          FamilyCleanup::ProviderDeletionFlow,
-        ),
-      ),
-      MetadataFamily::new(
-        MetadataDomain::KeyIntent,
-        KEY_DELETED_NAMESPACE,
-        core_policy(
-          FamilyContest::GuardedSingleRecord,
-          FamilyCleanup::ProviderDeletionFlow,
-        ),
-      ),
-      MetadataFamily::new(
-        MetadataDomain::Custody,
-        KEY_SEED_NAMESPACE,
-        core_policy(
-          FamilyContest::GuardedSingleRecord,
-          FamilyCleanup::ProviderDeletionFlow,
-        ),
-      ),
-      // Member-visible registers and metadata, wiped whole by a leave.
-      MetadataFamily::new(
-        MetadataDomain::Node,
-        NODE_DESCRIPTOR_NAMESPACE,
-        core_policy(FamilyContest::MonotoneMax, FamilyCleanup::LeaveWipe),
-      ),
-      MetadataFamily::new(
-        MetadataDomain::Resource,
-        RESOURCE_RECORD_NAMESPACE,
-        FamilyPolicy::new(
-          FamilyContest::MonotoneMax,
-          FamilyAdmission::Multiwriter,
-          FamilyVisibility::PublicRead,
-          FamilyCleanup::LeaveWipe,
-        ),
-      ),
-      MetadataFamily::new(
-        MetadataDomain::Resource,
-        RESOURCE_CHANGE_FEED_NAMESPACE,
-        FamilyPolicy::new(
-          FamilyContest::MonotoneMax,
-          FamilyAdmission::NodeLocalOnly,
-          FamilyVisibility::CoreOnly,
-          FamilyCleanup::LeaveWipe,
-        ),
-      ),
-      MetadataFamily::new(
-        MetadataDomain::Route,
-        TRACE_NAMESPACE,
-        core_policy(FamilyContest::GuardedSingleRecord, FamilyCleanup::LeaveWipe),
-      ),
-      // Trigger declarations: node policy, never replicated (no lane
-      // owns the namespace), managed by its own flow: a leave wipes the
-      // identity's credentials and leaves the node's declared triggers
-      // alone.
-      MetadataFamily::new(
-        MetadataDomain::Node,
-        TRIGGER_NAMESPACE,
-        core_policy(
-          FamilyContest::GuardedSingleRecord,
-          FamilyCleanup::StoreHygiene,
-        ),
-      ),
-      // Storage infrastructure: never swept by identity cleanup.
-      MetadataFamily::new(
-        MetadataDomain::Receipt,
-        PENDING_NAMESPACE,
-        core_policy(
-          FamilyContest::GuardedSingleRecord,
-          FamilyCleanup::StorageInternal,
-        ),
-      ),
-      MetadataFamily::new(
-        MetadataDomain::Receipt,
-        INTERNAL_NAMESPACE,
-        core_policy(
-          FamilyContest::GuardedSingleRecord,
-          FamilyCleanup::StorageInternal,
-        ),
-      ),
-      MetadataFamily::new(
-        MetadataDomain::Schema,
-        SCHEMA_NAMESPACE,
-        core_policy(
-          FamilyContest::GuardedSingleRecord,
-          FamilyCleanup::StorageInternal,
-        ),
-      ),
-    ]
-  }
-
   #[cfg(test)]
   mod tests {
-    use super::*;
     use crate::{
-      ErrorKind, QualifiedTag, StoreNamespace, protocol::tag::CATEGORY_METADATA,
-      storage::families::family_policy,
+      ErrorKind, QualifiedTag, StoreNamespace,
+      identity::{
+        cleanup::{CHECKPOINT_NAMESPACE, CLEANUP_NAMESPACE},
+        leave::LEAVE_NAMESPACE,
+        records::{
+          CREDENTIAL_USE_NAMESPACE, IDENTITY_BINDING_NAMESPACE, KEY_CREATION_INTENT_NAMESPACE,
+          KEY_DELETED_NAMESPACE, KEY_DELETION_INTENT_NAMESPACE, LOCAL_IDENTITY_NAMESPACE,
+          MERGE_GRANT_NAMESPACE,
+        },
+        revocation::REVOCATION_NAMESPACE,
+      },
+      keys::metadata::KEY_SEED_NAMESPACE,
+      membership::NODE_DESCRIPTOR_NAMESPACE,
+      protocol::tag::CATEGORY_METADATA,
+      resource::{feed::RESOURCE_CHANGE_FEED_NAMESPACE, store::RESOURCE_RECORD_NAMESPACE},
+      routing::trace::TRACE_NAMESPACE,
+      storage::{
+        families::*, migration::SCHEMA_NAMESPACE, pending::PENDING_NAMESPACE,
+        receipt::INTERNAL_NAMESPACE,
+      },
+      trigger::TRIGGER_NAMESPACE,
     };
 
     #[test]

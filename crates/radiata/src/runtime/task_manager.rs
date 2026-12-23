@@ -40,10 +40,11 @@ use crate::{
   BoxFuture, Endpoint, Error, ExtensionRegistry, IssuedMergeCredential, NodeId, PublicKey, Result,
   TaskChanged, TaskId, TaskKind, TaskOrdinal, TaskOutput, TaskPhase,
   api::Entropy,
+  identity::credential::encode_credential,
   node::EventHub,
   task::{
-    Coalescing, CoreTaskKind, ObservationLanes, RetryClass, SlotClass, TaskError, TaskObserver,
-    TaskReconcilePolicy, TaskTable, TaskTransition, notify_action_hooks, output::encode_credential,
+    Coalescing, ObservationLanes, RetryClass, SlotClass, TaskError, TaskObserver,
+    TaskReconcilePolicy, TaskTable, TaskTransition, notify_action_hooks,
   },
   time::WallClock,
 };
@@ -999,7 +1000,7 @@ fn admit_inner(
   // publication and that report) is refused and never replaces the
   // first. The slot clears on the first leave's terminal report, so a
   // failed leave is still re-admittable.
-  if CoreTaskKind::from_tag(&kind) == Some(CoreTaskKind::Leave) && leave_task.is_some() {
+  if kind == TaskKind::LEAVE && leave_task.is_some() {
     return Err(Error::conflict("leave in progress"));
   }
   // The per-class backlog bound: admission itself is refused once the
@@ -1040,7 +1041,7 @@ fn admit_inner(
   if let Some(subject) = spec.coalesce_key(&policy) {
     coalescing.insert((kind.clone(), subject), (id.clone(), spec.clone()));
   }
-  if CoreTaskKind::from_tag(&kind) == Some(CoreTaskKind::Leave) {
+  if kind == TaskKind::LEAVE {
     *leave_task = Some(id.clone());
   }
   spawn_worker(
@@ -1311,8 +1312,7 @@ fn rearm_retry_timer(timer: &mut Pin<Box<Sleep>>, retries: &BTreeMap<Instant, Ve
 /// began reports the fatal shutdown from the effect.
 fn leave_signal_for(table: &TaskTable, id: &TaskId) -> Option<super::lifecycle::LeaveSignal> {
   let (kind, status) = table.status(id)?;
-  (CoreTaskKind::from_tag(&kind) == Some(CoreTaskKind::Leave)
-    && status.phase() == TaskPhase::Succeeded)
+  (kind == TaskKind::LEAVE && status.phase() == TaskPhase::Succeeded)
     .then_some(super::lifecycle::LeaveSignal::Complete)
 }
 
@@ -1421,7 +1421,7 @@ mod tests {
       .submit(
         TaskSpec::new(TaskKind::LEAVE, TaskPayload::None),
         ok_effect(
-          crate::task::output::encode_leave(&crate::LeaveOutcome::new(node('a'), node('b')))
+          crate::identity::leave::encode_leave(&crate::LeaveOutcome::new(node('a'), node('b')))
             .expect("leave output"),
         ),
       )
@@ -1749,7 +1749,7 @@ mod tests {
     let dial = client
       .submit(
         TaskSpec::new(TaskKind::JOIN, TaskPayload::None),
-        ok_effect(crate::task::output::encode_join(&merge_view()).expect("join output")),
+        ok_effect(crate::identity::merge::encode_join(&merge_view()).expect("join output")),
       )
       .await
       .expect("the network backlog is a separate budget");
@@ -1821,7 +1821,7 @@ mod tests {
 
   /// One unit kind's success payload: the kind's canonical empty result.
   fn unit_output() -> TaskOutput {
-    crate::task::output::encode_unit().expect("unit output")
+    crate::task::encode_unit().expect("unit output")
   }
 
   /// One caller-defined kind's success payload: the reconciler's own
@@ -2028,7 +2028,7 @@ mod tests {
           Box::pin(async move {
             gate.notified().await;
             Ok(EffectOutcome::new(
-              crate::task::output::encode_revoke(&outcome).expect("revoke output"),
+              crate::identity::revocation::encode_revoke(&outcome).expect("revoke output"),
             ))
           })
         }),
@@ -2141,7 +2141,7 @@ mod tests {
           Box::pin(async move {
             gate.notified().await;
             Ok(EffectOutcome::new(
-              crate::task::output::encode_leave(&crate::LeaveOutcome::new(node('a'), node('b')))
+              crate::identity::leave::encode_leave(&crate::LeaveOutcome::new(node('a'), node('b')))
                 .expect("leave output"),
             ))
           })

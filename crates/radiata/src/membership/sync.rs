@@ -39,6 +39,10 @@ use crate::{
 /// The canonical protocol tag of the membership sync stream.
 pub(crate) const MEMBERSHIP_SYNC_PROTOCOL: &str = "radiata.woooo.tech/protocols/v1/membership-sync";
 
+crate::task::declare_core_tasks! {
+  SYNC_ROUND, TASK_SYNC_ROUND_TAG, "radiata.woooo.tech/tasks/sync-round", Local, false, Once, None;
+}
+
 /// The wire schema of one sync payload.
 pub(crate) const SYNC_PAYLOAD_SCHEMA: &str =
   "radiata.woooo.tech/schemas/v1/membership-sync-payload";
@@ -917,7 +921,7 @@ mod tests {
         .unwrap();
       let leaver = context.identity().node().clone();
       let leave_namespace =
-        crate::storage::families::namespace(crate::storage::families::LEAVE_NAMESPACE).unwrap();
+        crate::storage::families::namespace(crate::identity::leave::LEAVE_NAMESPACE).unwrap();
       crate::identity::testing::inject_enveloped_entry(
         &reference,
         &leave_namespace,

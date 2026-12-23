@@ -1,10 +1,12 @@
 use std::{any::TypeId, sync::Arc};
 
 use crate::{
-  Endpoint, Error, Event, EventOptions, EventSubscription, EventTag, MergeCredential, NodeId,
-  NodeMetadataPatch, NodeStatus, OutboundStream, ProtocolTag, PublicKey, ResourceChanged, Result,
-  ShutdownOutcome, ShutdownReason, StreamMetadata, StreamPolicy, StreamTarget, TaggedEvent, Task,
-  TraceId,
+  ConnectionDegreeView, DeclareInterruptedTransactionUncommitted, Endpoint, Error, Event,
+  EventOptions, EventSubscription, EventTag, LeaveOutcome, LocalNodeView, MemberView,
+  MergeCredential, MergeView, NodeId, NodeMetadataPatch, NodeStatus, ObservabilitySnapshot,
+  OutboundStream, ProtocolTag, PublicKey, ReceiptRetentionReport, RecoveryView,
+  ReplaceIdentityAndDeleteOldCoreMetadata, ResourceChanged, Result, RevokeOutcome, ShutdownOutcome,
+  ShutdownReason, StreamMetadata, StreamPolicy, StreamTarget, TaggedEvent, Task, TraceId,
   api::{BoxFuture, Entropy},
   extension_registry::ExtensionRegistry,
   node::{
@@ -15,11 +17,6 @@ use crate::{
   protocol::tag::require_caller_domain,
   resource::feed::{ResourceWatch, ResourceWatchOptions},
   runtime::{self, Control, RuntimeClient},
-  view::{
-    ConnectionDegreeView, DeclareInterruptedTransactionUncommitted, LeaveOutcome, LocalNodeView,
-    MemberView, MergeView, ObservabilitySnapshot, ReceiptRetentionReport, RecoveryView,
-    ReplaceIdentityAndDeleteOldCoreMetadata, RevokeOutcome,
-  },
 };
 
 #[derive(Clone)]

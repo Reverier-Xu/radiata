@@ -27,15 +27,106 @@ use super::{
   records::{FLAT_RECORD_LIMITS, TerminalWinner},
 };
 /// The durable namespace of revocation records.
-pub(crate) use crate::storage::families::REVOCATION_NAMESPACE;
+pub(crate) const REVOCATION_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/revocation";
+
+crate::task::declare_core_tasks! {
+  REVOKE, TASK_REVOKE_TAG, "radiata.woooo.tech/tasks/revoke", Local, false, Once, RevokeKey;
+  PURGE_REVOCATION, TASK_PURGE_REVOCATION_TAG, "radiata.woooo.tech/tasks/purge-revocation", Local, false, Once, Peer;
+}
+
+/// The outcome of one authorization revoke: the exact subject
+/// and whether this call performed the revocation transition (an
+/// idempotent repeated revoke reports `true` for `was_already_revoked`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RevokeOutcome {
+  subject: NodeId,
+  was_already_revoked: bool,
+}
+
+impl RevokeOutcome {
+  pub fn subject(&self) -> &NodeId {
+    &self.subject
+  }
+
+  pub fn was_already_revoked(&self) -> bool {
+    self.was_already_revoked
+  }
+
+  pub(crate) const fn new(subject: NodeId, was_already_revoked: bool) -> Self {
+    Self {
+      subject,
+      was_already_revoked,
+    }
+  }
+}
+
+/// The revoke result: the subject and whether this call performed the
+/// revocation transition.
+pub(crate) fn encode_revoke(outcome: &RevokeOutcome) -> Result<TaskOutput> {
+  encode(&RevokeOutcomeWire {
+    subject: outcome.subject().as_str().to_owned(),
+    was_already_revoked: outcome.was_already_revoked(),
+  })
+}
+
+pub(crate) fn decode_revoke(bytes: &[u8]) -> Result<RevokeOutcome> {
+  let wire: RevokeOutcomeWire = decode(bytes)?;
+  Ok(RevokeOutcome::new(
+    decode_field(NodeId::parse(&wire.subject))?,
+    wire.was_already_revoked,
+  ))
+}
+
+#[derive(Decode, Encode)]
+#[cbor(array)]
+struct RevokeOutcomeWire {
+  #[n(0)]
+  subject: String,
+  #[n(1)]
+  was_already_revoked: bool,
+}
+
+/// A locally revoked identity lost connection and admission authority.
+/// Emitted once per revocation transition, after the durable
+/// commit; an idempotent repeated revoke emits nothing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NodeRevoked {
+  subject: NodeId,
+}
+
+impl NodeRevoked {
+  pub fn subject(&self) -> &NodeId {
+    &self.subject
+  }
+
+  pub(crate) const fn new(subject: NodeId) -> Self {
+    Self { subject }
+  }
+}
+
+impl crate::operation::private::Sealed for NodeRevoked {}
+
+impl crate::operation::Event for NodeRevoked {}
+
+pub(crate) const FAMILIES: &[crate::storage::families::MetadataFamily] =
+  &[crate::storage::families::MetadataFamily::new(
+    crate::storage::families::MetadataDomain::Identity,
+    REVOCATION_NAMESPACE,
+    crate::storage::families::core_policy(
+      crate::storage::families::FamilyContest::CanonicalWinner,
+      crate::storage::families::FamilyCleanup::LeaveWipe,
+    )
+    .with_pin(crate::storage::families::FamilyPin::PermanentSubject),
+  )];
 use crate::{
   CommitOutcome, CommitReceipt, Error, LabelSet, NodeId, ProviderErrorContext, ProviderErrorKind,
   PublicKey, Result, Signature, StoreExpectation, StoreKey, StoreNamespace, StoreOperation,
-  TransactionId,
+  TaskOutput, TransactionId,
   api::Entropy,
   identity::{records, signature::verify_strict, trust::store::trusted_bindings},
   provider::KeyProvider,
   storage::{MetadataStore, RowEnvelope},
+  task::output::{decode, decode_field, encode},
 };
 
 /// The durable schema of the issuer-signed revocation record.
@@ -159,7 +250,7 @@ pub(crate) async fn sign_revocation_record(
 }
 
 fn namespace() -> Result<StoreNamespace> {
-  records::metadata_namespace(REVOCATION_NAMESPACE)
+  crate::storage::families::namespace(REVOCATION_NAMESPACE)
 }
 
 /// The store key of one revocation tombstone: the subject's node text.

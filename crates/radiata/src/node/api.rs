@@ -11,20 +11,18 @@
 use std::sync::Arc;
 
 use crate::{
-  CustomTaskSpec, Endpoint, Error, IssuedMergeCredential, ListenerId, NodeHandle, NodeId,
-  NodeStatus, PageSpec, QualifiedTag, ReconcileContext, ReconcileDecision, ResourceName,
-  ResourceVersion, ResourceWrite, Result, RouteHandle, RouteStatusView, Selector, SessionPage,
-  SubscriptionPredicate, Task, TaskId, TaskKind, TaskOutput, TopologyPage, TrustPage,
+  CustomTaskSpec, Endpoint, Error, IssuedMergeCredential, ListenerId, ListenerPage, ListenerView,
+  MemberPage, MemberView, NodeHandle, NodeId, NodeStatus, PageSpec, QualifiedTag, ReconcileContext,
+  ReconcileDecision, ResourceMutationView, ResourceName, ResourcePage, ResourceVersion,
+  ResourceView, ResourceWrite, Result, RouteHandle, RouteStatusView, Selector, SessionPage,
+  SubscriptionPredicate, Task, TaskId, TaskKind, TaskOutput, TaskPage, TaskView, TopologyPage,
+  TrustPage,
   extension_registry::ExtensionRegistry,
   protocol::tag::BUILTIN_DOMAIN,
   runtime::{
     self, Control, EffectOutcome, RuntimeClient, TaskClient, TaskEffect, TaskPayload, TaskSpec,
   },
   trigger,
-  view::{
-    ListenerPage, ListenerView, MemberPage, MemberView, ResourceMutationView, ResourcePage,
-    ResourceView, TaskPage, TaskView,
-  },
 };
 
 /// The public membership observations.

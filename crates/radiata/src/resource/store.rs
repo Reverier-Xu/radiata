@@ -15,7 +15,23 @@ use std::{collections::HashMap, sync::Arc};
 
 use super::{ResourceName, ResourceRecord, ResourceVersion};
 /// The durable namespace holding one register per resource name.
-pub(crate) use crate::storage::families::RESOURCE_RECORD_NAMESPACE;
+pub(crate) const RESOURCE_RECORD_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/resource-record";
+
+crate::task::declare_core_tasks! {
+  PUT_RESOURCE, TASK_PUT_RESOURCE_TAG, "radiata.woooo.tech/tasks/put-resource", Local, false, Once, None;
+  DELETE_RESOURCE, TASK_DELETE_RESOURCE_TAG, "radiata.woooo.tech/tasks/delete-resource", Local, false, Once, None;
+}
+
+pub(crate) const FAMILIES: &[families::MetadataFamily] = &[families::MetadataFamily::new(
+  families::MetadataDomain::Resource,
+  RESOURCE_RECORD_NAMESPACE,
+  families::FamilyPolicy::new(
+    families::FamilyContest::MonotoneMax,
+    families::FamilyAdmission::Multiwriter,
+    families::FamilyVisibility::PublicRead,
+    families::FamilyCleanup::LeaveWipe,
+  ),
+)];
 use crate::{
   CommitReceipt, Digest, Error, Result, StoreKey, StoreNamespace, StoreOperation, TransactionId,
   api::Entropy,

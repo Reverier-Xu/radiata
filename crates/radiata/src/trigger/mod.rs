@@ -37,7 +37,7 @@ use tokio::sync::{Notify, mpsc};
 
 use crate::{
   CommitOutcome, Error, ProviderErrorContext, ProviderErrorKind, Result, StoreKey, StoreNamespace,
-  StoreOperation, StoreValue, SubscriptionPredicate, TransactionId, TriggerSourceKind,
+  StoreOperation, StoreValue, SubscriptionPredicate, TransactionId,
   api::Entropy,
   extension_registry::ExtensionRegistry,
   protocol::{
@@ -52,6 +52,61 @@ use crate::{
 /// core-verb entry, and the reconcile plane owns no lane for its
 /// namespace, so trigger declarations never replicate.
 pub(crate) const TRIGGER_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/trigger";
+
+crate::task::declare_core_tasks! {
+  TRIGGER_EVALUATION, TASK_TRIGGER_EVALUATION_TAG, "radiata.woooo.tech/tasks/trigger-evaluation", Controller, false, Once, None;
+  REGISTER_TRIGGER, TASK_REGISTER_TRIGGER_TAG, "radiata.woooo.tech/tasks/register-trigger", Local, false, Once, None;
+  REMOVE_TRIGGER, TASK_REMOVE_TRIGGER_TAG, "radiata.woooo.tech/tasks/remove-trigger", Local, false, Once, None;
+}
+
+/// What fired a trigger (see [`TriggerFired`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum TriggerSourceKind {
+  /// The trigger's `sched` schedule came due against the wall clock.
+  Time,
+  /// The trigger's subscription predicate matched a resource change on
+  /// the live change stream.
+  Event,
+}
+
+/// One trigger fired and admitted its target: emitted after the target
+/// task's admission succeeded, once per admitted run (a coalesced or
+/// skipped overlap never emits). Transient like every node event.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TriggerFired {
+  trigger: String,
+  source: TriggerSourceKind,
+}
+
+impl TriggerFired {
+  /// The trigger that fired: its registered name.
+  pub fn trigger(&self) -> &str {
+    &self.trigger
+  }
+
+  /// What fired it.
+  pub const fn source(&self) -> TriggerSourceKind {
+    self.source
+  }
+
+  pub(crate) const fn new(trigger: String, source: TriggerSourceKind) -> Self {
+    Self { trigger, source }
+  }
+}
+
+impl crate::operation::private::Sealed for TriggerFired {}
+
+impl crate::operation::Event for TriggerFired {}
+
+pub(crate) const FAMILIES: &[families::MetadataFamily] = &[families::MetadataFamily::new(
+  families::MetadataDomain::Node,
+  TRIGGER_NAMESPACE,
+  families::core_policy(
+    families::FamilyContest::GuardedSingleRecord,
+    families::FamilyCleanup::StoreHygiene,
+  ),
+)];
 
 /// The canonical body of one trigger row.
 pub(crate) const TRIGGER_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/trigger";

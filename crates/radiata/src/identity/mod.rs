@@ -18,5 +18,5 @@ pub(crate) mod testing;
 pub(crate) mod trust;
 mod value;
 
-pub use credential::{IssuedMergeCredential, MergeCredential};
+pub use credential::{CredentialIssued, IssuedMergeCredential, MergeCredential};
 pub use value::{Digest, PublicKey, Signature};

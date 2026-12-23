@@ -28,7 +28,46 @@ use super::{
     prepare_internal_transaction,
   },
 };
-pub(crate) use crate::storage::families::PENDING_NAMESPACE;
+/// Durable pending-transaction journal record per transaction.
+pub(crate) const PENDING_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/pending-transaction";
+
+crate::task::declare_core_tasks! {
+  RESOLVE_FROZEN_JOURNAL, TASK_RESOLVE_FROZEN_JOURNAL_TAG, "radiata.woooo.tech/tasks/resolve-frozen-journal", Local, true, Once, None;
+}
+
+/// The explicit declaration required by
+/// [`NodeHandle::resolve_frozen_journal`](crate::NodeHandle::resolve_frozen_journal):
+/// constructing it is the operator's deliberate assertion that the
+/// interrupted journaled transaction behind the node's frozen metadata
+/// store did not durably commit. It has no `Default`, so the
+/// declaration cannot be produced accidentally.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DeclareInterruptedTransactionUncommitted {
+  acknowledged: bool,
+}
+
+impl DeclareInterruptedTransactionUncommitted {
+  /// Constructs the declaration; there is deliberately no `Default`
+  /// so the declaration cannot be produced accidentally.
+  #[allow(clippy::new_without_default)]
+  pub fn new() -> Self {
+    Self { acknowledged: true }
+  }
+
+  pub(crate) const fn is_acknowledged(&self) -> bool {
+    self.acknowledged
+  }
+}
+
+pub(crate) const FAMILIES: &[crate::storage::families::MetadataFamily] =
+  &[crate::storage::families::MetadataFamily::new(
+    crate::storage::families::MetadataDomain::Receipt,
+    PENDING_NAMESPACE,
+    crate::storage::families::core_policy(
+      crate::storage::families::FamilyContest::GuardedSingleRecord,
+      crate::storage::families::FamilyCleanup::StorageInternal,
+    ),
+  )];
 use crate::{
   CommitOutcome, CommitReceipt, Digest, Error, ProviderErrorContext, QualifiedTag, Result,
   StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreRevision, StoreValue,
@@ -837,9 +876,8 @@ mod tests {
   const PURPOSE: &str = "local-identity";
   const TRANSACTION: &str = "txn-0123456789abcdefghijk";
   const FORGOTTEN_TRANSACTION: &str = "txn-111111111111111111111";
-  use crate::{
-    identity::records::LOCAL_IDENTITY_NAMESPACE as IDENTITY_NAMESPACE,
-    storage::families::MERGE_GRANT_NAMESPACE as GRANT_NAMESPACE,
+  use crate::identity::records::{
+    LOCAL_IDENTITY_NAMESPACE as IDENTITY_NAMESPACE, MERGE_GRANT_NAMESPACE as GRANT_NAMESPACE,
   };
 
   fn namespace(value: &str) -> StoreNamespace {

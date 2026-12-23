@@ -39,6 +39,10 @@ pub(crate) const RESOURCE_REMOVAL_RETENTION: Duration = Duration::from_secs(30 *
 /// it (the receipt sweep's derivation contract).
 const REMOVAL_SWEEP_DOMAIN: &str = "radiata.woooo.tech/resource-removal/sweep/v1";
 
+crate::task::declare_core_tasks! {
+  RESOURCE_REMOVAL_RETENTION, TASK_RESOURCE_REMOVAL_RETENTION_TAG, "radiata.woooo.tech/tasks/resource-removal-retention", Controller, false, Once, None;
+}
+
 /// The shipped default cap on stored removal records: once the removal
 /// population exceeds this bound, the oldest evict first. Configurable
 /// alongside the retention window

@@ -27,14 +27,13 @@ use futures_util::FutureExt;
 use tokio::sync::{mpsc, watch};
 
 use crate::{
-  BoxFuture, Error, ErrorKind, IssuedMergeCredential, LabelSet, NodeHandle, NodeId, QualifiedTag,
-  ResourceView, ResourceWrite, Result,
+  BoxFuture, Error, ErrorKind, IssuedMergeCredential, LabelSet, LeaveOutcome, ListenerView,
+  MemberView, MergeView, NodeHandle, NodeId, PageCursor, QualifiedTag, ReceiptRetentionReport,
+  RecoveryView, ResourceMutationView, ResourceView, ResourceWrite, Result, RevokeOutcome,
   identity::id::{Id, IdFamily, IdGenerator, Sealed},
   paging::{MAX_VIEW_PAGE_ITEMS, finish_page, page_keys},
-  view::{
-    LeaveOutcome, ListenerView, MemberView, MergeView, ReceiptRetentionReport, RecoveryView,
-    ResourceMutationView, RevokeOutcome, TaskPage, TaskView,
-  },
+  task::output::{decode, encode},
+  view::page_view,
 };
 
 pub struct TaskFamily;
@@ -43,6 +42,46 @@ impl IdFamily for TaskFamily {
   const GENERATOR: IdGenerator = IdGenerator::new("TaskId", "task", "task id");
 }
 pub type TaskId = Id<TaskFamily>;
+
+/// One admitted operation's phase changed. Emitted on every transition,
+/// after the task table and its per-task status watch have published:
+/// `Pending` at admission, `Running` at the first reconcile spawn and
+/// at each retry wake, and once when the task terminalizes.
+///
+/// Transient like every node event, and the streaming view of the task
+/// surface: a lagging subscriber re-reads through
+/// [`NodeHandle::tasks`](crate::NodeHandle::tasks).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TaskChanged {
+  task: TaskId,
+  kind: TaskKind,
+  phase: TaskPhase,
+}
+
+impl TaskChanged {
+  /// The task that changed.
+  pub const fn task(&self) -> &TaskId {
+    &self.task
+  }
+
+  /// The changed task's kind (immutable for the task's lifetime).
+  pub const fn kind(&self) -> &TaskKind {
+    &self.kind
+  }
+
+  /// The phase the task now holds.
+  pub const fn phase(&self) -> TaskPhase {
+    self.phase
+  }
+
+  pub(crate) const fn new(task: TaskId, kind: TaskKind, phase: TaskPhase) -> Self {
+    Self { task, kind, phase }
+  }
+}
+
+impl crate::operation::private::Sealed for TaskChanged {}
+
+impl crate::operation::Event for TaskChanged {}
 
 /// The canonical-CBOR payloads behind [`TaskOutput`].
 pub(crate) mod output;
@@ -53,79 +92,13 @@ pub(crate) mod output;
 /// domain, exactly the registration key of the caller's reconciler.
 /// The tag *is* the identity, so a caller-defined kind needs no crate
 /// change to exist.
-pub(crate) const TASK_APPLY_RECEIPT_RETENTION_TAG: &str =
-  "radiata.woooo.tech/tasks/apply-receipt-retention";
-pub(crate) const TASK_CLEANUP_TAG: &str = "radiata.woooo.tech/tasks/cleanup";
-pub(crate) const TASK_CONNECT_TAG: &str = "radiata.woooo.tech/tasks/connect";
-pub(crate) const TASK_DELETE_RESOURCE_TAG: &str = "radiata.woooo.tech/tasks/delete-resource";
-pub(crate) const TASK_DISCONNECT_TAG: &str = "radiata.woooo.tech/tasks/disconnect";
-pub(crate) const TASK_ISSUE_CLEANUP_CHECKPOINT_TAG: &str =
-  "radiata.woooo.tech/tasks/issue-cleanup-checkpoint";
-pub(crate) const TASK_ISSUE_CREDENTIAL_TAG: &str = "radiata.woooo.tech/tasks/issue-credential";
-pub(crate) const TASK_JOIN_TAG: &str = "radiata.woooo.tech/tasks/join";
-pub(crate) const TASK_LEAVE_TAG: &str = "radiata.woooo.tech/tasks/leave";
-pub(crate) const TASK_LISTEN_TAG: &str = "radiata.woooo.tech/tasks/listen";
-pub(crate) const TASK_PATCH_NODE_METADATA_TAG: &str =
-  "radiata.woooo.tech/tasks/patch-node-metadata";
-pub(crate) const TASK_PURGE_REVOCATION_TAG: &str = "radiata.woooo.tech/tasks/purge-revocation";
-pub(crate) const TASK_PUT_RESOURCE_TAG: &str = "radiata.woooo.tech/tasks/put-resource";
-pub(crate) const TASK_RESOLVE_FROZEN_JOURNAL_TAG: &str =
-  "radiata.woooo.tech/tasks/resolve-frozen-journal";
-pub(crate) const TASK_REVOKE_TAG: &str = "radiata.woooo.tech/tasks/revoke";
-pub(crate) const TASK_ROTATE_CREDENTIAL_TAG: &str = "radiata.woooo.tech/tasks/rotate-credential";
-pub(crate) const TASK_START_RECOVERY_TAG: &str = "radiata.woooo.tech/tasks/start-recovery";
-pub(crate) const TASK_STOP_LISTENER_TAG: &str = "radiata.woooo.tech/tasks/stop-listener";
-pub(crate) const TASK_SYNC_ROUND_TAG: &str = "radiata.woooo.tech/tasks/sync-round";
-pub(crate) const TASK_TRACE_RETENTION_TAG: &str = "radiata.woooo.tech/tasks/trace-retention";
-pub(crate) const TASK_RESOURCE_REMOVAL_RETENTION_TAG: &str =
-  "radiata.woooo.tech/tasks/resource-removal-retention";
-pub(crate) const TASK_RECEIPT_RETENTION_TAG: &str = "radiata.woooo.tech/tasks/receipt-retention";
-pub(crate) const TASK_TOMBSTONE_COLLECTION_TAG: &str =
-  "radiata.woooo.tech/tasks/tombstone-collection";
-pub(crate) const TASK_TRIGGER_EVALUATION_TAG: &str = "radiata.woooo.tech/tasks/trigger-evaluation";
-pub(crate) const TASK_REGISTER_TRIGGER_TAG: &str = "radiata.woooo.tech/tasks/register-trigger";
-pub(crate) const TASK_REMOVE_TRIGGER_TAG: &str = "radiata.woooo.tech/tasks/remove-trigger";
-
 #[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct TaskKind(QualifiedTag);
 
 impl TaskKind {
-  /// The core verbs, in canonical tag order. Each is the tag the task
-  /// surface reports for that verb and the key of the crate's own
-  /// policy dispatch (the private core-kind table).
-  pub const JOIN: Self = Self(QualifiedTag::from_static(TASK_JOIN_TAG));
-  pub const LEAVE: Self = Self(QualifiedTag::from_static(TASK_LEAVE_TAG));
-  pub const CONNECT: Self = Self(QualifiedTag::from_static(TASK_CONNECT_TAG));
-  pub const DISCONNECT: Self = Self(QualifiedTag::from_static(TASK_DISCONNECT_TAG));
-  pub const REVOKE: Self = Self(QualifiedTag::from_static(TASK_REVOKE_TAG));
-  pub const PURGE_REVOCATION: Self = Self(QualifiedTag::from_static(TASK_PURGE_REVOCATION_TAG));
-  pub const CLEANUP: Self = Self(QualifiedTag::from_static(TASK_CLEANUP_TAG));
-  pub const ISSUE_CLEANUP_CHECKPOINT: Self =
-    Self(QualifiedTag::from_static(TASK_ISSUE_CLEANUP_CHECKPOINT_TAG));
-  pub const RESOLVE_FROZEN_JOURNAL: Self =
-    Self(QualifiedTag::from_static(TASK_RESOLVE_FROZEN_JOURNAL_TAG));
-  pub const LISTEN: Self = Self(QualifiedTag::from_static(TASK_LISTEN_TAG));
-  pub const STOP_LISTENER: Self = Self(QualifiedTag::from_static(TASK_STOP_LISTENER_TAG));
-  pub const PUT_RESOURCE: Self = Self(QualifiedTag::from_static(TASK_PUT_RESOURCE_TAG));
-  pub const DELETE_RESOURCE: Self = Self(QualifiedTag::from_static(TASK_DELETE_RESOURCE_TAG));
-  pub const PATCH_NODE_METADATA: Self =
-    Self(QualifiedTag::from_static(TASK_PATCH_NODE_METADATA_TAG));
-  pub const ISSUE_CREDENTIAL: Self = Self(QualifiedTag::from_static(TASK_ISSUE_CREDENTIAL_TAG));
-  pub const ROTATE_CREDENTIAL: Self = Self(QualifiedTag::from_static(TASK_ROTATE_CREDENTIAL_TAG));
-  pub const START_RECOVERY: Self = Self(QualifiedTag::from_static(TASK_START_RECOVERY_TAG));
-  pub const APPLY_RECEIPT_RETENTION: Self =
-    Self(QualifiedTag::from_static(TASK_APPLY_RECEIPT_RETENTION_TAG));
-  pub const SYNC_ROUND: Self = Self(QualifiedTag::from_static(TASK_SYNC_ROUND_TAG));
-  pub const TRACE_RETENTION: Self = Self(QualifiedTag::from_static(TASK_TRACE_RETENTION_TAG));
-  pub const RESOURCE_REMOVAL_RETENTION: Self = Self(QualifiedTag::from_static(
-    TASK_RESOURCE_REMOVAL_RETENTION_TAG,
-  ));
-  pub const RECEIPT_RETENTION: Self = Self(QualifiedTag::from_static(TASK_RECEIPT_RETENTION_TAG));
-  pub const TOMBSTONE_COLLECTION: Self =
-    Self(QualifiedTag::from_static(TASK_TOMBSTONE_COLLECTION_TAG));
-  pub const TRIGGER_EVALUATION: Self = Self(QualifiedTag::from_static(TASK_TRIGGER_EVALUATION_TAG));
-  pub const REGISTER_TRIGGER: Self = Self(QualifiedTag::from_static(TASK_REGISTER_TRIGGER_TAG));
-  pub const REMOVE_TRIGGER: Self = Self(QualifiedTag::from_static(TASK_REMOVE_TRIGGER_TAG));
+  pub(crate) const fn from_static(tag: &'static str) -> Self {
+    Self(QualifiedTag::from_static(tag))
+  }
 
   /// Parses one kind tag: any canonical qualified tag. A tag outside the
   /// core set is a caller-defined kind and must live under a caller-owned
@@ -164,243 +137,6 @@ impl Debug for TaskKind {
       .debug_tuple("TaskKind")
       .field(&self.as_str())
       .finish()
-  }
-}
-
-/// The core verb set as a closed enum: the private dispatch key behind
-/// every policy the crate itself owns (the retry class, the slot class,
-/// the shutdown drain, and the coalescing rules). A tag outside the set
-/// is a caller-defined kind and takes the extension policy.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CoreTaskKind {
-  Join,
-  Leave,
-  Connect,
-  Disconnect,
-  Revoke,
-  PurgeRevocation,
-  Cleanup,
-  IssueCleanupCheckpoint,
-  ResolveFrozenJournal,
-  Listen,
-  StopListener,
-  PutResource,
-  DeleteResource,
-  PatchNodeMetadata,
-  IssueCredential,
-  RotateCredential,
-  StartRecovery,
-  ApplyReceiptRetention,
-  SyncRound,
-  /// Core-owned controllers: the retention sweeps, the checkpoint-gated
-  /// tombstone collection, and the trigger evaluation pass. Their effects
-  /// are the runtime's own closures over the existing engines (see
-  /// `runtime::retention` and `runtime::task_effects`).
-  TraceRetention,
-  ResourceRemovalRetention,
-  ReceiptRetention,
-  TombstoneCollection,
-  TriggerEvaluation,
-  RegisterTrigger,
-  RemoveTrigger,
-}
-
-/// Every core verb, in canonical tag order: the single source of the
-/// closed set. [`CoreTaskKind::from_tag`] scans it, so a verb cannot be
-/// added to [`TaskKind`]'s constants and forgotten here.
-const CORE_TASK_KINDS: [CoreTaskKind; 26] = [
-  CoreTaskKind::Join,
-  CoreTaskKind::Leave,
-  CoreTaskKind::Connect,
-  CoreTaskKind::Disconnect,
-  CoreTaskKind::Revoke,
-  CoreTaskKind::PurgeRevocation,
-  CoreTaskKind::Cleanup,
-  CoreTaskKind::IssueCleanupCheckpoint,
-  CoreTaskKind::ResolveFrozenJournal,
-  CoreTaskKind::Listen,
-  CoreTaskKind::StopListener,
-  CoreTaskKind::PutResource,
-  CoreTaskKind::DeleteResource,
-  CoreTaskKind::PatchNodeMetadata,
-  CoreTaskKind::IssueCredential,
-  CoreTaskKind::RotateCredential,
-  CoreTaskKind::StartRecovery,
-  CoreTaskKind::ApplyReceiptRetention,
-  CoreTaskKind::SyncRound,
-  CoreTaskKind::TraceRetention,
-  CoreTaskKind::ResourceRemovalRetention,
-  CoreTaskKind::ReceiptRetention,
-  CoreTaskKind::TombstoneCollection,
-  CoreTaskKind::TriggerEvaluation,
-  CoreTaskKind::RegisterTrigger,
-  CoreTaskKind::RemoveTrigger,
-];
-
-impl CoreTaskKind {
-  /// The core verb one tag names, or `None` for a caller-defined kind.
-  pub(crate) fn from_tag(kind: &TaskKind) -> Option<Self> {
-    CORE_TASK_KINDS
-      .iter()
-      .copied()
-      .find(|core| core.tag() == *kind)
-  }
-
-  /// The verb's tag.
-  pub(crate) const fn tag(self) -> TaskKind {
-    match self {
-      Self::Join => TaskKind::JOIN,
-      Self::Leave => TaskKind::LEAVE,
-      Self::Connect => TaskKind::CONNECT,
-      Self::Disconnect => TaskKind::DISCONNECT,
-      Self::Revoke => TaskKind::REVOKE,
-      Self::PurgeRevocation => TaskKind::PURGE_REVOCATION,
-      Self::Cleanup => TaskKind::CLEANUP,
-      Self::IssueCleanupCheckpoint => TaskKind::ISSUE_CLEANUP_CHECKPOINT,
-      Self::ResolveFrozenJournal => TaskKind::RESOLVE_FROZEN_JOURNAL,
-      Self::Listen => TaskKind::LISTEN,
-      Self::StopListener => TaskKind::STOP_LISTENER,
-      Self::PutResource => TaskKind::PUT_RESOURCE,
-      Self::DeleteResource => TaskKind::DELETE_RESOURCE,
-      Self::PatchNodeMetadata => TaskKind::PATCH_NODE_METADATA,
-      Self::IssueCredential => TaskKind::ISSUE_CREDENTIAL,
-      Self::RotateCredential => TaskKind::ROTATE_CREDENTIAL,
-      Self::StartRecovery => TaskKind::START_RECOVERY,
-      Self::ApplyReceiptRetention => TaskKind::APPLY_RECEIPT_RETENTION,
-      Self::SyncRound => TaskKind::SYNC_ROUND,
-      Self::TraceRetention => TaskKind::TRACE_RETENTION,
-      Self::ResourceRemovalRetention => TaskKind::RESOURCE_REMOVAL_RETENTION,
-      Self::ReceiptRetention => TaskKind::RECEIPT_RETENTION,
-      Self::TombstoneCollection => TaskKind::TOMBSTONE_COLLECTION,
-      Self::TriggerEvaluation => TaskKind::TRIGGER_EVALUATION,
-      Self::RegisterTrigger => TaskKind::REGISTER_TRIGGER,
-      Self::RemoveTrigger => TaskKind::REMOVE_TRIGGER,
-    }
-  }
-
-  /// Whether the verb's effect is awaited to its terminal phase during
-  /// node shutdown (the journaled/store-atomic kinds whose outcome must
-  /// settle before teardown completes). Declared onto the reconciler
-  /// registration channel by `register_default` (see
-  /// [`core_task_policies`]); never derived at dispatch time.
-  pub(crate) const fn drains_on_shutdown(self) -> bool {
-    matches!(self, Self::Leave | Self::ResolveFrozenJournal)
-  }
-
-  /// The execution-slot channel the verb draws from. Declared onto the
-  /// reconciler registration channel by `register_default` (see
-  /// [`core_task_policies`]); never derived at dispatch time. The match
-  /// is exhaustive: a new core verb must declare its class here, so a
-  /// forgotten entry is a compile error, never a silent default.
-  pub(crate) const fn slot_class(self) -> SlotClass {
-    match self {
-      Self::Join | Self::Connect => SlotClass::Network,
-      Self::TraceRetention
-      | Self::ResourceRemovalRetention
-      | Self::ReceiptRetention
-      | Self::TombstoneCollection
-      | Self::TriggerEvaluation => SlotClass::Controller,
-      Self::RegisterTrigger | Self::RemoveTrigger => SlotClass::Local,
-      Self::Leave
-      | Self::Disconnect
-      | Self::Revoke
-      | Self::PurgeRevocation
-      | Self::Cleanup
-      | Self::IssueCleanupCheckpoint
-      | Self::ResolveFrozenJournal
-      | Self::Listen
-      | Self::StopListener
-      | Self::PutResource
-      | Self::DeleteResource
-      | Self::PatchNodeMetadata
-      | Self::IssueCredential
-      | Self::RotateCredential
-      | Self::StartRecovery
-      | Self::ApplyReceiptRetention
-      | Self::SyncRound => SlotClass::Local,
-    }
-  }
-
-  /// The retry classification the verb's schedule rides. Declared onto
-  /// the reconciler registration channel by `register_default` (see
-  /// [`core_task_policies`]); never derived at dispatch time. The match
-  /// is exhaustive: a new core verb must declare its class here, so a
-  /// forgotten entry is a compile error, never a silent degradation to
-  /// one-attempt-no-retry.
-  pub(crate) const fn retry_class(self) -> RetryClass {
-    match self {
-      Self::Join | Self::Connect => RetryClass::Network,
-      Self::TraceRetention
-      | Self::ResourceRemovalRetention
-      | Self::ReceiptRetention
-      | Self::TombstoneCollection
-      | Self::TriggerEvaluation => RetryClass::Once,
-      Self::RegisterTrigger | Self::RemoveTrigger => RetryClass::Once,
-      Self::Leave
-      | Self::Disconnect
-      | Self::Revoke
-      | Self::PurgeRevocation
-      | Self::Cleanup
-      | Self::IssueCleanupCheckpoint
-      | Self::ResolveFrozenJournal
-      | Self::Listen
-      | Self::StopListener
-      | Self::PutResource
-      | Self::DeleteResource
-      | Self::PatchNodeMetadata
-      | Self::IssueCredential
-      | Self::RotateCredential
-      | Self::StartRecovery
-      | Self::ApplyReceiptRetention
-      | Self::SyncRound => RetryClass::Once,
-    }
-  }
-
-  /// The coalescing rule the verb's admission applies. Declared onto the
-  /// reconciler registration channel by `register_default` (see
-  /// [`core_task_policies`]); never derived at dispatch time. The match
-  /// is exhaustive: a new core verb must declare its rule here, so a
-  /// forgotten entry is a compile error, never a silent degradation to
-  /// no-coalescing (or a coalescing shape the admission never checks).
-  pub(crate) const fn coalescing(self) -> Coalescing {
-    match self {
-      Self::Connect => Coalescing::PeerDial,
-      Self::Disconnect | Self::PurgeRevocation | Self::Cleanup => Coalescing::Peer,
-      Self::Revoke => Coalescing::RevokeKey,
-      Self::Join
-      | Self::TraceRetention
-      | Self::ResourceRemovalRetention
-      | Self::ReceiptRetention
-      | Self::TombstoneCollection
-      | Self::TriggerEvaluation
-      | Self::RegisterTrigger
-      | Self::RemoveTrigger
-      | Self::Leave
-      | Self::IssueCleanupCheckpoint
-      | Self::ResolveFrozenJournal
-      | Self::Listen
-      | Self::StopListener
-      | Self::PutResource
-      | Self::DeleteResource
-      | Self::PatchNodeMetadata
-      | Self::IssueCredential
-      | Self::RotateCredential
-      | Self::StartRecovery
-      | Self::ApplyReceiptRetention
-      | Self::SyncRound => Coalescing::None,
-    }
-  }
-
-  /// The verb's full declared execution policy: the single record the
-  /// registration channel installs (see [`core_task_policies`]) and the
-  /// admission resolves.
-  pub(crate) const fn policy(self) -> TaskReconcilePolicy {
-    TaskReconcilePolicy {
-      slot_class: self.slot_class(),
-      drains_on_shutdown: self.drains_on_shutdown(),
-      retry_class: self.retry_class(),
-      coalescing: self.coalescing(),
-    }
   }
 }
 
@@ -534,6 +270,18 @@ pub(crate) struct TaskReconcilePolicy {
 }
 
 impl TaskReconcilePolicy {
+  pub(crate) const fn new(
+    slot_class: SlotClass, drains_on_shutdown: bool, retry_class: RetryClass,
+    coalescing: Coalescing,
+  ) -> Self {
+    Self {
+      slot_class,
+      drains_on_shutdown,
+      retry_class,
+      coalescing,
+    }
+  }
+
   /// The extension policy every caller-registered kind declares: its
   /// own slot channel, cancelled on shutdown, with the reconciler-owned
   /// retry semantics and no coalescing.
@@ -545,16 +293,57 @@ impl TaskReconcilePolicy {
   };
 }
 
-/// Every core verb's declared execution policy: the single source of
-/// the core kinds' slot class and shutdown drain, installed onto the
-/// reconciler registration channel by `register_default`. A caller
-/// kind never appears here: its registration declares
+/// Declares one module's core task kinds: each verb's tag constant, its
+/// public `TaskKind` constant, and its declared execution policy, plus
+/// the module's `TASK_KINDS` slice that the task catalog composes.
+macro_rules! declare_core_tasks {
+  ($($kind:ident, $tag:ident, $text:literal, $slot:ident, $drain:literal, $retry:ident, $coalesce:ident);+ $(;)?) => {
+    $(
+      pub(crate) const $tag: &str = $text;
+      impl $crate::task::TaskKind {
+        pub const $kind: Self = Self::from_static($tag);
+      }
+    )+
+    pub(crate) const TASK_KINDS: &[($crate::task::TaskKind, $crate::task::TaskReconcilePolicy)] = &[
+      $(($crate::task::TaskKind::$kind, $crate::task::TaskReconcilePolicy::new(
+        $crate::task::SlotClass::$slot,
+        $drain,
+        $crate::task::RetryClass::$retry,
+        $crate::task::Coalescing::$coalesce,
+      ))),+
+    ];
+  };
+}
+
+pub(crate) use declare_core_tasks;
+
+/// Every core verb's declared execution policy: composed from the
+/// domain-owned `TASK_KINDS` declarations, installed onto the reconciler
+/// registration channel by `register_default`. A caller kind never
+/// appears here: its registration declares
 /// [`TaskReconcilePolicy::EXTENSION`].
 pub(crate) fn core_task_policies() -> impl Iterator<Item = (TaskKind, TaskReconcilePolicy)> {
-  CORE_TASK_KINDS
-    .iter()
-    .copied()
-    .map(|core| (core.tag(), core.policy()))
+  [
+    crate::identity::credential::TASK_KINDS,
+    crate::identity::cleanup::TASK_KINDS,
+    crate::identity::leave::TASK_KINDS,
+    crate::identity::merge::TASK_KINDS,
+    crate::identity::revocation::TASK_KINDS,
+    crate::membership::TASK_KINDS,
+    crate::membership::sync::TASK_KINDS,
+    crate::resource::retention::TASK_KINDS,
+    crate::resource::store::TASK_KINDS,
+    crate::routing::trace::TASK_KINDS,
+    crate::runtime::listeners::TASK_KINDS,
+    crate::runtime::recovery::TASK_KINDS,
+    crate::session::TASK_KINDS,
+    crate::storage::pending::TASK_KINDS,
+    crate::storage::receipt::TASK_KINDS,
+    crate::trigger::TASK_KINDS,
+  ]
+  .into_iter()
+  .flatten()
+  .cloned()
 }
 
 /// The task phase machine. `Succeeded` and `Failed` are terminal; no
@@ -611,27 +400,6 @@ impl TaskError {
   }
 }
 
-/// The non-secret observation of one issued credential generation: the
-/// expiry instant of the generation the task issued or rotated. The
-/// credential secret itself is delivered exactly once, to the first
-/// [`Task::wait`] caller: an issued credential is a value to hand out
-/// once, so it never resides in the repeatedly readable table.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CredentialIssued {
-  expires_at: SystemTime,
-}
-
-impl CredentialIssued {
-  pub(crate) const fn new(expires_at: SystemTime) -> Self {
-    Self { expires_at }
-  }
-
-  /// The instant after which the issued generation is invalid.
-  pub const fn expires_at(&self) -> SystemTime {
-    self.expires_at
-  }
-}
-
 /// One task's terminal success payload: the opaque payload bytes, stored
 /// on the task so late `wait()` callers can read the outcome after the
 /// fact from the bounded terminal history.
@@ -642,8 +410,9 @@ impl CredentialIssued {
 /// through [`Task::wait`], which decodes the payload under the kind the
 /// handle was admitted for; the repeatedly readable view exposes the
 /// bytes. The credential kinds' payload carries the
-/// [`CredentialIssued`] observation only, and the secret is collected once
-/// through the typed handle (see [`CredentialIssued`]).
+/// [`CredentialIssued`](crate::CredentialIssued) observation only, and the
+/// secret is collected once
+/// through the typed handle (see [`CredentialIssued`](crate::CredentialIssued)).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TaskOutput {
   bytes: Arc<[u8]>,
@@ -659,6 +428,118 @@ impl TaskOutput {
     Self { bytes }
   }
 }
+
+/// One admitted operation's observation: the task's identity, kind tag,
+/// and phase, its attempt count, and its terminal error and payload.
+///
+/// The payload is the kind tag plus the opaque bytes the task
+/// terminalized with: a core verb's result in the crate's canonical CBOR
+/// encoding, or a caller-defined kind's own bytes. The typed form of a
+/// core result comes from [`Task::wait`](crate::Task::wait); this
+/// repeatedly readable surface carries the encoded payload.
+///
+/// The credential kinds' payloads carry the issued generation's expiry
+/// observation only: the secret itself is handed to the first
+/// [`Task::wait`](crate::Task::wait) caller and never enters this
+/// repeatedly readable surface.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TaskView {
+  id: TaskId,
+  kind: TaskKind,
+  phase: TaskPhase,
+  attempts: u32,
+  ordinal: TaskOrdinal,
+  created: SystemTime,
+  started: Option<SystemTime>,
+  finished: Option<SystemTime>,
+  error: Option<TaskError>,
+  output: Option<TaskOutput>,
+}
+
+impl TaskView {
+  /// The task's identity.
+  pub const fn id(&self) -> &TaskId {
+    &self.id
+  }
+
+  /// The admitted kind: a core verb's [`TaskKind`](TaskKind)
+  /// constant, or a caller-registered tag.
+  pub const fn kind(&self) -> &TaskKind {
+    &self.kind
+  }
+
+  /// The current phase. `Succeeded` and `Failed` are terminal.
+  pub const fn phase(&self) -> TaskPhase {
+    self.phase
+  }
+
+  /// The number of reconcile attempts spent (1 once running).
+  pub const fn attempts(&self) -> u32 {
+    self.attempts
+  }
+
+  /// The monotonic admission ordinal: the authoritative creation order
+  /// within this node incarnation (independent of the id and wall clock).
+  pub const fn ordinal(&self) -> TaskOrdinal {
+    self.ordinal
+  }
+
+  /// The host wall clock at admission (observability only).
+  pub const fn created(&self) -> SystemTime {
+    self.created
+  }
+
+  /// The host wall clock at the first reconcile spawn, once one ran
+  /// (observability only).
+  pub const fn started(&self) -> Option<SystemTime> {
+    self.started
+  }
+
+  /// The host wall clock at the terminal transition, once one happened
+  /// (observability only).
+  pub const fn finished(&self) -> Option<SystemTime> {
+    self.finished
+  }
+
+  /// The typed terminal failure, when the task failed.
+  pub fn error(&self) -> Option<TaskError> {
+    self.error.clone()
+  }
+
+  /// The succeeded task's output: the payload bytes. For the credential
+  /// kinds the payload is the issued generation's expiry observation
+  /// only: see [`TaskView`].
+  pub const fn output(&self) -> Option<&TaskOutput> {
+    self.output.as_ref()
+  }
+
+  /// Snapshots one table entry's record and payload. The consumed-once
+  /// credential slot is deliberately not part of the input: no view can
+  /// carry the secret.
+  pub(crate) fn from_record(
+    id: TaskId, kind: TaskKind, record: &TaskStatusRecord, output: Option<TaskOutput>,
+  ) -> Self {
+    Self {
+      id,
+      kind,
+      phase: record.phase,
+      attempts: record.attempts,
+      ordinal: record.ordinal,
+      created: record.created,
+      started: record.started,
+      finished: record.finished,
+      error: record.error.clone(),
+      output,
+    }
+  }
+}
+
+page_view!(
+  /// One bounded page of task observations, in admission ordinal order
+  /// (newest last).
+  TaskPage,
+  TaskView
+);
 
 /// The cheap status snapshot: the live phase, the attempt count, and
 /// the terminal error once one exists.
@@ -1098,9 +979,10 @@ macro_rules! task_result {
       fn from_output(
         kind: &TaskKind, output: TaskOutput, _secret: Option<IssuedMergeCredential>,
       ) -> Result<Self> {
-        match CoreTaskKind::from_tag(kind) {
-          $(Some(CoreTaskKind::$kind) => $decode(output.bytes()),)+
-          _ => Err(Error::internal(OUTPUT_MISMATCH)),
+        if [$(TaskKind::$kind),+].contains(kind) {
+          $decode(output.bytes())
+        } else {
+          Err(Error::internal(OUTPUT_MISMATCH))
         }
       }
     }
@@ -1109,42 +991,54 @@ macro_rules! task_result {
 }
 
 task_result!(
-  MergeView => [Join] via output::decode_join,
-  LeaveOutcome => [Leave] via output::decode_leave,
-  NodeId => [Connect] via output::decode_connect,
-  RevokeOutcome => [Revoke] via output::decode_revoke,
-  i64 => [IssueCleanupCheckpoint] via output::decode_checkpoint,
-  ListenerView => [Listen] via output::decode_listen,
-  ResourceMutationView => [PutResource | DeleteResource] via output::decode_resource_mutation,
-  MemberView => [PatchNodeMetadata] via output::decode_member,
-  RecoveryView => [StartRecovery] via output::decode_recovery,
-  ReceiptRetentionReport => [ApplyReceiptRetention] via output::decode_receipt_retention,
+  MergeView => [JOIN] via crate::identity::merge::decode_join,
+  LeaveOutcome => [LEAVE] via crate::identity::leave::decode_leave,
+  NodeId => [CONNECT] via crate::session::decode_connect,
+  RevokeOutcome => [REVOKE] via crate::identity::revocation::decode_revoke,
+  i64 => [ISSUE_CLEANUP_CHECKPOINT] via crate::identity::cleanup::decode_checkpoint,
+  ListenerView => [LISTEN] via crate::runtime::listeners::decode_listen,
+  ResourceMutationView => [PUT_RESOURCE | DELETE_RESOURCE] via crate::resource::decode_resource_mutation,
+  MemberView => [PATCH_NODE_METADATA] via crate::membership::decode_member,
+  RecoveryView => [START_RECOVERY] via crate::runtime::recovery::decode_recovery,
+  ReceiptRetentionReport => [APPLY_RECEIPT_RETENTION] via crate::storage::receipt::decode_receipt_retention,
 );
+
+/// One unit result: the kinds whose success carries no observation.
+pub(crate) fn encode_unit() -> Result<TaskOutput> {
+  encode(&())
+}
+
+pub(crate) fn decode_unit(bytes: &[u8]) -> Result<()> {
+  decode(bytes)
+}
 
 impl TaskResult for () {
   fn from_output(
     kind: &TaskKind, output: TaskOutput, _secret: Option<IssuedMergeCredential>,
   ) -> Result<Self> {
-    match CoreTaskKind::from_tag(kind) {
-      Some(
-        CoreTaskKind::Disconnect
-        | CoreTaskKind::PurgeRevocation
-        | CoreTaskKind::Cleanup
-        | CoreTaskKind::ResolveFrozenJournal
-        | CoreTaskKind::StopListener
-        | CoreTaskKind::SyncRound
-        | CoreTaskKind::TraceRetention
-        | CoreTaskKind::ResourceRemovalRetention
-        | CoreTaskKind::ReceiptRetention
-        | CoreTaskKind::TombstoneCollection
-        | CoreTaskKind::TriggerEvaluation
-        | CoreTaskKind::RegisterTrigger
-        | CoreTaskKind::RemoveTrigger,
-      ) => output::decode_unit(output.bytes()),
+    let unit = [
+      TaskKind::DISCONNECT,
+      TaskKind::PURGE_REVOCATION,
+      TaskKind::CLEANUP,
+      TaskKind::RESOLVE_FROZEN_JOURNAL,
+      TaskKind::STOP_LISTENER,
+      TaskKind::SYNC_ROUND,
+      TaskKind::TRACE_RETENTION,
+      TaskKind::RESOURCE_REMOVAL_RETENTION,
+      TaskKind::RECEIPT_RETENTION,
+      TaskKind::TOMBSTONE_COLLECTION,
+      TaskKind::TRIGGER_EVALUATION,
+      TaskKind::REGISTER_TRIGGER,
+      TaskKind::REMOVE_TRIGGER,
+    ];
+    if unit.contains(kind) {
+      decode_unit(output.bytes())
+    } else if core_task_policies().any(|(core, _)| &core == kind) {
+      Err(Error::internal(OUTPUT_MISMATCH))
+    } else {
       // A caller-defined kind's payload is the reconciler's own bytes:
       // the crate decodes nothing out of it.
-      None => Ok(()),
-      _ => Err(Error::internal(OUTPUT_MISMATCH)),
+      Ok(())
     }
   }
 }
@@ -1153,14 +1047,13 @@ impl TaskResult for IssuedMergeCredential {
   fn from_output(
     kind: &TaskKind, output: TaskOutput, secret: Option<IssuedMergeCredential>,
   ) -> Result<Self> {
-    match CoreTaskKind::from_tag(kind) {
-      Some(CoreTaskKind::IssueCredential | CoreTaskKind::RotateCredential) => {
-        // The payload is the non-secret expiry observation; decoding it
-        // pins that the stored bytes are the shape this kind owns.
-        output::decode_credential(output.bytes())?;
-        secret.ok_or_else(|| Error::invalid_input("task output already collected"))
-      }
-      _ => Err(Error::internal(OUTPUT_MISMATCH)),
+    if kind == &TaskKind::ISSUE_CREDENTIAL || kind == &TaskKind::ROTATE_CREDENTIAL {
+      // The payload is the non-secret expiry observation; decoding it
+      // pins that the stored bytes are the shape this kind owns.
+      crate::identity::credential::decode_credential(output.bytes())?;
+      secret.ok_or_else(|| Error::invalid_input("task output already collected"))
+    } else {
+      Err(Error::internal(OUTPUT_MISMATCH))
     }
   }
 }
@@ -1760,68 +1653,72 @@ mod tests {
   };
 
   use super::{
-    CORE_TASK_KINDS, Coalescing, CoreTaskKind, ObservationLanes, ResourceHook, RetryClass,
-    SlotClass, TASK_OBSERVATION_INBOX, TaskKind, TaskOrdinal, TaskPhase, TaskReconcilePolicy,
-    TaskTable, core_task_policies, lane_of, notify_resource_observers,
+    Coalescing, ObservationLanes, ResourceHook, RetryClass, SlotClass, TASK_OBSERVATION_INBOX,
+    TaskKind, TaskOrdinal, TaskPhase, TaskReconcilePolicy, TaskTable, core_task_policies, lane_of,
+    notify_resource_observers,
   };
   use crate::{ErrorKind, NodeId, Result, TaskId};
 
-  /// The core kind set is one table: every constant parses to itself
-  /// (the const constructor computes the same offsets the parser does),
-  /// maps back onto its `CoreTaskKind`, and its declared policy (the
-  /// one `core_task_policies` installs onto the registration channel)
-  /// agrees with the verb's class and drain.
+  /// The core kind set is one composed table: every declared kind parses
+  /// to itself (the const constructor computes the same offsets the
+  /// parser does), declares exactly one policy, and the policy agrees
+  /// with the verb's class and drain.
   #[test]
   fn every_core_kind_constant_parses_maps_and_declares_its_policy() {
     let declared: Vec<(TaskKind, TaskReconcilePolicy)> = core_task_policies().collect();
-    assert_eq!(declared.len(), CORE_TASK_KINDS.len());
-    for core in CORE_TASK_KINDS {
-      let tag = core.tag();
+    assert_eq!(declared.len(), 26);
+    for (tag, policy) in &declared {
       assert_eq!(
         TaskKind::parse(tag.as_str()).expect("parse"),
-        tag,
+        *tag,
         "the fixed tag text drifted from the parser's canonical form"
       );
-      assert_eq!(CoreTaskKind::from_tag(&tag), Some(core));
-      let (_, policy) = declared
-        .iter()
-        .find(|(kind, _)| kind == &tag)
-        .expect("every core verb declares a policy");
       assert_eq!(
         policy.slot_class,
-        match core {
-          CoreTaskKind::Join | CoreTaskKind::Connect => SlotClass::Network,
-          CoreTaskKind::TraceRetention
-          | CoreTaskKind::ResourceRemovalRetention
-          | CoreTaskKind::ReceiptRetention
-          | CoreTaskKind::TombstoneCollection
-          | CoreTaskKind::TriggerEvaluation => SlotClass::Controller,
-          CoreTaskKind::RegisterTrigger | CoreTaskKind::RemoveTrigger => SlotClass::Local,
-          _ => SlotClass::Local,
+        if [TaskKind::JOIN, TaskKind::CONNECT].contains(tag) {
+          SlotClass::Network
+        } else if [
+          TaskKind::TRACE_RETENTION,
+          TaskKind::RESOURCE_REMOVAL_RETENTION,
+          TaskKind::RECEIPT_RETENTION,
+          TaskKind::TOMBSTONE_COLLECTION,
+          TaskKind::TRIGGER_EVALUATION,
+        ]
+        .contains(tag)
+        {
+          SlotClass::Controller
+        } else {
+          SlotClass::Local
         }
       );
       assert_eq!(
         policy.drains_on_shutdown,
-        matches!(
-          core,
-          CoreTaskKind::Leave | CoreTaskKind::ResolveFrozenJournal
-        )
+        tag == &TaskKind::LEAVE || tag == &TaskKind::RESOLVE_FROZEN_JOURNAL
       );
       assert_eq!(
         policy.retry_class,
-        match core {
-          CoreTaskKind::Join | CoreTaskKind::Connect => RetryClass::Network,
-          _ => RetryClass::Once,
+        if [TaskKind::JOIN, TaskKind::CONNECT].contains(tag) {
+          RetryClass::Network
+        } else {
+          RetryClass::Once
         }
       );
       assert_eq!(
         policy.coalescing,
-        match core {
-          CoreTaskKind::Connect => Coalescing::PeerDial,
-          CoreTaskKind::Disconnect | CoreTaskKind::PurgeRevocation | CoreTaskKind::Cleanup =>
-            Coalescing::Peer,
-          CoreTaskKind::Revoke => Coalescing::RevokeKey,
-          _ => Coalescing::None,
+        if tag == &TaskKind::CONNECT {
+          Coalescing::PeerDial
+        } else if [
+          TaskKind::DISCONNECT,
+          TaskKind::PURGE_REVOCATION,
+          TaskKind::CLEANUP,
+        ]
+        .contains(tag)
+        {
+          Coalescing::Peer
+        } else if tag == &TaskKind::REVOKE {
+          Coalescing::RevokeKey
+        } else {
+          Coalescing::None
         }
       );
     }

@@ -48,6 +48,20 @@ use crate::{
   storage::{self, families},
 };
 
+/// Custodial Ed25519 seed material per custody operation: the default
+/// [`MetadataKeyStore`]'s durable artifact, one row per operation id.
+/// Swept only by the provider's own deletion flow, never by a domain wipe.
+pub(crate) const KEY_SEED_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/key-seed";
+
+pub(crate) const FAMILIES: &[families::MetadataFamily] = &[families::MetadataFamily::new(
+  families::MetadataDomain::Custody,
+  KEY_SEED_NAMESPACE,
+  families::core_policy(
+    families::FamilyContest::GuardedSingleRecord,
+    families::FamilyCleanup::ProviderDeletionFlow,
+  ),
+)];
+
 /// The bounded retry budget per create or delete against unrelated store
 /// traffic: every competing commit advances the base revision, so a busy
 /// store may conflict a conditional write without any key-level race.
@@ -78,7 +92,7 @@ impl MetadataKeyStore {
   /// a compile-time constant; a parse failure is a programming error that
   /// fails closed as a typed provider error.
   fn namespace() -> Result<StoreNamespace> {
-    families::namespace(families::KEY_SEED_NAMESPACE)
+    families::namespace(KEY_SEED_NAMESPACE)
   }
 
   /// The row key of one handle: the handle's own bytes, matching the

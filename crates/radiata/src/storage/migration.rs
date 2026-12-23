@@ -10,9 +10,20 @@
 use std::sync::Arc;
 
 use crate::{
-  Error, Result, StoreKey, StoreNamespace, StoreValue, provider::Storage,
-  storage::families::SCHEMA_NAMESPACE,
+  Error, Result, StoreKey, StoreNamespace, StoreValue, provider::Storage, storage::families,
 };
+
+/// The store's current logical schema version record.
+pub(crate) const SCHEMA_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/store-schema";
+
+pub(crate) const FAMILIES: &[families::MetadataFamily] = &[families::MetadataFamily::new(
+  families::MetadataDomain::Schema,
+  SCHEMA_NAMESPACE,
+  families::core_policy(
+    families::FamilyContest::GuardedSingleRecord,
+    families::FamilyCleanup::StorageInternal,
+  ),
+)];
 
 pub(crate) const BASE_RECORD_KIND: u8 = 1;
 

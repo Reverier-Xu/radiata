@@ -1568,7 +1568,7 @@ mod tests {
       leave::{is_left, sign_leave_record},
       lifecycle::LocalIdentityContext,
       records::{IdentityBinding, identity_binding_key},
-      revocation::RevocationRecord,
+      revocation::{REVOCATION_NAMESPACE, RevocationRecord},
       testing::{
         ScriptedKeys, SequenceEntropy, fresh_reference, inject_enveloped_entry, open_context,
         scripted_signing,
@@ -1588,10 +1588,10 @@ mod tests {
       retention::{RESOURCE_REMOVAL_RETENTION, reclaimed, sweep_removed},
       store::{commit_expected_record, read_record},
     },
-    routing::RouteTable,
+    routing::{RouteTable, trace::TRACE_NAMESPACE},
     runtime::RuntimeClient,
     session::stream::{AuthorizationBoundary, SessionTable, test_entry},
-    storage::families::{REVOCATION_NAMESPACE, TRACE_NAMESPACE, namespace},
+    storage::families::namespace,
     sync_common::{decode_plain_sync_envelope, drain_body},
     time::{HostWallClock, now_millis},
   };

@@ -72,11 +72,82 @@ pub(crate) const KEY_DELETION_INTENT_SCHEMA: &str =
   "radiata.woooo.tech/schemas/v1/key-deletion-intent";
 pub(crate) const KEY_DELETED_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/key-deleted";
 
-pub(crate) use crate::storage::families::{
-  CREDENTIAL_USE_NAMESPACE, IDENTITY_BINDING_NAMESPACE, KEY_CREATION_INTENT_NAMESPACE,
-  KEY_DELETED_NAMESPACE, KEY_DELETION_INTENT_NAMESPACE, LOCAL_IDENTITY_NAMESPACE,
-  MERGE_GRANT_NAMESPACE,
-};
+/// Local identity singleton record.
+pub(crate) const LOCAL_IDENTITY_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/local-identity";
+/// One immutable node-to-key identity binding per node.
+pub(crate) const IDENTITY_BINDING_NAMESPACE: &str =
+  "radiata.woooo.tech/metadata/v1/identity-binding";
+/// Single-use credential use evidence per issuer generation.
+pub(crate) const CREDENTIAL_USE_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/credential-use";
+/// Committed merge grant per credential.
+pub(crate) const MERGE_GRANT_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/merge-grant";
+/// Pending Ed25519 key creation intent per operation.
+pub(crate) const KEY_CREATION_INTENT_NAMESPACE: &str =
+  "radiata.woooo.tech/metadata/v1/key-creation-intent";
+/// Pending key deletion intent per provider handle.
+pub(crate) const KEY_DELETION_INTENT_NAMESPACE: &str =
+  "radiata.woooo.tech/metadata/v1/key-deletion-intent";
+/// Committed key deletion outcome per provider handle.
+pub(crate) const KEY_DELETED_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/key-deleted";
+
+pub(crate) const FAMILIES: &[families::MetadataFamily] = &[
+  families::MetadataFamily::new(
+    families::MetadataDomain::Identity,
+    LOCAL_IDENTITY_NAMESPACE,
+    families::core_policy(
+      families::FamilyContest::GuardedSingleRecord,
+      families::FamilyCleanup::StoreHygiene,
+    ),
+  ),
+  families::MetadataFamily::new(
+    families::MetadataDomain::Identity,
+    IDENTITY_BINDING_NAMESPACE,
+    families::core_policy(
+      families::FamilyContest::GuardedSingleRecord,
+      families::FamilyCleanup::LeaveWipe,
+    ),
+  ),
+  families::MetadataFamily::new(
+    families::MetadataDomain::Identity,
+    CREDENTIAL_USE_NAMESPACE,
+    families::core_policy(
+      families::FamilyContest::GuardedSingleRecord,
+      families::FamilyCleanup::LeaveWipe,
+    ),
+  ),
+  families::MetadataFamily::new(
+    families::MetadataDomain::Identity,
+    MERGE_GRANT_NAMESPACE,
+    families::core_policy(
+      families::FamilyContest::GuardedSingleRecord,
+      families::FamilyCleanup::LeaveWipe,
+    ),
+  ),
+  families::MetadataFamily::new(
+    families::MetadataDomain::KeyIntent,
+    KEY_CREATION_INTENT_NAMESPACE,
+    families::core_policy(
+      families::FamilyContest::GuardedSingleRecord,
+      families::FamilyCleanup::ProviderDeletionFlow,
+    ),
+  ),
+  families::MetadataFamily::new(
+    families::MetadataDomain::KeyIntent,
+    KEY_DELETION_INTENT_NAMESPACE,
+    families::core_policy(
+      families::FamilyContest::GuardedSingleRecord,
+      families::FamilyCleanup::ProviderDeletionFlow,
+    ),
+  ),
+  families::MetadataFamily::new(
+    families::MetadataDomain::KeyIntent,
+    KEY_DELETED_NAMESPACE,
+    families::core_policy(
+      families::FamilyContest::GuardedSingleRecord,
+      families::FamilyCleanup::ProviderDeletionFlow,
+    ),
+  ),
+];
 
 const SINGLETON_KEY: &str = "self";
 const RECORD_LIMITS: CborLimits = CborLimits::new(1, 16, 1_024);
@@ -86,41 +157,37 @@ const RECORD_LIMITS: CborLimits = CborLimits::new(1, 16, 1_024);
 /// budget, eight inter-array values, 1 KiB body.
 pub(crate) const FLAT_RECORD_LIMITS: CborLimits = CborLimits::new(1, 8, 1_024);
 
-pub(crate) fn metadata_namespace(tag: &str) -> Result<StoreNamespace> {
-  families::namespace(tag)
-}
-
 fn store_key(bytes: &[u8]) -> StoreKey {
   StoreKey::new(Arc::from(bytes))
 }
 
 pub(crate) fn local_identity_key() -> Result<(StoreNamespace, StoreKey)> {
   Ok((
-    metadata_namespace(LOCAL_IDENTITY_NAMESPACE)?,
+    families::namespace(LOCAL_IDENTITY_NAMESPACE)?,
     store_key(SINGLETON_KEY.as_bytes()),
   ))
 }
 
 pub(crate) fn key_creation_intent_namespace() -> Result<StoreNamespace> {
-  metadata_namespace(KEY_CREATION_INTENT_NAMESPACE)
+  families::namespace(KEY_CREATION_INTENT_NAMESPACE)
 }
 
 pub(crate) fn identity_binding_namespace() -> Result<StoreNamespace> {
-  metadata_namespace(IDENTITY_BINDING_NAMESPACE)
+  families::namespace(IDENTITY_BINDING_NAMESPACE)
 }
 
 pub(crate) fn key_creation_intent_key(
   operation: &KeyOperationId,
 ) -> Result<(StoreNamespace, StoreKey)> {
   Ok((
-    metadata_namespace(KEY_CREATION_INTENT_NAMESPACE)?,
+    families::namespace(KEY_CREATION_INTENT_NAMESPACE)?,
     store_key(operation.as_str().as_bytes()),
   ))
 }
 
 pub(crate) fn identity_binding_key(node: &NodeId) -> Result<(StoreNamespace, StoreKey)> {
   Ok((
-    metadata_namespace(IDENTITY_BINDING_NAMESPACE)?,
+    families::namespace(IDENTITY_BINDING_NAMESPACE)?,
     store_key(node.as_str().as_bytes()),
   ))
 }
@@ -143,38 +210,38 @@ pub(crate) fn credential_use_key(
   key.push(0);
   key.extend_from_slice(subject.as_str().as_bytes());
   Ok((
-    metadata_namespace(CREDENTIAL_USE_NAMESPACE)?,
+    families::namespace(CREDENTIAL_USE_NAMESPACE)?,
     store_key(&key),
   ))
 }
 
 pub(crate) fn merge_grant_key(admission: &MergeId) -> Result<(StoreNamespace, StoreKey)> {
   Ok((
-    metadata_namespace(MERGE_GRANT_NAMESPACE)?,
+    families::namespace(MERGE_GRANT_NAMESPACE)?,
     store_key(admission.as_str().as_bytes()),
   ))
 }
 
 #[cfg(test)]
 pub(crate) fn key_deletion_intent_namespace() -> Result<StoreNamespace> {
-  metadata_namespace(KEY_DELETION_INTENT_NAMESPACE)
+  families::namespace(KEY_DELETION_INTENT_NAMESPACE)
 }
 
 #[cfg(test)]
 pub(crate) fn key_deleted_namespace() -> Result<StoreNamespace> {
-  metadata_namespace(KEY_DELETED_NAMESPACE)
+  families::namespace(KEY_DELETED_NAMESPACE)
 }
 
 pub(crate) fn key_deletion_intent_key(handle: &KeyHandle) -> Result<(StoreNamespace, StoreKey)> {
   Ok((
-    metadata_namespace(KEY_DELETION_INTENT_NAMESPACE)?,
+    families::namespace(KEY_DELETION_INTENT_NAMESPACE)?,
     store_key(handle.expose_provider_handle()),
   ))
 }
 
 pub(crate) fn key_deleted_key(handle: &KeyHandle) -> Result<(StoreNamespace, StoreKey)> {
   Ok((
-    metadata_namespace(KEY_DELETED_NAMESPACE)?,
+    families::namespace(KEY_DELETED_NAMESPACE)?,
     store_key(handle.expose_provider_handle()),
   ))
 }
@@ -1805,7 +1872,7 @@ mod tests {
       .await
       .unwrap();
     // Any family namespace: the install is family-agnostic.
-    let namespace = metadata_namespace(crate::storage::families::REVOCATION_NAMESPACE).unwrap();
+    let namespace = families::namespace(crate::identity::revocation::REVOCATION_NAMESPACE).unwrap();
     let key = store_key(b"subject");
 
     let install = |encoded: Vec<u8>| {

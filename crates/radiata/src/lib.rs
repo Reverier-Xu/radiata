@@ -72,18 +72,25 @@ pub use endpoint_selection::{
 };
 pub use error::{Error, ErrorKind, ProviderErrorContext, ProviderErrorKind, Result};
 pub use extension_registry::{ExtensionRegistry, PacketConsumer, ProtocolDefinition};
-pub use identity::{Digest, IssuedMergeCredential, MergeCredential, PublicKey, Signature};
+pub use identity::{
+  CredentialIssued, Digest, IssuedMergeCredential, MergeCredential, PublicKey, Signature,
+  leave::{IdentityReplaced, LeaveOutcome, ReplaceIdentityAndDeleteOldCoreMetadata},
+  merge::MergeView,
+  revocation::{NodeRevoked, RevokeOutcome},
+  trust::{TrustPage, TrustStatus, TrustedIdentityView},
+};
 pub use label::{LabelKey, LabelSet, LabelValue};
+pub use membership::{
+  ConnectivityStatus, MemberChanged, MemberPage, MemberStatus, MemberView, NodeMetadataPatch,
+  TopologyEdgeView, TopologyPage,
+  degree::{ConnectionDegreeState, ConnectionDegreeView},
+};
 pub use node::{
   Credentials, EventOptions, EventReceive, EventSubscription, Listeners, MemberRevision, Members,
-  NodeBuilder, NodeHandle, NodeId, Resources, Routes, Sessions, SubscriptionPredicate, Tasks,
-  Topology, Triggers, Trust,
+  NodeBuilder, NodeHandle, NodeId, Resources, Routes, Sessions, SubscriptionPredicate, TaggedEvent,
+  Tasks, Topology, Triggers, Trust,
 };
-pub use operation::{
-  Event, IdentityReplaced, MemberChanged, NodeRevoked, RecoveryChanged, ResourceChanged,
-  ResourceOrigin, ResourceWrite, RouteChanged, SessionChanged, TaggedEvent, TaskChanged,
-  TriggerFired, TriggerSourceKind,
-};
+pub use operation::Event;
 pub use packet::{
   DeliveryAck, IncomingStream, OutboundStream, RouteHandle, RouteState, RouteStatusView,
   RoutingPolicy, StreamMetadata, StreamPolicy, StreamTarget,
@@ -98,36 +105,36 @@ pub use provider::{
   StoreTransaction, StoreValue, commit_precheck, condition_matches, store_scan_stream,
 };
 pub use resource::{
-  ResourceLabels, ResourceName, ResourceUri, ResourceVersion,
+  ResourceChanged, ResourceLabels, ResourceMutationView, ResourceName, ResourceOrigin,
+  ResourcePage, ResourceUri, ResourceVersion, ResourceView, ResourceWrite,
   feed::{
     ResourceChange, ResourceChangeKind, ResourceFeedError, ResourceWatch, ResourceWatchOptions,
   },
 };
 pub use routing::{
   CandidateNodeReader, DefaultLoadBalancer, DefaultNextHop, LoadBalancingPolicy, NextHopView,
-  RouteNextHop, Selector, TraceId,
+  RouteChanged, RouteNextHop, Selector, TraceId,
 };
-pub use runtime::ListenerId;
-pub use session::SessionId;
-pub use storage::TransactionId;
+pub use runtime::{
+  ListenerId, ListenerPage, ListenerView, LocalNodeView, NodeStatus, ObservabilitySnapshot,
+  ShutdownOutcome, ShutdownReason,
+  recovery::{RecoveryChanged, RecoveryView},
+};
+pub use session::{SessionChanged, SessionFeatureView, SessionId, SessionPage, SessionView};
+pub use storage::{
+  TransactionId, pending::DeclareInterruptedTransactionUncommitted, receipt::ReceiptRetentionReport,
+};
 pub use task::{
-  ActionHook, CredentialIssued, CustomTaskSpec, ReconcileContext, ReconcileDecision, ResourceHook,
-  Task, TaskError, TaskId, TaskKind, TaskOrdinal, TaskOutput, TaskPhase, TaskReconciler,
-  TaskStatus, TaskTransition,
+  ActionHook, CustomTaskSpec, ReconcileContext, ReconcileDecision, ResourceHook, Task, TaskChanged,
+  TaskError, TaskId, TaskKind, TaskOrdinal, TaskOutput, TaskPage, TaskPhase, TaskReconciler,
+  TaskStatus, TaskTransition, TaskView,
 };
 pub use transport::{
   AcceptedStream, Endpoint, PageCursor, ProviderListener, TransportAdmission, TransportName,
   TransportProvider, TransportScheme, TransportStream,
 };
-pub use view::{
-  ConnectionDegreeState, ConnectionDegreeView, ConnectivityStatus,
-  DeclareInterruptedTransactionUncommitted, LeaveOutcome, ListenerPage, ListenerView,
-  LocalNodeView, MemberPage, MemberStatus, MemberView, MergeView, NodeMetadataPatch, NodeStatus,
-  ObservabilitySnapshot, PageSpec, ReceiptRetentionReport, RecoveryView,
-  ReplaceIdentityAndDeleteOldCoreMetadata, ResourceMutationView, ResourcePage, ResourceView,
-  RevokeOutcome, SessionFeatureView, SessionPage, SessionView, ShutdownOutcome, ShutdownReason,
-  TaskPage, TaskView, TopologyEdgeView, TopologyPage, TrustPage, TrustStatus, TrustedIdentityView,
-};
+pub use trigger::{TriggerFired, TriggerSourceKind};
+pub use view::PageSpec;
 
 pub mod contract {
   //! The storage contract suite: the reference oracle a metadata backend

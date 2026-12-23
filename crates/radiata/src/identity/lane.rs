@@ -10,7 +10,10 @@
 use crate::{
   ErrorKind, NodeId, Result,
   api::BoxFuture,
-  identity::{records, trust::store as trust_store},
+  identity::{
+    records::{self, IDENTITY_BINDING_NAMESPACE},
+    trust::store as trust_store,
+  },
   provider::StoreSnapshot,
   reconcile::{
     lane::{Lane, LaneContext, LaneOutcome, LaneRows, decode_identified, scan_namespaces},
@@ -18,7 +21,7 @@ use crate::{
   },
   runtime::RuntimeClient,
   session::stream::{AuthorizationBoundary, SessionTable},
-  storage::{RowEnvelope, families::IDENTITY_BINDING_NAMESPACE},
+  storage::RowEnvelope,
 };
 
 /// The issuer-trust lane.

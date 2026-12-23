@@ -36,7 +36,7 @@ use crate::{
   identity::{
     credential::{GenerationId, MergeCredentialIssuer},
     lifecycle::LocalIdentityContext,
-    merge::{MergeId, MergeProposal, adopt_merge, commit_merge},
+    merge::{MergeId, MergeProposal, MergeView, adopt_merge, commit_merge},
     merge_rate::{AdmissionPool, MergeLimiter, MergeSource},
     records::{LocalIdentity, MergeGrant},
     revocation,
@@ -58,7 +58,6 @@ use crate::{
     connection::{Connection, Message},
     framing::MergeHint,
   },
-  view::MergeView,
 };
 
 /// The bounded grace for draining an in-flight initiator hello before a

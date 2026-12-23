@@ -13,7 +13,10 @@ use crate::{
   ProviderErrorKind, QualifiedTag, ReconcileOutcome, Result, StoreCapabilities, StoreEntry,
   StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreRequirements, StoreRevision,
   StoreTransaction, StoreValue, TransactionId,
+  identity::records::IDENTITY_BINDING_NAMESPACE,
+  membership::NODE_DESCRIPTOR_NAMESPACE,
   provider::{Storage, StorageFactory, StoreScan, StoreSnapshot},
+  resource::{feed::RESOURCE_CHANGE_FEED_NAMESPACE, store::RESOURCE_RECORD_NAMESPACE},
   storage::{
     CommitState, MetadataStore, PendingCommit,
     contract::{ReferenceFactory, helpers},
@@ -700,8 +703,8 @@ fn revision(index: u8) -> StoreRevision {
 #[tokio::test]
 async fn namespace_write_epochs_drive_the_incremental_scan() {
   let (store, _state) = scripted(vec![], vec![]).await;
-  let descriptors = families::namespace(families::NODE_DESCRIPTOR_NAMESPACE).unwrap();
-  let bindings = families::namespace(families::IDENTITY_BINDING_NAMESPACE).unwrap();
+  let descriptors = families::namespace(NODE_DESCRIPTOR_NAMESPACE).unwrap();
+  let bindings = families::namespace(IDENTITY_BINDING_NAMESPACE).unwrap();
   store.note_local_write_in(&descriptors);
   store.note_local_write_in(&bindings);
   let epoch = store.register_epoch();
@@ -810,9 +813,9 @@ async fn the_plain_write_entry_refuses_core_verb_gated_families() {
     expected: StoreExpectation::Absent,
     value: StoreValue::new(Arc::from(b"probe".to_vec())),
   };
-  let descriptor_namespace = families::namespace(families::NODE_DESCRIPTOR_NAMESPACE).unwrap();
-  let register_namespace = families::namespace(families::RESOURCE_RECORD_NAMESPACE).unwrap();
-  let feed_namespace = families::namespace(families::RESOURCE_CHANGE_FEED_NAMESPACE).unwrap();
+  let descriptor_namespace = families::namespace(NODE_DESCRIPTOR_NAMESPACE).unwrap();
+  let register_namespace = families::namespace(RESOURCE_RECORD_NAMESPACE).unwrap();
+  let feed_namespace = families::namespace(RESOURCE_CHANGE_FEED_NAMESPACE).unwrap();
   let foreign_namespace =
     StoreNamespace::new(QualifiedTag::parse("radiata.woooo.tech/metadata/not-a-family").unwrap());
 
@@ -873,7 +876,7 @@ async fn the_plain_write_entry_refuses_core_verb_gated_families() {
     .await
     .unwrap()
     .get(
-      &families::namespace(families::NODE_DESCRIPTOR_NAMESPACE).unwrap(),
+      &families::namespace(NODE_DESCRIPTOR_NAMESPACE).unwrap(),
       &StoreKey::new(Arc::from(b"admission-probe".as_slice())),
     )
     .await
@@ -908,7 +911,7 @@ fn the_catalog_admits_external_writes_only_for_the_resource_namespaces() {
       admitted,
       matches!(
         family.namespace_tag(),
-        families::RESOURCE_RECORD_NAMESPACE | families::RESOURCE_CHANGE_FEED_NAMESPACE
+        RESOURCE_RECORD_NAMESPACE | RESOURCE_CHANGE_FEED_NAMESPACE
       ),
       "family {}",
       family.namespace_tag()
@@ -938,7 +941,7 @@ fn the_resource_register_is_declared_publicly_readable() {
     let public_read = family.policy().visibility() == families::FamilyVisibility::PublicRead;
     assert_eq!(
       public_read,
-      family.namespace_tag() == families::RESOURCE_RECORD_NAMESPACE,
+      family.namespace_tag() == RESOURCE_RECORD_NAMESPACE,
       "family {}",
       family.namespace_tag()
     );

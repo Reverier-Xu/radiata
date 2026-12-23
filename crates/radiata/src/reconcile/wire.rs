@@ -25,9 +25,13 @@ use minicbor::{Decode, Decoder, Encode, bytes::ByteVec};
 
 use crate::{
   Error, Result,
-  identity::{cleanup, leave, revocation},
+  identity::{
+    cleanup::{self, CHECKPOINT_NAMESPACE, CLEANUP_NAMESPACE},
+    leave::{self, LEAVE_NAMESPACE},
+    revocation::{self, REVOCATION_NAMESPACE},
+  },
   protocol::{CborLimits, MAX_BODY_BYTES, decode_canonical_strict, encode_canonical},
-  storage::{RowEnvelope, families},
+  storage::RowEnvelope,
 };
 
 /// The maximum fingerprint-range entries one HINT or OFFER message, and
@@ -136,10 +140,10 @@ impl TombstoneKind {
   /// The store-family tag this kind scans.
   pub(crate) const fn namespace_tag(self) -> &'static str {
     match self {
-      Self::Leave => families::LEAVE_NAMESPACE,
-      Self::Cleanup => families::CLEANUP_NAMESPACE,
-      Self::Revocation => families::REVOCATION_NAMESPACE,
-      Self::Checkpoint => families::CHECKPOINT_NAMESPACE,
+      Self::Leave => LEAVE_NAMESPACE,
+      Self::Cleanup => CLEANUP_NAMESPACE,
+      Self::Revocation => REVOCATION_NAMESPACE,
+      Self::Checkpoint => CHECKPOINT_NAMESPACE,
     }
   }
 

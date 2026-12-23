@@ -63,6 +63,27 @@ pub(crate) use graph::{RouteOutcome, TopologyGraph};
 pub(crate) use table::{RouteTable, insert_route, record_terminal_failure};
 pub use trace::TraceId;
 
+/// One route's state changed. Transient: subscribers re-read
+/// the route status for the current state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RouteChanged {
+  handle: crate::packet::RouteHandle,
+}
+
+impl RouteChanged {
+  pub fn handle(&self) -> &crate::packet::RouteHandle {
+    &self.handle
+  }
+
+  pub(crate) const fn new(handle: crate::packet::RouteHandle) -> Self {
+    Self { handle }
+  }
+}
+
+impl crate::operation::private::Sealed for RouteChanged {}
+
+impl crate::operation::Event for RouteChanged {}
+
 /// The maximum byte length of one selector input. The bound keeps parsing
 /// work finite and independent of caller payloads; longer inputs are
 /// rejected whole.

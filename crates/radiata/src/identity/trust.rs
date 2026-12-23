@@ -10,7 +10,55 @@
 //! no whole-set snapshot record: the bindings are the record, and a
 //! leave wipes them with the old identity.
 
-use crate::{NodeId, PublicKey};
+use crate::{NodeId, PageCursor, PublicKey, view::page_view};
+
+/// The trust status of one observed identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum TrustStatus {
+  /// The binding is trusted (verified from an admission grant or an
+  /// issuer snapshot).
+  Trusted,
+  /// The binding was revoked.
+  Revoked,
+}
+
+/// One public trust observation: an exact NodeId-to-key binding with its
+/// status.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TrustedIdentityView {
+  node_id: NodeId,
+  public_key: PublicKey,
+  status: TrustStatus,
+}
+
+impl TrustedIdentityView {
+  pub fn node_id(&self) -> &NodeId {
+    &self.node_id
+  }
+
+  pub fn public_key(&self) -> &PublicKey {
+    &self.public_key
+  }
+
+  pub const fn status(&self) -> TrustStatus {
+    self.status
+  }
+
+  pub(crate) const fn new(node_id: NodeId, public_key: PublicKey, status: TrustStatus) -> Self {
+    Self {
+      node_id,
+      public_key,
+      status,
+    }
+  }
+}
+
+page_view!(
+  /// One bounded page of trust observations.
+  TrustPage,
+  TrustedIdentityView
+);
 
 /// One trusted `(node, key)` binding: the read view of the durable
 /// identity-binding record.
@@ -312,7 +360,7 @@ pub(crate) mod store {
     // The adopted binding changes what every plane sends (descriptors
     // of the bound node become healable, the grant set grew): the write
     // epoch arms the walks for a next-tick push.
-    store.note_local_write_tag(crate::storage::families::IDENTITY_BINDING_NAMESPACE);
+    store.note_local_write_tag(crate::identity::records::IDENTITY_BINDING_NAMESPACE);
     Ok(())
   }
 }

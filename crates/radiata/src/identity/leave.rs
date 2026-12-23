@@ -41,20 +41,141 @@ use super::{
 use crate::{
   CreatedKey, Error, KeyCreateState, KeyHandle, KeyOperationId, LabelSet, NodeId, PublicKey,
   Result, Signature, StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreValue,
-  TransactionId,
+  TaskOutput, TransactionId,
   api::Entropy,
   protocol::CborLimits,
   provider::KeyProvider,
   storage::{
     MetadataStore, RowEnvelope, WriterPermit,
-    families::{FamilyCleanup, MetadataDomain, metadata_families},
+    families::{FamilyCleanup, metadata_families},
   },
+  task::output::{decode, decode_field, encode},
   time::now_millis,
 };
 
 /// The durable schema of the leave-intent record.
 pub(crate) const LEAVE_INTENT_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/leave-intent";
-pub(crate) use crate::storage::families::LEAVE_NAMESPACE;
+/// In-progress active-leave intent.
+pub(crate) const LEAVE_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/leave";
+
+crate::task::declare_core_tasks! {
+  LEAVE, TASK_LEAVE_TAG, "radiata.woooo.tech/tasks/leave", Local, true, Once, None;
+}
+
+/// The explicit acknowledgement required by
+/// [`NodeHandle::leave`](crate::NodeHandle::leave):
+/// constructing it is the caller's deliberate confirmation
+/// that the leave replaces the node's identity and deletes the old
+/// identity's local core metadata. It has no `Default`, so the
+/// acknowledgement cannot be produced accidentally.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReplaceIdentityAndDeleteOldCoreMetadata {
+  acknowledged: bool,
+}
+
+impl ReplaceIdentityAndDeleteOldCoreMetadata {
+  /// Constructs the acknowledgement; there is deliberately no `Default`
+  /// so the acknowledgement cannot be produced accidentally.
+  #[allow(clippy::new_without_default)]
+  pub fn new() -> Self {
+    Self { acknowledged: true }
+  }
+
+  pub(crate) const fn is_acknowledged(&self) -> bool {
+    self.acknowledged
+  }
+}
+
+/// The outcome of one active leave: the exact former and
+/// replacement identities, bound together.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LeaveOutcome {
+  former_identity: NodeId,
+  replacement_identity: NodeId,
+}
+
+impl LeaveOutcome {
+  pub fn former_identity(&self) -> &NodeId {
+    &self.former_identity
+  }
+
+  pub fn replacement_identity(&self) -> &NodeId {
+    &self.replacement_identity
+  }
+
+  pub(crate) const fn new(former_identity: NodeId, replacement_identity: NodeId) -> Self {
+    Self {
+      former_identity,
+      replacement_identity,
+    }
+  }
+}
+
+/// The leave result: the former and replacement identities.
+pub(crate) fn encode_leave(outcome: &LeaveOutcome) -> Result<TaskOutput> {
+  encode(&LeaveOutcomeWire {
+    former: outcome.former_identity().as_str().to_owned(),
+    replacement: outcome.replacement_identity().as_str().to_owned(),
+  })
+}
+
+pub(crate) fn decode_leave(bytes: &[u8]) -> Result<LeaveOutcome> {
+  let wire: LeaveOutcomeWire = decode(bytes)?;
+  Ok(LeaveOutcome::new(
+    decode_field(NodeId::parse(&wire.former))?,
+    decode_field(NodeId::parse(&wire.replacement))?,
+  ))
+}
+
+#[derive(Decode, Encode)]
+#[cbor(array)]
+struct LeaveOutcomeWire {
+  #[n(0)]
+  former: String,
+  #[n(1)]
+  replacement: String,
+}
+
+/// The node's identity was replaced by an active leave.
+/// Emitted once, after the identity swap is durable and before the node
+/// shuts down with [`crate::ShutdownReason::ActiveLeave`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IdentityReplaced {
+  former_identity: NodeId,
+  replacement_identity: NodeId,
+}
+
+impl IdentityReplaced {
+  pub fn former_identity(&self) -> &NodeId {
+    &self.former_identity
+  }
+
+  pub fn replacement_identity(&self) -> &NodeId {
+    &self.replacement_identity
+  }
+
+  pub(crate) const fn new(former_identity: NodeId, replacement_identity: NodeId) -> Self {
+    Self {
+      former_identity,
+      replacement_identity,
+    }
+  }
+}
+
+impl crate::operation::private::Sealed for IdentityReplaced {}
+
+impl crate::operation::Event for IdentityReplaced {}
+
+pub(crate) const FAMILIES: &[crate::storage::families::MetadataFamily] =
+  &[crate::storage::families::MetadataFamily::new(
+    crate::storage::families::MetadataDomain::Identity,
+    LEAVE_NAMESPACE,
+    crate::storage::families::core_policy(
+      crate::storage::families::FamilyContest::GuardedSingleRecord,
+      crate::storage::families::FamilyCleanup::CheckpointCollected,
+    )
+    .with_retirement(crate::storage::families::FamilyRetirement::RetirePinnedBinding),
+  )];
 
 /// Canonical-decoder bounds for the flat intent record.
 const INTENT_LIMITS: CborLimits = CborLimits::new(4, 8, 1024);
@@ -119,7 +240,7 @@ impl LeaveIntent {
 }
 
 fn leave_namespace() -> Result<StoreNamespace> {
-  records::metadata_namespace(LEAVE_NAMESPACE)
+  crate::storage::families::namespace(LEAVE_NAMESPACE)
 }
 
 fn leave_key() -> StoreKey {
@@ -404,29 +525,13 @@ pub(crate) async fn discover_leave_intent(
   )))
 }
 
-/// The member-visible metadata domains wiped whole by a leave: every
-/// node-descriptor, resource, and trace family. A family added to any of
-/// these domains joins the wipe scope automatically through the registry
-/// derivation. The old identity's trust view is not a domain of its own:
-/// its durable families are derived from the catalog's cleanup
-/// declarations below.
-const WIPE_DOMAINS: &[MetadataDomain] = &[
-  MetadataDomain::Node,
-  MetadataDomain::Resource,
-  MetadataDomain::Route,
-];
-
-/// The domain metadata namespaces of the old identity, wiped by a leave:
-/// derived from the storage family registry so the wipe scope cannot
-/// silently miss a newly added member-visible family.
+/// The metadata namespaces wiped by a leave: every family declared with
+/// [`FamilyCleanup::LeaveWipe`] joins the wipe scope automatically through
+/// the registry derivation.
 pub(crate) fn wipe_namespaces() -> Vec<&'static str> {
   metadata_families()
     .into_iter()
-    .filter(|family| {
-      WIPE_DOMAINS.contains(&family.domain())
-        || (family.domain() == MetadataDomain::Identity
-          && family.policy().cleanup() == FamilyCleanup::LeaveWipe)
-    })
+    .filter(|family| family.policy().cleanup() == FamilyCleanup::LeaveWipe)
     .map(|family| family.namespace_tag())
     .collect()
 }
@@ -442,7 +547,7 @@ const WIPE_RETRIES: usize = 8;
 async fn wipe_family(
   permit: &WriterPermit<'_>, store: &MetadataStore, entropy: &dyn Entropy, namespace_tag: &str,
 ) -> Result<()> {
-  let namespace = records::metadata_namespace(namespace_tag)?;
+  let namespace = crate::storage::families::namespace(namespace_tag)?;
   let mut retries = 0_usize;
   loop {
     let snapshot = store.snapshot().await?;
@@ -1168,7 +1273,7 @@ mod tests {
   fn the_wipe_scope_covers_every_trust_family() {
     let wiped = wipe_namespaces();
     assert!(
-      wiped.contains(&crate::storage::families::IDENTITY_BINDING_NAMESPACE),
+      wiped.contains(&crate::identity::records::IDENTITY_BINDING_NAMESPACE),
       "a leave wipes the old identity's trust view"
     );
     // The families that outlive a leave: the local identity singleton is
@@ -1177,17 +1282,18 @@ mod tests {
     // leave through the provider's own deletion flow; and the storage
     // infrastructure families carry no identity credentials.
     let exempt = [
-      crate::storage::families::LOCAL_IDENTITY_NAMESPACE,
-      crate::storage::families::LEAVE_NAMESPACE,
-      crate::storage::families::CLEANUP_NAMESPACE,
-      crate::storage::families::CHECKPOINT_NAMESPACE,
-      crate::storage::families::KEY_CREATION_INTENT_NAMESPACE,
-      crate::storage::families::KEY_DELETION_INTENT_NAMESPACE,
-      crate::storage::families::KEY_DELETED_NAMESPACE,
-      crate::storage::families::KEY_SEED_NAMESPACE,
-      crate::storage::families::PENDING_NAMESPACE,
-      crate::storage::families::INTERNAL_NAMESPACE,
-      crate::storage::families::SCHEMA_NAMESPACE,
+      crate::identity::records::LOCAL_IDENTITY_NAMESPACE,
+      crate::identity::leave::LEAVE_NAMESPACE,
+      crate::identity::cleanup::CLEANUP_NAMESPACE,
+      crate::identity::cleanup::CHECKPOINT_NAMESPACE,
+      crate::identity::records::KEY_CREATION_INTENT_NAMESPACE,
+      crate::identity::records::KEY_DELETION_INTENT_NAMESPACE,
+      crate::identity::records::KEY_DELETED_NAMESPACE,
+      crate::keys::metadata::KEY_SEED_NAMESPACE,
+      crate::trigger::TRIGGER_NAMESPACE,
+      crate::storage::pending::PENDING_NAMESPACE,
+      crate::storage::receipt::INTERNAL_NAMESPACE,
+      crate::storage::migration::SCHEMA_NAMESPACE,
     ];
     for family in crate::storage::families::metadata_families() {
       let tag = family.namespace_tag();

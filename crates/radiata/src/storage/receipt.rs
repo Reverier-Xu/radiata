@@ -4,15 +4,87 @@ use std::{
   time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use minicbor::{Decode, Encode};
 use sha2::{Digest as ShaDigest, Sha256};
 
 use super::MetadataStore;
-pub(crate) use crate::storage::families::INTERNAL_NAMESPACE;
+/// Storage-internal receipt markers and reference anchors.
+pub(crate) const INTERNAL_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/receipt-internal";
+
+crate::task::declare_core_tasks! {
+  APPLY_RECEIPT_RETENTION, TASK_APPLY_RECEIPT_RETENTION_TAG, "radiata.woooo.tech/tasks/apply-receipt-retention", Local, false, Once, None;
+  RECEIPT_RETENTION, TASK_RECEIPT_RETENTION_TAG, "radiata.woooo.tech/tasks/receipt-retention", Controller, false, Once, None;
+}
+
+pub(crate) const FAMILIES: &[super::families::MetadataFamily] =
+  &[super::families::MetadataFamily::new(
+    super::families::MetadataDomain::Receipt,
+    INTERNAL_NAMESPACE,
+    super::families::core_policy(
+      super::families::FamilyContest::GuardedSingleRecord,
+      super::families::FamilyCleanup::StorageInternal,
+    ),
+  )];
 use crate::{
-  CommitOutcome, CommitReceipt, Digest, Error, ProviderErrorContext, StoreExpectation, StoreKey,
-  StoreNamespace, StoreOperation, StoreRevision, StoreTransaction, StoreValue, TransactionId,
-  provider::StoreSnapshot, view::ReceiptRetentionReport,
+  CommitOutcome, CommitReceipt, Digest, Error, ProviderErrorContext, Result, StoreExpectation,
+  StoreKey, StoreNamespace, StoreOperation, StoreRevision, StoreTransaction, StoreValue,
+  TaskOutput, TransactionId,
+  provider::StoreSnapshot,
+  task::output::{decode, encode},
 };
+
+/// The outcome of one receipt-retention pass: how many anchored receipts
+/// the pass forgot and whether it stopped at one of its internal bounds
+/// with eligible receipts left.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReceiptRetentionReport {
+  forgotten: u64,
+  remaining: bool,
+}
+
+impl ReceiptRetentionReport {
+  /// Anchored receipts whose retention deadline had elapsed and whose
+  /// forget transaction committed.
+  pub const fn forgotten(&self) -> u64 {
+    self.forgotten
+  }
+
+  /// The pass stopped at one of its internal bounds with anchored
+  /// receipts or retention candidates left; issue the command again to
+  /// continue.
+  pub const fn remaining(&self) -> bool {
+    self.remaining
+  }
+
+  pub(crate) const fn new(forgotten: u64, remaining: bool) -> Self {
+    Self {
+      forgotten,
+      remaining,
+    }
+  }
+}
+
+/// The receipt-retention result: the pass report.
+pub(crate) fn encode_receipt_retention(report: &ReceiptRetentionReport) -> Result<TaskOutput> {
+  encode(&ReceiptRetentionReportWire {
+    forgotten: report.forgotten(),
+    remaining: report.remaining(),
+  })
+}
+
+pub(crate) fn decode_receipt_retention(bytes: &[u8]) -> Result<ReceiptRetentionReport> {
+  let wire: ReceiptRetentionReportWire = decode(bytes)?;
+  Ok(ReceiptRetentionReport::new(wire.forgotten, wire.remaining))
+}
+
+#[derive(Decode, Encode)]
+#[cbor(array)]
+struct ReceiptRetentionReportWire {
+  #[n(0)]
+  forgotten: u64,
+  #[n(1)]
+  remaining: bool,
+}
 const USED_ID_TAG: &[u8] = b"\x01used-id";
 pub(crate) const ACTIVE_MARKER_VALUE: &[u8] = b"";
 pub(crate) const FORGOTTEN_MARKER_VALUE: &[u8] = b"\x01forgotten";

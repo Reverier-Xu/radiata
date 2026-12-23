@@ -2,15 +2,71 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use super::task_manager::TaskClient;
 use crate::{
-  ConnectionDegreeView, Error, ErrorKind, ListenerPage, LocalNodeView, MemberPage, MemberView,
-  NodeId, NodeStatus, ObservabilitySnapshot, PageCursor, RecoveryView, ResourceName, ResourcePage,
+  ConnectionDegreeView, Error, ErrorKind, ListenerPage, MemberPage, MemberView, NodeId,
+  ObservabilitySnapshot, PageCursor, PublicKey, RecoveryView, ResourceName, ResourcePage,
   ResourceView, ResourceWatch, ResourceWatchOptions, Result, RouteStatusView, Selector,
-  SessionPage, ShutdownOutcome, ShutdownReason, TaskId, TopologyPage, TrustPage,
+  SessionPage, TaskId, TaskPage, TaskView, TopologyPage, TrustPage,
   packet::{OutboundRequest, RouteHandle},
   paging::MAX_VIEW_PAGE_ITEMS,
   routing::RouteTable,
-  view::{TaskPage, TaskView},
 };
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum NodeStatus {
+  Starting,
+  Running,
+  ShuttingDown,
+  Stopped,
+  Failed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ShutdownReason {
+  Explicit,
+  ActiveLeave,
+  Fatal(ErrorKind),
+}
+
+/// The local node's identity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LocalNodeView {
+  node_id: NodeId,
+  public_key: PublicKey,
+}
+
+impl LocalNodeView {
+  pub fn node_id(&self) -> &NodeId {
+    &self.node_id
+  }
+
+  pub fn public_key(&self) -> &PublicKey {
+    &self.public_key
+  }
+
+  pub(crate) const fn new(node_id: NodeId, public_key: PublicKey) -> Self {
+    Self {
+      node_id,
+      public_key,
+    }
+  }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShutdownOutcome {
+  reason: ShutdownReason,
+}
+
+impl ShutdownOutcome {
+  pub fn reason(&self) -> &ShutdownReason {
+    &self.reason
+  }
+
+  pub(crate) const fn new(reason: ShutdownReason) -> Self {
+    Self { reason }
+  }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct LifecycleSnapshot {

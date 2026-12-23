@@ -956,7 +956,7 @@ mod tests {
       .await
       .unwrap()
       .get(
-        &crate::storage::families::namespace(crate::storage::families::REVOCATION_NAMESPACE)
+        &crate::storage::families::namespace(crate::identity::revocation::REVOCATION_NAMESPACE)
           .unwrap(),
         &crate::StoreKey::new(Arc::from(subject.as_str().as_bytes())),
       )

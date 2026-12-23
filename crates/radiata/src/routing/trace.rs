@@ -53,7 +53,21 @@ pub type TraceId = Id<TraceFamily>;
 
 /// The durable schema and namespace of one route-trace record.
 pub(crate) const TRACE_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/route-trace";
-pub(crate) use crate::storage::families::TRACE_NAMESPACE;
+/// Bounded route-trace metadata per trace.
+pub(crate) const TRACE_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/route-trace";
+
+crate::task::declare_core_tasks! {
+  TRACE_RETENTION, TASK_TRACE_RETENTION_TAG, "radiata.woooo.tech/tasks/trace-retention", Controller, false, Once, None;
+}
+
+pub(crate) const FAMILIES: &[families::MetadataFamily] = &[families::MetadataFamily::new(
+  families::MetadataDomain::Route,
+  TRACE_NAMESPACE,
+  families::core_policy(
+    families::FamilyContest::GuardedSingleRecord,
+    families::FamilyCleanup::LeaveWipe,
+  ),
+)];
 
 /// Maximum operations per retention transaction batch, bounding one
 /// sweep's work per commit.
@@ -1531,11 +1545,11 @@ mod tests {
     // well-known tag.
     let snapshot = crate::ObservabilitySnapshot::new(
       sink.clock_now(),
-      crate::view::ObservabilityCounts {
+      crate::runtime::views::ObservabilityCounts {
         trace_records: persisted,
         trace_records_dropped: sink.dropped(),
         storage_available: true,
-        ..crate::view::ObservabilityCounts::default()
+        ..crate::runtime::views::ObservabilityCounts::default()
       },
     )
     .unwrap();

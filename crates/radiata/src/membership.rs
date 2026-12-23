@@ -19,19 +19,431 @@
 //! descriptor, so a row written by a newer record version this binary
 //! cannot read is discarded.
 
+use std::time::SystemTime;
+
 use minicbor::{Decode, Encode, bytes::ByteVec};
 
 use crate::{
-  ConnectivityStatus, Digest, Endpoint, Error, LabelSet, MemberStatus, MemberView, NodeId,
-  NodeMetadataPatch, PublicKey, Result, StoreNamespace,
+  Digest, Endpoint, Error, LabelKey, LabelSet, LabelValue, NodeId, PageCursor, PublicKey, Result,
+  StoreNamespace, TaskOutput,
   identity::signature::body_digest,
   protocol::{CONTROL_CBOR_LIMITS, encode_canonical},
   storage::families,
+  task::output::{decode, decode_field, encode},
+  view::page_view,
 };
 
 /// The durable schema, namespace, and key of one node descriptor record.
 pub(crate) const NODE_DESCRIPTOR_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/node-descriptor";
-pub(crate) use crate::storage::families::NODE_DESCRIPTOR_NAMESPACE;
+/// Owner-revision-marked node descriptor per node.
+pub(crate) const NODE_DESCRIPTOR_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/node-descriptor";
+
+crate::task::declare_core_tasks! {
+  PATCH_NODE_METADATA, TASK_PATCH_NODE_METADATA_TAG, "radiata.woooo.tech/tasks/patch-node-metadata", Local, false, Once, None;
+}
+
+/// The connectivity of one member as observed locally.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ConnectivityStatus {
+  /// No observation yet.
+  Unknown,
+  /// Has candidate endpoints but no authenticated session.
+  Reachable,
+  /// Has an authenticated session.
+  Connected,
+}
+
+/// One public member observation: the exact owner-marked descriptor plus the
+/// local connectivity view.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MemberView {
+  node_id: NodeId,
+  public_key: PublicKey,
+  owner_revision: u64,
+  digest: Digest,
+  connectivity: ConnectivityStatus,
+  status: MemberStatus,
+  endpoints: Vec<Endpoint>,
+  labels: LabelSet,
+}
+
+/// The node's membership-removal state as observed from the local
+/// terminal records. A signed leave or cleanup record marks a member as
+/// removed from the cluster even though its descriptor remains stored as
+/// verification evidence, so the status is the authoritative liveness
+/// signal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum MemberStatus {
+  /// No terminal removal record exists for the node.
+  Active,
+  /// The node owns a signed leave record.
+  Left,
+  /// An issuer-signed cleanup record removes the node.
+  Cleaned,
+}
+
+impl MemberView {
+  pub fn node_id(&self) -> &NodeId {
+    &self.node_id
+  }
+
+  pub fn public_key(&self) -> &PublicKey {
+    &self.public_key
+  }
+
+  pub fn owner_revision(&self) -> u64 {
+    self.owner_revision
+  }
+
+  pub fn digest(&self) -> &Digest {
+    &self.digest
+  }
+
+  pub fn connectivity(&self) -> ConnectivityStatus {
+    self.connectivity
+  }
+
+  pub fn endpoints(&self) -> &[Endpoint] {
+    &self.endpoints
+  }
+
+  /// The member's node-owned capability labels.
+  pub fn labels(&self) -> &LabelSet {
+    &self.labels
+  }
+
+  /// The node's membership-removal state. Left and cleaned members keep
+  /// their descriptor as verification evidence; their record removes
+  /// them from the cluster, so count only [`MemberStatus::Active`] entries
+  /// when computing live membership from a member page.
+  pub fn status(&self) -> MemberStatus {
+    self.status
+  }
+
+  pub(crate) fn new(
+    node_id: NodeId, public_key: PublicKey, owner_revision: u64, digest: Digest,
+    connectivity: ConnectivityStatus, endpoints: Vec<Endpoint>, labels: LabelSet,
+  ) -> Self {
+    Self {
+      node_id,
+      public_key,
+      owner_revision,
+      digest,
+      connectivity,
+      status: MemberStatus::Active,
+      endpoints,
+      labels,
+    }
+  }
+
+  /// Annotates the view with the node's removal state; the observation
+  /// layer derives it from the terminal-record stores.
+  pub(crate) fn with_status(mut self, status: MemberStatus) -> Self {
+    self.status = status;
+    self
+  }
+}
+
+/// The caller-built patch behind the `UpdateNodeMetadata` command: the
+/// owning node's bounded edits to its own descriptor, applied at a strictly
+/// higher revision.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct NodeMetadataPatch {
+  add_endpoints: Vec<Endpoint>,
+  remove_endpoints: Vec<Endpoint>,
+  set_labels: Vec<(LabelKey, LabelValue)>,
+  remove_labels: Vec<LabelKey>,
+}
+
+/// The validated edits carried by one [`NodeMetadataPatch`].
+pub(crate) struct PatchParts {
+  pub(crate) add_endpoints: Vec<Endpoint>,
+  pub(crate) remove_endpoints: Vec<Endpoint>,
+  pub(crate) set_labels: Vec<(LabelKey, LabelValue)>,
+  pub(crate) remove_labels: Vec<LabelKey>,
+}
+
+impl NodeMetadataPatch {
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  /// Adds one endpoint candidate. Duplicates within one patch are
+  /// rejected.
+  pub fn add_endpoint(mut self, endpoint: Endpoint) -> Result<Self> {
+    if self.add_endpoints.contains(&endpoint) {
+      return Err(Error::conflict("node metadata endpoint"));
+    }
+    self.add_endpoints.push(endpoint);
+    Ok(self)
+  }
+
+  /// Removes one endpoint candidate; removing an unknown endpoint fails.
+  /// Removals apply to the record as it exists after the additions.
+  pub fn remove_endpoint(mut self, endpoint: Endpoint) -> Result<Self> {
+    self.remove_endpoints.push(endpoint);
+    Ok(self)
+  }
+
+  /// Sets one capability label. Setting the same key twice in one patch
+  /// is rejected.
+  pub fn set_capability(mut self, key: LabelKey, value: LabelValue) -> Result<Self> {
+    if self.set_labels.iter().any(|(existing, _)| existing == &key) {
+      return Err(Error::conflict("node metadata label"));
+    }
+    self.set_labels.push((key, value));
+    Ok(self)
+  }
+
+  /// Removes one capability label; removing an unknown key fails at
+  /// apply time against the current record.
+  pub fn remove_capability(mut self, key: LabelKey) -> Result<Self> {
+    self.remove_labels.push(key);
+    Ok(self)
+  }
+
+  pub(crate) fn into_parts(self) -> PatchParts {
+    PatchParts {
+      add_endpoints: self.add_endpoints,
+      remove_endpoints: self.remove_endpoints,
+      set_labels: self.set_labels,
+      remove_labels: self.remove_labels,
+    }
+  }
+}
+
+page_view!(
+  /// One bounded page of member observations.
+  MemberPage,
+  MemberView
+);
+
+/// One public topology edge: a directed session between two members.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TopologyEdgeView {
+  source: NodeId,
+  destination: NodeId,
+  connected: bool,
+  observed_at: SystemTime,
+}
+
+impl TopologyEdgeView {
+  pub fn source(&self) -> &NodeId {
+    &self.source
+  }
+
+  pub fn destination(&self) -> &NodeId {
+    &self.destination
+  }
+
+  pub fn connected(&self) -> bool {
+    self.connected
+  }
+
+  pub fn observed_at(&self) -> SystemTime {
+    self.observed_at
+  }
+
+  pub(crate) fn new(
+    source: NodeId, destination: NodeId, connected: bool, observed_at: SystemTime,
+  ) -> Self {
+    Self {
+      source,
+      destination,
+      connected,
+      observed_at,
+    }
+  }
+}
+
+page_view!(
+  /// One bounded page of topology edges.
+  TopologyPage,
+  TopologyEdgeView
+);
+
+/// The node-metadata result: the owner-marked descriptor observation.
+pub(crate) fn encode_member(view: &MemberView) -> Result<TaskOutput> {
+  encode(&MemberViewWire {
+    node_id: view.node_id().as_str().to_owned(),
+    public_key: view.public_key().as_bytes().to_vec(),
+    owner_revision: view.owner_revision(),
+    digest: view.digest().as_bytes().to_vec(),
+    connectivity: connectivity_code(view.connectivity()),
+    status: member_status_code(view.status()),
+    endpoints: view
+      .endpoints()
+      .iter()
+      .map(|endpoint| endpoint.as_str().to_owned())
+      .collect(),
+    labels: label_entries(view.labels()),
+  })
+}
+
+pub(crate) fn decode_member(bytes: &[u8]) -> Result<MemberView> {
+  let wire: MemberViewWire = decode(bytes)?;
+  let endpoints = wire
+    .endpoints
+    .iter()
+    .map(|endpoint| decode_field(Endpoint::parse(endpoint)))
+    .collect::<Result<Vec<_>>>()?;
+  let view = MemberView::new(
+    decode_field(NodeId::parse(&wire.node_id))?,
+    decode_field(public_key(&wire.public_key))?,
+    wire.owner_revision,
+    decode_field(digest(&wire.digest))?,
+    connectivity(wire.connectivity)?,
+    endpoints,
+    labels(wire.labels)?,
+  );
+  Ok(view.with_status(member_status_from_code(wire.status)?))
+}
+
+#[derive(Decode, Encode)]
+#[cbor(array)]
+struct LabelWire {
+  #[n(0)]
+  key: String,
+  #[n(1)]
+  value: String,
+}
+
+#[derive(Decode, Encode)]
+#[cbor(array)]
+struct MemberViewWire {
+  #[n(0)]
+  node_id: String,
+  #[n(1)]
+  #[cbor(with = "minicbor::bytes")]
+  public_key: Vec<u8>,
+  #[n(2)]
+  owner_revision: u64,
+  #[n(3)]
+  #[cbor(with = "minicbor::bytes")]
+  digest: Vec<u8>,
+  #[n(4)]
+  connectivity: u8,
+  #[n(5)]
+  status: u8,
+  #[n(6)]
+  endpoints: Vec<String>,
+  #[n(7)]
+  labels: Vec<LabelWire>,
+}
+
+fn label_entries(labels: &LabelSet) -> Vec<LabelWire> {
+  labels
+    .entries()
+    .map(|(key, value)| LabelWire {
+      key: key.as_str().to_owned(),
+      value: value.as_str().to_owned(),
+    })
+    .collect()
+}
+
+fn labels(entries: Vec<LabelWire>) -> Result<LabelSet> {
+  let mut labels = LabelSet::new();
+  for entry in entries {
+    labels = decode_field(labels.insert(
+      decode_field(LabelKey::parse(&entry.key))?,
+      decode_field(LabelValue::parse(&entry.value))?,
+    ))?;
+  }
+  Ok(labels)
+}
+
+fn digest(bytes: &[u8]) -> Result<Digest> {
+  let bytes: [u8; 32] = bytes
+    .try_into()
+    .map_err(|_| Error::internal(crate::task::output::DECODE_FAILURE))?;
+  Ok(Digest::from_bytes(bytes))
+}
+
+fn public_key(bytes: &[u8]) -> Result<PublicKey> {
+  let bytes: [u8; 32] = bytes
+    .try_into()
+    .map_err(|_| Error::internal(crate::task::output::DECODE_FAILURE))?;
+  Ok(PublicKey::from_bytes(bytes))
+}
+
+/// The connectivity codes: the wire is the closed set's index, so a
+/// value outside it is a payload drift.
+const CONNECTIVITY_UNKNOWN: u8 = 0;
+const CONNECTIVITY_REACHABLE: u8 = 1;
+const CONNECTIVITY_CONNECTED: u8 = 2;
+
+fn connectivity_code(status: ConnectivityStatus) -> u8 {
+  match status {
+    ConnectivityStatus::Unknown => CONNECTIVITY_UNKNOWN,
+    ConnectivityStatus::Reachable => CONNECTIVITY_REACHABLE,
+    ConnectivityStatus::Connected => CONNECTIVITY_CONNECTED,
+  }
+}
+
+fn connectivity(code: u8) -> Result<ConnectivityStatus> {
+  match code {
+    CONNECTIVITY_UNKNOWN => Ok(ConnectivityStatus::Unknown),
+    CONNECTIVITY_REACHABLE => Ok(ConnectivityStatus::Reachable),
+    CONNECTIVITY_CONNECTED => Ok(ConnectivityStatus::Connected),
+    _ => Err(Error::internal(crate::task::output::DECODE_FAILURE)),
+  }
+}
+
+/// The member-status codes: the wire is the closed set's index, so a
+/// value outside it is a payload drift.
+const MEMBER_ACTIVE: u8 = 0;
+const MEMBER_LEFT: u8 = 1;
+const MEMBER_CLEANED: u8 = 2;
+
+fn member_status_code(status: MemberStatus) -> u8 {
+  match status {
+    MemberStatus::Active => MEMBER_ACTIVE,
+    MemberStatus::Left => MEMBER_LEFT,
+    MemberStatus::Cleaned => MEMBER_CLEANED,
+  }
+}
+
+fn member_status_from_code(code: u8) -> Result<MemberStatus> {
+  match code {
+    MEMBER_ACTIVE => Ok(MemberStatus::Active),
+    MEMBER_LEFT => Ok(MemberStatus::Left),
+    MEMBER_CLEANED => Ok(MemberStatus::Cleaned),
+    _ => Err(Error::internal(crate::task::output::DECODE_FAILURE)),
+  }
+}
+
+/// A member's owner-revision descriptor changed: a local
+/// update or a converged sync install. Transient: subscribers re-read the
+/// member views for the current state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MemberChanged {
+  node_id: NodeId,
+}
+
+impl MemberChanged {
+  pub fn node_id(&self) -> &NodeId {
+    &self.node_id
+  }
+
+  pub(crate) const fn new(node_id: NodeId) -> Self {
+    Self { node_id }
+  }
+}
+
+impl crate::operation::private::Sealed for MemberChanged {}
+
+impl crate::operation::Event for MemberChanged {}
+
+pub(crate) const FAMILIES: &[families::MetadataFamily] = &[families::MetadataFamily::new(
+  families::MetadataDomain::Node,
+  NODE_DESCRIPTOR_NAMESPACE,
+  families::core_policy(
+    families::FamilyContest::MonotoneMax,
+    families::FamilyCleanup::LeaveWipe,
+  ),
+)];
 
 /// The descriptor family's store namespace: the single constructor for
 /// every reader inside and outside the module (the families registry

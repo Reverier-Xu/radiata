@@ -38,10 +38,10 @@
 //! (the node id revives only through a fresh merge under a new key).
 
 use super::{
-  cleanup::CleanupRecord,
-  leave::{LeaveRecord, intent_key_skip, leave_record_key},
-  records,
-  revocation::revocation_key,
+  cleanup::{CLEANUP_NAMESPACE, CleanupRecord},
+  leave::{LEAVE_NAMESPACE, LeaveRecord, intent_key_skip, leave_record_key},
+  records::{self, IDENTITY_BINDING_NAMESPACE},
+  revocation::{REVOCATION_NAMESPACE, revocation_key},
 };
 use crate::{
   CommitOutcome, LabelKey, NodeId, PublicKey, Result, StoreKey, StoreNamespace, StoreOperation,
@@ -135,14 +135,14 @@ fn cleanup_entry(payload: &[u8]) -> Result<CollectibleRow> {
 /// test.
 const ADAPTERS: [(&str, Adapter); 2] = [
   (
-    families::LEAVE_NAMESPACE,
+    LEAVE_NAMESPACE,
     Adapter {
       skip: intent_key_skip,
       entry: leave_entry,
     },
   ),
   (
-    families::CLEANUP_NAMESPACE,
+    CLEANUP_NAMESPACE,
     Adapter {
       skip: records::skip_none,
       entry: cleanup_entry,
@@ -156,8 +156,7 @@ type SubjectKeyProbe = Option<fn(&NodeId) -> StoreKey>;
 /// The permanent-pin probe table keyed by namespace tag. A declared
 /// pinning family without a probe here fails safe (the probe is `None`,
 /// every subject counts as pinned). Completeness is pinned by test.
-const PIN_PROBES: [(&str, SubjectKeyProbe); 1] =
-  [(families::REVOCATION_NAMESPACE, Some(revocation_key))];
+const PIN_PROBES: [(&str, SubjectKeyProbe); 1] = [(REVOCATION_NAMESPACE, Some(revocation_key))];
 
 /// The checkpoint-watermark families, resolved from the catalog so a
 /// newly declared checkpoint-collected family surfaces as a
@@ -168,7 +167,7 @@ fn watermark_families() -> Result<Vec<WatermarkFamily>> {
     if family.policy().cleanup() != FamilyCleanup::CheckpointCollected {
       continue;
     }
-    let namespace = records::metadata_namespace(family.namespace_tag())?;
+    let namespace = families::namespace(family.namespace_tag())?;
     match ADAPTERS
       .iter()
       .find(|(tag, _)| *tag == family.namespace_tag())
@@ -195,7 +194,7 @@ fn pin_probes() -> Result<Vec<PinProbe>> {
     if family.policy().pin() != families::FamilyPin::PermanentSubject {
       continue;
     }
-    let namespace = records::metadata_namespace(family.namespace_tag())?;
+    let namespace = families::namespace(family.namespace_tag())?;
     let subject_key = PIN_PROBES
       .iter()
       .find(|(tag, _)| *tag == family.namespace_tag())
@@ -344,7 +343,7 @@ async fn collect_row(
     store.prepare_core_verb_transaction(TransactionId::generate(entropy)?, revision, operations)?;
   if let CommitOutcome::Committed(_) = store.commit(transaction).await? {
     if retired_binding {
-      store.note_local_write_tag(families::IDENTITY_BINDING_NAMESPACE);
+      store.note_local_write_tag(IDENTITY_BINDING_NAMESPACE);
     }
     return Ok(true);
   }
@@ -439,9 +438,9 @@ mod tests {
       testing::{ScriptedKeys, SequenceEntropy, fresh_reference, node, open_context},
       trust::store::adopt_binding,
     },
-    keys::metadata::MetadataKeyStore,
+    keys::metadata::{KEY_SEED_NAMESPACE, MetadataKeyStore},
     provider::KeyProvider as _,
-    storage::families::{FamilyPin, KEY_SEED_NAMESPACE},
+    storage::families::FamilyPin,
   };
 
   fn reference_factory() -> Arc<dyn crate::provider::StorageFactory> {
@@ -507,7 +506,7 @@ mod tests {
   async fn relabel_tombstone_row(
     store: &MetadataStore, entropy: &dyn Entropy, record: &CleanupRecord, policy: &str,
   ) {
-    let namespace = records::metadata_namespace(families::CLEANUP_NAMESPACE).unwrap();
+    let namespace = families::namespace(CLEANUP_NAMESPACE).unwrap();
     let key = crate::identity::cleanup::cleanup_key(record.subject());
     let snapshot = store.snapshot().await.unwrap();
     let existing = snapshot.get(&namespace, &key).await.unwrap().unwrap();
@@ -790,7 +789,7 @@ mod tests {
         .unwrap();
       assert_eq!(collected, 1);
 
-      let seed_namespace = records::metadata_namespace(KEY_SEED_NAMESPACE).unwrap();
+      let seed_namespace = families::namespace(KEY_SEED_NAMESPACE).unwrap();
       let seed_key = crate::StoreKey::new(handle.expose_provider_handle().into());
       assert!(
         crate::identity::records::key_present(store, &seed_namespace, &seed_key)

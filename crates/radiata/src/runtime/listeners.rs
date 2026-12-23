@@ -9,10 +9,14 @@ use std::{
   time::Duration,
 };
 
+use minicbor::{Decode, Encode};
+
 use super::supervisor::ListenerRegistry;
 use crate::{
-  Endpoint, Error, Result,
+  Endpoint, Error, PageCursor, Result, TaskOutput,
   identity::id::{Id, IdFamily, IdGenerator, Sealed},
+  task::output::{decode, decode_field, encode},
+  view::page_view,
 };
 
 pub struct ListenerFamily;
@@ -21,6 +25,63 @@ impl IdFamily for ListenerFamily {
   const GENERATOR: IdGenerator = IdGenerator::new("ListenerId", "listener", "listener id");
 }
 pub type ListenerId = Id<ListenerFamily>;
+
+crate::task::declare_core_tasks! {
+  LISTEN, TASK_LISTEN_TAG, "radiata.woooo.tech/tasks/listen", Local, false, Once, None;
+  STOP_LISTENER, TASK_STOP_LISTENER_TAG, "radiata.woooo.tech/tasks/stop-listener", Local, false, Once, None;
+}
+
+/// One bound listener returned by `Listen`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ListenerView {
+  id: ListenerId,
+  endpoint: Endpoint,
+}
+
+impl ListenerView {
+  pub fn id(&self) -> &ListenerId {
+    &self.id
+  }
+
+  pub fn endpoint(&self) -> &Endpoint {
+    &self.endpoint
+  }
+
+  pub(crate) const fn new(id: ListenerId, endpoint: Endpoint) -> Self {
+    Self { id, endpoint }
+  }
+}
+
+page_view!(
+  /// One bounded page of listener observations.
+  ListenerPage,
+  ListenerView
+);
+
+/// The listen result: the bound listener.
+pub(crate) fn encode_listen(view: &ListenerView) -> Result<TaskOutput> {
+  encode(&ListenerViewWire {
+    id: view.id().as_str().to_owned(),
+    endpoint: view.endpoint().as_str().to_owned(),
+  })
+}
+
+pub(crate) fn decode_listen(bytes: &[u8]) -> Result<ListenerView> {
+  let wire: ListenerViewWire = decode(bytes)?;
+  Ok(ListenerView::new(
+    decode_field(ListenerId::parse(&wire.id))?,
+    decode_field(Endpoint::parse(&wire.endpoint))?,
+  ))
+}
+
+#[derive(Decode, Encode)]
+#[cbor(array)]
+struct ListenerViewWire {
+  #[n(0)]
+  id: String,
+  #[n(1)]
+  endpoint: String,
+}
 
 /// The accept-loop backoff: every consecutive failed upgrade delays the
 /// next accept by one step, capped at `ACCEPT_BACKOFF_MAX_STEPS` steps,

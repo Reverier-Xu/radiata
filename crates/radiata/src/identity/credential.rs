@@ -20,7 +20,12 @@ use secrecy::{ExposeSecret, SecretBox, SecretString};
 use zeroize::Zeroizing;
 
 use super::id::{Id, IdFamily, IdGenerator, Sealed};
-use crate::{Error, Result, api::Entropy};
+use crate::{
+  Error, Result, TaskOutput,
+  api::Entropy,
+  task::output::{decode, encode},
+  time::{from_millis, to_millis},
+};
 
 pub struct GenerationFamily;
 impl Sealed for GenerationFamily {}
@@ -29,6 +34,43 @@ impl IdFamily for GenerationFamily {
     IdGenerator::new("GenerationId", "gen", "credential generation id");
 }
 pub(crate) type GenerationId = Id<GenerationFamily>;
+
+crate::task::declare_core_tasks! {
+  ISSUE_CREDENTIAL, TASK_ISSUE_CREDENTIAL_TAG, "radiata.woooo.tech/tasks/issue-credential", Local, false, Once, None;
+  ROTATE_CREDENTIAL, TASK_ROTATE_CREDENTIAL_TAG, "radiata.woooo.tech/tasks/rotate-credential", Local, false, Once, None;
+}
+
+/// The non-secret observation of one issued credential generation: the
+/// expiry instant of the generation the task issued or rotated. The
+/// credential secret itself is delivered exactly once, to the first
+/// [`Task::wait`] caller: an issued credential is a value to hand out
+/// once, so it never resides in the repeatedly readable table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CredentialIssued {
+  expires_at: SystemTime,
+}
+
+impl CredentialIssued {
+  pub(crate) const fn new(expires_at: SystemTime) -> Self {
+    Self { expires_at }
+  }
+
+  /// The instant after which the issued generation is invalid.
+  pub const fn expires_at(&self) -> SystemTime {
+    self.expires_at
+  }
+}
+
+/// The credential result (issue or rotate): the non-secret expiry
+/// observation. The secret itself never enters the payload.
+pub(crate) fn encode_credential(expires_at: SystemTime) -> Result<TaskOutput> {
+  encode(&to_millis(expires_at))
+}
+
+pub(crate) fn decode_credential(bytes: &[u8]) -> Result<CredentialIssued> {
+  let expires_at: i64 = decode(bytes)?;
+  Ok(CredentialIssued::new(from_millis(expires_at)))
+}
 
 const PREFIX: &str = "join_";
 const BODY_LEN: usize = 32;

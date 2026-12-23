@@ -9,9 +9,37 @@ use std::{
 
 use tokio::sync::broadcast;
 
-use crate::{
-  BoxFuture, Error, Event, EventTag, Result, SubscriptionPredicate, operation::TaggedEvent,
-};
+use crate::{BoxFuture, Error, Event, EventTag, Result, SubscriptionPredicate};
+
+/// One caller-published event on the node's tag-keyed channel: the
+/// [`EventTag`] key it was published under and its opaque payload bytes.
+/// The core never inspects the payload; the tag is the publish/subscribe
+/// key and travels with every delivered item.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TaggedEvent {
+  tag: EventTag,
+  payload: Arc<[u8]>,
+}
+
+impl TaggedEvent {
+  /// The tag the event was published under.
+  pub const fn tag(&self) -> &EventTag {
+    &self.tag
+  }
+
+  /// The publisher's opaque payload bytes.
+  pub const fn payload(&self) -> &Arc<[u8]> {
+    &self.payload
+  }
+
+  pub(crate) const fn new(tag: EventTag, payload: Arc<[u8]>) -> Self {
+    Self { tag, payload }
+  }
+}
+
+impl crate::operation::private::Sealed for TaggedEvent {}
+
+impl crate::operation::Event for TaggedEvent {}
 
 const DEFAULT_EVENT_CAPACITY: usize = 256;
 

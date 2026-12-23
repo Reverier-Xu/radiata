@@ -16,6 +16,8 @@
 
 use std::sync::Arc;
 
+use minicbor::{Decode, Encode};
+
 use super::{
   credential::GenerationId,
   id::{Id, IdFamily, IdGenerator, Sealed},
@@ -31,13 +33,14 @@ use super::{
 };
 use crate::{
   Error, ErrorKind, LabelSet, NodeId, PublicKey, Result, StoreExpectation, StoreOperation,
-  TransactionId,
+  TaskOutput, TransactionId,
   api::Entropy,
   provider::KeyProvider,
   storage::{
     RowEnvelope,
     receipt::{ReceiptReferenceChange, ReceiptReferenceToken},
   },
+  task::output::{decode, decode_field, encode},
 };
 
 pub struct MergeFamily;
@@ -46,6 +49,58 @@ impl IdFamily for MergeFamily {
   const GENERATOR: IdGenerator = IdGenerator::new("MergeId", "merge", "merge id");
 }
 pub(crate) type MergeId = Id<MergeFamily>;
+
+crate::task::declare_core_tasks! {
+  JOIN, TASK_JOIN_TAG, "radiata.woooo.tech/tasks/join", Network, false, Network, None;
+}
+
+/// The completed merge returned by `MergeCluster`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MergeView {
+  node: NodeId,
+  peer: NodeId,
+}
+
+impl MergeView {
+  /// The local node that adopted the issuer's binding.
+  pub fn node(&self) -> &NodeId {
+    &self.node
+  }
+
+  /// The authenticated merge peer whose binding was adopted.
+  pub fn peer(&self) -> &NodeId {
+    &self.peer
+  }
+
+  pub(crate) const fn new(node: NodeId, peer: NodeId) -> Self {
+    Self { node, peer }
+  }
+}
+
+/// The join result: the local node and the merged peer.
+pub(crate) fn encode_join(view: &MergeView) -> Result<TaskOutput> {
+  encode(&MergeViewWire {
+    node: view.node().as_str().to_owned(),
+    peer: view.peer().as_str().to_owned(),
+  })
+}
+
+pub(crate) fn decode_join(bytes: &[u8]) -> Result<MergeView> {
+  let wire: MergeViewWire = decode(bytes)?;
+  Ok(MergeView::new(
+    decode_field(NodeId::parse(&wire.node))?,
+    decode_field(NodeId::parse(&wire.peer))?,
+  ))
+}
+
+#[derive(Decode, Encode)]
+#[cbor(array)]
+struct MergeViewWire {
+  #[n(0)]
+  node: String,
+  #[n(1)]
+  peer: String,
+}
 
 /// Opens one stored row's payload, classifying envelope failures as
 /// discovery corruption exactly like the record decoders they precede:

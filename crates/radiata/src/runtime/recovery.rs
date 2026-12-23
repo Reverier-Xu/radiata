@@ -9,9 +9,10 @@ use std::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
   },
-  time::Instant,
+  time::{Instant, SystemTime},
 };
 
+use minicbor::{Decode, Encode};
 use tracing::debug;
 
 use super::{
@@ -19,8 +20,8 @@ use super::{
   supervisor::{Supervisor, TickState},
 };
 use crate::{
-  DialObservation, Endpoint, Error, MemberStatus, NodeId, RecoveryChanged, RecoveryView, Result,
-  SessionChanged, StoreRevision,
+  DialObservation, Endpoint, Error, MemberStatus, NodeId, Result, SessionChanged, StoreRevision,
+  TaskOutput,
   identity::{cleanup::cleaned_nodes, leave::left_nodes, trust::store::trusted_bindings},
   membership::{
     descriptor_namespace, member_status,
@@ -29,8 +30,118 @@ use crate::{
   },
   session::stream::{DialClass, SessionEntry, retire},
   storage::MetadataStore,
-  time::{from_seconds, now_seconds},
+  task::output::{decode, encode},
+  time::{from_millis, from_seconds, now_seconds, to_millis},
 };
+
+crate::task::declare_core_tasks! {
+  START_RECOVERY, TASK_START_RECOVERY_TAG, "radiata.woooo.tech/tasks/start-recovery", Local, false, Once, None;
+}
+
+/// The public view of one immediate recovery observation.
+///
+/// The recovery contract is "any one route suffices": a node with at
+/// least one authenticated session is connected, and the recovery plane
+/// never expands such a node's topology; a fully isolated node retries
+/// every member in its table (bounded fan-out, wall-clock backoff) until
+/// any one connects.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryView {
+  is_connected: bool,
+  unreachable_members: usize,
+  next_attempt_at: Option<SystemTime>,
+}
+
+impl RecoveryView {
+  /// Whether at least one authenticated path to the cluster exists.
+  /// Under the any-one-route contract this is the deployment's
+  /// connectivity signal; it says nothing about how many members are
+  /// directly reachable.
+  pub const fn is_connected(&self) -> bool {
+    self.is_connected
+  }
+
+  /// How many known members the controller still counts as unreachable.
+  /// A diagnostic count, not an outage signal: a connected node can keep
+  /// a nonzero count indefinitely (peers it never sessioned and need not
+  /// reach), and the recovery plane does not act while
+  /// [`RecoveryView::is_connected`] holds.
+  pub const fn unreachable_members(&self) -> usize {
+    self.unreachable_members
+  }
+
+  /// The wall-clock instant of the next scheduled recovery dial, if the
+  /// controller is recovering (isolated). `None` when connected or idle.
+  /// Expected convergence after an isolation event is bounded by the
+  /// sync tick cadence plus the current backoff step.
+  pub const fn next_attempt_at(&self) -> Option<SystemTime> {
+    self.next_attempt_at
+  }
+
+  pub(crate) const fn new(
+    is_connected: bool, unreachable_members: usize, next_attempt_at: Option<SystemTime>,
+  ) -> Self {
+    Self {
+      is_connected,
+      unreachable_members,
+      next_attempt_at,
+    }
+  }
+}
+
+/// The start-recovery result: the recovery controller's observation.
+pub(crate) fn encode_recovery(view: &RecoveryView) -> Result<TaskOutput> {
+  encode(&RecoveryViewWire {
+    is_connected: view.is_connected(),
+    unreachable_members: u64::try_from(view.unreachable_members())
+      .map_err(|_| Error::internal("task output encode"))?,
+    next_attempt_at: view.next_attempt_at().map(to_millis),
+  })
+}
+
+pub(crate) fn decode_recovery(bytes: &[u8]) -> Result<RecoveryView> {
+  let wire: RecoveryViewWire = decode(bytes)?;
+  let next_attempt_at = wire.next_attempt_at.map(from_millis);
+  Ok(RecoveryView::new(
+    wire.is_connected,
+    usize::try_from(wire.unreachable_members)
+      .map_err(|_| Error::internal(crate::task::output::DECODE_FAILURE))?,
+    next_attempt_at,
+  ))
+}
+
+#[derive(Decode, Encode)]
+#[cbor(array)]
+struct RecoveryViewWire {
+  #[n(0)]
+  is_connected: bool,
+  #[n(1)]
+  unreachable_members: u64,
+  #[n(2)]
+  next_attempt_at: Option<i64>,
+}
+
+/// The recovery state changed: connectivity restored, a
+/// component became unreachable, or an immediate recovery started.
+/// Transient: subscribers re-read the recovery view.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryChanged {
+  recovery: RecoveryView,
+}
+
+impl RecoveryChanged {
+  pub fn recovery(&self) -> &RecoveryView {
+    &self.recovery
+  }
+
+  pub(crate) const fn new(recovery: RecoveryView) -> Self {
+    Self { recovery }
+  }
+}
+
+impl crate::operation::private::Sealed for RecoveryChanged {}
+
+impl crate::operation::Event for RecoveryChanged {}
 
 /// Runs the recovery-observation worker: one long-lived task that owns
 /// the recovery cadence and, per tick, runs the recovery tick followed
@@ -986,8 +1097,7 @@ mod tests {
     let descriptor =
       crate::membership::NodeDescriptor::new(node.clone(), member_key(seed), vec![endpoint], 1, 1);
     let namespace =
-      crate::storage::families::namespace(crate::storage::families::NODE_DESCRIPTOR_NAMESPACE)
-        .unwrap();
+      crate::storage::families::namespace(crate::membership::NODE_DESCRIPTOR_NAMESPACE).unwrap();
     let key = crate::StoreKey::new(Arc::from(node.as_str().as_bytes().to_vec()));
     // The injected descriptor row is the sealed row envelope over the
     // record bytes: exactly what the production persist path stores.
@@ -1441,8 +1551,7 @@ mod tests {
       1,
     );
     let namespace =
-      crate::storage::families::namespace(crate::storage::families::NODE_DESCRIPTOR_NAMESPACE)
-        .unwrap();
+      crate::storage::families::namespace(crate::membership::NODE_DESCRIPTOR_NAMESPACE).unwrap();
     let key = crate::StoreKey::new(Arc::from(member_id(101).as_str().as_bytes().to_vec()));
     crate::identity::testing::inject_enveloped_entry(
       &reference,

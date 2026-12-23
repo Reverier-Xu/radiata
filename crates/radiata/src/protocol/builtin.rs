@@ -73,19 +73,35 @@ use super::tag::{
 use crate::{
   DefaultLoadBalancer, DefaultNextHop, ObservabilitySnapshot, TransportScheme,
   identity::{
-    cleanup::{CHECKPOINT_SCHEMA, CLEANUP_RECORD_DOMAIN, CLEANUP_RECORD_SCHEMA},
-    leave::{LEAVE_INTENT_SCHEMA, LEAVE_RECORD_DOMAIN, LEAVE_RECORD_SCHEMA},
-    records::{
-      CREDENTIAL_USE_SCHEMA, IDENTITY_BINDING_SCHEMA, KEY_CREATION_INTENT_SCHEMA,
-      KEY_DELETED_SCHEMA, KEY_DELETION_INTENT_SCHEMA, LOCAL_IDENTITY_SCHEMA, MERGE_GRANT_SCHEMA,
+    cleanup::{
+      CHECKPOINT_NAMESPACE, CHECKPOINT_SCHEMA, CLEANUP_NAMESPACE, CLEANUP_RECORD_DOMAIN,
+      CLEANUP_RECORD_SCHEMA, TASK_CLEANUP_TAG, TASK_ISSUE_CLEANUP_CHECKPOINT_TAG,
+      TASK_TOMBSTONE_COLLECTION_TAG,
     },
-    revocation::{REVOCATION_RECORD_DOMAIN, REVOCATION_RECORD_SCHEMA},
+    credential::{TASK_ISSUE_CREDENTIAL_TAG, TASK_ROTATE_CREDENTIAL_TAG},
+    leave::{
+      LEAVE_INTENT_SCHEMA, LEAVE_NAMESPACE, LEAVE_RECORD_DOMAIN, LEAVE_RECORD_SCHEMA,
+      TASK_LEAVE_TAG,
+    },
+    merge::TASK_JOIN_TAG,
+    records::{
+      CREDENTIAL_USE_NAMESPACE, CREDENTIAL_USE_SCHEMA, IDENTITY_BINDING_NAMESPACE,
+      IDENTITY_BINDING_SCHEMA, KEY_CREATION_INTENT_NAMESPACE, KEY_CREATION_INTENT_SCHEMA,
+      KEY_DELETED_NAMESPACE, KEY_DELETED_SCHEMA, KEY_DELETION_INTENT_NAMESPACE,
+      KEY_DELETION_INTENT_SCHEMA, LOCAL_IDENTITY_NAMESPACE, LOCAL_IDENTITY_SCHEMA,
+      MERGE_GRANT_NAMESPACE, MERGE_GRANT_SCHEMA,
+    },
+    revocation::{
+      REVOCATION_NAMESPACE, REVOCATION_RECORD_DOMAIN, REVOCATION_RECORD_SCHEMA,
+      TASK_PURGE_REVOCATION_TAG, TASK_REVOKE_TAG,
+    },
     signature::MERGE_GRANT_DOMAIN,
   },
+  keys::metadata::KEY_SEED_NAMESPACE,
   membership::{
-    NODE_DESCRIPTOR_SCHEMA,
+    NODE_DESCRIPTOR_NAMESPACE, NODE_DESCRIPTOR_SCHEMA, TASK_PATCH_NODE_METADATA_TAG,
     page::MEMBERSHIP_PAGE_SCHEMA,
-    sync::{MEMBERSHIP_SYNC_PROTOCOL, SYNC_PAYLOAD_SCHEMA},
+    sync::{MEMBERSHIP_SYNC_PROTOCOL, SYNC_PAYLOAD_SCHEMA, TASK_SYNC_ROUND_TAG},
   },
   packet::DIRECT_POLICY_TAG,
   protocol::{
@@ -98,29 +114,26 @@ use crate::{
   },
   reconcile::plane::{RECONCILE_PROTOCOL, RECONCILE_SCHEMA},
   resource::{
-    RESERVED_TYPE_LABEL_KEY, RESERVED_URI_LABEL_KEY, RESOURCE_RECORD_SCHEMA, feed::FEED_SCHEMA,
+    RESERVED_TYPE_LABEL_KEY, RESERVED_URI_LABEL_KEY, RESOURCE_RECORD_SCHEMA,
+    feed::{FEED_SCHEMA, RESOURCE_CHANGE_FEED_NAMESPACE},
     page::RESOURCE_PAGE_SCHEMA,
+    retention::TASK_RESOURCE_REMOVAL_RETENTION_TAG,
+    store::{RESOURCE_RECORD_NAMESPACE, TASK_DELETE_RESOURCE_TAG, TASK_PUT_RESOURCE_TAG},
   },
-  routing::trace::TRACE_SCHEMA,
+  routing::trace::{TASK_TRACE_RETENTION_TAG, TRACE_NAMESPACE, TRACE_SCHEMA},
+  runtime::{
+    listeners::{TASK_LISTEN_TAG, TASK_STOP_LISTENER_TAG},
+    recovery::TASK_START_RECOVERY_TAG,
+  },
+  session::{TASK_CONNECT_TAG, TASK_DISCONNECT_TAG},
   storage::{
-    families::{
-      CHECKPOINT_NAMESPACE, CLEANUP_NAMESPACE, CREDENTIAL_USE_NAMESPACE,
-      IDENTITY_BINDING_NAMESPACE, INTERNAL_NAMESPACE, KEY_CREATION_INTENT_NAMESPACE,
-      KEY_DELETED_NAMESPACE, KEY_DELETION_INTENT_NAMESPACE, KEY_SEED_NAMESPACE, LEAVE_NAMESPACE,
-      LOCAL_IDENTITY_NAMESPACE, MERGE_GRANT_NAMESPACE, NODE_DESCRIPTOR_NAMESPACE,
-      PENDING_NAMESPACE, RESOURCE_CHANGE_FEED_NAMESPACE, RESOURCE_RECORD_NAMESPACE,
-      REVOCATION_NAMESPACE, SCHEMA_NAMESPACE, TRACE_NAMESPACE, TRIGGER_NAMESPACE,
-    },
-    migration::METADATA_SCHEMA,
-    pending::PENDING_SCHEMA,
+    migration::{METADATA_SCHEMA, SCHEMA_NAMESPACE},
+    pending::{PENDING_NAMESPACE, PENDING_SCHEMA, TASK_RESOLVE_FROZEN_JOURNAL_TAG},
+    receipt::{INTERNAL_NAMESPACE, TASK_APPLY_RECEIPT_RETENTION_TAG, TASK_RECEIPT_RETENTION_TAG},
   },
-  task::{
-    TASK_APPLY_RECEIPT_RETENTION_TAG, TASK_CLEANUP_TAG, TASK_CONNECT_TAG, TASK_DELETE_RESOURCE_TAG,
-    TASK_DISCONNECT_TAG, TASK_ISSUE_CLEANUP_CHECKPOINT_TAG, TASK_ISSUE_CREDENTIAL_TAG,
-    TASK_JOIN_TAG, TASK_LEAVE_TAG, TASK_LISTEN_TAG, TASK_PATCH_NODE_METADATA_TAG,
-    TASK_PURGE_REVOCATION_TAG, TASK_PUT_RESOURCE_TAG, TASK_RESOLVE_FROZEN_JOURNAL_TAG,
-    TASK_REVOKE_TAG, TASK_ROTATE_CREDENTIAL_TAG, TASK_START_RECOVERY_TAG, TASK_STOP_LISTENER_TAG,
-    TASK_SYNC_ROUND_TAG,
+  trigger::{
+    TASK_REGISTER_TRIGGER_TAG, TASK_REMOVE_TRIGGER_TAG, TASK_TRIGGER_EVALUATION_TAG,
+    TRIGGER_NAMESPACE, TRIGGER_SCHEMA,
   },
 };
 
@@ -201,6 +214,7 @@ pub(crate) const BUILTIN_TAGS: &[&str] = &[
   RESOURCE_RECORD_SCHEMA,
   REVOCATION_RECORD_SCHEMA,
   TRACE_SCHEMA,
+  TRIGGER_SCHEMA,
   // crypto - signature and key-derivation domain separators.
   INITIATOR_KEY_INFO,
   RESPONDER_KEY_INFO,
@@ -262,6 +276,13 @@ pub(crate) const BUILTIN_TAGS: &[&str] = &[
   TASK_START_RECOVERY_TAG,
   TASK_STOP_LISTENER_TAG,
   TASK_SYNC_ROUND_TAG,
+  TASK_TRACE_RETENTION_TAG,
+  TASK_RESOURCE_REMOVAL_RETENTION_TAG,
+  TASK_RECEIPT_RETENTION_TAG,
+  TASK_TOMBSTONE_COLLECTION_TAG,
+  TASK_TRIGGER_EVALUATION_TAG,
+  TASK_REGISTER_TRIGGER_TAG,
+  TASK_REMOVE_TRIGGER_TAG,
   // route-policies - local algorithm-selection keys.
   DefaultNextHop::TAG,
   DIRECT_POLICY_TAG,
@@ -299,7 +320,7 @@ mod tests {
 
   use super::{BUILTIN_CATEGORIES, BUILTIN_TAG_VERSION, BUILTIN_TAGS, category};
   use crate::{
-    DefaultNextHop, ObservabilitySnapshot, QualifiedTag, RoutingPolicy, TaskKind, TransportScheme,
+    DefaultNextHop, ObservabilitySnapshot, QualifiedTag, RoutingPolicy, TransportScheme,
     protocol::{
       feature::{FeatureRegistry, builtin_definitions},
       tag::{
@@ -314,12 +335,12 @@ mod tests {
   /// The pinned size of each category. A new built-in tag (or a removal)
   /// must update the table and this count together.
   const EXPECTED_COUNTS: &[(&str, usize)] = &[
-    (CATEGORY_SCHEMAS, 23),
+    (CATEGORY_SCHEMAS, 24),
     (CATEGORY_CRYPTO, 8),
     (CATEGORY_METADATA, 20),
     (CATEGORY_PROTOCOLS, 3),
     (CATEGORY_FEATURES, 5),
-    (CATEGORY_TASKS, 19),
+    (CATEGORY_TASKS, 26),
     (CATEGORY_ROUTE_POLICIES, 3),
     (CATEGORY_TRANSPORTS, 3),
     (CATEGORY_STATUS, 10),
@@ -334,10 +355,13 @@ mod tests {
   /// design.
   const TAG_OWNER_SOURCES: &[&str] = &[
     "src/identity/cleanup.rs",
+    "src/identity/credential.rs",
     "src/identity/leave.rs",
+    "src/identity/merge.rs",
     "src/identity/records.rs",
     "src/identity/revocation.rs",
     "src/identity/signature.rs",
+    "src/keys/metadata.rs",
     "src/membership.rs",
     "src/membership/page.rs",
     "src/membership/sync.rs",
@@ -349,14 +373,20 @@ mod tests {
     "src/resource/feed.rs",
     "src/resource/mod.rs",
     "src/resource/page.rs",
+    "src/resource/retention.rs",
+    "src/resource/store.rs",
     "src/routing.rs",
     "src/routing/trace.rs",
+    "src/runtime/listeners.rs",
+    "src/runtime/recovery.rs",
+    "src/runtime/views/observability.rs",
+    "src/session/mod.rs",
     "src/storage/families.rs",
     "src/storage/migration.rs",
     "src/storage/pending.rs",
-    "src/task/mod.rs",
+    "src/storage/receipt.rs",
+    "src/trigger/mod.rs",
     "src/transport/endpoint.rs",
-    "src/view.rs",
     "../test-support/src/lib.rs",
   ];
 
@@ -467,30 +497,9 @@ mod tests {
         .collect()
     );
 
-    let tasks: BTreeSet<String> = [
-      TaskKind::JOIN,
-      TaskKind::LEAVE,
-      TaskKind::CONNECT,
-      TaskKind::DISCONNECT,
-      TaskKind::REVOKE,
-      TaskKind::PURGE_REVOCATION,
-      TaskKind::CLEANUP,
-      TaskKind::ISSUE_CLEANUP_CHECKPOINT,
-      TaskKind::RESOLVE_FROZEN_JOURNAL,
-      TaskKind::LISTEN,
-      TaskKind::STOP_LISTENER,
-      TaskKind::PUT_RESOURCE,
-      TaskKind::DELETE_RESOURCE,
-      TaskKind::PATCH_NODE_METADATA,
-      TaskKind::ISSUE_CREDENTIAL,
-      TaskKind::ROTATE_CREDENTIAL,
-      TaskKind::START_RECOVERY,
-      TaskKind::APPLY_RECEIPT_RETENTION,
-      TaskKind::SYNC_ROUND,
-    ]
-    .into_iter()
-    .map(|kind| kind.as_str().to_owned())
-    .collect();
+    let tasks: BTreeSet<String> = crate::task::core_task_policies()
+      .map(|(kind, _)| kind.as_str().to_owned())
+      .collect();
     assert_eq!(
       tasks,
       inventory(CATEGORY_TASKS)

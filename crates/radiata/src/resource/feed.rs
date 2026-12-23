@@ -42,7 +42,19 @@ use minicbor::{Decode, Encode, bytes::ByteVec};
 
 use super::{ResourceName, ResourceRecord};
 /// The durable namespace holding the feed head and its entries.
-pub(crate) use crate::storage::families::RESOURCE_CHANGE_FEED_NAMESPACE;
+pub(crate) const RESOURCE_CHANGE_FEED_NAMESPACE: &str =
+  "radiata.woooo.tech/metadata/v1/resource-change-feed";
+
+pub(crate) const FAMILIES: &[families::MetadataFamily] = &[families::MetadataFamily::new(
+  families::MetadataDomain::Resource,
+  RESOURCE_CHANGE_FEED_NAMESPACE,
+  families::FamilyPolicy::new(
+    families::FamilyContest::MonotoneMax,
+    families::FamilyAdmission::NodeLocalOnly,
+    families::FamilyVisibility::CoreOnly,
+    families::FamilyCleanup::LeaveWipe,
+  ),
+)];
 use crate::{
   Error, ProviderErrorContext, ResourceView, Result, StoreExpectation, StoreKey, StoreNamespace,
   StoreOperation, StoreValue, SubscriptionPredicate,

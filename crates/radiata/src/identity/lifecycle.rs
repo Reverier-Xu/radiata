@@ -807,7 +807,7 @@ mod tests {
   /// shared reference state.
   fn stored_seed_row(reference: &Arc<ReferenceFactory>, handle: &crate::KeyHandle) -> bool {
     let namespace =
-      crate::storage::families::namespace(crate::storage::families::KEY_SEED_NAMESPACE).unwrap();
+      crate::storage::families::namespace(crate::keys::metadata::KEY_SEED_NAMESPACE).unwrap();
     let key = crate::StoreKey::new(handle.expose_provider_handle().into());
     reference
       .state
