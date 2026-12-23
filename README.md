@@ -183,8 +183,9 @@ cargo test --workspace --all-features --locked
 
 Source-level invariants run as ordinary unit tests next to the code they pin (the built-in tag
 inventory's owner-source scan, the pending-store namespace and singleton-key exactness). The
-public ABI freeze is `tests/public_abi.rs`, an `#[ignore]`d test the dedicated CI `abi` job runs
-against the approved rendering with `cargo-public-api`. Only tool-dependent and long-running
+public API surface anchors are `tests/public_abi.rs`, an `#[ignore]`d test the dedicated CI
+`abi` job runs against the `cargo-public-api` rendering: superseded exports must never return
+and no implementation type may leak into the public surface. Only tool-dependent and long-running
 lanes stay as scripts: `scripts/verify-soak.sh`,
 `scripts/verify-evidence-validator.sh`, `scripts/verify-decoder-fuzz.sh`,
 `scripts/verify-state-fuzz.sh`, `scripts/verify-simulation-artifacts.sh`, and

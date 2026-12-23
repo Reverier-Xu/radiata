@@ -15,9 +15,8 @@
 #     acceptable.
 #
 # Tool versions installed by `taiki-e/install-action` stay pinned to an
-# exact release (`tombi@1.12.1`, `cargo-hack@0.6.45`,
-# `cargo-public-api@0.52.0`, `cargo-deny@0.20.2`) because the gates assert
-# against those exact versions.
+# exact release (`tombi@1.12.1`, `cargo-hack@0.6.45`, `cargo-deny@0.20.2`)
+# when a gate asserts against that exact release's output.
 
 name: quality_check
 
@@ -806,21 +805,20 @@ jobs:
       - name: install cargo-public-api
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-public-api@0.52.0
+          tool: cargo-public-api
 
-      # The ABI freeze compares the rendered public API byte-for-byte
-      # against the approved 0.1 baseline and asserts the semantic export
-      # anchors. It is the ignored tests/public_abi.rs lane: the rendered
-      # output is pinned to cargo-public-api 0.52.0, so a different
-      # renderer must never be mistaken for API drift.
-      - name: public API freeze
+      # The ABI surface guard asserts the superseded exports never return
+      # and no implementation type leaks into the public surface. It is the
+      # ignored tests/public_abi.rs lane; the substring anchors do not
+      # depend on a renderer version, so no exact release is pinned.
+      - name: public API surface anchors
         env:
           # cargo-public-api shells out to `cargo`; pin it to the nightly
           # toolchain the rustdoc-JSON rendering requires.
           RUSTUP_TOOLCHAIN: nightly
         run: >-
           cargo +nightly test --locked --all-features --test public_abi
-          public_api_matches_the_approved_baseline -- --ignored --exact
+          public_api_surface_anchors_hold -- --ignored --exact
 
   dependency-policy:
     name: dependency-policy

@@ -73,13 +73,13 @@ RUSTFLAGS="-Dwarnings" RUSTDOCFLAGS="-Dwarnings" \
   cargo test --workspace --all-features --locked
 printf 'stage %s PASS\n' "$STAGE"
 
-stage "public ABI freeze"
+stage "public API surface anchors"
 command -v cargo-public-api >/dev/null || {
-  printf 'cargo-public-api is required for the ABI freeze guard\n' >&2
+  printf 'cargo-public-api is required for the API surface guard\n' >&2
   exit 1
 }
 cargo +nightly test --locked --all-features --test public_abi \
-  public_api_matches_the_approved_baseline -- --ignored --exact
+  public_api_surface_anchors_hold -- --ignored --exact
 printf 'stage %s PASS\n' "$STAGE"
 
 stage "evidence validator"

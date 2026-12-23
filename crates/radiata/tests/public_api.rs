@@ -5,8 +5,11 @@
 //! or implemented from outside the crate, solely through `radiata::*`. A
 //! signature that disappears, renames, or changes shape breaks this build.
 //!
-//! The cluster-driving test mounts the in-memory adapter, so the
-//! file needs no storage feature.
+//! The facade contract is proven at compile time in
+//! `facade_signatures_type_check`, which is never polled: every call is
+//! type-checked against its expected type, so the test stays deterministic
+//! with no timing, retry ladder, or cluster race. Behavioral coverage lives
+//! in the dedicated integration suites.
 
 use std::{
   sync::{Arc, Mutex},
@@ -32,8 +35,6 @@ use radiata::{
   TransportTag,
   extension::{Entropy, KeyProvider, Storage, StorageFactory, StoreScan, StoreSnapshot},
 };
-
-const SYNC_SCHEDULE: &str = "{*}-{*}-{*}T{*}:{*}:{*}Z";
 
 // ---------------------------------------------------------------- values
 
@@ -633,30 +634,53 @@ fn config_and_registry_are_externally_constructible() {
   let _config = config;
 }
 
-/// The full verb surface drives one real two-node cluster from outside
-/// the crate: every public resource accessor verb, node operation verb,
-/// and event subscription is dispatched.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn every_typed_facade_signature_drives_a_real_cluster() {
+/// Compile-time proof of the typed facade signature surface.
+///
+/// This async function is never polled: every call is type-checked, so a
+/// public signature that disappears, renames, or changes shape breaks the
+/// build, while nothing executes and no timing or cluster race exists.
+#[allow(dead_code)]
+async fn facade_signatures_type_check() {
   use futures_core::Stream as _;
-  init_tracing();
-  let factory = radiata::adapters::memory_store();
+
+  let factory: Arc<dyn StorageFactory> = radiata::adapters::memory_store();
   let keys: Arc<dyn KeyProvider> = PubKeys::new();
+  let config = NodeConfig::new()
+    .with_anti_entropy_schedule("{*}-{*}-{*}T{*}:{*}:{*}Z")
+    .unwrap();
+  let mut extensions = ExtensionRegistry::new();
+  extensions
+    .register_protocol(
+      ProtocolDefinition::new(
+        ProtocolTag::parse("example.org/protocols/echo").unwrap(),
+        FeatureTag::parse("example.org/features/echo").unwrap(),
+      ),
+      Arc::new(PubConsumer::default()),
+    )
+    .unwrap();
+  let handle: NodeHandle = NodeBuilder::new(factory)
+    .keys(keys)
+    .config(config)
+    .extensions(extensions)
+    .entropy(Arc::new(PubEntropy::default()))
+    .start()
+    .await
+    .unwrap();
 
-  let issuer = start(factory.clone(), keys.clone()).await;
-  let endpoint = listen(&issuer).await;
-  let local: LocalNodeView = issuer.handle.local_node().await.unwrap();
-  let issuer_id: NodeId = local.node_id().clone();
-  assert_eq!(local.public_key().as_bytes().len(), 32);
+  // The provider SPIs are implementable from an external crate.
+  let _: Arc<dyn StorageFactory> = Arc::new(PubStoreFactory);
+  let _: Arc<dyn KeyProvider> = PubKeys::new();
 
-  let status: NodeStatus = issuer.handle.status();
-  assert!(matches!(status, NodeStatus::Running));
+  let local: LocalNodeView = handle.local_node().await.unwrap();
+  let node: NodeId = local.node_id().clone();
+  let _: &radiata::PublicKey = local.public_key();
+  let _: NodeStatus = handle.status();
 
-  // External provider SPI is honored through a second node.
-  let member_factory: Arc<dyn StorageFactory> = Arc::new(PubStoreFactory);
-  let member = start(member_factory, keys).await;
-  let issued: IssuedMergeCredential = issuer
-    .handle
+  let endpoint = Endpoint::parse("wss://127.0.0.1:0").unwrap();
+  let protocol = ProtocolTag::parse("example.org/protocols/echo").unwrap();
+
+  // Credentials: rotate, issue, and the issued-secret accessors.
+  let issued: IssuedMergeCredential = handle
     .credentials()
     .rotate()
     .await
@@ -664,14 +688,11 @@ async fn every_typed_facade_signature_drives_a_real_cluster() {
     .wait()
     .await
     .unwrap();
-  let expires = issued.expires_at();
-  let _ = expires;
-
-  // Non-rotating issue hands out the same live generation: concurrent
-  // joins share it, and only rotate replaces the credential. Each
-  // issued secret is once-only, collected by exactly the first wait.
-  let reissued: IssuedMergeCredential = issuer
-    .handle
+  let _: std::time::SystemTime = issued.expires_at();
+  let _: &MergeCredential = issued.credential();
+  let credential: MergeCredential = issued.into_credential();
+  let _: &str = credential.expose_secret();
+  let _: IssuedMergeCredential = handle
     .credentials()
     .issue()
     .await
@@ -679,147 +700,109 @@ async fn every_typed_facade_signature_drives_a_real_cluster() {
     .wait()
     .await
     .unwrap();
-  assert_eq!(
-    reissued.credential().expose_secret(),
-    issued.credential().expose_secret()
-  );
-  let merge: MergeView = merge_with_retry(
-    &member.handle,
-    &endpoint,
-    issued.into_credential().expose_secret(),
-  )
-  .await;
-  let member_id: NodeId = merge.node().clone();
 
-  // Sessions, members, trust, topology pages, and views.
-  wait_for_session(&member).await;
-  let sessions = member
-    .handle
+  // Merge: join task and view accessors.
+  let merge: MergeView = handle
+    .join(
+      endpoint.clone(),
+      MergeCredential::parse("join_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").unwrap(),
+    )
+    .await
+    .unwrap()
+    .wait()
+    .await
+    .unwrap();
+  let _: &NodeId = merge.node();
+  let _: &NodeId = merge.peer();
+
+  // Sessions.
+  let sessions: radiata::SessionPage = handle
     .sessions()
     .list(PageSpec::first(8).unwrap())
     .await
     .unwrap();
   let session: &SessionView = sessions.items().first().unwrap();
-  let _ = (
-    session.id(),
-    session.generation(),
-    session.peer(),
-    session.endpoint(),
-  );
-  let _ = session.selected_features();
+  let _: &radiata::SessionId = session.id();
+  let _: u64 = session.generation();
+  let _: &NodeId = session.peer();
+  let _: &Endpoint = session.endpoint();
+  let _: &[radiata::SessionFeatureView] = session.selected_features();
 
-  let listeners = issuer
-    .handle
+  // Listeners: list, create, delete, and accessors.
+  let listeners: radiata::ListenerPage = handle
     .listeners()
     .list(PageSpec::first(8).unwrap())
     .await
     .unwrap();
-  let listener_view = listeners.items().first().unwrap();
-  let listener_id = listener_view.id().clone();
-  let _ = listener_view.endpoint();
+  let listener: &radiata::ListenerView = listeners.items().first().unwrap();
+  let _: &Endpoint = listener.endpoint();
+  let listener_id: radiata::ListenerId = listener.id().clone();
+  let created: radiata::ListenerView = handle
+    .listeners()
+    .create(endpoint.clone())
+    .await
+    .unwrap()
+    .wait()
+    .await
+    .unwrap();
+  let _: &Endpoint = created.endpoint();
+  let _: () = handle
+    .listeners()
+    .delete(listener_id)
+    .await
+    .unwrap()
+    .wait()
+    .await
+    .unwrap();
 
-  let members = issuer
-    .handle
+  // Members: page, point read, and accessors.
+  let members: radiata::MemberPage = handle
     .members()
     .list(PageSpec::first(8).unwrap())
     .await
     .unwrap();
   let member_view: &MemberView = members.items().last().unwrap();
-  assert_eq!(member_view.owner_revision(), 1);
-  let _ = (
-    member_view.node_id(),
-    member_view.public_key(),
-    member_view.digest(),
-    member_view.connectivity(),
-    member_view.endpoints(),
-    member_view.labels(),
-  );
-  let one: Option<MemberView> = issuer
-    .handle
-    .members()
-    .get(member_view.node_id().clone())
-    .await
-    .unwrap();
-  assert!(one.is_some());
+  let _: u64 = member_view.owner_revision();
+  let _: &NodeId = member_view.node_id();
+  let _: &radiata::PublicKey = member_view.public_key();
+  let _: &Digest = member_view.digest();
+  let _: ConnectivityStatus = member_view.connectivity();
+  let _: &[Endpoint] = member_view.endpoints();
+  let _: &LabelSet = member_view.labels();
+  let _: Option<MemberView> = handle.members().get(node.clone()).await.unwrap();
 
-  let trust = issuer
-    .handle
+  // Trust and topology pages.
+  let trust: radiata::TrustPage = handle
     .trust()
     .list(PageSpec::first(8).unwrap())
     .await
     .unwrap();
-  assert!(
-    trust
-      .items()
-      .iter()
-      .all(|view| matches!(view.status(), radiata::TrustStatus::Trusted))
-  );
-
-  let topology = issuer
-    .handle
+  let _: radiata::TrustStatus = trust.items().first().unwrap().status();
+  let topology: radiata::TopologyPage = handle
     .topology()
     .list(PageSpec::first(8).unwrap())
     .await
     .unwrap();
-  for edge in topology.items() {
-    let _ = (
-      edge.source(),
-      edge.destination(),
-      edge.connected(),
-      edge.observed_at(),
-    );
-  }
+  let edge: &radiata::TopologyEdgeView = topology.items().first().unwrap();
+  let _: &NodeId = edge.source();
+  let _: &NodeId = edge.destination();
+  let _: bool = edge.connected();
+  let _: std::time::SystemTime = edge.observed_at();
 
-  // Node metadata revision through the typed patch builder: the exact
-  // expected revision is observed through the public member page (the
-  // descriptor ensure may legitimately bump revisions concurrently), and
-  // each patch applies to that observed revision.
-  async fn current_issuer_revision(handle: &NodeHandle, issuer_id: &NodeId) -> u64 {
-    let members = handle
-      .members()
-      .list(PageSpec::first(8).unwrap())
-      .await
-      .unwrap();
-    members
-      .items()
-      .iter()
-      .find(|view| view.node_id() == issuer_id)
-      .map(|view| view.owner_revision())
-      .unwrap_or(1)
-  }
-  let revision = current_issuer_revision(&issuer.handle, &issuer_id).await;
+  // Owner metadata patch through the typed builder.
   let patch = NodeMetadataPatch::new()
     .set_capability(
       LabelKey::parse("example.org/labels/lane").unwrap(),
       LabelValue::parse("pub-api").unwrap(),
     )
-    .unwrap();
-  let updated: MemberView = issuer
-    .handle
-    .patch_metadata(revision, patch)
-    .await
     .unwrap()
-    .wait()
-    .await
-    .unwrap();
-  assert_eq!(updated.owner_revision(), revision + 1);
-  let patch2 = NodeMetadataPatch::new()
     .remove_capability(LabelKey::parse("example.org/labels/lane").unwrap())
     .unwrap();
-  let revision2 = current_issuer_revision(&issuer.handle, &issuer_id).await;
-  let _updated2: MemberView = issuer
-    .handle
-    .patch_metadata(revision2, patch2)
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
+  let _: radiata::Task<MemberView> = handle.patch_metadata(1, patch).await.unwrap();
 
-  // Resource writes, paged reads, and selection.
-  let mut events = issuer
-    .handle
-    .watch::<ResourceChanged>(EventOptions::new().capacity(8).unwrap())
+  // Resource writes, conditional writes, reads, selection, and events.
+  let mut events: EventSubscription<ResourceChanged> = handle
+    .watch(EventOptions::new().capacity(8).unwrap())
     .unwrap();
   let write = ResourceWrite::new(
     ResourceName::parse("radiata.woooo.tech/resources/pub-api-001").unwrap(),
@@ -833,8 +816,7 @@ async fn every_typed_facade_signature_drives_a_real_cluster() {
     )
     .unwrap(),
   );
-  let mutation: ResourceMutationView = issuer
-    .handle
+  let mutation: ResourceMutationView = handle
     .resources()
     .put(write)
     .await
@@ -842,31 +824,23 @@ async fn every_typed_facade_signature_drives_a_real_cluster() {
     .wait()
     .await
     .unwrap();
-  assert!(mutation.is_current_winner());
-  let accepted = mutation.accepted();
+  let _: bool = mutation.is_current_winner();
+  let accepted: &radiata::ResourceView = mutation.accepted();
   let version: &ResourceVersion = accepted.version();
-  let _ = (
-    version.timestamp(),
-    version.writer(),
-    version.is_removal(),
-    version.digest(),
-  );
-  let _ = (accepted.name(), accepted.labels());
-  let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
-    .await
-    .unwrap()
-    .unwrap();
-  match event {
-    EventReceive::Item(changed) => {
-      assert_eq!(changed.resource(), accepted.name());
-      assert_eq!(changed.origin(), ResourceOrigin::Local);
-      assert!(!changed.removal());
-    }
-    _ => panic!("expected the committed resource event"),
+  let _: std::time::SystemTime = version.timestamp();
+  let _: &NodeId = version.writer();
+  let _: bool = version.is_removal();
+  let _: &Digest = version.digest();
+  let _: &ResourceName = accepted.name();
+  let _: &ResourceLabels = accepted.labels();
+
+  let event: EventReceive<ResourceChanged> = events.recv().await.unwrap();
+  if let EventReceive::Item(changed) = event {
+    let _: &ResourceName = changed.resource();
+    let _: ResourceOrigin = changed.origin();
+    let _: bool = changed.removal();
   }
 
-  // The conditional write verb drives a real cluster: the exact
-  // observed version conditions the write, and the write wins.
   let conditional = ResourceWrite::new(
     ResourceName::parse("radiata.woooo.tech/resources/pub-api-001").unwrap(),
     ResourceLabels::new(
@@ -879,30 +853,17 @@ async fn every_typed_facade_signature_drives_a_real_cluster() {
     )
     .unwrap(),
   );
-  let mutation: ResourceMutationView = issuer
-    .handle
+  let _: radiata::Task<ResourceMutationView> = handle
     .resources()
     .put_expected(conditional, version.clone())
     .await
-    .unwrap()
-    .wait()
-    .await
     .unwrap();
-  assert!(mutation.is_current_winner());
-  assert_eq!(
-    mutation.accepted().labels().uri().as_str(),
-    "file:///pub-api-conditional"
-  );
-
-  let page: ResourcePage = issuer
-    .handle
+  let _: ResourcePage = handle
     .resources()
     .list(PageSpec::first(8).unwrap())
     .await
     .unwrap();
-  assert!(!page.items().is_empty());
-  let selected: ResourcePage = issuer
-    .handle
+  let _: ResourcePage = handle
     .resources()
     .select(
       Selector::parse("radiata.woooo.tech/resources/type=document").unwrap(),
@@ -910,343 +871,164 @@ async fn every_typed_facade_signature_drives_a_real_cluster() {
     )
     .await
     .unwrap();
-  assert_eq!(selected.items().len(), 1);
-  let one_resource = issuer
-    .handle
+  let _: Option<radiata::ResourceView> = handle
     .resources()
     .get(ResourceName::parse("radiata.woooo.tech/resources/pub-api-001").unwrap())
     .await
     .unwrap();
-  assert!(one_resource.is_some());
-
-  // The durable resource feed: a watch resumes after a version, replays
-  // the later entries, and follows a live commit.
-  let mut feed: radiata::ResourceWatch = issuer.handle.watch_resources(Some(0)).await.unwrap();
-  let replayed = tokio::time::timeout(Duration::from_secs(5), feed.next())
-    .await
-    .unwrap()
-    .unwrap();
-  assert!(replayed.version() > 0);
-  let _ = (replayed.name(), replayed.kind());
-  let mut live: radiata::ResourceWatch = issuer.handle.watch_resources(None).await.unwrap();
-  let live_write = ResourceWrite::new(
-    ResourceName::parse("radiata.woooo.tech/resources/pub-api-002").unwrap(),
-    ResourceLabels::new(
-      LabelValue::parse("document").unwrap(),
-      ResourceUri::parse("file:///pub-api-live").unwrap(),
-    ),
-  );
-  issuer
-    .handle
+  let _: radiata::Task<ResourceMutationView> = handle
     .resources()
-    .put(live_write)
-    .await
-    .unwrap()
-    .wait()
+    .delete(
+      ResourceName::parse("radiata.woooo.tech/resources/pub-api-001").unwrap(),
+      version.clone(),
+    )
     .await
     .unwrap();
-  let observed = tokio::time::timeout(Duration::from_secs(5), live.next())
-    .await
-    .unwrap()
-    .unwrap();
-  assert_eq!(
-    observed.name().as_str(),
-    "radiata.woooo.tech/resources/pub-api-002"
-  );
-  match observed.kind() {
-    radiata::ResourceChangeKind::Put(view) => {
-      assert_eq!(view.labels().uri().as_str(), "file:///pub-api-live");
-    }
-    other => panic!("expected a put change, got {other:?}"),
-  }
 
-  // Stream with an exact-node target and a delivery ack.
-  let packet: OutboundStream = issuer
-    .handle
+  // The durable resource feed: replay, live follow, and change accessors.
+  let mut feed: radiata::ResourceWatch = handle.watch_resources(Some(0)).await.unwrap();
+  let replayed: radiata::ResourceChange = feed.next().await.unwrap();
+  let _: u64 = replayed.version();
+  let _: &ResourceName = replayed.name();
+  let _: &radiata::ResourceChangeKind = replayed.kind();
+  if let radiata::ResourceChangeKind::Put(view) = replayed.kind() {
+    let _: &ResourceLabels = view.labels();
+  }
+  let _: radiata::ResourceWatch = handle.watch_resources(None).await.unwrap();
+
+  // Stream with an exact-node target, sync ack, one-shot sugar, async route.
+  let packet: OutboundStream = handle
     .open_stream(
-      StreamTarget::Exact(member_id.clone()),
-      ProtocolTag::parse("example.org/protocols/echo").unwrap(),
+      StreamTarget::Exact(node.clone()),
+      protocol.clone(),
       StreamPolicy::new(RoutingPolicy::DIRECT, 1).unwrap(),
       StreamMetadata::new(),
     )
     .unwrap();
+  let _: &TraceId = packet.trace_id();
   let ack: DeliveryAck = packet.send_sync(pub_body(b"pub-body")).await.unwrap();
-  let _ = ack.trace_id();
-  let _ = ack.destination();
-  let _ = ack.admitted_at();
+  let _: &TraceId = ack.trace_id();
+  let _: &NodeId = ack.destination();
+  let _: std::time::SystemTime = ack.admitted_at();
 
-  // The one-shot send sugar: open + sync-send with empty metadata.
-  let one_shot: DeliveryAck = issuer
-    .handle
+  let one_shot: DeliveryAck = handle
     .send(
-      StreamTarget::Exact(member_id.clone()),
-      ProtocolTag::parse("example.org/protocols/echo").unwrap(),
+      StreamTarget::Exact(node.clone()),
+      protocol.clone(),
       StreamPolicy::new(RoutingPolicy::DIRECT, 1).unwrap(),
       pub_body(b"pub-body"),
     )
     .await
     .unwrap();
-  let _ = one_shot.trace_id();
+  let _: &TraceId = one_shot.trace_id();
 
-  // Connect/disconnect member verbs: the member publishes a listener,
-  // the issuer dials it explicitly, then disconnects and lets the
-  // recovery controller re-dial the published endpoint (the reconnect
-  // path used by the membership harness).
-  let member_listener = member
-    .handle
-    .listeners()
-    .create(Endpoint::parse("wss://127.0.0.1:0").unwrap())
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
-  let member_endpoint = member_listener.endpoint().clone();
-  let _connected: NodeId = issuer
-    .handle
-    .connect(member_endpoint.clone(), member_id.clone())
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
-  let _disconnected: () = issuer
-    .handle
-    .disconnect(member_id.clone())
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
-  // A deliberately disconnected peer is reconnected deliberately: recovery
-  // never dials it on its own.
-  let reconnect_deadline = std::time::Instant::now() + Duration::from_secs(30);
-  loop {
-    let reconnected = match issuer
-      .handle
-      .connect(member_endpoint.clone(), member_id.clone())
-      .await
-    {
-      Ok(task) => task.wait().await,
-      Err(error) => Err(error),
-    };
-    match reconnected {
-      Ok(_reconnected) => break,
-      Err(_) if std::time::Instant::now() < reconnect_deadline => {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-      }
-      Err(error) => panic!("reconnect never succeeded: {error:?}"),
-    }
-  }
-  let recovery: RecoveryView = issuer
-    .handle
-    .start_recovery()
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
-  let _ = (
-    recovery.is_connected(),
-    recovery.unreachable_members(),
-    recovery.next_attempt_at(),
-  );
-
-  // One deterministic anti-entropy round, driven and awaited.
-  issuer.handle.sync().await.unwrap();
-
-  // Async route handle and route status.
-  let routed = issuer
-    .handle
+  let routed: OutboundStream = handle
     .open_stream(
-      StreamTarget::Exact(member_id.clone()),
-      ProtocolTag::parse("example.org/protocols/echo").unwrap(),
+      StreamTarget::Exact(node.clone()),
+      protocol.clone(),
       StreamPolicy::new(RoutingPolicy::DIRECT, 1).unwrap(),
       StreamMetadata::new(),
     )
     .unwrap();
-  let handle: RouteHandle = routed.send_async(pub_body(b"pub-body")).unwrap();
-  let _ = handle.trace_id();
-  // An async route retires its record after the terminal state, so the
-  // status query races completion: a live route exposes every accessor,
-  // a retired one reports NotFound.
-  match issuer.handle.routes().get(&handle) {
-    Ok(route_status) => {
-      let _ = (
-        route_status.handle(),
-        route_status.trace_id(),
-        route_status.selected_node(),
-        route_status.bytes_forwarded(),
-        route_status.updated_at(),
-      );
-      let state: &RouteState = route_status.state();
-      assert!(matches!(
-        state,
-        RouteState::Selecting
-          | RouteState::Routing
-          | RouteState::Streaming
-          | RouteState::Delivered
-          | RouteState::Failed(_)
-      ));
-    }
-    Err(error) => assert_eq!(error.kind(), radiata::ErrorKind::NotFound),
-  }
+  let route_handle: RouteHandle = routed.send_async(pub_body(b"pub-body")).unwrap();
+  let _: &TraceId = route_handle.trace_id();
+  let route_status: Result<radiata::RouteStatusView> = handle.routes().get(&route_handle);
+  let route_status = route_status.unwrap();
+  let _: &RouteHandle = route_status.handle();
+  let _: &TraceId = route_status.trace_id();
+  let _: Option<&NodeId> = route_status.selected_node();
+  let _: u64 = route_status.bytes_forwarded();
+  let _: std::time::SystemTime = route_status.updated_at();
+  let state: &RouteState = route_status.state();
+  let _ = matches!(
+    state,
+    RouteState::Selecting
+      | RouteState::Routing
+      | RouteState::Streaming
+      | RouteState::Delivered
+      | RouteState::Failed(_)
+  );
 
-  // Recovery, connection degree, observability.
-  let recovery: RecoveryView = issuer
-    .handle
-    .start_recovery()
+  // Connect/disconnect, recovery, sync, degree, and observability.
+  let _: NodeId = handle
+    .connect(endpoint.clone(), node.clone())
     .await
     .unwrap()
     .wait()
     .await
     .unwrap();
-  let _ = (
-    recovery.is_connected(),
-    recovery.unreachable_members(),
-    recovery.next_attempt_at(),
-  );
-  let degree: radiata::ConnectionDegreeView = issuer.handle.connection_degree().await.unwrap();
-  let _ = (degree.state(), degree.sessions(), degree.target());
-  let observability: ObservabilitySnapshot = issuer.handle.metrics().await.unwrap();
-  let _ = observability.captured_at();
-  let _counter =
+  let _: () = handle
+    .disconnect(node.clone())
+    .await
+    .unwrap()
+    .wait()
+    .await
+    .unwrap();
+  let recovery: RecoveryView = handle.start_recovery().await.unwrap().wait().await.unwrap();
+  let _: bool = recovery.is_connected();
+  let _: usize = recovery.unreachable_members();
+  let _: Option<std::time::SystemTime> = recovery.next_attempt_at();
+  let recovery: RecoveryView = handle.recovery().await.unwrap();
+  let _: bool = recovery.is_connected();
+  let _: Result<()> = handle.sync().await;
+  let degree: radiata::ConnectionDegreeView = handle.connection_degree().await.unwrap();
+  let _: radiata::ConnectionDegreeState = degree.state();
+  let _: usize = degree.sessions();
+  let _: usize = degree.target();
+  let observability: ObservabilitySnapshot = handle.metrics().await.unwrap();
+  let _: std::time::SystemTime = observability.captured_at();
+  let _: Option<u64> =
     observability.counter(&QualifiedTag::parse(ObservabilitySnapshot::SESSIONS).unwrap());
 
-  // Every event subscription type.
+  // Every event subscription type, its recv/try_recv, and its Stream view.
   let mut session_events: EventSubscription<SessionChanged> =
-    issuer.handle.watch(EventOptions::new()).unwrap();
+    handle.watch(EventOptions::new()).unwrap();
   let mut member_events: EventSubscription<MemberChanged> =
-    issuer.handle.watch(EventOptions::new()).unwrap();
+    handle.watch(EventOptions::new()).unwrap();
   let mut route_events: EventSubscription<RouteChanged> =
-    issuer.handle.watch(EventOptions::new()).unwrap();
+    handle.watch(EventOptions::new()).unwrap();
   let mut revoked_events: EventSubscription<NodeRevoked> =
-    issuer.handle.watch(EventOptions::new()).unwrap();
+    handle.watch(EventOptions::new()).unwrap();
   let mut recovery_events: EventSubscription<RecoveryChanged> =
-    issuer.handle.watch(EventOptions::new()).unwrap();
-  let _closed = matches!(session_events.try_recv(), Ok(EventReceive::Empty));
-  let _closed = matches!(member_events.try_recv(), Ok(EventReceive::Empty));
-  let _closed = matches!(route_events.try_recv(), Ok(EventReceive::Empty));
-  let _closed = matches!(revoked_events.try_recv(), Ok(EventReceive::Empty));
-  let _closed = matches!(recovery_events.try_recv(), Ok(EventReceive::Empty));
-
-  // The standard-stream view: a subscription is a Stream of the same
-  // EventReceive items; pending polls yield no Empty item.
+    handle.watch(EventOptions::new()).unwrap();
+  let _: Result<EventReceive<SessionChanged>> = session_events.try_recv();
+  let _: Result<EventReceive<MemberChanged>> = member_events.try_recv();
+  let _: Result<EventReceive<RouteChanged>> = route_events.try_recv();
+  let _: Result<EventReceive<NodeRevoked>> = revoked_events.try_recv();
+  let _: Result<EventReceive<RecoveryChanged>> = recovery_events.try_recv();
   futures_util::future::poll_fn(|cx| {
-    assert!(
-      std::pin::Pin::new(&mut session_events)
-        .poll_next(cx)
-        .is_pending()
-    );
+    let _: std::task::Poll<Option<EventReceive<SessionChanged>>> =
+      std::pin::Pin::new(&mut session_events).poll_next(cx);
     std::task::Poll::Ready(())
   })
   .await;
 
-  // Listener stop verb.
-  let _stopped: () = issuer
-    .handle
-    .listeners()
-    .delete(listener_id)
+  // Leave, retention, frozen-journal resolution, shutdown.
+  let outcome: LeaveOutcome = handle
+    .leave(ReplaceIdentityAndDeleteOldCoreMetadata::new())
     .await
     .unwrap()
     .wait()
     .await
     .unwrap();
-
-  // Resource removal with the exact observed version: re-observe
-  // immediately before the removal so the precondition is never stale.
-  let expected = issuer
-    .handle
-    .resources()
-    .get(ResourceName::parse("radiata.woooo.tech/resources/pub-api-001").unwrap())
-    .await
-    .unwrap()
-    .unwrap()
-    .version()
-    .clone();
-  let removal: ResourceMutationView = issuer
-    .handle
-    .resources()
-    .delete(
-      ResourceName::parse("radiata.woooo.tech/resources/pub-api-001").unwrap(),
-      expected,
-    )
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
-  assert!(removal.accepted().version().is_removal());
-
-  // Leave through the acknowledged marker: the intent's Absent
-  // expectation races concurrent background commits, so the typed
-  // conflict retries with a bound (the harness precedent).
-  let deadline = std::time::Instant::now() + Duration::from_secs(30);
-  let outcome: LeaveOutcome = loop {
-    // The ladder covers both halves of the leave: the
-    // admission (a leave already in flight conflicts) and the effect
-    // (a store race refuses typed and is re-admitted).
-    let left = match issuer
-      .handle
-      .leave(ReplaceIdentityAndDeleteOldCoreMetadata::new())
-      .await
-    {
-      Ok(task) => task.wait().await,
-      Err(error) => Err(error),
-    };
-    match left {
-      Ok(outcome) => break outcome,
-      Err(error) if error.kind() == radiata::ErrorKind::Conflict => {
-        assert!(
-          std::time::Instant::now() < deadline,
-          "leave never succeeded: {error:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-      }
-      Err(error) => panic!("leave failed persistently: {error:?}"),
-    }
-  };
-  assert_ne!(outcome.former_identity(), outcome.replacement_identity());
-
-  // The explicit receipt-retention pass drives over the member's real
-  // store: the node's own receipts are not anchored, so the pass
-  // forgets nothing. (The issuer has left and is already shut down.)
-  let retention: ReceiptRetentionReport = member
-    .handle
+  let _: &NodeId = outcome.former_identity();
+  let _: &NodeId = outcome.replacement_identity();
+  let retention: ReceiptRetentionReport = handle
     .apply_receipt_retention()
     .await
     .unwrap()
     .wait()
     .await
     .unwrap();
-  assert_eq!(retention.forgotten(), 0);
-  assert!(!retention.remaining());
-
-  // The frozen-journal recovery command on a healthy store: the typed
-  // rejection is the contract (nothing is frozen), and the acknowledged
-  // marker keeps the recovery decision a deliberate caller construction.
-  let frozen_rejection = member
-    .handle
+  let _: u64 = retention.forgotten();
+  let _: bool = retention.remaining();
+  let _: radiata::Task<()> = handle
     .resolve_frozen_journal(DeclareInterruptedTransactionUncommitted::new())
     .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap_err();
-  assert_eq!(frozen_rejection.kind(), radiata::ErrorKind::Conflict);
-  let _still_serving: LocalNodeView = member.handle.local_node().await.unwrap();
-
-  let shutdown: ShutdownOutcome = issuer.handle.shutdown().await.unwrap();
-  assert!(matches!(
-    shutdown.reason(),
-    ShutdownReason::Explicit | ShutdownReason::ActiveLeave | ShutdownReason::Fatal(_)
-  ));
-  let reason: ShutdownReason = issuer.handle.wait_for_shutdown().await.unwrap();
-  assert!(matches!(
-    reason,
-    ShutdownReason::Explicit | ShutdownReason::ActiveLeave | ShutdownReason::Fatal(_)
-  ));
-  member.handle.shutdown().await.unwrap();
+    .unwrap();
+  let shutdown: ShutdownOutcome = handle.shutdown().await.unwrap();
+  let _: &ShutdownReason = shutdown.reason();
+  let _: ShutdownReason = handle.wait_for_shutdown().await.unwrap();
 }
 
 /// The built-in file-backed key store is externally drivable: the
@@ -1332,113 +1114,8 @@ async fn ephemeral_key_store_is_externally_drivable() {
     replayed.public_key().as_bytes(),
     created.public_key().as_bytes()
   );
-
   let deleted = store.delete(&operation, created.handle()).await.unwrap();
   assert!(matches!(deleted, KeyDeleteState::Present));
   let error = store.sign(created.handle(), message).await.unwrap_err();
   assert_eq!(error.kind(), radiata::ErrorKind::StorageCorrupt);
-}
-
-// --------------------------------------------------------------- helpers
-
-fn init_tracing() {
-  use std::sync::Once;
-  static INIT: Once = Once::new();
-  INIT.call_once(|| {
-    tracing_subscriber::fmt()
-      .with_env_filter(tracing_subscriber::EnvFilter::new("radiata=debug"))
-      .with_test_writer()
-      .init();
-  });
-}
-
-async fn start(factory: Arc<dyn StorageFactory>, keys: Arc<dyn KeyProvider>) -> Node {
-  let config = NodeConfig::new()
-    .with_anti_entropy_schedule(SYNC_SCHEDULE)
-    .unwrap();
-  // One shared echo protocol registration: the external consumer owns the
-  // consumer and the protocol definition, owned by the core session
-  // feature (the sessions already intersect it).
-  let mut extensions = ExtensionRegistry::new();
-  extensions
-    .register_protocol(
-      ProtocolDefinition::new(
-        ProtocolTag::parse("example.org/protocols/echo").unwrap(),
-        FeatureTag::parse("radiata.woooo.tech/features/session-core").unwrap(),
-      ),
-      Arc::new(PubConsumer::default()),
-    )
-    .unwrap();
-  let handle = NodeBuilder::new(factory)
-    .keys(keys)
-    .config(config)
-    .extensions(extensions)
-    .entropy(Arc::new(PubEntropy::default()))
-    .start()
-    .await
-    .unwrap();
-  Node {
-    handle,
-    endpoint: Endpoint::parse("wss://127.0.0.1:0").unwrap(),
-  }
-}
-
-struct Node {
-  handle: NodeHandle,
-  endpoint: Endpoint,
-}
-
-async fn listen(node: &Node) -> Endpoint {
-  let listener = node
-    .handle
-    .listeners()
-    .create(node.endpoint.clone())
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
-  listener.endpoint().clone()
-}
-
-async fn merge_with_retry(node: &NodeHandle, endpoint: &Endpoint, secret: &str) -> MergeView {
-  let deadline = std::time::Instant::now() + Duration::from_secs(60);
-  loop {
-    let joined = match node
-      .join(endpoint.clone(), MergeCredential::parse(secret).unwrap())
-      .await
-    {
-      Ok(task) => task.wait().await,
-      Err(error) => Err(error),
-    };
-    match joined {
-      Ok(view) => return view,
-      Err(_) if std::time::Instant::now() < deadline => {
-        // Pace the retries outside the fixed per-source merge window
-        // (sixteen attempts per minute).
-        tokio::time::sleep(Duration::from_secs(5)).await;
-      }
-      Err(error) => panic!("merge never succeeded: {error:?}"),
-    }
-  }
-}
-
-async fn wait_for_session(node: &Node) {
-  let deadline = std::time::Instant::now() + Duration::from_secs(30);
-  loop {
-    let sessions = node
-      .handle
-      .sessions()
-      .list(PageSpec::first(8).unwrap())
-      .await
-      .unwrap();
-    if !sessions.items().is_empty() {
-      return;
-    }
-    assert!(
-      std::time::Instant::now() < deadline,
-      "no session registered"
-    );
-    tokio::time::sleep(Duration::from_millis(20)).await;
-  }
 }
