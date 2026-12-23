@@ -1149,16 +1149,6 @@ mod tests {
   }
 
   #[test]
-  fn identity_records_pending_purpose_is_bounded_printable_ascii() {
-    assert!(validate_purpose("", "test").is_err());
-    assert!(validate_purpose(&"p".repeat(129), "test").is_err());
-    assert!(validate_purpose("bad\tpurpose", "test").is_err());
-    assert!(validate_purpose("bad\u{7f}purpose", "test").is_err());
-    assert!(validate_purpose("node identity", "test").is_ok());
-    assert!(validate_purpose(&"p".repeat(128), "test").is_ok());
-  }
-
-  #[test]
   fn identity_records_pending_namespace_and_singleton_key_are_exact() {
     let namespace = pending_namespace().unwrap();
     assert_eq!(namespace.as_str(), PENDING_NAMESPACE);

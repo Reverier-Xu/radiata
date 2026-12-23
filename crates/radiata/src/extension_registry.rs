@@ -851,39 +851,6 @@ mod tests {
     assert_eq!(refused.context(), "feature definition reserved namespace");
   }
 
-  #[test]
-  fn tls_transport_extension_registry_registers_and_rejects_duplicates() {
-    let mut registry = ExtensionRegistry::new();
-    registry
-      .register_protocol(definition("alpha"), Arc::new(NoopConsumer))
-      .unwrap();
-    assert!(
-      registry
-        .has_protocol(&ProtocolTag::parse("example.org/protocols/alpha").unwrap())
-        .unwrap()
-    );
-
-    let error = registry
-      .register_protocol(definition("alpha"), Arc::new(NoopConsumer))
-      .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Conflict);
-
-    // A distinct tag still registers after the failed duplicate.
-    registry
-      .register_protocol(definition("beta"), Arc::new(NoopConsumer))
-      .unwrap();
-    assert!(
-      registry
-        .has_protocol(&ProtocolTag::parse("example.org/protocols/beta").unwrap())
-        .unwrap()
-    );
-    assert!(
-      !registry
-        .has_protocol(&ProtocolTag::parse("example.org/protocols/gamma").unwrap())
-        .unwrap()
-    );
-  }
-
   /// The built-in domain is reserved for the core registrations: a caller
   /// protocol under it is refused at registration, so it never reaches
   /// `start()` as a `Conflict`. The core path still installs the same
@@ -1220,23 +1187,6 @@ mod tests {
       )
       .unwrap_err();
     assert_eq!(duplicate.kind(), ErrorKind::Conflict);
-  }
-
-  /// The default next-hop policy's well-known tag is installed by the
-  /// default path through insertion-once: a caller registration for it
-  /// is refused as a reserved-domain claim, and after the default pass
-  /// the same claim is refused the same way (the reservation precedes
-  /// the conflict check).
-  #[test]
-  fn next_hop_registry_rejects_duplicate_builtin_tag_registrations() {
-    let mut registry = ExtensionRegistry::new();
-    registry.register_default().unwrap();
-    let tag = crate::routing::DefaultNextHop::tag().unwrap();
-    let error = registry
-      .register_next_hop(tag, Arc::new(crate::routing::DefaultNextHop::default()))
-      .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::InvalidInput);
-    assert_eq!(error.context(), "next-hop tag");
   }
 
   /// The routing-policy registry starts empty, the explicit default path

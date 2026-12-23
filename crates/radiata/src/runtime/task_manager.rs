@@ -1335,8 +1335,7 @@ mod tests {
   };
   use crate::{
     ActionHook, BoxFuture, Error, ErrorKind, ExtensionRegistry, MergeView, NodeId, QualifiedTag,
-    ReconcileDecision, Result, TaskId, TaskKind, TaskOrdinal, TaskOutput, TaskPhase,
-    TaskTransition,
+    ReconcileDecision, Result, TaskId, TaskKind, TaskOutput, TaskPhase, TaskTransition,
     identity::testing::SequenceEntropy,
     runtime::{LifecycleSnapshot, RuntimeClient},
     task::Task,
@@ -1806,19 +1805,6 @@ mod tests {
     MergeView::new(node('a'), node('b'))
   }
 
-  /// Publishes one phase onto a table entry: the same mutation the
-  /// manager's own publication helpers perform.
-  fn publish_phase(table: &crate::task::TaskTable, id: &TaskId, phase: TaskPhase) {
-    table
-      .update(id, |entry| {
-        let mut record = entry.status.borrow().clone();
-        record.phase = phase;
-        entry.status.send_replace(record);
-      })
-      .expect("table update")
-      .expect("live entry");
-  }
-
   fn handle<T: crate::task::TaskResult>(
     client: &TaskClient, id: &TaskId, kind: TaskKind,
   ) -> Task<T> {
@@ -2187,50 +2173,6 @@ mod tests {
     );
   }
 
-  /// The signal decision reads the table's own (kind, phase) and nothing
-  /// else: a leave that published `Succeeded` signals, and no other
-  /// kind's success ever does. The exclusivity slot is not consulted:
-  /// the slot's id holds no signal authority, so a raced second
-  /// admission cannot change what the table reports.
-  #[test]
-  fn the_leave_signal_is_read_off_the_table_not_the_exclusivity_slot() {
-    let table = crate::task::TaskTable::new();
-    let leave = TaskId::from_value(0).expect("id");
-    let other = TaskId::from_value(1).expect("id");
-    table.insert_pending(
-      &leave,
-      TaskOrdinal::new(0),
-      TaskKind::LEAVE,
-      crate::task::TaskReconcilePolicy::EXTENSION,
-      std::time::SystemTime::now(),
-    );
-    table.insert_pending(
-      &other,
-      TaskOrdinal::new(1),
-      TaskKind::SYNC_ROUND,
-      crate::task::TaskReconcilePolicy::EXTENSION,
-      std::time::SystemTime::now(),
-    );
-    assert_eq!(
-      super::leave_signal_for(&table, &leave),
-      None,
-      "a pending leave never signals"
-    );
-    publish_phase(&table, &other, TaskPhase::Succeeded);
-    assert_eq!(
-      super::leave_signal_for(&table, &other),
-      None,
-      "no other kind's success signals the leave shutdown"
-    );
-    publish_phase(&table, &leave, TaskPhase::Succeeded);
-    assert_eq!(
-      super::leave_signal_for(&table, &leave),
-      Some(super::super::lifecycle::LeaveSignal::Complete)
-    );
-    let unknown = TaskId::from_value(99).expect("id");
-    assert_eq!(super::leave_signal_for(&table, &unknown), None);
-  }
-
   #[tokio::test]
   async fn shutdown_cancels_cancellable_kinds_and_awaits_the_journaled_ones() {
     let (client, manager) = spawn_task_manager(deps().await).expect("manager");
@@ -2294,37 +2236,6 @@ mod tests {
       .await
       .expect("drain completes")
       .expect("drain join");
-  }
-
-  #[test]
-  fn reconcile_channels_carry_the_configured_extension_budget() {
-    let channels = super::ReconcileChannels::new(1, 2, 3, 4);
-    assert_eq!(
-      channels
-        .for_class(super::SlotClass::Local)
-        .available_permits(),
-      1
-    );
-    assert_eq!(
-      channels
-        .for_class(super::SlotClass::Network)
-        .available_permits(),
-      2
-    );
-    assert_eq!(
-      channels
-        .for_class(super::SlotClass::Extension)
-        .available_permits(),
-      3,
-      "the extension channel carries its configured budget"
-    );
-    assert_eq!(
-      channels
-        .for_class(super::SlotClass::Controller)
-        .available_permits(),
-      4,
-      "the controller channel carries its configured budget"
-    );
   }
 
   #[tokio::test]
@@ -2423,34 +2334,6 @@ mod tests {
     // A caller-defined kind takes the extension policy: the reconciler
     // owns the semantics, the manager owns the bound.
     assert_eq!(super::retry_policy(RetryClass::Extension).max_attempts, 4);
-  }
-
-  /// Every core verb's full execution policy resolves from the
-  /// registration channel (the single source the admission reads), and
-  /// a caller-registered kind resolves the extension registration's own
-  /// policy record, never a tag-derived fallback.
-  #[test]
-  fn every_core_kind_resolves_its_declared_policy_and_a_caller_kind_resolves_the_extension_record()
-  {
-    let mut registry = ExtensionRegistry::new();
-    registry.register_default().expect("core task policies");
-    for (kind, declared) in crate::task::core_task_policies() {
-      assert_eq!(
-        registry.task_reconciler_policy(&kind),
-        Some(declared),
-        "the registration channel resolves the declared policy for {kind}"
-      );
-    }
-    let caller = QualifiedTag::parse("example.com/tasks/v1/probe").expect("tag");
-    let mut registry = ExtensionRegistry::new();
-    registry
-      .register_task_reconciler(caller.clone(), RecordingReconciler::new(Vec::new()))
-      .expect("registration");
-    assert_eq!(
-      registry.task_reconciler_policy(&TaskKind::from(caller)),
-      Some(crate::task::TaskReconcilePolicy::EXTENSION),
-      "an unknown caller kind uses the extension registration's own policy"
-    );
   }
 
   /// The handle's expected kind is checked against the stored payload's

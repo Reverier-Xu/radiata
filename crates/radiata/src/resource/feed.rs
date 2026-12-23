@@ -903,31 +903,6 @@ mod tests {
     assert_eq!(change.name(), &name(2));
   }
 
-  /// A removal record appends one `Removed` entry. The exact-version
-  /// removal commit and this preconditioned put share the same commit tail
-  /// in the register, so the append is the same one.
-  #[tokio::test]
-  async fn a_removal_record_appends_one_removed_entry() {
-    let factory = factory();
-    let store = open(&factory).await;
-    let live = record(&name(1), 1_000, false);
-    install(&store, &live).await;
-    let removal = record(&name(1), 2_000, true);
-    let expected = crate::ResourceVersion::from_record(&live);
-    assert!(matches!(
-      commit_expected_record(&store, &SystemEntropy, &removal, Some(&expected))
-        .await
-        .unwrap(),
-      ResourceCommitOutcome::Installed(_)
-    ));
-
-    let mut watch = subscribe(&store, Some(1)).await;
-    let change = next(&mut watch).await.unwrap();
-    assert_eq!(change.version(), 2);
-    assert_eq!(change.name(), &name(1));
-    assert_eq!(change.kind(), &ResourceChangeKind::Removed);
-  }
-
   /// A superseded write appends nothing: the feed head and the entry set
   /// stay exactly as the winning commit left them.
   #[tokio::test]

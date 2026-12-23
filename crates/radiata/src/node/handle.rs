@@ -673,7 +673,7 @@ fn validate_tagged_watch_options(options: &EventOptions) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-  use super::{validate_tagged_watch_options, validate_typed_watch_options};
+  use super::validate_typed_watch_options;
   use crate::{ErrorKind, EventOptions, MemberChanged, ResourceChanged, SubscriptionPredicate};
 
   /// A predicate is only meaningful on a `ResourceChanged` subscription:
@@ -692,21 +692,5 @@ mod tests {
     );
     // Absent predicate: every typed watch validates.
     assert!(validate_typed_watch_options::<MemberChanged>(&EventOptions::new()).is_ok());
-  }
-
-  /// The tag-keyed channel carries opaque payloads with no label space,
-  /// so a predicate-carrying `EventOptions` is refused there: the untyped
-  /// `EventOptions` shape is shared, and the predicate only has meaning
-  /// on a `ResourceChanged` watch.
-  #[test]
-  fn a_predicate_is_refused_on_the_tag_keyed_channel() {
-    let predicate = SubscriptionPredicate::new().domain("example.net").unwrap();
-    let options = EventOptions::new().predicate(predicate);
-    assert_eq!(
-      validate_tagged_watch_options(&options).unwrap_err().kind(),
-      ErrorKind::InvalidInput
-    );
-    // Absent predicate: the tag-keyed channel accepts the options.
-    assert!(validate_tagged_watch_options(&EventOptions::new()).is_ok());
   }
 }

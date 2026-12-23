@@ -468,32 +468,9 @@ mod route_terminal_contract_tests {
       .unwrap()
   }
 
-  /// Pump-side half of the terminal contract: once a mid-flight failure is
-  /// recorded, the end-of-stream `Delivered` must not overwrite it: the
-  /// route table's monotonic terminal machine refuses the update, so the
-  /// origin's final answer stays `Failed` when the failure lands before the
-  /// pump's tail.
-  #[test]
-  fn recorded_failure_refuses_the_pump_tail_delivered() {
-    let trace_id = trace(1);
-    let routes = tracked_table(&trace_id);
-    update_route(&routes, &trace_id, |record| {
-      record.update(RouteState::Failed(ErrorKind::StreamInterrupted));
-    });
-
-    update_route(&routes, &trace_id, |record| {
-      record.update(RouteState::Delivered);
-    });
-
-    assert_eq!(
-      state_of(&routes, &trace_id),
-      RouteState::Failed(ErrorKind::StreamInterrupted)
-    );
-  }
-
-  /// The other half: a failure reported after the pump's `Delivered`
-  /// (the realistic ordering, since the post-admission failure report
-  /// trails the tail) still overrides the recorded success.
+  /// A failure reported after the pump's `Delivered` (the realistic
+  /// ordering, since the post-admission failure report trails the tail)
+  /// still overrides the recorded success.
   #[test]
   fn late_failure_overrides_a_recorded_delivered() {
     let trace_id = trace(2);

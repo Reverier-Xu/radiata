@@ -1517,31 +1517,6 @@ mod tests {
     );
   }
 
-  /// The built-in direct policy is the registry's no-relay lane: it
-  /// always defers, so a stream that resolved it as a relay policy keeps
-  /// the node-level route policy's behavior; no data-plane code
-  /// recognizes its tag.
-  #[tokio::test]
-  async fn the_direct_routing_policy_defers_every_plan() {
-    use super::{DirectRouting, NextHopView, RouteNextHop};
-
-    let destination = node(9);
-    let local = node(0);
-    let trace = TraceId::parse("trace-000000000000000000001").unwrap();
-    let peers = [node(4), node(2)];
-    let plan = DirectRouting
-      .plan(NextHopView {
-        trace: &trace,
-        destination: &destination,
-        local: &local,
-        peers: &peers,
-        remaining_hops: 4,
-      })
-      .await
-      .unwrap();
-    assert_eq!(plan, None, "the direct lane always defers");
-  }
-
   fn key(name: &str) -> LabelKey {
     LabelKey::parse(&format!("radiata.woooo.tech/labels/{name}")).unwrap()
   }

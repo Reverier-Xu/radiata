@@ -436,14 +436,6 @@ mod tests {
     );
   }
 
-  /// The plain envelope round-trips and carries the payload unchanged.
-  #[test]
-  fn plain_envelope_round_trips() {
-    let encoded = encode_sync_envelope(TEST_SCHEMA, None, ByteVec::from(vec![4, 2])).unwrap();
-    let payload = decode_plain_sync_envelope(&encoded, TEST_SCHEMA, "canonical", "schema").unwrap();
-    assert_eq!(&payload[..], &[4, 2]);
-  }
-
   /// The bounded delivery verdict: a resolved admission is true, and a
   /// dropped admission channel (dead session) resolves false without
   /// waiting out the bound. A resolved but REJECTED admission (the

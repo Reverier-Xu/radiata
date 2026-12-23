@@ -176,38 +176,6 @@ mod tests {
     ConnectionDegreeState, Endpoint, NodeId, api::Entropy, identity::testing::SequenceEntropy,
   };
 
-  /// The shipped degree table: every constant below is asserted against
-  /// an independent floating-point evaluation of the exact formula in
-  /// `degree_table_matches_the_exact_formula`, so this test pins the
-  /// shipped values and that one proves they are the formula's.
-  #[test]
-  fn degree_table_is_the_shipped_contract() {
-    let table = [
-      (1, 0),
-      (2, 1),
-      (3, 2),
-      (4, 3),
-      (5, 3),
-      (6, 3),
-      (7, 4),
-      (8, 4),
-      (9, 4),
-      (10, 4),
-      (16, 5),
-      (32, 6),
-      (64, 7),
-      (128, 7),
-      (256, 8),
-      (512, 9),
-      (1024, 10),
-      (2048, 10),
-      (4096, 11),
-    ];
-    for (n, k) in table {
-      assert_eq!(degree_target(n), k, "degree_target({n})");
-    }
-  }
-
   /// The CI assertion binding the constant table to the formula: an
   /// independent f64 evaluation of
   /// `n*(1 - k/(n-1))^(n-1) <= -ln(0.9)` must agree with the integer

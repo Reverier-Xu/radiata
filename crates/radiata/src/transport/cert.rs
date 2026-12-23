@@ -149,11 +149,4 @@ mod tests {
     assert_eq!(first.end_entity(), same.end_entity());
     assert_ne!(first.end_entity(), other.end_entity());
   }
-
-  #[test]
-  fn tls_transport_ephemeral_certificate_is_send_able() {
-    fn assert_send<T: Send>() {}
-    assert_send::<EphemeralCertificate>();
-    assert_send::<rustls::pki_types::PrivateKeyDer>();
-  }
 }

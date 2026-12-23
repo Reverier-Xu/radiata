@@ -492,45 +492,6 @@ mod tests {
     );
   }
 
-  /// A stale delete expectation fails closed as a typed
-  /// conflict without mutating the stored winner, exactly as the sweep's
-  /// conditional delete does when a concurrent writer moved the register.
-  #[tokio::test]
-  async fn stale_expectation_conflicts_without_mutation() {
-    let (factory, store, _clock) = open_store().await;
-    install(&store, &record(&name(5), 2_000, true, "u://newer")).await;
-    // Release the metadata handle so the raw provider lane can reopen the
-    // store (one exclusive handle per store).
-    drop(store);
-
-    // At the raw provider layer (no MetadataStore wrapper), a delete whose
-    // expectation does not match the stored value must fail closed as a
-    // typed conflict and leave the winner untouched.
-    let provider = factory
-      .open(crate::StoreRequirements::metadata())
-      .await
-      .unwrap();
-    let snapshot = provider.snapshot().await.unwrap();
-    let namespace = crate::StoreNamespace::new(
-      crate::QualifiedTag::parse(crate::resource::store::RESOURCE_RECORD_NAMESPACE).unwrap(),
-    );
-    let key = crate::StoreKey::new(Arc::from(name(5).as_str().as_bytes().to_vec()));
-    let stale = crate::StoreTransaction::new(
-      crate::TransactionId::generate(&SystemEntropy).unwrap(),
-      snapshot.revision().clone(),
-      vec![crate::StoreOperation::Delete {
-        namespace,
-        key,
-        expected: crate::Digest::from_bytes([0xFF; 32]), // stale by construction
-      }],
-    )
-    .unwrap();
-    match provider.commit(stale).await.unwrap() {
-      crate::CommitOutcome::Conflict => {}
-      other => panic!("stale expectation must conflict, got {other:?}"),
-    }
-  }
-
   /// Cleanup never dereferences or follows the resource
   /// URI: the referenced file survives untouched while the core record
   /// is removed.

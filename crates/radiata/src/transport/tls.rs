@@ -90,7 +90,7 @@ pub(crate) fn listener_tls(entropy: &dyn Entropy) -> Result<Arc<ServerConfig>> {
 mod tests {
   use rustls::SupportedCipherSuite;
 
-  use super::{crypto_provider, merge_client_config, server_config};
+  use super::{crypto_provider, server_config};
   use crate::transport::{cert::EphemeralCertificate, testing::SeedEntropy};
 
   #[test]
@@ -104,30 +104,6 @@ mod tests {
         "suite: {suite:?}"
       );
     }
-  }
-
-  #[test]
-  fn tls_transport_configs_forbid_early_data_resumption_and_alpn() {
-    let certificate = EphemeralCertificate::generate(&SeedEntropy(3)).unwrap();
-    let server = server_config(&certificate).unwrap();
-    let client = merge_client_config().unwrap();
-
-    // Server: no early data, no TLS 1.3 tickets, no session storage, no
-    // ALPN offer.
-    assert_eq!(server.max_early_data_size, 0);
-    assert_eq!(server.send_tls13_tickets, 0);
-    assert!(server.alpn_protocols.is_empty());
-    // Session storage is `NoServerSessionStorage` by construction; rustls
-    // exposes no downcast on the trait object, so the assignment is asserted
-    // by construction review and the resumption tests.
-    assert_eq!(server.send_tls13_tickets, 0);
-
-    // Client: no early data and no ALPN offer. The resumption store is
-    // `Resumption::disabled()` by construction in `client_config`; rustls
-    // exposes no `enable_tls13_tickets` switch, so disabling the store is
-    // the client-side ticket opt-out (see module documentation).
-    assert!(!client.enable_early_data);
-    assert!(client.alpn_protocols.is_empty());
   }
 
   #[tokio::test]

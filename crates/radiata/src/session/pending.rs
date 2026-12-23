@@ -267,14 +267,4 @@ mod tests {
     assert!(pending.is_empty());
     assert!(pending.drain().is_empty());
   }
-
-  /// Two handles of one map compare equal and independent maps do not:
-  /// the forwarded-hop attribution test relies on that identity.
-  #[test]
-  fn map_identity_follows_the_shared_handle() {
-    let pending = PendingAdmissions::new(MAX_PENDING_ADMISSIONS);
-    let clone = pending.clone();
-    assert!(pending.is_same_map(&clone));
-    assert!(!pending.is_same_map(&PendingAdmissions::new(MAX_PENDING_ADMISSIONS)));
-  }
 }

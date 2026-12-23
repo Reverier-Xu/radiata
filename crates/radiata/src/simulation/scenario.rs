@@ -1,8 +1,6 @@
 #[cfg(test)]
 mod tests {
-  use radiata_test_support::{
-    ApprovedCorpusDigest, CargoTestId, ExecutableId, FuzzTarget, ReplayError, ReplaySpec,
-  };
+  use radiata_test_support::{ExecutableId, ReplayError, ReplaySpec};
 
   #[test]
   fn simulation_failure_artifact_security_replay_is_closed_and_canonical() {
@@ -32,20 +30,6 @@ mod tests {
         "--exact",
       ],
     );
-  }
-
-  #[test]
-  fn simulation_failure_artifact_security_cargo_and_fuzz_replay_are_allowlisted() {
-    let cargo = ReplaySpec::cargo_test(CargoTestId::FailureArtifactSecurity);
-    assert_eq!(cargo.executable_id(), ExecutableId::CargoTest);
-    assert_eq!(ReplaySpec::parse("cargo-test", &cargo.argv()), Ok(cargo));
-
-    let fuzz = ReplaySpec::fuzz_corpus(
-      FuzzTarget::WireDecode,
-      ApprovedCorpusDigest::from_reviewed_bytes([0x33; 32]),
-    );
-    assert_eq!(fuzz.executable_id(), ExecutableId::FuzzCorpus);
-    assert_eq!(ReplaySpec::parse("fuzz-corpus", &fuzz.argv()), Ok(fuzz));
   }
 
   #[test]

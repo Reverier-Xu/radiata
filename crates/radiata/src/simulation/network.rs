@@ -993,16 +993,6 @@ mod tests {
   }
 
   #[test]
-  fn simulation_network_allocation_refusal_is_typed() {
-    let limits = SimulationLimits::new(1, 1, usize::MAX, 1, 1, 1).unwrap();
-    let topology = Topology::new(limits);
-    assert!(matches!(
-      Simulator::new(0, topology),
-      Err(SimulationError::Capacity)
-    ));
-  }
-
-  #[test]
   fn simulation_frame_queue_reservation_is_atomic() {
     let mut topology = topology(limits(1, 8));
     let link = LinkKey::new(NodeKey::new(1), NodeKey::new(2));

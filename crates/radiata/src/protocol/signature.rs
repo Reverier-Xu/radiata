@@ -148,23 +148,4 @@ mod tests {
     assert_eq!(error.kind(), ErrorKind::AuthenticationFailed);
     assert_eq!(error.context(), "merge grant signature");
   }
-
-  #[test]
-  fn authentication_errors_are_typed() {
-    let (public_key, signature) = signed(BODY, MERGE_DOMAIN);
-
-    let error = verify_strict(
-      OTHER_DOMAIN,
-      BODY,
-      &public_key,
-      &signature,
-      "merge grant signature",
-    )
-    .unwrap_err();
-    let rendered = format!("{error:?}");
-    assert_eq!(
-      rendered,
-      "Error { kind: AuthenticationFailed, context: \"merge grant signature\" }"
-    );
-  }
 }

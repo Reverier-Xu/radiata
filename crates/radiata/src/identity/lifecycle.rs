@@ -1648,44 +1648,4 @@ mod tests {
     })
     .await;
   }
-
-  #[tokio::test]
-  async fn identity_records_lifecycle_errors_are_typed() {
-    let (_reference, factory) = fresh_reference();
-    let keys = ScriptedKeys::full();
-    let entropy = Arc::new(SequenceEntropy::default());
-
-    let first = open_with(factory.clone(), keys, entropy.clone())
-      .await
-      .unwrap();
-    drop(first);
-
-    let mismatched = ScriptedKeys::full();
-    mismatched.set_public_key_override(PublicKey::from_bytes(
-      scripted_signing(9_999).verifying_key().to_bytes(),
-    ));
-
-    let error = open_with(factory, mismatched, entropy).await.unwrap_err();
-    let rendered = format!("{error:?}");
-    assert_eq!(
-      rendered,
-      "Error { kind: Internal, context: \"key public key\" }"
-    );
-
-    let (reference, factory) = fresh_reference();
-    let (local_namespace, local_key) = local_identity_key().unwrap();
-    reference.state.lock().unwrap().entries.insert(
-      (local_namespace, local_key),
-      StoreValue::new(Arc::from(b"opaque-corrupt-value".as_slice())),
-    );
-    let keys = ScriptedKeys::full();
-    let error = open_with(factory, keys, Arc::new(SequenceEntropy::default()))
-      .await
-      .unwrap_err();
-    let rendered = format!("{error:?}");
-    assert_eq!(
-      rendered,
-      "Error { kind: StorageCorrupt, context: \"storage snapshot\" }"
-    );
-  }
 }

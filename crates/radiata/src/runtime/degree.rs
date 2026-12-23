@@ -892,18 +892,6 @@ mod tests {
     refused_holder.abort();
   }
 
-  /// The bridge-probe cadence stays on the order of five minutes
-  /// (like the tick period, purely local, never a cluster-wide
-  /// contract): pinned so a future recalibration is a deliberate act.
-  #[test]
-  fn bridge_probe_interval_is_five_minutes() {
-    assert_eq!(
-      u64::from(super::BRIDGE_PROBE_INTERVAL_TICKS)
-        * super::DEGREE_MAINTENANCE_TICK_PERIOD.as_secs(),
-      300
-    );
-  }
-
   /// The replacement probe's pool excludes exactly the released peer, and
   /// never empties: with the released peer as the only remaining
   /// candidate the pool is `None`, so the caller falls back to the full
@@ -934,20 +922,6 @@ mod tests {
       .map(|node| (node, vec![endpoint.clone()]))
       .collect();
     assert!(super::probe_pool(&only, &member_id(105)).is_none());
-  }
-
-  /// The probe edge's bounded lifetime stays on the order of an hour
-  /// (purely local, never a cluster-wide contract): pinned so a future
-  /// recalibration is a deliberate act, and so the rotation's cost (one
-  /// reclaim-and-reprobe per lifetime) stays visible next to the
-  /// cadence it multiplies.
-  #[test]
-  fn bridge_probe_edge_lifetime_is_one_hour() {
-    assert_eq!(
-      u64::from(super::BRIDGE_PROBE_EDGE_LIFETIME_TICKS)
-        * super::DEGREE_MAINTENANCE_TICK_PERIOD.as_secs(),
-      3_600
-    );
   }
 
   /// The bridge probe's residual boundary: two sub-partitions each

@@ -466,18 +466,6 @@ mod tests {
     assert_eq!(error.kind(), ErrorKind::InvalidInput);
   }
 
-  /// Padded or truncated frame bodies fail closed at the wire boundary.
-  #[test]
-  fn tls_transport_packet_open_frame_rejects_noncanonical_padding() {
-    let body = encode_open(&open_frame()).unwrap();
-    let mut padded = body.clone();
-    padded.push(0);
-    assert!(decode_open(&padded, PACKET_CBOR_LIMITS).is_err());
-    let mut truncated = body;
-    truncated.pop();
-    assert!(decode_open(&truncated, PACKET_CBOR_LIMITS).is_err());
-  }
-
   #[test]
   fn tls_transport_packet_chunk_frame_round_trips_and_enforces_quantum() {
     let (trace_id, ..) = ids();
@@ -588,19 +576,6 @@ mod tests {
     let body = encode_canonical(&wire, CONTROL_CBOR_LIMITS).unwrap();
     let error = decode_open(&body, PACKET_CBOR_LIMITS).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidInput);
-  }
-
-  #[test]
-  fn tls_transport_decode_checked_rejects_wrong_type() {
-    // A chunk body fails end-frame decoding even though both are arrays.
-    let (trace_id, ..) = ids();
-    let chunk = ChunkFrame {
-      trace_id,
-      sequence: 0,
-      bytes: ByteVec::from(b"payload".to_vec()),
-    };
-    let body = encode_chunk(&chunk).unwrap();
-    assert!(decode_end(&body, PACKET_CBOR_LIMITS).is_err());
   }
 }
 

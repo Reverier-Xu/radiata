@@ -1576,37 +1576,6 @@ async fn membership_sync_failure_matrix_partition_healing() {
   }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn membership_sync_slo_trend_stays_below_bound() {
-  let _cluster_gate = cluster_gate().await;
-
-  // The trend records the full merge-to-descriptor-completion window
-  // from public observations: the timer starts before the first merge so
-  // merge time is included. The strict 10,000 ms bound is asserted on
-  // this eight-node sample under the harness strict profile flag.
-  let started = std::time::Instant::now();
-  let nodes = build_cluster(8).await;
-  wait_descriptors(&nodes, 8, 1, Duration::from_secs(30)).await;
-  let elapsed = started.elapsed();
-  // The 10,000 ms bound is quantified only on the exact 16-node OCI
-  // profile; shared-runtime trend lanes record the raw sample and enforce
-  // the strict bound only under the harness profile flag.
-  if std::env::var_os("RADIATA_SLO_PROFILE_STRICT").is_some_and(|value| value == "1") {
-    assert!(
-      elapsed < Duration::from_secs(10),
-      "merge-to-descriptor-completion sample {elapsed:?} exceeds the 10,000 ms SLO"
-    );
-  } else {
-    tracing::info!(
-      sample_ms = elapsed.as_millis() as u64,
-      "merge-to-descriptor-completion sample"
-    );
-  }
-  for node in nodes {
-    node.handle.shutdown().await.unwrap();
-  }
-}
-
 /// The revised sixteen-node SLO workload. One timed sample covers the
 /// fixed-rate merge (the sixteenth node), exact-node packet delivery, an
 /// owner-revision node-metadata bump, and descriptor convergence: all

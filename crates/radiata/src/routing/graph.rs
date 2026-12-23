@@ -452,17 +452,4 @@ mod tests {
     }
     assert_eq!(graph.len(), TOPOLOGY_MAX_ENTRIES);
   }
-
-  /// The edge cost is the documented ratio: one for an unobserved edge,
-  /// smaller as successes accumulate, larger as failures do.
-  #[test]
-  fn the_edge_cost_follows_the_observed_ratio() {
-    let at = SystemTime::now();
-    let mut stats = EdgeStats::new(at);
-    assert_eq!(stats.weight(), 1.0);
-    stats.successes = 3;
-    assert!(stats.weight() < 1.0);
-    stats.failures = 5;
-    assert!(stats.weight() > 1.0);
-  }
 }

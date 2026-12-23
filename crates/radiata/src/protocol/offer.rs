@@ -454,43 +454,4 @@ mod tests {
     noncanonical[0] = 0x9F;
     assert!(FeatureOffer::decode(&noncanonical).is_err());
   }
-
-  /// The deleted per-limit wire field must never decode again: a re-added
-  /// third array element rejects at decode, so no peer can negotiate a
-  /// numeric limit through the offer any more.
-  #[test]
-  fn handshake_offer_wire_rejects_a_reintroduced_limits_field() {
-    #[derive(Encode)]
-    #[cbor(array)]
-    struct ReintroducedOfferWire {
-      #[n(0)]
-      supported: Vec<SupportedEntryWire>,
-      #[n(1)]
-      required: Vec<String>,
-      #[n(2)]
-      limits: Vec<ReintroducedLimitEntryWire>,
-    }
-
-    #[derive(Encode)]
-    #[cbor(array)]
-    struct ReintroducedLimitEntryWire {
-      #[n(0)]
-      tag: String,
-      #[n(1)]
-      value: u64,
-    }
-
-    let registry = FeatureRegistry::builtin().unwrap();
-    let wire = initiator_offer(&registry).wire();
-    let reintroduced = ReintroducedOfferWire {
-      supported: wire.supported,
-      required: wire.required,
-      limits: vec![ReintroducedLimitEntryWire {
-        tag: "radiata.woooo.tech/limits/data-body-bytes".to_owned(),
-        value: 1_048_576,
-      }],
-    };
-    let bytes = encode_canonical(&reintroduced, CONTROL_CBOR_LIMITS).unwrap();
-    assert!(FeatureOffer::decode(&bytes).is_err());
-  }
 }

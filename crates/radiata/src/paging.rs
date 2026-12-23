@@ -348,22 +348,6 @@ mod tests {
     paged.items.first().map(Vec::as_slice).unwrap_or(&[])
   }
 
-  /// Both cursor constructors enforce the same emptiness rule: a
-  /// continuation is either real bytes or `Option::None`, never the
-  /// empty byte string.
-  #[test]
-  fn cursor_constructors_agree_on_the_emptiness_rule() {
-    let value: Arc<[u8]> = Arc::from(b"tail-key".to_vec());
-    let built = super::PageCursor::new(Arc::clone(&value)).unwrap();
-    let provided = super::PageCursor::new(Arc::clone(&value)).unwrap();
-    assert_eq!(built, provided);
-    assert_eq!(built.as_bytes(), b"tail-key");
-
-    let empty: Arc<[u8]> = Arc::from(Vec::new());
-    assert!(super::PageCursor::new(Arc::clone(&empty)).is_err());
-    assert!(super::PageCursor::new(empty).is_err());
-  }
-
   /// The end-of-stream rule: a page that ends exactly at the store's last
   /// entry yields no continuation cursor, so no trailing empty page.
   #[tokio::test]

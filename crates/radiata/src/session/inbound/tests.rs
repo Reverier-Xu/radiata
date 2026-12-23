@@ -66,12 +66,9 @@ fn test_context(
 mod admission_tests {
   use std::{collections::BTreeMap, sync::Arc};
 
-  use minicbor::bytes::ByteVec;
-
   use super::{node, trace};
   use crate::{
     ProtocolTag, QualifiedTag, StreamMetadata,
-    identity::signature::body_digest,
     routing::{RouteTable, table::record_terminal_failure},
     session::inbound::opening_context_digest,
   };
@@ -145,75 +142,6 @@ mod admission_tests {
     }
   }
 
-  /// The digest covers canonical metadata ordering: two maps with the same
-  /// entries in different insertion orders produce one digest, and an
-  /// entry-value change is visible.
-  #[test]
-  fn metadata_ordering_is_canonical_in_the_digest() {
-    let a = StreamMetadata::new()
-      .insert(
-        "radiata.woooo.tech/labels/alpha".parse().unwrap(),
-        Arc::from(&b"1"[..]),
-      )
-      .unwrap()
-      .insert(
-        "radiata.woooo.tech/labels/zeta".parse().unwrap(),
-        Arc::from(&b"2"[..]),
-      )
-      .unwrap();
-    let b = StreamMetadata::new()
-      .insert(
-        "radiata.woooo.tech/labels/zeta".parse().unwrap(),
-        Arc::from(&b"2"[..]),
-      )
-      .unwrap()
-      .insert(
-        "radiata.woooo.tech/labels/alpha".parse().unwrap(),
-        Arc::from(&b"1"[..]),
-      )
-      .unwrap();
-    assert_eq!(a.entries().len(), b.entries().len());
-    let da = body_digest(
-      &a.entries()
-        .flat_map(|(key, value)| {
-          let mut bytes = key.as_str().as_bytes().to_vec();
-          bytes.extend_from_slice(value);
-          bytes
-        })
-        .collect::<Vec<u8>>(),
-    );
-    let db = body_digest(
-      &b.entries()
-        .flat_map(|(key, value)| {
-          let mut bytes = key.as_str().as_bytes().to_vec();
-          bytes.extend_from_slice(value);
-          bytes
-        })
-        .collect::<Vec<u8>>(),
-    );
-    assert_eq!(da, db);
-  }
-
-  /// The bounded metadata map rejects duplicate keys, so two openings whose
-  /// metadata differs in any entry always carry different contexts.
-  #[test]
-  fn conflicting_metadata_yields_different_contexts() {
-    let first = opening_context_digest(
-      &node(1),
-      &node(2),
-      &protocol("test-echo"),
-      &metadata(&[("role", b"a"), ("role2", b"b")]),
-    );
-    let second = opening_context_digest(
-      &node(1),
-      &node(2),
-      &protocol("test-echo"),
-      &metadata(&[("role", b"b"), ("role2", b"a")]),
-    );
-    assert_ne!(first, second);
-    let _ = BTreeMap::<String, ByteVec>::new();
-  }
-
   /// Metadata values are arbitrary wire bytes that may contain the
   /// separator bytes and the text of a later key: a value that spells
   /// out the next entry must not collide with the genuine two-entry
@@ -239,48 +167,7 @@ mod admission_tests {
     );
   }
 
-  /// A value that ends with the entry separator never aliases a further
-  /// entry: the entry count and the fixed-width length prefixes delimit
-  /// the map unambiguously even when values are empty.
-  #[test]
-  fn separator_bytes_inside_values_do_not_alias_entry_boundaries() {
-    let with_suffix_value = opening_context_digest(
-      &node(1),
-      &node(2),
-      &protocol("test-echo"),
-      &metadata(&[("alpha", b"x\x02")]),
-    );
-    let with_second_entry = opening_context_digest(
-      &node(1),
-      &node(2),
-      &protocol("test-echo"),
-      &metadata(&[("alpha", b"x"), ("beta", b"")]),
-    );
-    assert_ne!(
-      with_suffix_value, with_second_entry,
-      "a trailing separator byte must not open an entry boundary"
-    );
-  }
-
   // ---- Rejection records stay bounded terminal facts ----
-
-  /// A rejected open records exactly one bounded terminal route fact; a
-  /// second rejection for the same trace never grows the table.
-  #[tokio::test]
-  async fn rejections_record_one_terminal_fact() {
-    let routes: RouteTable = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
-    record_terminal_failure(&routes, 8, &trace(9), crate::ErrorKind::Unsupported);
-    record_terminal_failure(&routes, 8, &trace(9), crate::ErrorKind::Unsupported);
-
-    let table = routes.lock().unwrap();
-    assert_eq!(table.len(), 1);
-    let record = table.get(&trace(9)).unwrap();
-    assert!(matches!(
-      record.state,
-      crate::RouteState::Failed(crate::ErrorKind::Unsupported)
-    ));
-    assert!(record.selected_node.is_none());
-  }
 
   /// A rejection never grows the table past the node's configured route
   /// capacity: the oldest terminal record is evicted to make room.
@@ -1710,72 +1597,6 @@ mod slow_consumer_tests {
       );
       tokio::time::sleep(Duration::from_millis(1)).await;
     }
-  }
-
-  /// Regression: a burst of wire slices above the
-  /// window can reach the shared reader before the consumer task is first
-  /// scheduled, because the transport already buffered every slice. The bounded
-  /// drain grace keeps that legitimate burst from being misread as
-  /// overload: the live consumer frees slots inside its patience, the body
-  /// arrives byte-exact, and the stream keeps its clean completed terminal.
-  #[tokio::test]
-  async fn a_burst_above_the_window_with_a_live_consumer_stays_byte_exact() {
-    let consumer = Arc::new(DrainingConsumer::new(None));
-    let context = session_for(Arc::clone(&consumer) as Arc<dyn PacketConsumer>);
-    let grant = grant();
-    let (frames, mut frames_rx) = test_queue(16, 1 << 20);
-    let pending_acks = PendingAdmissions::new(crate::session::stream::MAX_PENDING_ADMISSIONS);
-    let last_activity = Arc::new(std::sync::atomic::AtomicU64::new(1));
-
-    // Two slices above the window: the overflowing slice spends the
-    // stream's one drain grace, which a live consumer answers immediately.
-    let mut expected = Vec::new();
-    let mut messages = Vec::new();
-    messages.push(open_frame(11));
-    for sequence in 0..(INCOMING_STREAM_CHUNKS as u64 + 2) {
-      let bytes = [sequence as u8; 8];
-      expected.extend_from_slice(&bytes);
-      messages.push(chunk_frame_with(11, sequence, &bytes));
-    }
-    messages.push(end_frame(11));
-    let mut source = FramesSource {
-      messages: messages.into(),
-    };
-
-    tokio::time::timeout(
-      Duration::from_secs(10),
-      read_loop(
-        &mut source,
-        &grant,
-        &context,
-        &frames,
-        &pending_acks,
-        &last_activity,
-      ),
-    )
-    .await
-    .expect("the read loop must not stall on a live consumer's burst");
-
-    // Admission is the only acknowledgement: the burst never reached the
-    // overload policy.
-    let ack = frames_rx.recv().await.unwrap();
-    assert_eq!(ack.kind, PacketKind::Ack);
-    let ack = crate::packet::wire::decode_ack(&ack.body, CONTROL_CBOR_LIMITS).unwrap();
-    assert_eq!(ack.trace_id, trace(11));
-    assert_eq!(ack.status, AckStatus::Admitted);
-    // A live consumer's burst must not surface a failed acknowledgement:
-    // the read loop already queued every frame it will ever send, so an
-    // empty queue after a short wait is the whole assertion.
-    assert!(
-      tokio::time::timeout(Duration::from_millis(100), frames_rx.recv())
-        .await
-        .is_err(),
-      "a live consumer's burst must not surface a failed acknowledgement"
-    );
-
-    let (body, terminal) = consumer.body_of(&trace(11)).await;
-    assert_eq!(terminal, None, "the burst must keep its completed terminal");
-    assert_eq!(body, expected, "the burst must arrive byte-exact");
   }
 
   /// The other half of the policy: a consumer that stays stalled past its

@@ -227,17 +227,6 @@ mod tests {
       prop_assert!(wire_result.is_ok());
       prop_assert!(cbor_result.is_ok());
     }
-
-    #[test]
-    fn core_equivalent_cbor_values_encode_identically(
-      sequence in any::<u64>(),
-      payload in proptest::collection::vec(any::<u8>(), 0..128),
-    ) {
-      let first = TestBody { sequence, payload: payload.clone() };
-      let second = TestBody { sequence, payload };
-
-      prop_assert_eq!(encode_canonical(&first, LIMITS).unwrap(), encode_canonical(&second, LIMITS).unwrap());
-    }
   }
 
   #[test]

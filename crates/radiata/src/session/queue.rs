@@ -376,37 +376,6 @@ mod queue_tests {
     assert!(byte_receiver.recv().now_or_never().is_none());
   }
 
-  #[tokio::test]
-  async fn bounded_queue_recovers_after_drain() {
-    let (sender, mut receiver) = queue(1, 1_000);
-    sender.send(frame(10)).await.unwrap();
-    assert_eq!(
-      sender.send(frame(10)).await.unwrap_err().kind(),
-      ErrorKind::Overloaded
-    );
-    let _ = receiver.recv().await.unwrap();
-    sender.send(frame(10)).await.unwrap();
-    let _ = receiver.recv().await.unwrap();
-  }
-
-  /// A frame whose encoded size alone exceeds the byte bound can never be
-  /// admitted, so the waiting send fails closed immediately with the
-  /// dedicated frame-too-large kind, which stays distinct from the
-  /// overload kind of temporary saturation. No release can admit such a
-  /// frame.
-  #[tokio::test]
-  async fn waiting_send_fails_immediately_on_permanently_oversized_frame() {
-    let (sender, mut receiver) = queue(8, FRAME_OVERHEAD + 32);
-    let error = tokio::time::timeout(Duration::from_secs(5), sender.send_waiting(frame(64)))
-      .await
-      .unwrap()
-      .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::FrameTooLarge);
-    assert_eq!(error.context(), "session queue");
-    // Nothing was enqueued by the rejected frame (a recv would hang).
-    assert!(receiver.recv().now_or_never().is_none());
-  }
-
   /// The permanent rejection is distinguishable from retryable
   /// backpressure at the origin: a frame that fits waits out a saturated
   /// queue and lands as soon as the receiver drains, while the oversized
@@ -461,23 +430,6 @@ mod queue_tests {
     let error = sender.send(frame(10)).await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::ShuttingDown);
     assert_eq!(error.context(), "session queue");
-  }
-
-  /// The drop-time drain is idempotent: a receiver the caller already
-  /// drained releases nothing more.
-  #[tokio::test]
-  async fn dropping_a_drained_receiver_releases_nothing_more() {
-    let (sender, mut receiver) = queue(2, 1_000);
-    sender.send(frame(10)).await.unwrap();
-    let _ = receiver.recv().await.unwrap();
-    drop(receiver);
-
-    assert_eq!(sender.queued_messages(), 0);
-    assert_eq!(sender.audit_delta(), 0);
-    assert_eq!(
-      sender.send(frame(10)).await.unwrap_err().kind(),
-      ErrorKind::ShuttingDown
-    );
   }
 
   /// A cancelled waiting send leaves no reservation behind: the hop

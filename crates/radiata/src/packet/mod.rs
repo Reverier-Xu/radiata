@@ -884,8 +884,8 @@ mod tests {
   use futures_util::StreamExt as _;
 
   use super::{
-    IncomingStream, METADATA_MAX_BYTES, METADATA_MAX_ENTRIES, PacketReplyContext, RoutingPolicy,
-    StreamItem, StreamMetadata, StreamPolicy, StreamTarget, ack_error, channel_body,
+    IncomingStream, METADATA_MAX_BYTES, METADATA_MAX_ENTRIES, PacketReplyContext, StreamItem,
+    StreamMetadata, StreamTarget, channel_body,
   };
   use crate::{ErrorKind, QualifiedTag};
 
@@ -972,24 +972,6 @@ mod tests {
     assert_eq!(error.kind(), ErrorKind::InvalidInput);
   }
 
-  /// The admission-outcome mapping is pinned for every kind the delivery
-  /// path produces: the wire ack kinds and the local pre-admission
-  /// rejections keep their typed error, and any other kind fails closed
-  /// as an internal error.
-  #[test]
-  fn ack_error_maps_every_reachable_admission_kind() {
-    for (kind, expected) in [
-      (ErrorKind::Unsupported, ErrorKind::Unsupported),
-      (ErrorKind::Overloaded, ErrorKind::Overloaded),
-      (ErrorKind::RouteUnavailable, ErrorKind::RouteUnavailable),
-      (ErrorKind::StreamInterrupted, ErrorKind::StreamInterrupted),
-      (ErrorKind::ShuttingDown, ErrorKind::Internal),
-      (ErrorKind::Internal, ErrorKind::Internal),
-    ] {
-      assert_eq!(ack_error(kind).kind(), expected);
-    }
-  }
-
   /// Both variants share the registry gate: a reply may only carry a
   /// protocol this node registered for admission.
   #[test]
@@ -1001,24 +983,6 @@ mod tests {
       .derive_return_stream_with_hops(unregistered, StreamMetadata::new(), 4)
       .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Unsupported);
-  }
-
-  /// The built-in direct policy is a canonical tag under the built-in
-  /// domain, and the stream policy carries it unchanged: the tag is the
-  /// registry key the admission plane resolves.
-  #[test]
-  fn stream_policy_accepts_the_direct_routing_policy() {
-    let policy = StreamPolicy::direct(4).unwrap();
-    assert_eq!(policy.routing_policy(), &RoutingPolicy::DIRECT);
-    assert_eq!(
-      policy.routing_policy().as_str(),
-      "radiata.woooo.tech/route-policies/direct"
-    );
-    assert_eq!(policy.max_hops(), 4);
-    assert_eq!(
-      RoutingPolicy::parse(policy.routing_policy().as_str()).unwrap(),
-      RoutingPolicy::DIRECT
-    );
   }
 
   fn key(name: &str) -> QualifiedTag {

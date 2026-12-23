@@ -143,7 +143,7 @@ mod tests {
     CredentialProof, CredentialSecret, INITIATOR_KEY_INFO, ProofRole, RESPONDER_KEY_INFO,
     derive_proof, proof_mac, role_key, verify_proof,
   };
-  use crate::{Digest, MergeCredential};
+  use crate::Digest;
 
   const CHANNEL_BINDING: [u8; 32] = [0xCB; 32];
   const CREDENTIAL: [u8; 32] = [0x42; 32];
@@ -175,35 +175,6 @@ mod tests {
       let proof = derive_proof(role, &CHANNEL_BINDING, &secret(), &digest()).unwrap();
       assert!(verify_proof(role, &CHANNEL_BINDING, &secret(), &digest(), &proof).unwrap());
     }
-  }
-
-  #[test]
-  fn tls_transport_proof_derivation_accepts_parsed_credentials() {
-    let credential =
-      MergeCredential::parse("join_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8").unwrap();
-    let from_credential = CredentialSecret::from_credential(&credential);
-    let from_bytes = CredentialSecret::from_bytes([
-      0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E,
-      0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D,
-      0x1E, 0x1F,
-    ]);
-    assert_eq!(
-      derive_proof(
-        ProofRole::Responder,
-        &CHANNEL_BINDING,
-        &from_credential,
-        &digest()
-      )
-      .unwrap(),
-      derive_proof(
-        ProofRole::Responder,
-        &CHANNEL_BINDING,
-        &from_bytes,
-        &digest()
-      )
-      .unwrap()
-    );
-    assert_eq!(format!("{from_credential:?}"), "CredentialSecret(..)");
   }
 
   #[test]

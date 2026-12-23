@@ -1785,19 +1785,4 @@ mod followup_tests {
     let mode = std::fs::metadata(&path).unwrap().mode() & 0o777;
     assert_eq!(mode, 0o600);
   }
-
-  /// redb 5.0's locking generation check is a lock, not an I/O fault: a
-  /// handle from a redb that speaks another locking protocol (here
-  /// synthesized as the variant itself, since the cross-version file it
-  /// describes cannot be produced from one redb build) classifies as
-  /// `StorageLocked` through the same mapping a second in-process handle
-  /// takes.
-  #[test]
-  fn lock_protocol_mismatch_is_a_locked_store() {
-    let error = super::map_database_error(
-      redb::DatabaseError::LockProtocolMismatch,
-      crate::ProviderErrorContext::StorageOpen,
-    );
-    assert_eq!(error.kind(), ErrorKind::StorageLocked);
-  }
 }

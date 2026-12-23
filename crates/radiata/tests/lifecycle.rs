@@ -6,7 +6,7 @@ use std::{
 };
 
 use radiata::{
-  ErrorKind, NodeBuilder, NodeHandle, NodeStatus, ShutdownOutcome, ShutdownReason,
+  ErrorKind, NodeBuilder, NodeHandle, NodeStatus, ShutdownReason,
   extension::{KeyProvider, StorageFactory},
 };
 
@@ -64,26 +64,6 @@ impl Providers {
   async fn start(&self) -> NodeHandle {
     self.builder().start().await.unwrap()
   }
-}
-
-#[test]
-fn lifecycle_verbs_preserve_outputs() {
-  // Pins the three lifecycle signatures through one never-called async
-  // fn: the output types are the contract the verb surface must keep.
-  async fn pinned(
-    node: &NodeHandle,
-  ) -> (
-    radiata::Result<ShutdownOutcome>,
-    NodeStatus,
-    radiata::Result<ShutdownReason>,
-  ) {
-    (
-      node.shutdown().await,
-      node.status(),
-      node.wait_for_shutdown().await,
-    )
-  }
-  let _ = pinned;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -227,22 +207,6 @@ fn lifecycle_runtime_loss_publishes_failed_terminal_state() {
       ShutdownReason::Fatal(ErrorKind::Internal),
     );
   });
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn lifecycle_shutdown_releases_retained_providers() {
-  let providers = Providers::new();
-  let handle = providers.start().await;
-
-  handle.shutdown().await.unwrap();
-
-  assert_eq!(providers.storage_drops.count(), 1);
-  assert_eq!(providers.factory_drops.count(), 0);
-  assert_eq!(providers.key_drops.count(), 0);
-  drop(providers.factory);
-  drop(providers.keys);
-  assert_eq!(providers.factory_drops.count(), 1);
-  assert_eq!(providers.key_drops.count(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

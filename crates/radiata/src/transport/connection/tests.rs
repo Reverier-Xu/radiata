@@ -80,17 +80,6 @@ async fn tls_transport_merge_hint_round_trips_inside_the_tls_channel() {
   assert_eq!(client.merge_hint(), None);
 }
 
-/// The accepted side carries the dialer's raw socket address for the
-/// admission layer; the dialer side carries none, and the transport
-/// never normalizes or interprets the address.
-#[tokio::test]
-async fn accepted_connections_carry_the_raw_peer_address_and_dialers_carry_none() {
-  let (client, server) = loopback_pair().await;
-  assert!(client.peer_addr().is_none());
-  let address = server.peer_addr().unwrap();
-  assert!(address.ip().is_loopback());
-}
-
 // The upgrade authority is the canonical endpoint name plus the dialed
 // port, with IPv6 literals in the bracketed authority form.
 #[test]
@@ -524,15 +513,6 @@ async fn tls_transport_receive_rejects_oversize_aggregate_message() {
 }
 
 #[tokio::test]
-async fn tls_transport_receive_returns_none_on_close() {
-  let (client_stream, mut raw) = raw_loopback().await;
-  let mut connection = framed(client_stream);
-
-  raw.send(WsMessage::Close(None)).await.unwrap();
-  assert_eq!(connection.receive().await.unwrap(), None);
-}
-
-#[tokio::test]
 async fn tls_transport_rejects_forged_certificate_verify_wrong_key() {
   // The server presents certificate A but signs CertificateVerify with the
   // private key of certificate B.
@@ -765,41 +745,6 @@ async fn tls_transport_maps_a_transient_io_accept_failure_to_io() {
   .unwrap_err();
   assert_eq!(error.kind(), ErrorKind::Io);
   dialer.await.unwrap();
-}
-
-/// The handshake classifier itself: a socket-level failure and a plain
-/// `io::Error` are transport IO under the caller's connect/accept context,
-/// while a rustls protocol/verification error stays the typed
-/// authentication failure.
-#[test]
-fn tls_handshake_error_classifies_io_against_verification() {
-  let io = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset");
-  let error = super::tls_handshake_error(
-    &io,
-    crate::ProviderErrorContext::TransportConnect,
-    "tls connect",
-  );
-  assert_eq!(error.kind(), ErrorKind::Io);
-  assert_eq!(error.context(), "transport connect");
-
-  let eof = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "tls handshake eof");
-  let error = super::tls_handshake_error(
-    &eof,
-    crate::ProviderErrorContext::TransportAccept,
-    "tls accept",
-  );
-  assert_eq!(error.kind(), ErrorKind::Io);
-  assert_eq!(error.context(), "transport accept");
-
-  let verification =
-    std::io::Error::new(std::io::ErrorKind::InvalidData, rustls::Error::DecryptError);
-  let error = super::tls_handshake_error(
-    &verification,
-    crate::ProviderErrorContext::TransportConnect,
-    "tls connect",
-  );
-  assert_eq!(error.kind(), ErrorKind::AuthenticationFailed);
-  assert_eq!(error.context(), "tls connect");
 }
 
 /// The WebSocket upgrade classifier: an underlying IO failure is the

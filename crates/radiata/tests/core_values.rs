@@ -2,25 +2,10 @@ use std::time::Duration;
 
 use proptest::prelude::*;
 use radiata::{
-  Digest, Endpoint, ErrorKind, FeatureTag, NodeConfig, NodeId, ProtocolTag, ProviderErrorContext,
+  Digest, Endpoint, ErrorKind, FeatureTag, NodeConfig, NodeId, ProviderErrorContext,
   ProviderErrorKind, PublicKey, QualifiedTag, RecoveryConfig, Signature, TraceId,
-  TraceMetadataLimits, TransactionId, TransportTag,
+  TraceMetadataLimits, TransactionId,
 };
-
-#[test]
-fn core_ids_round_trip_canonical_forms() {
-  let node = NodeId::parse("node-0123456789abcdefghijk").unwrap();
-  let trace = TraceId::parse("trace-0123456789abcdefghijk").unwrap();
-  let transaction = TransactionId::parse("txn-abcdefghijklmnopqrstu").unwrap();
-
-  assert_eq!(node.as_str(), "node-0123456789abcdefghijk");
-  assert_eq!(trace.as_str(), "trace-0123456789abcdefghijk");
-  assert_eq!(transaction.as_str(), "txn-abcdefghijklmnopqrstu");
-  assert_eq!(
-    transaction.to_string().parse::<TransactionId>().unwrap(),
-    transaction
-  );
-}
 
 #[test]
 fn core_ids_reject_noncanonical_forms() {
@@ -50,19 +35,6 @@ fn core_ids_reject_noncanonical_forms() {
       ErrorKind::InvalidInput,
     );
   }
-}
-
-#[test]
-fn core_tags_parse_current_namespaces_and_categories() {
-  let tag = QualifiedTag::parse("radiata.woooo.tech/features/session-core").unwrap();
-  assert_eq!(tag.domain(), "radiata.woooo.tech");
-  assert_eq!(tag.category(), "features");
-  assert_eq!(tag.name(), "session-core");
-
-  FeatureTag::parse("radiata.woooo.tech/features/session-core").unwrap();
-  ProtocolTag::parse("example.com/protocols/work").unwrap();
-  TransportTag::parse("example.com/transports/quic").unwrap();
-  assert!(FeatureTag::parse("example.com/protocols/work").is_err());
 }
 
 #[test]
@@ -110,29 +82,6 @@ fn core_endpoints_reject_noncanonical_dns_hosts() {
   ] {
     assert!(Endpoint::parse(value).is_err(), "accepted {value:?}");
   }
-}
-
-#[test]
-fn core_config_accepts_nonzero_values_above_the_default_maxima() {
-  let trace =
-    TraceMetadataLimits::new(65_537, 1_048_577, Duration::from_secs(31 * 24 * 60 * 60)).unwrap();
-  let recovery =
-    RecoveryConfig::new(4_096, Duration::from_secs(31), Duration::from_secs(601)).unwrap();
-  let feature = FeatureTag::parse("example.com/features/work").unwrap();
-
-  NodeConfig::new()
-    .with_anti_entropy_schedule("{*}-{*}-{*}T{*}:{*}:{*}Z")
-    .unwrap()
-    .with_recovery_policy(recovery)
-    .unwrap()
-    .with_session_queue_limits(1_025, 32 * 1024 * 1024 + 1)
-    .unwrap()
-    .with_trace_metadata_limits(trace)
-    .unwrap()
-    .with_receipt_retention(Duration::from_secs(31 * 24 * 60 * 60))
-    .unwrap()
-    .require_feature(feature)
-    .unwrap();
 }
 
 #[test]

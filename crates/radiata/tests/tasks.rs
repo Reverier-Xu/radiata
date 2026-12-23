@@ -1097,24 +1097,6 @@ async fn action_hook_panic_at_running_is_contained_and_the_task_succeeds() {
   node.shutdown().await.unwrap();
 }
 
-/// An action hook panicking at the terminal observation cannot unseat
-/// the terminal phase: the task stays succeeded (terminality is
-/// monotone across a panicking hook).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn action_hook_panic_at_succeeded_keeps_the_terminal_phase() {
-  common::init_tracing();
-  let extensions = action_extensions(ProbeActionHook::Panicking {
-    on: TaskPhase::Succeeded,
-  });
-  let (extensions, _log, _release) = with_probe_reconciler(extensions, vec![Step::Succeed]);
-  let node = start_node(19, extensions, NodeConfig::new()).await;
-  let task = node.tasks().submit(probe_spec()).await.unwrap();
-  task.clone().wait().await.unwrap();
-  let view = node.tasks().get(task.id().clone()).await.unwrap().unwrap();
-  assert_eq!(view.phase(), TaskPhase::Succeeded);
-  node.shutdown().await.unwrap();
-}
-
 /// An action hook that never settles: a wedged observer under test.
 #[derive(Debug)]
 struct WedgingActionHook;

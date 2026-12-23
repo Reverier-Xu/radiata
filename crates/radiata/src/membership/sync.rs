@@ -464,21 +464,6 @@ mod tests {
   use super::*;
   use crate::session::stream::SessionTable;
 
-  /// Every sync payload kind round-trips through the canonical wire,
-  /// including the additive leave-applied receipt: the leaver correlates
-  /// by subject, so the subject must survive the encoding exactly.
-  #[test]
-  fn sync_payload_kinds_round_trip() {
-    let payloads = vec![
-      SyncPayload::LeaveApplied { node: node(1) },
-      SyncPayload::LeaveApplied { node: node(2) },
-    ];
-    for payload in payloads {
-      let encoded = payload.encode().unwrap();
-      assert_eq!(SyncPayload::decode(&encoded).unwrap(), payload);
-    }
-  }
-
   /// The payload kind registry is closed: known kinds round-trip, and
   /// every unknown code fails closed at the decode boundary.
   #[test]

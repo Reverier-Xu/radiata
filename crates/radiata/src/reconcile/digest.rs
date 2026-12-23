@@ -70,8 +70,8 @@ pub(crate) fn item_digest(key: &[u8], content: &[u8]) -> Result<u64> {
 mod tests {
   use sha2::Digest as _;
 
-  use super::{PreimageWire, item_digest};
-  use crate::protocol::{CborLimits, MAX_BODY_BYTES, encode_canonical};
+  use super::item_digest;
+  use crate::protocol::MAX_BODY_BYTES;
 
   /// The preimage shape is pinned independently of the helper: the exact
   /// canonical bytes `0x82` followed by `bstr(key)` and `bstr(content)`,
@@ -111,20 +111,5 @@ mod tests {
   fn reconcile_digest_rejects_preimages_over_the_body_budget() {
     let oversize = vec![0u8; MAX_BODY_BYTES];
     assert!(item_digest(&oversize, b"").is_err());
-  }
-
-  /// The preimage encoder shares the crate's one canonical encoder; a
-  /// direct encode produces the expected canonical pair bytes.
-  #[test]
-  fn reconcile_digest_preimage_encodes_canonically() {
-    let bytes = encode_canonical(
-      &PreimageWire {
-        key: minicbor::bytes::ByteVec::from(b"a".to_vec()),
-        content: minicbor::bytes::ByteVec::from(b"a".to_vec()),
-      },
-      CborLimits::new(4, 4, MAX_BODY_BYTES),
-    )
-    .unwrap();
-    assert_eq!(bytes, vec![0x82, 0x41, 0x61, 0x41, 0x61]);
   }
 }

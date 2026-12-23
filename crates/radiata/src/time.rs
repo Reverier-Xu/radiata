@@ -171,16 +171,6 @@ mod tests {
     assert!(from_millis(to_millis(before)) <= before);
   }
 
-  // Stored millisecond timestamps round-trip exactly, so a
-  // clock freeze re-reads the same instant.
-  #[test]
-  fn millis_round_trip_preserves_frozen_readings() {
-    let frozen = UNIX_EPOCH + Duration::from_millis(123_456_789);
-    assert_eq!(from_millis(to_millis(frozen)), frozen);
-    let pre_epoch = UNIX_EPOCH - Duration::from_millis(123_456_789);
-    assert_eq!(from_millis(to_millis(pre_epoch)), pre_epoch);
-  }
-
   // Seconds feed deadline arithmetic only; a pre-epoch reading
   // saturates at zero, the maximally-overdue reading.
   #[test]

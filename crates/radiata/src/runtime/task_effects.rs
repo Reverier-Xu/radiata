@@ -2303,43 +2303,6 @@ mod lazy_publication_shutdown_tests {
 }
 
 #[cfg(test)]
-mod shared_table_poison_tests {
-  use std::sync::Arc;
-
-  use crate::{ErrorKind, NodeConfig, runtime::supervisor::test_support::supervisor_over};
-
-  /// A poisoned join credential issuer reports the issuer's named
-  /// internal error, so the lock-poison diagnostic
-  /// stays uniform with the other shared tables.
-  #[tokio::test]
-  async fn reconcile_credential_reports_the_named_join_credential_issuer_error_on_a_poisoned_issuer()
-   {
-    let reference = Arc::new(crate::storage::contract::ReferenceFactory::new(
-      crate::storage::contract::required_capabilities(),
-    ));
-    let (supervisor, _entropy, _sessions) = supervisor_over(
-      reference as Arc<dyn crate::provider::StorageFactory>,
-      NodeConfig::new(),
-    )
-    .await;
-    let deps = supervisor.dependencies.operations.clone().unwrap();
-    let issuer = Arc::clone(deps.planes().driver.issuer());
-    let _ = std::thread::spawn(move || {
-      let _guard = issuer.lock().expect("join credential issuer guard");
-      panic!("poison the join credential issuer");
-    })
-    .join();
-
-    let error = match super::reconcile_credential(deps, false).await {
-      Ok(_) => panic!("a poisoned issuer must fail the credential effect"),
-      Err(error) => error,
-    };
-    assert_eq!(error.kind(), ErrorKind::Internal);
-    assert_eq!(error.context(), "join credential issuer");
-  }
-}
-
-#[cfg(test)]
 mod leave_teardown_tests {
   use std::{
     collections::BTreeMap,

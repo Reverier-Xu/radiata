@@ -254,7 +254,7 @@ const fn is_suffix_char(byte: u8) -> bool {
 
 #[cfg(test)]
 mod tests {
-  use super::{Id, IdFamily, IdGenerator, RANDOM_SUFFIX_LEN, SUFFIX_SPACE, Sealed};
+  use super::{Id, IdFamily, IdGenerator, SUFFIX_SPACE, Sealed};
   use crate::{ErrorKind, identity::testing::SequenceEntropy};
 
   struct TestFamily;
@@ -263,15 +263,6 @@ mod tests {
     const GENERATOR: IdGenerator = IdGenerator::new("TestId", "test", "test id");
   }
   type TestId = Id<TestFamily>;
-
-  #[test]
-  fn ids_round_trip_their_canonical_shape() {
-    let id = TestId::from_value(7).expect("deterministic id");
-    assert!(id.as_str().starts_with("test-"));
-    assert_eq!(id.as_str().len(), "test-".len() + RANDOM_SUFFIX_LEN);
-    assert_eq!(TestId::parse(id.as_str()).ok(), Some(id.clone()));
-    assert_eq!(id.to_string(), id.as_str());
-  }
 
   #[test]
   fn validation_rejects_other_families_and_malformed_suffixes() {

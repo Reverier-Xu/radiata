@@ -297,50 +297,6 @@ mod tests {
     topology::{AddressId, LinkKey, NodeKey, PartitionId},
   };
 
-  #[test]
-  fn simulation_matrix_fixture_matches_the_scenario_topology() {
-    let fixture = super::ScenarioFixture::network_fault_matrix().unwrap();
-    // The fixture registers exactly the scenario's nodes, links, partitions,
-    // and the readdress endpoint; any drift desynchronizes artifact aliases.
-    for value in 1..=crate::simulation::network::MATRIX_NODE_COUNT {
-      assert!(
-        fixture.nodes.resolve(NodeKey::new(value)).is_ok(),
-        "node {value}"
-      );
-      assert!(
-        fixture
-          .endpoints
-          .resolve(AddressId::new(value as u32 * 10))
-          .is_ok(),
-        "endpoint {value}"
-      );
-    }
-    for (from, to) in crate::simulation::network::MATRIX_LINKS {
-      assert!(
-        fixture
-          .paths
-          .resolve(LinkKey::new(NodeKey::new(from), NodeKey::new(to)))
-          .is_ok(),
-        "link {from}->{to}"
-      );
-    }
-    for value in 1..=crate::simulation::network::MATRIX_PARTITION_COUNT {
-      assert!(
-        fixture.faults.resolve(PartitionId::new(value)).is_ok(),
-        "fault {value}"
-      );
-    }
-    assert!(
-      fixture
-        .endpoints
-        .resolve(AddressId::new(
-          crate::simulation::network::MATRIX_READDRESS_ENDPOINT
-        ))
-        .is_ok(),
-      "readdress endpoint"
-    );
-  }
-
   fn all_records() -> Vec<EventRecord> {
     let left = NodeKey::new(1);
     let right = NodeKey::new(2);

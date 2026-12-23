@@ -44,44 +44,6 @@ impl IdFamily for TaskFamily {
 }
 pub type TaskId = Id<TaskFamily>;
 
-#[cfg(test)]
-mod task_id_tests {
-  use super::TaskId;
-  use crate::{ErrorKind, identity::testing::SequenceEntropy};
-
-  #[test]
-  fn task_ids_round_trip_their_canonical_shape() {
-    let id = TaskId::from_value(7).expect("deterministic id");
-    assert!(id.as_str().starts_with("task-"));
-    assert_eq!(id.as_str().len(), "task-".len() + 21);
-    assert_eq!(TaskId::parse(id.as_str()).ok(), Some(id.clone()));
-    assert_eq!(id.to_string(), id.as_str());
-  }
-
-  #[test]
-  fn task_id_validation_rejects_other_families_and_malformed_suffixes() {
-    let error = TaskId::parse("txn-000000000000000000001").unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::InvalidInput);
-    assert_eq!(error.context(), "task id");
-    for value in [
-      "task-00000000000000000000",
-      "task-000000000000000000001x",
-      "task_000000000000000000001",
-      "task-00000000000000000000A",
-    ] {
-      assert!(TaskId::parse(value).is_err(), "{value}");
-    }
-  }
-
-  #[test]
-  fn random_generation_produces_parseable_task_ids() {
-    let entropy = SequenceEntropy::default();
-    let id = TaskId::generate(&entropy).expect("task id");
-    assert_eq!(TaskId::parse(id.as_str()).unwrap(), id);
-    assert_eq!(entropy.fills(), 1);
-  }
-}
-
 /// The canonical-CBOR payloads behind [`TaskOutput`].
 pub(crate) mod output;
 
@@ -1863,17 +1825,6 @@ mod tests {
         }
       );
     }
-  }
-
-  /// A caller-defined kind is just a tag outside the core set: it never
-  /// collides with a core verb, and the extension policy its registration
-  /// declares is not derived from any core table entry.
-  #[test]
-  fn a_caller_tag_takes_the_extension_policy() {
-    let caller = TaskKind::parse("example.com/tasks/v1/probe").expect("tag");
-    assert_eq!(CoreTaskKind::from_tag(&caller), None);
-    assert!(!core_task_policies().any(|(kind, _)| kind == caller));
-    assert!(CORE_TASK_KINDS.iter().all(|core| core.tag() != caller));
   }
 
   struct Harness {

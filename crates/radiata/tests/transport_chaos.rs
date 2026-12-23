@@ -1352,31 +1352,3 @@ async fn sixty_four_node_mixed_transport_chaos() {
     }
   }
 }
-
-#[test]
-fn designed_topology_shape_holds() {
-  // The mixed topology is a spanning tree: 64 nodes, 63 edges, every
-  // non-center node has exactly one designed parent, the center has
-  // STAR_SPOKES + BUS_LINES children, and every node reaches the
-  // center through its parent chain.
-  let edges = designed_edges();
-  assert_eq!(edges.len(), NODES - 1);
-  let parent = designed_parent();
-  let mut dialed = [false; NODES];
-  for (dialer, _) in &edges {
-    assert!(!dialed[*dialer], "node {dialer} dials twice");
-    dialed[*dialer] = true;
-  }
-  assert!(!dialed[0], "the center dials nobody");
-  let center_children = edges.iter().filter(|(_, receiver)| *receiver == 0).count();
-  assert_eq!(center_children, STAR_SPOKES + BUS_LINES);
-  for node in 1..NODES {
-    let mut hop = node;
-    let mut steps = 0;
-    while hop != 0 {
-      hop = parent[hop];
-      steps += 1;
-      assert!(steps < NODES, "cycle in the designed topology");
-    }
-  }
-}

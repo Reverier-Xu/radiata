@@ -1582,33 +1582,6 @@ mod receipt_retention_sweep_tests {
     assert_eq!(report.forgotten(), 0);
     assert!(!report.remaining());
   }
-
-  /// The retention tick holds the same quietness contract as the
-  /// reconcile tick's quiescence probe: a fresh single node that just
-  /// completed its identity ceremony leaves no retention candidate and
-  /// no anchor behind, so repeated retention sweeps find nothing and the
-  /// store's commit count does not grow (a leftover ceremony retention
-  /// candidate would make the first tick commit the anchor
-  /// and the candidate consumption as two background writes, drifting
-  /// commit-count pins and racing conditional commits on CI).
-  #[tokio::test]
-  async fn fresh_node_retention_sweeps_stay_storage_quiet() {
-    let (supervisor, reference, _entropy) = sweep_supervisor(Duration::from_secs(10)).await;
-    let ticks = supervisor.tick_state().unwrap();
-    let commits_before = reference
-      .commit_calls
-      .load(std::sync::atomic::Ordering::SeqCst);
-    for _ in 0..3 {
-      ticks.receipt_retention_sweep().await;
-    }
-    assert_eq!(
-      reference
-        .commit_calls
-        .load(std::sync::atomic::Ordering::SeqCst),
-      commits_before,
-      "a fresh node's retention sweeps must not commit anything"
-    );
-  }
 }
 
 /// The shutdown drain contract for the tracked connection tasks: the

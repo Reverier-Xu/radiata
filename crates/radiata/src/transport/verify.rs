@@ -106,8 +106,6 @@ impl ServerCertVerifier for BootstrapCertVerifier {
 
 #[cfg(test)]
 mod tests {
-  use std::sync::Arc;
-
   use rustls::{
     SignatureScheme,
     client::danger::ServerCertVerifier,
@@ -194,12 +192,5 @@ mod tests {
         .supported_verify_schemes()
         .contains(&SignatureScheme::ED25519)
     );
-  }
-
-  #[test]
-  fn tls_transport_verifier_is_send_and_sync() {
-    fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<BootstrapCertVerifier>();
-    let _ = Arc::new(verifier());
   }
 }

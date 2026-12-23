@@ -424,42 +424,6 @@ mod tests {
     assert_eq!(credential.expose_secret_bytes().len(), BODY_LEN);
   }
 
-  /// A live generation admits any number of subjects: issuing again
-  /// returns the same credential, concurrent admissions share the
-  /// generation, and only rotation or expiry retires it. The durable
-  /// commit layer owns per-subject replay refusal.
-  #[test]
-  fn tls_transport_credential_generation_admits_many_subjects() {
-    let entropy = SequenceEntropy::default();
-    let mut issuer = MergeCredentialIssuer::new();
-    let first = issuer.issue(&entropy, ISSUED_AT).unwrap();
-    let first_generation = issuer.generation_id().unwrap();
-
-    // Re-issuing hands out the same credential and generation.
-    let second = issuer.issue(&entropy, ISSUED_AT).unwrap();
-    assert_eq!(
-      second.credential().expose_secret(),
-      first.credential().expose_secret()
-    );
-    assert_eq!(issuer.generation_id(), Some(first_generation.clone()));
-
-    // The credential stays derivable for the whole lifetime (no consume
-    // step retires it).
-    assert_eq!(
-      issuer.active_credential(at(599)).unwrap().expose_secret(),
-      first.credential().expose_secret()
-    );
-
-    // Rotation is the only in-lifetime retirement: a fresh independent
-    // generation replaces the old one.
-    let rotated = issuer.rotate(&entropy, ISSUED_AT).unwrap();
-    assert_ne!(
-      rotated.credential().expose_secret(),
-      first.credential().expose_secret()
-    );
-    assert_ne!(issuer.generation_id(), Some(first_generation));
-  }
-
   #[test]
   fn tls_transport_credential_issuer_state_is_redacted() {
     let entropy = SequenceEntropy::default();

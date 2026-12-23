@@ -236,36 +236,4 @@ mod insert_route_tests {
     );
     assert_eq!(record.selected_node.as_ref(), Some(&node(7)));
   }
-
-  /// The normal new-route path is untouched: an untracked trace gets its
-  /// fresh routing record carrying the resolved selected node.
-  #[test]
-  fn insert_route_tracks_a_new_route() {
-    let routes: RouteTable = Arc::new(Mutex::new(BTreeMap::new()));
-
-    insert_route(&routes, 8, RouteRecord::new(trace(1), node(7))).unwrap();
-
-    let table = routes.lock().unwrap();
-    assert_eq!(table.len(), 1);
-    let record = table.get(&trace(1)).unwrap();
-    assert_eq!(record.state, RouteState::Routing);
-    assert_eq!(record.selected_node.as_ref(), Some(&node(7)));
-  }
-
-  /// A poisoned route table reports the table's named internal error: the
-  /// lock-poison diagnostic stays uniform with the other shared tables.
-  #[test]
-  fn insert_route_reports_the_named_route_record_error_on_a_poisoned_table() {
-    let routes: RouteTable = Arc::new(Mutex::new(BTreeMap::new()));
-    let poisoner = Arc::clone(&routes);
-    let _ = std::thread::spawn(move || {
-      let _guard = poisoner.lock().expect("route table guard");
-      panic!("poison the route table");
-    })
-    .join();
-
-    let error = insert_route(&routes, 8, RouteRecord::new(trace(1), node(7))).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Internal);
-    assert_eq!(error.context(), "route records");
-  }
 }

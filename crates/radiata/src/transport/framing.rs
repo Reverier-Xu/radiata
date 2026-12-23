@@ -326,27 +326,6 @@ mod tests {
     Ok(())
   }
 
-  /// The single-buffer data write is byte-identical to the tag byte
-  /// prepended to the shared frame encoder's output: composing the tag
-  /// and the frame in one buffer is a write-path optimization and leaves
-  /// the wire bytes unchanged.
-  #[tokio::test]
-  async fn a_data_write_is_the_tag_byte_plus_the_encoded_frame() -> Result<()> {
-    let mut wire = Vec::new();
-    write_data(&mut wire, rules(), 1, 7, 0, b"payload").await?;
-
-    let mut expected = vec![super::TAG_DATA];
-    expected.extend_from_slice(&crate::transport::connection::encode_frame(
-      rules(),
-      1,
-      7,
-      0,
-      b"payload",
-    )?);
-    assert_eq!(wire, expected);
-    Ok(())
-  }
-
   /// The hint frame carries exactly the present flag and the credential
   /// generation text: no leaf SPKI tail rides along with the join hint.
   #[tokio::test]

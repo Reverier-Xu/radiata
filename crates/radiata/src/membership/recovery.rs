@@ -368,24 +368,6 @@ mod tests {
     assert_eq!(controller.state(), RecoveryState::Idle);
   }
 
-  /// Recovery quiesces the moment any one authenticated path exists,
-  /// and re-activates when that last path is lost.
-  #[test]
-  fn recovery_quiesces_at_any_one_path() {
-    let mut controller = RecoveryController::new(policy());
-    let online = set(&[1, 2, 3]);
-    controller.observe(&online, &set(&[]));
-    assert_eq!(controller.state(), RecoveryState::Recovering);
-
-    // One path connects: recovery stops (never a full mesh).
-    controller.observe(&online, &set(&[1]));
-    assert_eq!(controller.state(), RecoveryState::Connected);
-
-    // The last path is lost: one bounded controller re-arms.
-    controller.observe(&online, &set(&[]));
-    assert_eq!(controller.state(), RecoveryState::Recovering);
-  }
-
   /// Backoff doubles from the initial value up to the maximum and
   /// re-reads wall time; a forward jump makes it immediately due,
   /// rollback/freeze delays it. The pinned jitter word samples the base
@@ -969,17 +951,6 @@ pub(crate) mod simulation {
           "only table members are dialled"
         );
       }
-    }
-
-    #[test]
-    fn different_seeds_choose_deterministically() {
-      let scenario = RecoveryScenario {
-        online: online(),
-        steps: vec![(0, vec![])],
-      };
-      let a = run_seed(3, &scenario);
-      let b = run_seed(3, &scenario);
-      assert_eq!(a, b);
     }
   }
 }

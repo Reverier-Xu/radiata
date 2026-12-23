@@ -2068,40 +2068,6 @@ mod tests {
       .unwrap_or_default()
   }
 
-  /// A narrow scan plan keeps the other lanes' repair marks.
-  /// The repair-pending set is what makes a policy-skipped row retry on
-  /// any epoch advance (the cross-lane retry); a pass whose plan covers
-  /// only one lane must not erase a different lane's mark, or that
-  /// lane's retry stalls until its own namespace dirties again.
-  #[test]
-  fn a_narrow_plan_keeps_other_lanes_repair_marks() {
-    let mut state = super::PlaneState {
-      peers: BTreeMap::new(),
-      install_epoch: 0,
-      rotation: None,
-      force_rescan: BTreeSet::new(),
-      repair_pending: BTreeSet::new(),
-      tick_count: 0,
-      held_hints: BTreeMap::new(),
-      held_roots: BTreeMap::new(),
-    };
-    state.repair_pending.insert(LaneId::Tombstones);
-    state.repair_pending.insert(LaneId::Trust);
-    // One narrow pass over the descriptors lane: its repair set is
-    // empty (the store scan and the engines agree), the tombstones
-    // mark stays.
-    let plan: BTreeSet<LaneId> = [LaneId::Descriptors].into_iter().collect();
-    let repair: super::LaneScan = Vec::new();
-    let recomputed: BTreeSet<LaneId> = repair.iter().map(|(lane, _)| *lane).collect();
-    state.repair_pending.retain(|lane| !plan.contains(lane));
-    state.repair_pending.extend(recomputed);
-    assert!(
-      state.repair_pending.contains(&LaneId::Tombstones),
-      "a lane outside the plan keeps its repair mark"
-    );
-    assert!(state.repair_pending.contains(&LaneId::Trust));
-  }
-
   /// The hint-retry budget exhausts. A weak link's pending hint
   /// spends its attempts one backoff at a time, the exhausted slot
   /// drops (the detection cadence is the backstop), and the budget

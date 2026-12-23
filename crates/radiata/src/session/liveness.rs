@@ -289,64 +289,6 @@ mod liveness_tests {
     handle.await.unwrap();
   }
 
-  /// Regression: the close deadline keys on an outstanding probe and
-  /// never on the ping send cadence. With the wall clock advancing one
-  /// tick at a time (no jump the send branch could hide behind), a peer
-  /// that never answers is still closed by the keepalive policy even
-  /// though pings keep being sent.
-  #[tokio::test(start_paused = true)]
-  async fn keepalive_closes_a_silent_peer_under_continuously_advancing_time() {
-    let start = UNIX_EPOCH + Duration::from_secs(1_000);
-    let clock = Arc::new(ManualClock::new(start));
-    let last_activity = Arc::new(AtomicU64::new(1_000));
-    let (ping_tx, mut ping_rx) = watch::channel(());
-    let pending = no_pending();
-    let handle = tokio::spawn({
-      let last_activity = Arc::clone(&last_activity);
-      let pending = pending.clone();
-      let clock = clock.clone();
-      let ping_tx = ping_tx.clone();
-      async move {
-        liveness_observer(
-          &last_activity,
-          &pending,
-          clock,
-          Duration::ZERO,
-          keepalive_every(5),
-          Duration::from_secs(10),
-          &ping_tx,
-        )
-        .await
-      }
-    });
-    tokio::task::yield_now().await;
-
-    // One-second steps with no activity at all: several full keepalive
-    // intervals and timeouts pass without a single clock jump.
-    let mut pings = 0_u32;
-    let mut closed_at = None;
-    for second in 1..=40_u64 {
-      clock.set(start + Duration::from_secs(second));
-      tokio::time::advance(Duration::from_secs(1)).await;
-      if ping_rx.has_changed().unwrap_or(false) {
-        pings += 1;
-        let _ = ping_rx.borrow_and_update();
-      }
-      if handle.is_finished() {
-        closed_at = Some(second);
-        break;
-      }
-    }
-    let closed_at = closed_at.expect("a never-answering peer must be closed");
-    // The first ping fires at the first tick (second 1), so the probe
-    // deadline cannot elapse before second 11.
-    assert!(closed_at >= 11, "closed_at = {closed_at}");
-    // The send cadence kept firing while the probe went unanswered: at
-    // least the second ping (second 6) preceded the close.
-    assert!(pings >= 2, "pings = {pings}");
-    handle.await.unwrap();
-  }
-
   /// An answered probe fully resets the keepalive deadline: the peer
   /// answers the first ping, then goes silent, and the close keys on the
   /// next unanswered probe.

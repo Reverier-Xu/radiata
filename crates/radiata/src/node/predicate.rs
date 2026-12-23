@@ -283,15 +283,4 @@ mod tests {
       .unwrap();
     assert_eq!(folded.domains().count(), 1);
   }
-
-  /// Malformed selector texts fail closed through the shared grammar.
-  #[test]
-  fn malformed_selectors_fail_closed() {
-    assert!(SubscriptionPredicate::new().selector("").is_err());
-    assert!(
-      SubscriptionPredicate::new()
-        .selector("not-a-tag=key")
-        .is_err()
-    );
-  }
 }

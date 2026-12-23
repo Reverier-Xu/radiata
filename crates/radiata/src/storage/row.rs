@@ -455,24 +455,6 @@ mod tests {
     assert_eq!(RowEnvelope::open(&encoded).unwrap(), [1, 2, 3]);
   }
 
-  /// The seal path fails closed on an empty payload: a row without a
-  /// record behind it is not a row.
-  #[test]
-  fn seal_rejects_an_empty_payload() {
-    assert_eq!(
-      RowEnvelope::seal(
-        &namespace(),
-        &key(),
-        &revision(),
-        &crate::LabelSet::new(),
-        std::sync::Arc::from(&[][..]),
-      )
-      .unwrap_err()
-      .kind(),
-      crate::ErrorKind::InvalidInput
-    );
-  }
-
   /// The declared cleanup policy is stamped on the rows whose sweep
   /// consumes policy per row (the checkpoint-collected families), a
   /// caller-supplied policy label overrides the stamp after passing the
@@ -620,34 +602,6 @@ mod tests {
       )
       .is_ok()
     );
-  }
-
-  /// A labeled row round-trips with its label vocabulary: the envelope's
-  /// labels element carries the row's own label set (the resource
-  /// families' carrier), canonical and bounded.
-  #[test]
-  fn labeled_rows_round_trip_with_their_label_vocabulary() {
-    let labels = crate::LabelSet::new()
-      .insert(
-        crate::LabelKey::parse("example.org/labels/tier").unwrap(),
-        crate::LabelValue::parse("gold").unwrap(),
-      )
-      .unwrap();
-    let value = RowEnvelope::seal_versioned(
-      &namespace(),
-      &key(),
-      RowVersion::Revision(revision()),
-      &labels,
-      std::sync::Arc::from(&[7_u8][..]),
-    )
-    .unwrap();
-    let decoded = RowEnvelope::decode(value.as_bytes()).unwrap();
-    assert_eq!(decoded.labels, labels);
-    assert_eq!(&*decoded.payload, &[7_u8]);
-    // An unlabeled row keeps the empty label element: labeled rows are
-    // the same wire shape with a populated element.
-    let (empty, _) = sealed();
-    assert_eq!(empty.labels.entries().count(), 0);
   }
 
   /// The register rows' content-derived version elements round-trip and

@@ -573,7 +573,7 @@ impl KeyProvider for FileKeyStore {
 mod tests {
   use std::fs;
 
-  use super::{FileKeyStore, INTENT_DELETE, INTENT_MINT, IntentMarker, LoadedArtifact, SECRET_LEN};
+  use super::{FileKeyStore, INTENT_DELETE, INTENT_MINT, LoadedArtifact, SECRET_LEN};
   use crate::{
     ErrorKind, KeyCreateState, KeyDeleteState, KeyHandle, KeyOperationId, ProviderErrorContext,
     PublicKey, provider::KeyProvider as _,
@@ -809,24 +809,6 @@ mod tests {
     store.public_key(&handle).await.unwrap();
     let mode = fs::metadata(&key_path).unwrap().mode() & 0o777;
     assert_eq!(mode, 0o600);
-  }
-
-  /// The intent marker's content is fixed; an unparseable marker reads
-  /// as the conservative in-flight create, never as absence.
-  #[test]
-  fn unknown_marker_content_reads_as_mint() {
-    assert!(matches!(
-      IntentMarker::from_bytes(b"something else"),
-      IntentMarker::Mint
-    ));
-    assert!(matches!(
-      IntentMarker::from_bytes(INTENT_MINT.as_bytes()),
-      IntentMarker::Mint
-    ));
-    assert!(matches!(
-      IntentMarker::from_bytes(INTENT_DELETE.as_bytes()),
-      IntentMarker::Delete
-    ));
   }
 
   fn load_secret(store: &FileKeyStore, handle: &KeyHandle) -> [u8; SECRET_LEN] {

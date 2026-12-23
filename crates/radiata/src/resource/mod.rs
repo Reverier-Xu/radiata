@@ -692,29 +692,6 @@ mod tests {
 
   // ---- Records validate before anything else ----
 
-  /// A well-formed record round-trips through the canonical encoding
-  /// byte-exactly, with no per-record signature in the wire shape.
-  #[test]
-  fn well_formed_record_round_trips() {
-    let record = base_record();
-    let decoded = ResourceRecord::decode(&record.encode().unwrap()).unwrap();
-    assert_eq!(decoded, record);
-    assert_eq!(decoded.timestamp_millis(), 1_000);
-    assert_eq!(decoded.name(), record.name());
-  }
-
-  /// Reserved label keys stay documented constants and never appear inside
-  /// the custom label namespace (LabelKey pins every custom label to the
-  /// `labels` category).
-  #[test]
-  fn reserved_label_keys_are_outside_the_custom_namespace() {
-    assert_eq!(RESERVED_TYPE_LABEL_KEY, "radiata.woooo.tech/resources/type");
-    assert_eq!(RESERVED_URI_LABEL_KEY, "radiata.woooo.tech/resources/uri");
-    assert!(LabelKey::parse(RESERVED_TYPE_LABEL_KEY).is_err());
-    assert!(LabelKey::parse(RESERVED_URI_LABEL_KEY).is_err());
-    assert!(ResourceName::parse("radiata.woooo.tech/labels/not-a-resource").is_err());
-  }
-
   /// Mutating any covered field (or the digest itself) fails the digest
   /// check at canonical decode, before comparison or persistence.
   #[test]

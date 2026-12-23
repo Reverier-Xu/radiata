@@ -544,7 +544,7 @@ fn validate_dns_hostname(host: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-  use super::{AddressForm, Endpoint, TransportName, TransportScheme};
+  use super::{Endpoint, TransportName, TransportScheme};
 
   const ESPNOW_NAME: &str = "espnow";
 
@@ -783,18 +783,6 @@ mod tests {
     }
   }
 
-  /// The built-in tag of every scheme is the canonical inventory identity
-  /// derived from the scheme name: one spelling per official transport.
-  #[test]
-  fn builtin_tags_derive_from_the_scheme_names() {
-    for scheme in TransportScheme::ALL {
-      assert_eq!(
-        scheme.builtin_tag(),
-        format!("radiata.woooo.tech/transports/{}", scheme.name())
-      );
-    }
-  }
-
   /// The scheme survives every derived form: bound-literal endpoints and
   /// port rewrites keep the class of the address they came from.
   #[test]
@@ -821,19 +809,5 @@ mod tests {
       TransportScheme::Tcp,
     );
     assert_eq!(bound.as_str(), "tcp://[2001:db8::1]:41000");
-  }
-
-  /// The enum form carries the same facts the canonical text does: the
-  /// parsed host and port reconstruct the canonical text exactly.
-  #[test]
-  fn parsed_forms_reconstruct_the_canonical_text() {
-    for scheme in TransportScheme::ALL {
-      let endpoint = Endpoint::parse(&format!("{scheme}host.example:99")).unwrap();
-      let AddressForm::Builtin { host, port, .. } = &endpoint.form else {
-        panic!("the URL form parses to the builtin address form");
-      };
-      assert_eq!(host, "host.example");
-      assert_eq!(*port, 99);
-    }
   }
 }

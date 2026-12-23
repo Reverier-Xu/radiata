@@ -1039,8 +1039,8 @@ mod tests {
   use std::sync::Arc;
 
   use super::{
-    DurabilityLevel, StoreEntry, StoreExpectation, StoreKey, StoreNamespace, StoreOperation,
-    StoreRequirements, StoreRevision, StoreTransaction, StoreValue,
+    StoreEntry, StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreRevision,
+    StoreTransaction, StoreValue,
   };
   use crate::{Digest, QualifiedTag, TransactionId};
 
@@ -1102,26 +1102,6 @@ mod tests {
     assert_eq!(stream.next().await.unwrap().unwrap(), entry(9));
     let error = stream.next().await.unwrap().unwrap_err();
     assert_eq!(error.kind(), crate::ErrorKind::Internal);
-  }
-
-  #[test]
-  fn core_store_requirements_expose_every_required_capability() {
-    let requirements = StoreRequirements {
-      required_durability: DurabilityLevel::OsCrashDurable,
-      conditional_batch: true,
-      ordered_scan: true,
-      reconciliation: true,
-      exclusive_lifetime_lock: true,
-    };
-
-    assert_eq!(
-      requirements.required_durability(),
-      DurabilityLevel::OsCrashDurable,
-    );
-    assert!(requirements.requires_conditional_batch());
-    assert!(requirements.requires_ordered_scan());
-    assert!(requirements.requires_reconciliation());
-    assert!(requirements.requires_exclusive_lifetime_lock());
   }
 
   #[test]

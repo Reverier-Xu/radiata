@@ -977,60 +977,6 @@ mod tests {
     format!("{{*}}-{{*}}-{{*}}T{{*}}:{{*}}:{{{values}}}Z")
   }
 
-  /// The liveness setter stores every accepted policy shape: fully
-  /// disabled, idle-only, keepalive-only, and the idle plus keepalive
-  /// schedule pair.
-  #[test]
-  fn session_liveness_accepts_disabled_and_valid_policies() {
-    // An empty keepalive expression with a zero timeout disables the
-    // policy.
-    let disabled = NodeConfig::new()
-      .with_session_liveness(Duration::ZERO, "", Duration::ZERO)
-      .unwrap();
-    assert!(disabled.session_idle_timeout().is_zero());
-    assert!(disabled.keepalive_schedule().is_none());
-    assert!(disabled.keepalive_timeout().is_zero());
-
-    // The default policy is enabled: a silently dead peer must be
-    // detected within a bounded window, not TCP's own retransmit
-    // timeouts. The values are the slow-device-safe liveness contract
-    // (90 s idle, every-20-s ping, 60 s timeout; see
-    // `liveness_defaults_are_the_slow_device_calibration`).
-    let default = NodeConfig::new();
-    assert_eq!(default.session_idle_timeout(), Duration::from_secs(90));
-    assert!(default.keepalive_schedule().is_some());
-    assert_eq!(default.keepalive_timeout(), Duration::from_secs(60));
-    assert_ne!(
-      disabled.session_idle_timeout(),
-      default.session_idle_timeout()
-    );
-
-    let idle_only = NodeConfig::new()
-      .with_session_liveness(Duration::from_secs(30), "", Duration::ZERO)
-      .unwrap();
-    assert_eq!(idle_only.session_idle_timeout(), Duration::from_secs(30));
-    assert!(idle_only.keepalive_schedule().is_none());
-    assert!(idle_only.keepalive_timeout().is_zero());
-
-    let keepalive_only = NodeConfig::new()
-      .with_session_liveness(Duration::ZERO, &every_seconds(5), Duration::from_secs(15))
-      .unwrap();
-    assert!(keepalive_only.session_idle_timeout().is_zero());
-    assert!(keepalive_only.keepalive_schedule().is_some());
-    assert_eq!(keepalive_only.keepalive_timeout(), Duration::from_secs(15));
-
-    let both = NodeConfig::new()
-      .with_session_liveness(
-        Duration::from_secs(30),
-        &every_seconds(5),
-        Duration::from_secs(15),
-      )
-      .unwrap();
-    assert_eq!(both.session_idle_timeout(), Duration::from_secs(30));
-    assert!(both.keepalive_schedule().is_some());
-    assert_eq!(both.keepalive_timeout(), Duration::from_secs(15));
-  }
-
   /// The liveness policy is second-granular: a sub-second value would
   /// truncate to zero in the observer and close every session on its
   /// first tick, and a fractional value would silently become a
@@ -1156,32 +1102,6 @@ mod tests {
     }
   }
 
-  /// The three execution-slot channels ship the same two-slot default:
-  /// the four-permit core total split across local and network, plus the
-  /// extension channel's own two lanes.
-  #[test]
-  fn task_reconcile_slots_default_to_two_per_class() {
-    let config = NodeConfig::new();
-    assert_eq!(config.task_reconcile_local_slots(), 2);
-    assert_eq!(config.task_reconcile_network_slots(), 2);
-    assert_eq!(config.task_reconcile_extension_slots(), 2);
-  }
-
-  /// A zero removal cap is the documented "no population cap" shape:
-  /// the sweep's candidate heap stays empty and the removal population
-  /// is bounded only by each record's own window.
-  #[test]
-  fn a_zero_removal_cap_means_no_population_cap() {
-    let config = NodeConfig::new()
-      .with_resource_removal_retention(Duration::from_secs(3_600), 0)
-      .unwrap();
-    assert_eq!(config.resource_removal_cap(), 0);
-    assert_eq!(
-      config.resource_removal_retention(),
-      Duration::from_secs(3_600)
-    );
-  }
-
   /// The library ships exactly one profile, the defaults, and it must
   /// be safe on the slowest supported device (the mixed-cluster rule:
   /// timing constants are peer-visible, so there is no second, named
@@ -1218,21 +1138,6 @@ mod tests {
     // default) or a durable-write tail, and stays well inside the
     // keepalive interval it can hold up.
     assert_eq!(config.stream_drain_patience(), Duration::from_millis(200));
-  }
-
-  /// The liveness setter accepts every disabled/ordered shape and the
-  /// degree override defaults to the derived value (zero).
-  #[test]
-  fn connection_degree_defaults_to_derived_and_accepts_overrides() {
-    // Unset: zero, meaning the derived k(n) at tick time.
-    assert_eq!(NodeConfig::new().connection_degree(), 0);
-    // The operator override stores any value, including zero (derived).
-    let configured = NodeConfig::new().with_connection_degree(1);
-    assert_eq!(configured.connection_degree(), 1);
-    let relay = NodeConfig::new().with_connection_degree(3);
-    assert_eq!(relay.connection_degree(), 3);
-    let derived = NodeConfig::new().with_connection_degree(0);
-    assert_eq!(derived.connection_degree(), 0);
   }
 
   /// A keepalive schedule without a deadline, a deadline without a

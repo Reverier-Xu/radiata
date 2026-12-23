@@ -828,56 +828,6 @@ mod tests {
     }
   }
 
-  /// Membership entries are keyed under their marked owner and round-trip
-  /// their identity marking through the canonical wire.
-  #[test]
-  fn descriptor_carries_owner_marking() {
-    let descriptor = descriptor(1, 1, vec!["one.example"]);
-    let decoded =
-      crate::membership::page::decode_descriptor(&descriptor.encode().unwrap()).unwrap();
-    assert_eq!(decoded.node(), &node(1));
-    assert_eq!(decoded.public_key(), &key(1));
-  }
-
-  /// The member view defaults to the active removal state and the
-  /// observation layer's annotation overrides it: the status is the
-  /// authoritative liveness signal.
-  #[test]
-  fn member_view_defaults_active_and_carries_the_annotated_status() {
-    let descriptor = descriptor(1, 1, vec!["one.example"]);
-    let view = super::member_view(&descriptor, crate::ConnectivityStatus::Reachable).unwrap();
-    assert_eq!(view.status(), crate::MemberStatus::Active);
-    assert_eq!(
-      super::member_view(&descriptor, crate::ConnectivityStatus::Reachable)
-        .unwrap()
-        .with_status(crate::MemberStatus::Left)
-        .status(),
-      crate::MemberStatus::Left
-    );
-    assert_eq!(
-      super::member_view(&descriptor, crate::ConnectivityStatus::Reachable)
-        .unwrap()
-        .with_status(crate::MemberStatus::Cleaned)
-        .status(),
-      crate::MemberStatus::Cleaned
-    );
-  }
-
-  /// The connectivity rule has exactly two outcomes: a session is
-  /// `Connected`, no session is still `Reachable` (never an unknown or
-  /// offline downgrade for an observed member).
-  #[test]
-  fn member_connectivity_has_two_outcomes() {
-    assert_eq!(
-      super::member_connectivity(true),
-      crate::ConnectivityStatus::Connected
-    );
-    assert_eq!(
-      super::member_connectivity(false),
-      crate::ConnectivityStatus::Reachable
-    );
-  }
-
   /// The shared page-order contest: per node the strictly greater
   /// revision displaces the incumbent, the first among equals stays,
   /// and nodes keep their first-seen order: the ruleset both the

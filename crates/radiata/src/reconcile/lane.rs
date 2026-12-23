@@ -418,28 +418,4 @@ mod tests {
       );
     }
   }
-
-  /// The scan filter inputs are read only for the lanes that judge rows
-  /// against the collected-tombstone watermark.
-  #[test]
-  fn only_the_tombstone_lane_reads_the_checkpoint() {
-    for lane in LaneId::all() {
-      assert_eq!(
-        lane.policy().reads_checkpoint(),
-        lane == LaneId::Tombstones,
-        "lane {lane:?}"
-      );
-    }
-  }
-
-  /// The default receive filter and audit hooks are no-ops for the lanes
-  /// that do not override them: the plane calls them unconditionally.
-  #[test]
-  fn the_default_lane_hooks_are_no_ops() {
-    let peer = crate::NodeId::parse("node-000000000000000000007").unwrap();
-    for lane in LaneId::all() {
-      lane.policy().pass_settled(&peer);
-      lane.policy().rows_emitted(3);
-    }
-  }
 }

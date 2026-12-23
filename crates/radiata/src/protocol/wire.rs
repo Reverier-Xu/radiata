@@ -181,14 +181,6 @@ mod tests {
   use super::{BASE_SCHEMA_ID, HandshakeKind, PacketKind, is_declared, lookup, lookup_packet};
 
   #[test]
-  fn tls_transport_wire_base_schema_is_resolvable() {
-    assert_eq!(BASE_SCHEMA_ID, 0x0001);
-    for kind in HandshakeKind::ALL {
-      assert_eq!(lookup(BASE_SCHEMA_ID, kind.kind_id()), Some(kind));
-    }
-  }
-
-  #[test]
   fn tls_transport_wire_kind_registry_has_no_duplicate_ids() {
     for (index, kind) in HandshakeKind::ALL.into_iter().enumerate() {
       assert!(

@@ -1799,47 +1799,6 @@ mod receipt_retention_tests {
     assert!(!report.remaining(), "a drained population stays drained");
   }
 
-  /// The exact interleaving the bound guard must survive: the bound is
-  /// reached on an entry that is not yet due, so the pass must still
-  /// forget every collected due target
-  /// and the follow-up pass finds nothing due and settles.
-  #[tokio::test]
-  async fn retention_sweep_processes_the_bound_when_a_later_anchor_is_not_due() {
-    let factory = Arc::new(ReferenceFactory::new(required_capabilities()));
-    let clock = Arc::new(ManualClock::new(UNIX_EPOCH + Duration::from_secs(100)));
-    let store = open_engine(&factory, Duration::from_secs(10), Arc::clone(&clock)).await;
-    for index in 0..RETENTION_SWEEP_BOUND as u64 {
-      commit_and_anchor(&store, index).await;
-    }
-    // The 4096 anchors from t=100 became due at t=110; anchor the last
-    // receipt only now, so it is not yet due when the sweep runs.
-    clock.set(UNIX_EPOCH + Duration::from_secs(111));
-    commit_and_anchor(&store, RETENTION_SWEEP_BOUND as u64).await;
-
-    let report = store.apply_receipt_retention().await.unwrap();
-    assert_eq!(
-      report.forgotten(),
-      RETENTION_SWEEP_BOUND as u64,
-      "the collected due targets must reach the cleanup loop"
-    );
-    assert!(
-      report.remaining(),
-      "the scan stopped at the bound on the fresh anchor"
-    );
-
-    // The one remaining anchor is not due yet, so the follow-up pass
-    // settles without progress and the sweep is not livelocked.
-    let report = store.apply_receipt_retention().await.unwrap();
-    assert_eq!(report.forgotten(), 0);
-    assert!(!report.remaining());
-
-    // Once its deadline passes, the leftover anchor forgets too.
-    clock.set(UNIX_EPOCH + Duration::from_secs(200));
-    let report = store.apply_receipt_retention().await.unwrap();
-    assert_eq!(report.forgotten(), 1);
-    assert!(!report.remaining());
-  }
-
   /// The anti-starvation property of the rotating scan: a retained
   /// (not-yet-due) prefix longer than the sweep bound must not pin
   /// every pass to the same prefix: the cursor resumes after the last

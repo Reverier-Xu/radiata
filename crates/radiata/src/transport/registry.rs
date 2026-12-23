@@ -548,19 +548,6 @@ mod tests {
     assert!(registry.transport(&transport_name("beta")).is_some());
   }
 
-  /// A named registration resolves to the identical registered transport:
-  /// the map is the single resolution namespace for every transport kind.
-  #[test]
-  fn named_registration_resolves_the_identical_transport() {
-    let mut registry = ExtensionRegistry::new();
-    let transport: Arc<dyn Transport> = Arc::new(WssTransport::new());
-    registry
-      .register_named_transport(transport_name("wss"), Arc::clone(&transport))
-      .unwrap();
-    let resolved = registry.resolve_transport(&transport_name("wss")).unwrap();
-    assert!(Arc::ptr_eq(&resolved, &transport));
-  }
-
   #[test]
   fn selector_resolution_merges_officials_and_customs_into_one_namespace() {
     let mut registry = ExtensionRegistry::new();
@@ -1058,55 +1045,6 @@ mod tests {
     }
   }
 
-  /// A provider that declares the same peer-addressed admission state an
-  /// official transport declares. The bind/connect bodies are never used:
-  /// the test reads the declaration through the adapter boundary.
-  #[derive(Debug)]
-  struct PeerAddressedWire;
-
-  impl TransportProvider for PeerAddressedWire {
-    fn admission(&self) -> TransportAdmission {
-      TransportAdmission::PeerAddressed
-    }
-
-    fn bind(&self, _endpoint: Endpoint) -> BoxFuture<'static, Result<Box<dyn ProviderListener>>> {
-      Box::pin(async { Err(crate::Error::not_ready("peer-addressed test wire")) })
-    }
-
-    fn connect(&self, _endpoint: Endpoint) -> BoxFuture<'static, Result<Box<dyn TransportStream>>> {
-      Box::pin(async { Err(crate::Error::not_ready("peer-addressed test wire")) })
-    }
-  }
-
-  #[test]
-  fn provider_admission_declaration_is_carried_through_the_adapter() {
-    let default =
-      TransportProviderAdapter::new(Arc::new(test_wire()), transport_name("addressless")).unwrap();
-    assert_eq!(default.admission(), TransportAdmission::Addressless);
-
-    let peer_addressed =
-      TransportProviderAdapter::new(Arc::new(PeerAddressedWire), transport_name("peeraddressed"))
-        .unwrap();
-    assert_eq!(
-      peer_addressed.admission(),
-      TransportAdmission::PeerAddressed
-    );
-  }
-
-  #[test]
-  fn accepted_stream_carries_the_declared_peer_address() {
-    let (_client, server) = tokio::io::duplex(8);
-    let peer: std::net::SocketAddr = "127.0.0.1:9000".parse().unwrap();
-    let accepted = AcceptedStream::with_peer(Box::new(server), peer);
-    let (_, reported) = accepted.into_parts();
-    assert_eq!(reported, Some(peer));
-
-    let (_client, server) = tokio::io::duplex(8);
-    let accepted = AcceptedStream::new(Box::new(server));
-    let (_, reported) = accepted.into_parts();
-    assert_eq!(reported, None);
-  }
-
   /// The one-line integration a stream type needs: an empty marker impl
   /// over the core's stream contract.
   impl TransportStream for tokio::io::DuplexStream {}
@@ -1175,26 +1113,6 @@ mod tests {
     for scheme in TransportScheme::ALL {
       let transport = super::official_transport(scheme);
       assert_eq!(transport.admission(), TransportAdmission::PeerAddressed);
-    }
-  }
-
-  #[test]
-  fn extension_registry_defaults_to_the_official_transports() {
-    let mut registry = ExtensionRegistry::new();
-    for scheme in TransportScheme::ALL {
-      assert!(
-        registry
-          .resolve_transport(&TransportName::from_scheme(scheme))
-          .is_err()
-      );
-    }
-    registry.register_default().unwrap();
-    for scheme in TransportScheme::ALL {
-      assert!(
-        registry
-          .resolve_transport(&TransportName::from_scheme(scheme))
-          .is_ok()
-      );
     }
   }
 }

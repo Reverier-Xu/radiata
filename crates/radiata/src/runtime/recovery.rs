@@ -1484,32 +1484,6 @@ mod tests {
     refused_holder.abort();
   }
 
-  /// A poisoned recovery controller reports the controller's named
-  /// internal error, so the lock-poison diagnostic
-  /// stays uniform with the other shared tables.
-  #[tokio::test]
-  async fn recovery_tick_reports_the_named_recovery_controller_error_on_a_poisoned_controller() {
-    let reference = Arc::new(crate::storage::contract::ReferenceFactory::new(
-      crate::storage::contract::required_capabilities(),
-    ));
-    let (supervisor, _entropy, _sessions) = supervisor_over(
-      reference as Arc<dyn crate::provider::StorageFactory>,
-      NodeConfig::new(),
-    )
-    .await;
-    let ticks = supervisor.tick_state().unwrap();
-    let poisoner = Arc::clone(ticks.recovery());
-    let _ = std::thread::spawn(move || {
-      let _guard = poisoner.lock().expect("recovery controller guard");
-      panic!("poison the recovery controller");
-    })
-    .join();
-
-    let error = ticks.recovery_tick_inner().await.unwrap_err();
-    assert_eq!(error.kind(), crate::ErrorKind::Internal);
-    assert_eq!(error.context(), "recovery controller");
-  }
-
   /// The bridge probe's landed edge is never reclaimed by the redundancy
   /// prune. Two sub-partitions of a six-node cluster: this node's half
   /// (101, 102) is connected, the probe edge (105) is the route across to

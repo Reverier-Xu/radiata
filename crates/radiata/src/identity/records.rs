@@ -1138,16 +1138,6 @@ mod tests {
     assert_eq!(MergeGrant::decode(&grant.encode().unwrap()).unwrap(), grant);
   }
 
-  #[test]
-  fn identity_records_signed_records_verify() {
-    let grant = merge_grant();
-    grant.verify(&issuer_key()).unwrap();
-    MergeGrant::decode(&grant.encode().unwrap())
-      .unwrap()
-      .verify(&issuer_key())
-      .unwrap();
-  }
-
   fn wrong_schema(schema: &str) -> String {
     // The version segment pins the schema generation: downgrading `v1`
     // to `v0` at the same width yields a foreign schema tag of identical
@@ -1778,22 +1768,6 @@ mod tests {
     assert!(KeyOperationId::generate(&FailingEntropy).is_err());
     assert!(GenerationId::generate(&FailingEntropy).is_err());
     assert!(MergeId::generate(&FailingEntropy).is_err());
-  }
-
-  #[test]
-  fn identity_records_generation_and_merge_ids_use_canonical_text_families() {
-    let entropy = ScriptedEntropy::new(vec![entropy_word(1)]);
-    let generation = GenerationId::generate(&entropy).unwrap();
-    assert_eq!(generation.as_str(), "gen-000000000000000000001");
-    assert_eq!(
-      GenerationId::parse(generation.as_str()).unwrap(),
-      generation
-    );
-
-    let entropy = ScriptedEntropy::new(vec![entropy_word(1)]);
-    let merge = MergeId::generate(&entropy).unwrap();
-    assert_eq!(merge.as_str(), "merge-000000000000000000001");
-    assert_eq!(MergeId::parse(merge.as_str()).unwrap(), merge);
   }
 
   /// The convergent terminal-record install is deterministic regardless

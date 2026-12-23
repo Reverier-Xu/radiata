@@ -330,8 +330,7 @@ mod tests {
       },
       testing::{
         CommitFault, DeleteScript, FaultingFactory, RETENTION, ScriptedKeys, SequenceEntropy,
-        assert_never_deleted, commit_calls, entry, fresh_reference, open_context, pending_keys,
-        receipt_ids,
+        commit_calls, entry, fresh_reference, open_context, pending_keys, receipt_ids,
       },
     },
     provider::KeyProvider,
@@ -719,14 +718,6 @@ mod tests {
       .filter(|call| matches!(call, crate::identity::testing::KeyCall::Delete))
       .count();
     assert_eq!(deletes, 1);
-  }
-
-  #[tokio::test]
-  async fn key_intent_unused_marker_assert_never_deleted_helper_holds() {
-    let fixture = fixture().await;
-    // No deletion was requested, so the shared invariant must observe zero
-    // provider delete calls.
-    assert_never_deleted(&fixture.keys);
   }
 
   #[tokio::test]

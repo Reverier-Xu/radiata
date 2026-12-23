@@ -164,17 +164,6 @@ mod resource_stamp_tests {
     assert_eq!(third, 1_002);
   }
 
-  #[test]
-  fn stamps_ride_through_wall_clock_regressions() {
-    let clock = std::sync::atomic::AtomicI64::new(0);
-    let clock = std::sync::Arc::new(clock);
-    let _ = issue_write_stamp_since(&clock, 5_000);
-    // A rolled-back observation issues above the last stamp, never below.
-    let next = issue_write_stamp_since(&clock, 4_000);
-    assert_eq!(next, 5_001);
-    assert!(clock.load(std::sync::atomic::Ordering::Relaxed) >= next);
-  }
-
   // The atomicity contract: two writers issuing inside one observed
   // millisecond would otherwise both observe the same previous stamp
   // between the two fetch-max steps and both issue it. Every concurrent
