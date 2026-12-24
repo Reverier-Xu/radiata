@@ -1217,8 +1217,12 @@ mod tests {
     // A dial deadline far beyond every box below, so a parked dial is
     // observable as parked and never as briefly slow, and a fan-out of
     // one, so exactly one dial is ever in flight for the one member.
+    // The per-second recovery schedule keeps the first tick inside a
+    // second instead of racing the default ten-second boundary.
     let config = NodeConfig::new()
       .with_dial_deadline(std::time::Duration::from_secs(30))
+      .unwrap()
+      .with_recovery_schedule("{*}-{*}-{*}T{*}:{*}:{*}Z")
       .unwrap()
       .with_recovery_policy(
         crate::RecoveryConfig::new(
@@ -1238,9 +1242,9 @@ mod tests {
 
     let (client, connection_tasks, _attempts) = supervised_runtime(reference, config).await;
 
-    // The recovery worker's first tick fires immediately and dials the
-    // only member: the peer accepts the connection and the dial parks
-    // in the TLS handshake for its 30s deadline.
+    // The recovery worker's next scheduled tick dials the only member:
+    // the peer accepts the connection and the dial parks in the TLS
+    // handshake for its 30s deadline.
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
       loop {
         if accepted.load(std::sync::atomic::Ordering::Relaxed) >= 1 {
@@ -1462,8 +1466,12 @@ mod tests {
     // plane's whole budget; the initial backoff schedules the second
     // attempt within seconds (the base doubles to 2s, which has no
     // whole-second jitter spread to sample).
+    // The per-second recovery schedule keeps the first attempt inside a
+    // second instead of racing the default ten-second boundary.
     let config = NodeConfig::new()
       .with_dial_deadline(std::time::Duration::from_secs(5))
+      .unwrap()
+      .with_recovery_schedule("{*}-{*}-{*}T{*}:{*}:{*}Z")
       .unwrap()
       .with_recovery_policy(
         crate::RecoveryConfig::new(
@@ -1482,8 +1490,8 @@ mod tests {
 
     let (_client, _connection_tasks, attempts) = supervised_runtime(reference, config).await;
 
-    // Attempt 1 fires on the worker's first tick and panics inside the
-    // custom transport's future.
+    // Attempt 1 fires on the worker's next scheduled tick and panics
+    // inside the custom transport's future.
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
       loop {
         if attempts.load(Ordering::Relaxed) >= 1 {
