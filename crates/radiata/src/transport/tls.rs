@@ -1,161 +1,146 @@
-//! TLS 1.3-only rustls configuration.
+//! The built-in direct TLS transport: TLS 1.3 straight over TCP.
 //!
-//! Every bootstrap and member session uses TLS 1.3:
+//! **This is the default transport.** It is the simplest and cheapest
+//! stream the crate offers: one TLS 1.3 channel, no upgrade layer, no
+//! per-message framing overhead beyond the wire prelude. New
+//! deployments should advertise `tls://` endpoints unless a middlebox
+//! scenario forces the `wss://` form (firewalls and proxies that only
+//! pass web traffic) or the segment cannot operate TLS 1.3 at all
+//! (then `tcp://`, with the operator owning channel security).
 //!
-//! - The provider is rustls's `aws_lc_rs` provider. The rustls `tls12` feature
-//!   is not compiled in, so the provider exposes only TLS 1.3 cipher suites;
-//!   both configurations additionally pin `&[&TLS13]` explicitly. A TLS 1.2
-//!   ClientHello therefore cannot negotiate.
-//! - Early data is off: the server keeps `max_early_data_size = 0` and the
-//!   client keeps `enable_early_data = false`.
-//! - Session resumption is off: the server sends zero TLS 1.3 tickets
-//!   (`send_tls13_tickets = 0`) and stores no sessions. rustls has no
-//!   client-side `enable_tls13_tickets` switch; the client equivalent is
-//!   `Resumption::disabled()`, which never retains or offers a ticket even if a
-//!   server sends one.
-//! - ALPN is not required: `alpn_protocols` stays empty on both sides; the
-//!   WebSocket upgrade runs directly over the TLS stream.
-//! - The merge-mode client verifier is the custom [`BootstrapCertVerifier`],
-//!   never the WebPKI chain verifier.
+//! Security identity matches the WebSocket class exactly: the same
+//! ephemeral listener certificate, the same verifier trust relaxation, the
+//! same RFC 9266 exporter channel binding; only the message layer
+//! differs. The join hint travels as the framing layer's single hint
+//! frame.
 
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
-use rustls::{
-  ClientConfig, ServerConfig,
-  client::Resumption,
-  crypto::{
-    CryptoProvider,
-    aws_lc_rs::{default_provider, kx_group::X25519MLKEM768},
-  },
-  server::NoServerSessionStorage,
-  version::TLS13,
+use super::{
+  connection::{Connection, FrameRules, accept_tls_raw, connect_tls_raw},
+  endpoint::{Endpoint, TransportScheme},
+  framing::MergeHint,
+  registry::{Transport, TransportAdmission, TransportListener},
+  tcp_io::{self, TcpListenerBase},
+  tls_config,
+};
+use crate::{
+  ProviderErrorContext, Result,
+  api::{BoxFuture, SystemEntropy},
+  protocol::wire::connection_frame_rules,
 };
 
-use super::{cert::EphemeralCertificate, verify::BootstrapCertVerifier};
-use crate::{Error, Result, api::Entropy};
+/// The built-in direct TLS transport.
+pub(crate) struct TlsTransport;
 
-/// The aws-lc-rs-backed TLS 1.3-only provider pinned to the hybrid
-/// `X25519MLKEM768` key exchange group.
-pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
-  let mut provider = default_provider();
-  provider.kx_groups = vec![X25519MLKEM768];
-  Arc::new(provider)
+impl fmt::Debug for TlsTransport {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    formatter
+      .debug_struct("TlsTransport")
+      .finish_non_exhaustive()
+  }
 }
 
-/// Builds the listener-side TLS configuration for one ephemeral
-/// certificate. Client authentication is not requested: peer authentication
-/// happens at the application proof layer.
-pub(crate) fn server_config(certificate: &EphemeralCertificate) -> Result<Arc<ServerConfig>> {
-  let mut config = ServerConfig::builder_with_provider(crypto_provider())
-    .with_protocol_versions(&[&TLS13])
-    .map_err(|_| Error::internal("tls server versions"))?
-    .with_no_client_auth()
-    .with_single_cert(certificate.chain(), certificate.private_key())
-    .map_err(|_| Error::internal("tls server certificate"))?;
-
-  config.max_early_data_size = 0;
-  config.send_tls13_tickets = 0;
-  config.session_storage = Arc::new(NoServerSessionStorage {});
-  config.alpn_protocols = Vec::new();
-
-  Ok(Arc::new(config))
+impl TlsTransport {
+  pub(crate) fn new() -> Self {
+    Self
+  }
 }
 
-/// Builds the dial-side client configuration: chain and hostname trust are
-/// relaxed, while the TLS 1.3 `CertificateVerify` signature remains fully
-/// validated. Every official TLS dial carries this configuration
-/// unconditionally (there is no dial-time trust selection), so peer
-/// identity is authenticated by the application-layer session handshake
-/// over the exporter channel binding, never by the WebPKI chain verifier.
-pub(crate) fn merge_client_config() -> Result<Arc<ClientConfig>> {
-  let provider = crypto_provider();
-  let verifier = BootstrapCertVerifier::new(provider.signature_verification_algorithms);
-  let mut config = ClientConfig::builder_with_provider(provider)
-    .with_protocol_versions(&[&TLS13])
-    .map_err(|_| Error::internal("tls client versions"))?
-    .dangerous()
-    .with_custom_certificate_verifier(Arc::new(verifier))
-    .with_no_client_auth();
-
-  config.resumption = Resumption::disabled();
-  config.enable_early_data = false;
-  config.alpn_protocols = Vec::new();
-
-  Ok(Arc::new(config))
-}
-
-/// Generates the listener's ephemeral self-signed certificate from the
-/// injected entropy and builds its TLS 1.3 server configuration. Fresh
-/// per listener, memory-only, never a node identity or trust record.
-pub(crate) fn listener_tls(entropy: &dyn Entropy) -> Result<Arc<ServerConfig>> {
-  let certificate = EphemeralCertificate::generate(entropy)?;
-  server_config(&certificate)
-}
-
-#[cfg(test)]
-mod tests {
-  use rustls::SupportedCipherSuite;
-
-  use super::{crypto_provider, server_config};
-  use crate::transport::{cert::EphemeralCertificate, testing::SeedEntropy};
-
-  #[test]
-  fn tls_transport_provider_offers_only_tls13_cipher_suites() {
-    let provider = crypto_provider();
-
-    assert!(!provider.cipher_suites.is_empty());
-    for suite in &provider.cipher_suites {
-      assert!(
-        matches!(suite, SupportedCipherSuite::Tls13(_)),
-        "suite: {suite:?}"
-      );
-    }
-    assert_eq!(provider.kx_groups.len(), 1);
-    assert_eq!(
-      provider.kx_groups[0].name(),
-      rustls::NamedGroup::X25519MLKEM768
-    );
+impl Transport for TlsTransport {
+  fn admission(&self) -> TransportAdmission {
+    TransportAdmission::PeerAddressed
   }
 
-  #[tokio::test]
-  async fn tls_transport_rejects_tls12_only_client_hello() {
-    use tokio::net::{TcpListener, TcpStream};
+  fn bind(&self, endpoint: Endpoint) -> BoxFuture<'static, Result<Box<dyn TransportListener>>> {
+    let admission = self.admission();
+    Box::pin(async move {
+      let base = TcpListenerBase::bind(&endpoint, TransportScheme::Tls).await?;
+      let config = tls_config::listener_config(&SystemEntropy)?;
+      let rules = connection_frame_rules()?;
+      Ok(Box::new(TlsListener {
+        base,
+        config,
+        rules,
+        admission,
+      }) as Box<dyn TransportListener>)
+    })
+  }
 
-    let certificate = EphemeralCertificate::generate(&SeedEntropy(5)).unwrap();
-    let config = server_config(&certificate).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+  fn connect(&self, endpoint: Endpoint) -> BoxFuture<'static, Result<Connection>> {
+    Box::pin(async move {
+      // The client configuration is unconditional: the TLS 1.3 channel
+      // always comes up, and the session handshake authenticates over
+      // its exporter binding.
+      let config = tls_config::client_config()?;
+      let tcp = tcp_io::dial(&endpoint, ProviderErrorContext::TransportConnect).await?;
+      let server_name = endpoint.server_name()?;
+      let rules = connection_frame_rules()?;
+      let (tls_stream, channel_binding) = connect_tls_raw(tcp, config, server_name).await?;
+      let (read, write) = tokio::io::split(tls_stream);
+      Connection::connect_raw(
+        Box::new(read),
+        super::framing::shared_write(Box::new(write)),
+        channel_binding,
+        rules,
+      )
+      .await
+    })
+  }
+}
 
-    let client = tokio::spawn(async move {
-      let mut stream = TcpStream::connect(address).await.unwrap();
-      // A TLS 1.2-only ClientHello: legacy version 0x0303 and a
-      // supported_versions extension listing exactly 0x0303.
-      let mut hello_body = vec![0x03, 0x03];
-      hello_body.extend_from_slice(&[0xAA; 32]);
-      hello_body.push(0); // empty session id
-      hello_body.extend_from_slice(&[0x00, 0x02, 0xC0, 0x2F]); // one TLS 1.2 suite
-      hello_body.extend_from_slice(&[0x01, 0x00]); // null compression
-      hello_body.extend_from_slice(&[0x00, 0x07]); // extensions block length
-      hello_body.extend_from_slice(&[0x00, 0x2B, 0x00, 0x03, 0x02, 0x03, 0x03]);
-      let mut handshake = vec![0x01];
-      handshake.extend_from_slice(&(hello_body.len() as u32).to_be_bytes()[1..]);
-      handshake.extend_from_slice(&hello_body);
-      let mut record = vec![0x16, 0x03, 0x01];
-      record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
-      record.extend_from_slice(&handshake);
+/// A [`TransportListener`] for the built-in direct TLS transport.
+pub(crate) struct TlsListener {
+  base: TcpListenerBase,
+  config: Arc<rustls::ServerConfig>,
+  rules: FrameRules,
+  admission: TransportAdmission,
+}
 
-      use tokio::io::AsyncWriteExt;
-      stream.write_all(&record).await.unwrap();
-      // The server aborts the handshake; the peer sees an error or EOF.
-      let mut buffer = [0_u8; 64];
-      use tokio::io::AsyncReadExt;
-      let _ = stream.read(&mut buffer).await;
-    });
+impl fmt::Debug for TlsListener {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    formatter
+      .debug_struct("TlsListener")
+      .field("bound", &self.base.local_endpoint())
+      .finish_non_exhaustive()
+  }
+}
 
-    let (tcp, _) = listener.accept().await.unwrap();
-    let acceptor = tokio_rustls::TlsAcceptor::from(config);
-    assert!(acceptor.accept(tcp).await.is_err());
+impl TransportListener for TlsListener {
+  fn local_endpoint(&self) -> Endpoint {
+    self.base.local_endpoint()
+  }
 
-    client.await.unwrap();
+  fn accept<'a>(
+    &'a self, hint: &'a (dyn Fn() -> Option<MergeHint> + Send + Sync),
+  ) -> BoxFuture<'a, Result<Connection>> {
+    let config = Arc::clone(&self.config);
+    let rules = self.rules;
+    Box::pin(async move {
+      let tcp = self.base.accept_tcp().await?;
+      // The hint is evaluated after the kernel accept, exactly like the
+      // WebSocket class: the served generation is always the issuer's
+      // current one.
+      let hint = hint();
+      let (tls_stream, peer_addr, channel_binding) = accept_tls_raw(tcp, config).await?;
+      let (read, write) = tokio::io::split(tls_stream);
+      Connection::accept_raw(
+        Box::new(read),
+        super::framing::shared_write(Box::new(write)),
+        channel_binding,
+        rules,
+        peer_addr,
+        self.admission,
+        hint.as_ref(),
+      )
+      .await
+    })
+  }
+
+  fn close<'a>(&'a self) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move {
+      self.base.close();
+      Ok(())
+    })
   }
 }

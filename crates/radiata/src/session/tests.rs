@@ -40,7 +40,7 @@ use crate::{
     TransportAdmission,
     cert::EphemeralCertificate,
     connection::Connection,
-    tls::{merge_client_config, server_config},
+    tls_config::{client_config, server_config},
   },
 };
 
@@ -154,7 +154,7 @@ async fn connect(address: SocketAddr) -> Connection {
   let tcp = TcpStream::connect(address).await.unwrap();
   Connection::connect_tls_ws(
     tcp,
-    merge_client_config().unwrap(),
+    client_config().unwrap(),
     "127.0.0.1".try_into().unwrap(),
     connection_frame_rules().unwrap(),
   )

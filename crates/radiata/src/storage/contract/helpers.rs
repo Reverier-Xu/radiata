@@ -3,7 +3,7 @@ use std::{
   time::{Duration, SystemTime},
 };
 
-use super::reference::ReferenceFactory;
+use super::fault::ReferenceFactory;
 use crate::{
   CommitOutcome, CommitReceipt, DurabilityLevel, NodeId, Result, StoreCapabilities,
   StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreRevision, StoreTransaction,

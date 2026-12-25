@@ -6,7 +6,7 @@ use std::{
   time::{Duration, UNIX_EPOCH},
 };
 
-use super::{helpers::*, reference::*};
+use super::{fault::*, helpers::*};
 use crate::{
   CommitOutcome, CommitReceipt, Digest, ErrorKind, NodeId, ReconcileOutcome, StoreExpectation,
   StoreOperation, StoreValue,

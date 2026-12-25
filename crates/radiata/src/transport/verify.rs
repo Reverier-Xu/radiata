@@ -106,7 +106,7 @@ mod tests {
   use crate::transport::{
     cert::EphemeralCertificate,
     testing::{SeedEntropy, server_name},
-    tls::crypto_provider,
+    tls_config::crypto_provider,
   };
 
   fn verifier() -> BootstrapCertVerifier {
@@ -161,7 +161,7 @@ mod tests {
   // `verify_tls12_signature` cannot be exercised in isolation because
   // rustls exposes no `DigitallySignedStruct` constructor; its unconditional
   // rejection is covered end to end by the raw TLS 1.2 ClientHello test in
-  // `super::tls` and by review of its single `Err` return.
+  // `super::tls_config` and by review of its single `Err` return.
 
   #[test]
   fn tls_transport_verifier_signature_schemes_are_tls13_capable() {

@@ -15,9 +15,9 @@
 //! exclusive lock alive past node shutdown.
 
 mod identity;
+mod listener;
 mod resource;
 mod retention;
-mod runtime;
 mod session;
 mod trigger;
 
@@ -35,9 +35,9 @@ pub(crate) use identity::{
   cleanup, issue_cleanup_checkpoint, issue_merge_credential, join, leave, patch_metadata,
   purge_revocation, resolve_frozen_journal, revoke, rotate_merge_credential,
 };
+pub(crate) use listener::{listen, start_recovery, stop_listener};
 pub(crate) use resource::{delete_resource, put_resource};
 pub(crate) use retention::{admit_core_controller, apply_receipt_retention};
-pub(crate) use runtime::{listen, start_recovery, stop_listener};
 pub(crate) use session::{connect, disconnect, sync_round};
 use tokio::sync::watch;
 pub(crate) use trigger::{register_trigger, remove_trigger};

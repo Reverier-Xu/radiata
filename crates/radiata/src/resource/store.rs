@@ -593,7 +593,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use crate::storage::contract::{
-      reference::{UnknownFaultFactory, UnknownFaultMode},
+      fault::{UnknownFaultFactory, UnknownFaultMode},
       required_capabilities,
     };
 

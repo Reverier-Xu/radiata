@@ -23,8 +23,8 @@ use crate::{
     cert::EphemeralCertificate,
     framing::MergeHint,
     testing::{SeedEntropy, server_name},
-    tls::{crypto_provider, merge_client_config, server_config},
-    ws::{self, MAX_MESSAGE_BYTES},
+    tls_config::{client_config, crypto_provider, server_config},
+    ws_upgrade::{self, MAX_MESSAGE_BYTES},
   },
 };
 
@@ -42,7 +42,7 @@ fn certificate(seed: u8) -> EphemeralCertificate {
 }
 
 async fn loopback_pair() -> (Connection, Connection) {
-  loopback_pair_with(merge_client_config().unwrap(), certificate(11)).await
+  loopback_pair_with(client_config().unwrap(), certificate(11)).await
 }
 
 #[tokio::test]
@@ -67,10 +67,9 @@ async fn tls_transport_merge_hint_round_trips_inside_the_tls_channel() {
   });
 
   let tcp = TcpStream::connect(address).await.unwrap();
-  let client =
-    Connection::connect_tls_ws(tcp, merge_client_config().unwrap(), server_name(), rules())
-      .await
-      .unwrap();
+  let client = Connection::connect_tls_ws(tcp, client_config().unwrap(), server_name(), rules())
+    .await
+    .unwrap();
   assert_eq!(client.merge_hint(), Some(&hint));
   let server = server.await.unwrap().unwrap();
   assert_eq!(server.merge_hint(), None);
@@ -135,7 +134,7 @@ async fn websocket_upgrade_names_the_canonical_endpoint_authority() {
     .unwrap()
     .to_owned();
   let mut client =
-    Connection::connect_tls_ws(tcp, merge_client_config().unwrap(), endpoint_name, rules())
+    Connection::connect_tls_ws(tcp, client_config().unwrap(), endpoint_name, rules())
       .await
       .unwrap();
   client.send(1, 1, 0, b"hosted").await.unwrap();
@@ -188,16 +187,20 @@ async fn raw_loopback() -> (
   let server = tokio::spawn(async move {
     let (tcp, _) = listener.accept().await.unwrap();
     let tls = TlsAcceptor::from(config).accept(tcp).await.unwrap();
-    ws::accept(TlsStream::from(tls), None).await.unwrap()
+    ws_upgrade::accept(TlsStream::from(tls), None)
+      .await
+      .unwrap()
   });
 
   let tcp = TcpStream::connect(address).await.unwrap();
   let authority = tcp.peer_addr().unwrap().to_string();
-  let tls = TlsConnector::from(merge_client_config().unwrap())
+  let tls = TlsConnector::from(client_config().unwrap())
     .connect(server_name(), tcp)
     .await
     .unwrap();
-  let (client, hint) = ws::connect(TlsStream::from(tls), &authority).await.unwrap();
+  let (client, hint) = ws_upgrade::connect(TlsStream::from(tls), &authority)
+    .await
+    .unwrap();
   assert_eq!(hint, None);
   (client, server.await.unwrap())
 }
@@ -323,7 +326,7 @@ async fn connect_to_hostile_server(
 
   let tcp = TcpStream::connect(address).await.unwrap();
   let client =
-    Connection::connect_tls_ws(tcp, merge_client_config().unwrap(), server_name(), rules()).await;
+    Connection::connect_tls_ws(tcp, client_config().unwrap(), server_name(), rules()).await;
   let outcome = server.await.unwrap();
   (
     client,
@@ -344,7 +347,7 @@ async fn tls_transport_loopback_derives_identical_exporter_channel_binding() {
   });
 
   let tcp = TcpStream::connect(address).await.unwrap();
-  let client_tls = TlsConnector::from(merge_client_config().unwrap())
+  let client_tls = TlsConnector::from(client_config().unwrap())
     .connect(server_name(), tcp)
     .await
     .unwrap();
@@ -566,7 +569,7 @@ async fn tls_transport_rejects_malformed_presented_chain() {
 
 #[tokio::test]
 async fn tls_transport_split_halves_deliver_many_messages_in_order() {
-  let (client, server) = loopback_pair_with(merge_client_config().unwrap(), certificate(17)).await;
+  let (client, server) = loopback_pair_with(client_config().unwrap(), certificate(17)).await;
   // The fixed session rule declares packet kind 0x10 only.
   let mut declared_rules = rules();
   declared_rules.is_declared = |schema, kind| schema == 1 && kind == 0x10;
@@ -609,7 +612,7 @@ async fn tls_transport_split_halves_deliver_many_messages_in_order() {
 
 #[tokio::test]
 async fn tls_transport_split_burst_after_round_trip_delivers_all_messages() {
-  let (client, server) = loopback_pair_with(merge_client_config().unwrap(), certificate(19)).await;
+  let (client, server) = loopback_pair_with(client_config().unwrap(), certificate(19)).await;
   let mut both_rules = rules();
   both_rules.is_declared = |schema, kind| schema == 1 && kind == 0x10;
   let client = Connection {
@@ -713,10 +716,9 @@ async fn tls_transport_maps_a_transient_io_handshake_failure_to_io() {
   });
 
   let tcp = TcpStream::connect(address).await.unwrap();
-  let error =
-    Connection::connect_tls_ws(tcp, merge_client_config().unwrap(), server_name(), rules())
-      .await
-      .unwrap_err();
+  let error = Connection::connect_tls_ws(tcp, client_config().unwrap(), server_name(), rules())
+    .await
+    .unwrap_err();
   assert_eq!(error.kind(), ErrorKind::Io);
   server.await.unwrap();
 }
@@ -778,7 +780,7 @@ fn ws_io_error_classifies_only_transport_failures() {
 async fn ws_upgrade_maps_a_transient_io_failure_to_io() {
   let (client, server) = tokio::io::duplex(1_024);
   drop(server);
-  let error = match ws::connect(client, "example.test:443").await {
+  let error = match ws_upgrade::connect(client, "example.test:443").await {
     Ok(_) => panic!("a closed peer cannot complete the upgrade"),
     Err(error) => error,
   };

@@ -622,7 +622,7 @@ mod deadline_tests {
     transport::{
       cert::EphemeralCertificate,
       connection::Connection,
-      tls::{merge_client_config, server_config},
+      tls_config::{client_config, server_config},
     },
   };
 
@@ -665,7 +665,7 @@ mod deadline_tests {
       // would close the socket and end the responder's wait early.
       Connection::connect_tls_ws(
         tcp,
-        merge_client_config().unwrap(),
+        client_config().unwrap(),
         "127.0.0.1".try_into().unwrap(),
         connection_frame_rules().unwrap(),
       )

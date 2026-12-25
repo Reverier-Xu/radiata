@@ -12,21 +12,21 @@
 //! default path under their scheme names, with no privilege over a
 //! caller registration:
 //!
-//! - [`tls_transport`] - direct TLS 1.3 over TCP. **The default**: the
-//!   simplest, cheapest stream; advertise `tls://` endpoints unless a
-//!   constraint below applies.
+//! - [`tls`] - direct TLS 1.3 over TCP. **The default**: the simplest, cheapest
+//!   stream; advertise `tls://` endpoints unless a constraint below applies.
 //! - [`wss`] - WebSocket over TLS 1.3. The **firewall-traversal** choice: the
 //!   HTTP upgrade masquerades as web traffic, for nodes behind proxies and
 //!   web-traffic-only filters.
-//! - [`plain`] - plaintext TCP. For **closed intranet segments with constrained
+//! - [`tcp`] - plaintext TCP. For **closed intranet segments with constrained
 //!   IoT devices** that cannot deploy TLS 1.3; the operator owns channel
 //!   confidentiality there.
 //!
 //! Ownership boundaries:
 //!
-//! - [`tls`] builds the TLS 1.3-only rustls client/server configurations:
-//!   aws-lc-rs provider, no TLS 1.2 (the rustls `tls12` feature is not compiled
-//!   in), no early data, no session resumption, no ALPN requirement.
+//! - [`tls_config`] builds the TLS 1.3-only rustls client/server
+//!   configurations: aws-lc-rs provider, no TLS 1.2 (the rustls `tls12` feature
+//!   is not compiled in), no early data, no session resumption, no ALPN
+//!   requirement.
 //! - [`verify`] holds the security-critical server certificate verifier: join
 //!   mode relaxes chain and hostname trust, but every mode fully validates the
 //!   TLS 1.3 `CertificateVerify` signature. There is no accept-anything path.
@@ -52,21 +52,19 @@ pub(crate) mod connection;
 pub(crate) use connection::Received;
 mod endpoint;
 pub(crate) mod framing;
-pub(crate) mod plain;
 pub(crate) mod registry;
 pub(crate) mod tcp;
+pub(crate) mod tcp_io;
 pub(crate) mod tls;
-pub(crate) mod tls_transport;
+pub(crate) mod tls_config;
 pub(crate) mod verify;
-pub(crate) mod ws;
+pub(crate) mod ws_upgrade;
 pub(crate) mod wss;
 
 pub use endpoint::{Endpoint, TransportName, TransportScheme};
 pub use registry::{
   AcceptedStream, ProviderListener, TransportAdmission, TransportProvider, TransportStream,
 };
-
-pub use crate::paging::PageCursor;
 
 /// Shared test harness for the transport module lanes.
 #[cfg(test)]

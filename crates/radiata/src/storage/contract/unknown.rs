@@ -3,7 +3,7 @@ use std::sync::{
   atomic::{AtomicUsize, Ordering},
 };
 
-use super::{helpers::*, reference::*};
+use super::{fault::*, helpers::*};
 use crate::{
   CommitOutcome, CommitReceipt, Digest, DurabilityLevel, ErrorKind, ReconcileOutcome,
   StoreCapabilities, StoreExpectation, StoreOperation, StoreRequirements, provider::StorageFactory,

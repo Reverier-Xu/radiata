@@ -7,11 +7,11 @@ use std::{
 };
 
 use super::{
+  fault::*,
   helpers::*,
   receipt_refs::{
     JOURNAL_PURPOSE, journaled_tokens, open_pending, prepare_journaled_owner_put, prepare_plain_put,
   },
-  reference::*,
 };
 use crate::{
   CommitOutcome, CommitReceipt, Digest, Error, ErrorKind, ReconcileOutcome, StoreExpectation,

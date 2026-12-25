@@ -70,8 +70,8 @@ use crate::{
     connection::{CHANNEL_BINDING_LEN, Connection, custom_channel_binding},
     endpoint::TransportScheme,
     framing::{MergeHint, shared_write},
-    plain::PlainTransport,
-    tls_transport::TlsTransport,
+    tcp::TcpTransport,
+    tls::TlsTransport,
     wss::WssTransport,
   },
 };
@@ -501,7 +501,7 @@ fn official_transport(scheme: TransportScheme) -> Arc<dyn Transport> {
   match scheme {
     TransportScheme::Tls => Arc::new(TlsTransport::new()),
     TransportScheme::Wss => Arc::new(WssTransport::new()),
-    TransportScheme::Tcp => Arc::new(PlainTransport::new()),
+    TransportScheme::Tcp => Arc::new(TcpTransport::new()),
   }
 }
 
@@ -518,7 +518,7 @@ mod tests {
   use crate::{
     Endpoint, ErrorKind, ExtensionRegistry, Result, TransportName, TransportStream,
     api::BoxFuture,
-    transport::{endpoint::TransportScheme, tls_transport::TlsTransport, wss::WssTransport},
+    transport::{endpoint::TransportScheme, tls::TlsTransport, wss::WssTransport},
   };
 
   fn transport_name(value: &str) -> TransportName {
@@ -683,8 +683,8 @@ mod tests {
       &crate::transport::testing::SeedEntropy(7),
     )
     .unwrap();
-    let server_config = crate::transport::tls::server_config(&certificate).unwrap();
-    let client_config = crate::transport::tls::merge_client_config().unwrap();
+    let server_config = crate::transport::tls_config::server_config(&certificate).unwrap();
+    let client_config = crate::transport::tls_config::client_config().unwrap();
 
     let mut registry = ExtensionRegistry::new();
     let wire = TlsWireTransport {
@@ -864,7 +864,7 @@ mod tests {
 
   #[tokio::test]
   async fn plain_transport_loopback_binds_the_class_binding() {
-    let transport = super::super::plain::PlainTransport::new();
+    let transport = super::super::tcp::TcpTransport::new();
     let listener = transport
       .bind(Endpoint::parse("tcp://127.0.0.1:0").unwrap())
       .await

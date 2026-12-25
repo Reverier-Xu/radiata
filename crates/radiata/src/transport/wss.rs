@@ -23,8 +23,8 @@ use super::{
   endpoint::{Endpoint, TransportScheme},
   framing::MergeHint,
   registry::{Transport, TransportAdmission, TransportListener},
-  tcp::{self, TcpListenerBase},
-  tls,
+  tcp_io::{self, TcpListenerBase},
+  tls_config,
 };
 use crate::{
   ProviderErrorContext, Result,
@@ -58,7 +58,7 @@ impl Transport for WssTransport {
     let admission = self.admission();
     Box::pin(async move {
       let base = TcpListenerBase::bind(&endpoint, TransportScheme::Wss).await?;
-      let config = tls::listener_tls(&SystemEntropy)?;
+      let config = tls_config::listener_config(&SystemEntropy)?;
       let rules = connection_frame_rules()?;
       Ok(Box::new(WssListener {
         base,
@@ -74,8 +74,8 @@ impl Transport for WssTransport {
       // The client configuration is unconditional: the TLS 1.3 channel
       // always comes up, and the session handshake authenticates over
       // its exporter binding.
-      let config = tls::merge_client_config()?;
-      let tcp = tcp::dial(&endpoint, ProviderErrorContext::TransportConnect).await?;
+      let config = tls_config::client_config()?;
+      let tcp = tcp_io::dial(&endpoint, ProviderErrorContext::TransportConnect).await?;
       let server_name = endpoint.server_name()?;
       let rules = connection_frame_rules()?;
       Connection::connect_tls_ws(tcp, config, server_name, rules).await

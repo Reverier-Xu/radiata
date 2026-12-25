@@ -51,7 +51,7 @@ use tokio_tungstenite::{
   tungstenite::{Bytes as WsBytes, Message as WsMessage},
 };
 
-use super::{framing, framing::MergeHint, registry::TransportAdmission, ws};
+use super::{framing, framing::MergeHint, registry::TransportAdmission, ws_upgrade};
 /// The local policy applied to every sent and received wire message
 /// (defined in the protocol domain; re-exported for connection callers).
 pub(crate) use crate::protocol::wire::FrameRules;
@@ -168,7 +168,7 @@ impl Connection {
     hint: Option<&MergeHint>,
   ) -> Result<Self> {
     let (tls, peer_addr, channel_binding) = accept_tls_raw(tcp, config).await?;
-    let stream = ws::accept(tls, hint).await?;
+    let stream = ws_upgrade::accept(tls, hint).await?;
     let (peer_addr, attributable) = admission_parts(admission, peer_addr);
     Ok(Self {
       io: TransportIo::Ws(Box::new(stream)),
@@ -203,7 +203,7 @@ impl Connection {
       .port();
     let authority = upgrade_authority(&server_name, port);
     let (tls, channel_binding) = connect_tls_raw(tcp, config, server_name).await?;
-    let (stream, merge_hint) = ws::connect(tls, &authority).await?;
+    let (stream, merge_hint) = ws_upgrade::connect(tls, &authority).await?;
     Ok(Self {
       io: TransportIo::Ws(Box::new(stream)),
       rules,

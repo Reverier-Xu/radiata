@@ -752,7 +752,7 @@ mod tests {
 
     use crate::storage::contract::{
       ReferenceFactory,
-      reference::{UnknownFaultFactory, UnknownFaultMode},
+      fault::{UnknownFaultFactory, UnknownFaultMode},
       required_capabilities,
     };
 
@@ -951,7 +951,7 @@ mod tests {
 
     use crate::storage::contract::{
       ReferenceFactory,
-      reference::{UnknownFaultFactory, UnknownFaultMode},
+      fault::{UnknownFaultFactory, UnknownFaultMode},
       required_capabilities,
     };
 
