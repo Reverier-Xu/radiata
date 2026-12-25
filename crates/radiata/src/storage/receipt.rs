@@ -20,7 +20,7 @@ pub(crate) const FAMILIES: &[super::families::MetadataFamily] =
   &[super::families::MetadataFamily::new(
     super::families::MetadataDomain::Receipt,
     INTERNAL_NAMESPACE,
-    super::families::core_policy(
+    super::families::default_policy(
       super::families::FamilyContest::GuardedSingleRecord,
       super::families::FamilyCleanup::StorageInternal,
     ),

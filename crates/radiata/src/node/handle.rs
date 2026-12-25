@@ -545,7 +545,7 @@ impl NodeHandle {
   /// event types keep their own typed channel; the two coexist.
   ///
   /// The built-in `radiata.woooo.tech` domain is reserved: the crate's
-  /// official events are the sealed types, so a caller event lives under
+  /// builtin events are the sealed types, so a caller event lives under
   /// a caller-owned [`EventTag`] domain and a reserved-domain tag is
   /// refused here. The only other failure is a node that is not running.
   pub fn publish(&self, tag: EventTag, payload: Arc<[u8]>) -> Result<()> {

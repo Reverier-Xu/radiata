@@ -63,7 +63,7 @@ pub(crate) fn server_config(certificate: &EphemeralCertificate) -> Result<Arc<Se
 
 /// Builds the dial-side client configuration: chain and hostname trust are
 /// relaxed, while the TLS 1.3 `CertificateVerify` signature remains fully
-/// validated. Every official TLS dial carries this configuration
+/// validated. Every default TLS dial carries this configuration
 /// unconditionally (there is no dial-time trust selection), so peer
 /// identity is authenticated by the application-layer session handshake
 /// over the exporter channel binding, never by the WebPKI chain verifier.

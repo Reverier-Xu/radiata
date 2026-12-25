@@ -56,7 +56,7 @@ pub(crate) const KEY_SEED_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/key-
 pub(crate) const FAMILIES: &[families::MetadataFamily] = &[families::MetadataFamily::new(
   families::MetadataDomain::Custody,
   KEY_SEED_NAMESPACE,
-  families::core_policy(
+  families::default_policy(
     families::FamilyContest::GuardedSingleRecord,
     families::FamilyCleanup::ProviderDeletionFlow,
   ),

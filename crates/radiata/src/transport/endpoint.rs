@@ -16,14 +16,14 @@
 //!   the medium's own address as the opaque remainder. The name is registered
 //!   once per node (`ExtensionRegistry::register_transport`), and each
 //!   registered transport owns exactly one name, so a caller operating many
-//!   transports registers many names. The official transports register their
-//!   own scheme names through the registry's default path, with no privilege
-//!   over a caller registration: a name claimed before the default path runs
-//!   serves the claimant's implementation. The binding is node-local: an
-//!   address carrying a scheme resolves to whatever the local registry binds
-//!   that name to, and endpoints exchanged across nodes assume both sides bound
-//!   the name identically; a mismatch fails at the session handshake's identity
-//!   proofs, never silently.
+//!   transports registers many names. The builtin transports register their own
+//!   scheme names through the registry's default path, with no privilege over a
+//!   caller registration: a name claimed before the default path runs serves
+//!   the claimant's implementation. The binding is node-local: an address
+//!   carrying a scheme resolves to whatever the local registry binds that name
+//!   to, and endpoints exchanged across nodes assume both sides bound the name
+//!   identically; a mismatch fails at the session handshake's identity proofs,
+//!   never silently.
 //!
 //! Addresses are endpoint candidates and never identities. Parsing is
 //! purely syntactic and deterministic: it never consults a registry, so
@@ -67,7 +67,7 @@ const INSECURE_WEBSOCKET_SCHEME: &str = "ws";
 /// A caller with many transports registers many names: the name is the
 /// sole selector in the custom endpoint form `<name>://<opaque>`, is
 /// unique per node (a duplicate registration conflicts), and binds the
-/// transport to every address that carries it. The official transports
+/// transport to every address that carries it. The builtin transports
 /// register under their own scheme names through the default path with
 /// no privilege over a caller registration: a name claimed before the
 /// default path runs serves the claimant's implementation. Grammar:
@@ -108,7 +108,7 @@ impl TransportName {
 
 impl TransportName {
   /// The scheme name of one URL-form scheme: the registry key the
-  /// scheme's official transport registers under. The URL-form scheme
+  /// scheme's builtin transport registers under. The URL-form scheme
   /// names satisfy the name grammar by construction.
   pub(crate) fn from_scheme(scheme: TransportScheme) -> Self {
     Self {
@@ -194,9 +194,9 @@ impl TransportScheme {
     }
   }
 
-  /// The canonical built-in tag of this scheme's official transport: the
+  /// The canonical built-in tag of this scheme's builtin transport: the
   /// identity the transport declares in the crate's built-in tag
-  /// inventory (`radiata.woooo.tech/transports/<name>`). The official
+  /// inventory (`radiata.woooo.tech/transports/<name>`). The builtin
   /// transports register under their scheme names; the tag remains the
   /// declared built-in identity of the transport class.
   /// The full tag stays one contiguous literal per scheme: the built-in
@@ -754,12 +754,12 @@ mod tests {
 
   #[test]
   fn transport_name_grammar_and_reservations() {
-    // The official scheme names are ordinary registry names: the default
+    // The builtin scheme names are ordinary registry names: the default
     // path registers them like any caller registration, so they parse.
     for scheme in TransportScheme::ALL {
       assert!(
         TransportName::parse(scheme.name()).is_ok(),
-        "official scheme {scheme} must parse as a registry name"
+        "builtin scheme {scheme} must parse as a registry name"
       );
     }
 

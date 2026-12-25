@@ -2,7 +2,7 @@
 //! opaque bytes under an `EventTag` and subscribers receive them as
 //! `TaggedEvent` items over the same bounded subscription plumbing as
 //! the typed event hub. The built-in domain stays reserved (the crate's
-//! official events are the sealed types), and a publish with no live
+//! builtin events are the sealed types), and a publish with no live
 //! subscriber is dropped.
 
 use std::{sync::Arc, time::Duration};
@@ -107,7 +107,7 @@ async fn a_slow_subscriber_lags_instead_of_blocking_the_publisher() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_builtin_domain_stays_reserved_on_the_event_channel() {
   let node = start().await;
-  let reserved = EventTag::parse("radiata.woooo.tech/events/official").unwrap();
+  let reserved = EventTag::parse("radiata.woooo.tech/events/builtin").unwrap();
   let caller = EventTag::parse("example.com/events/caller").unwrap();
 
   let refused = node

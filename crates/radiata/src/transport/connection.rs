@@ -148,7 +148,7 @@ pub(crate) struct Connection {
   /// Whether the medium attributes its accepted connections to peers at
   /// all. The transport declares this through
   /// [`TransportAdmission`](crate::transport::TransportAdmission): a
-  /// peer-addressed medium (every official transport, and any provider
+  /// peer-addressed medium (every builtin transport, and any provider
   /// that declares the same state) always does: a kernel or medium
   /// failure to report the address is a transport fault. An addressless
   /// medium attributes to its shared class bucket. Admission semantics

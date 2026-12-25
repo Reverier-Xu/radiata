@@ -52,7 +52,7 @@ pub(crate) use catalog::{
 /// Shorthand for the core-verb-gated, core-only policy every
 /// non-register family shares; each domain declaration names its contest
 /// and cleanup class explicitly.
-pub(crate) const fn core_policy(contest: FamilyContest, cleanup: FamilyCleanup) -> FamilyPolicy {
+pub(crate) const fn default_policy(contest: FamilyContest, cleanup: FamilyCleanup) -> FamilyPolicy {
   FamilyPolicy::new(
     contest,
     FamilyAdmission::CoreVerbGated,

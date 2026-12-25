@@ -146,7 +146,7 @@ impl Debug for TaskKind {
 /// convergence state for a network dial, while
 /// `AuthenticationFailed`/`Revoked` are the documented terminal dial
 /// contract. Declared per kind on the reconciler registration channel
-/// (see [`core_task_policies`]); the manager derives the schedule from
+/// (see [`builtin_task_policies`]); the manager derives the schedule from
 /// the admission-resolved record, never from the tag.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RetryClass {
@@ -183,7 +183,7 @@ impl RetryClass {
 /// The coalescing rule a kind's registration declares: whether one
 /// subject's in-flight task admits later same-intent submissions, and
 /// which payload shape carries that subject. Declared per kind on the
-/// reconciler registration channel (see [`core_task_policies`]); the
+/// reconciler registration channel (see [`builtin_task_policies`]); the
 /// manager derives the admission shape check and the coalescing key
 /// from the resolved record, never from the tag.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -243,7 +243,7 @@ pub(crate) enum SlotClass {
 /// reconciler registration (the core verbs declare theirs through the
 /// same channel in
 /// [`ExtensionRegistry::register_default`](crate::ExtensionRegistry::register_default),
-/// see [`core_task_policies`]); it is never derived from the tag being
+/// see [`builtin_task_policies`]); it is never derived from the tag being
 /// a core verb. Every per-kind behavior the manager dispatches on (slot
 /// routing, the shutdown drain, the retry schedule, and the coalescing
 /// shape/key) reads this one admission-resolved record.
@@ -322,7 +322,7 @@ pub(crate) use declare_core_tasks;
 /// registration channel by `register_default`. A caller kind never
 /// appears here: its registration declares
 /// [`TaskReconcilePolicy::EXTENSION`].
-pub(crate) fn core_task_policies() -> impl Iterator<Item = (TaskKind, TaskReconcilePolicy)> {
+pub(crate) fn builtin_task_policies() -> impl Iterator<Item = (TaskKind, TaskReconcilePolicy)> {
   [
     crate::identity::credential::TASK_KINDS,
     crate::identity::cleanup::TASK_KINDS,
@@ -1033,7 +1033,7 @@ impl TaskResult for () {
     ];
     if unit.contains(kind) {
       decode_unit(output.bytes())
-    } else if core_task_policies().any(|(core, _)| &core == kind) {
+    } else if builtin_task_policies().any(|(core, _)| &core == kind) {
       Err(Error::internal(OUTPUT_MISMATCH))
     } else {
       // A caller-defined kind's payload is the reconciler's own bytes:
@@ -1654,8 +1654,8 @@ mod tests {
 
   use super::{
     Coalescing, ObservationLanes, ResourceHook, RetryClass, SlotClass, TASK_OBSERVATION_INBOX,
-    TaskKind, TaskOrdinal, TaskPhase, TaskReconcilePolicy, TaskTable, core_task_policies, lane_of,
-    notify_resource_observers,
+    TaskKind, TaskOrdinal, TaskPhase, TaskReconcilePolicy, TaskTable, builtin_task_policies,
+    lane_of, notify_resource_observers,
   };
   use crate::{ErrorKind, NodeId, Result, TaskId};
 
@@ -1665,7 +1665,7 @@ mod tests {
   /// with the verb's class and drain.
   #[test]
   fn every_core_kind_constant_parses_maps_and_declares_its_policy() {
-    let declared: Vec<(TaskKind, TaskReconcilePolicy)> = core_task_policies().collect();
+    let declared: Vec<(TaskKind, TaskReconcilePolicy)> = builtin_task_policies().collect();
     assert_eq!(declared.len(), 26);
     for (tag, policy) in &declared {
       assert_eq!(

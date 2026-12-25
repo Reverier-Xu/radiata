@@ -79,7 +79,7 @@ impl FeatureDefinition {
   /// built-in domain. Reservation is a registration decision:
   /// [`crate::ExtensionRegistry::register_feature`] refuses caller
   /// definitions under that domain, while the explicit default path
-  /// installs the official definitions.
+  /// installs the builtin definitions.
   pub fn new(tag: FeatureTag, fingerprint: Digest) -> Result<Self> {
     Ok(Self::unchecked(tag, fingerprint))
   }
@@ -210,7 +210,7 @@ pub(crate) struct FeatureRegistry {
 impl FeatureRegistry {
   /// Builds a registry, rejecting duplicate labels, missing dependencies,
   /// dependency cycles, asymmetric or self conflicts, and duplicate
-  /// protocol handler ownership. Official and caller definitions follow
+  /// protocol handler ownership. Builtin and caller definitions follow
   /// the same rules: the registry has no built-in special case.
   pub(crate) fn build(definitions: Vec<FeatureDefinition>) -> Result<Self> {
     let mut map: BTreeMap<FeatureTag, FeatureDefinition> = BTreeMap::new();
@@ -225,8 +225,8 @@ impl FeatureRegistry {
     Ok(Self { definitions: map })
   }
 
-  /// Builds the frozen official registry explicitly. The constructor names
-  /// the official definition set; it is not a hidden fallback of
+  /// Builds the frozen builtin registry explicitly. The constructor names
+  /// the builtin definition set; it is not a hidden fallback of
   /// [`Self::build`]. Test/fuzz-only: production builds the registry from
   /// the extension registry's registered definitions.
   #[cfg(any(test, fuzzing))]
@@ -433,17 +433,17 @@ mod tests {
       "feature registry duplicate protocol owner"
     );
 
-    // The definition constructor is uniform: an official-tagged definition
+    // The definition constructor is uniform: a builtin-tagged definition
     // is an ordinary definition, and the registry accepts it under the same
     // rules as a caller definition. Reservation is a registration decision.
-    let official = FeatureDefinition::new(
+    let builtin = FeatureDefinition::new(
       FeatureTag::parse(AUTH_SIGNATURE_SESSION).unwrap(),
       Digest::from_bytes([7; 32]),
     )
     .unwrap();
-    let official_registry = FeatureRegistry::build(vec![official]).unwrap();
+    let builtin_registry = FeatureRegistry::build(vec![builtin]).unwrap();
     assert!(
-      official_registry
+      builtin_registry
         .get(&FeatureTag::parse(AUTH_SIGNATURE_SESSION).unwrap())
         .is_some()
     );
@@ -465,7 +465,7 @@ mod tests {
     assert!(valid.is_ok());
   }
 
-  /// Mutating an official definition changes its digest exactly like a
+  /// Mutating a builtin definition changes its digest exactly like a
   /// caller definition: the registry applies no built-in special case.
   #[test]
   fn mutated_builtin_definitions_change_their_digest() {

@@ -440,7 +440,7 @@ impl crate::operation::Event for MemberChanged {}
 pub(crate) const FAMILIES: &[families::MetadataFamily] = &[families::MetadataFamily::new(
   families::MetadataDomain::Node,
   NODE_DESCRIPTOR_NAMESPACE,
-  families::core_policy(
+  families::default_policy(
     families::FamilyContest::MonotoneMax,
     families::FamilyCleanup::LeaveWipe,
   ),

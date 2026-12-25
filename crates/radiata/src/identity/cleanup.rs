@@ -61,7 +61,7 @@ pub(crate) const FAMILIES: &[crate::storage::families::MetadataFamily] = &[
   crate::storage::families::MetadataFamily::new(
     crate::storage::families::MetadataDomain::Identity,
     CLEANUP_NAMESPACE,
-    crate::storage::families::core_policy(
+    crate::storage::families::default_policy(
       crate::storage::families::FamilyContest::CanonicalWinner,
       crate::storage::families::FamilyCleanup::CheckpointCollected,
     )
@@ -70,7 +70,7 @@ pub(crate) const FAMILIES: &[crate::storage::families::MetadataFamily] = &[
   crate::storage::families::MetadataFamily::new(
     crate::storage::families::MetadataDomain::Identity,
     CHECKPOINT_NAMESPACE,
-    crate::storage::families::core_policy(
+    crate::storage::families::default_policy(
       crate::storage::families::FamilyContest::MonotoneMax,
       crate::storage::families::FamilyCleanup::StoreHygiene,
     ),

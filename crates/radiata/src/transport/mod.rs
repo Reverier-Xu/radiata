@@ -7,7 +7,7 @@
 //! name is the resolution key, and the extension registry is the single
 //! map from scheme name to implementation. Callers register custom media
 //! (an ESP-NOW radio, an 802.11 link, a serial bus) through
-//! [`crate::TransportProvider`]; the official transports cover the
+//! [`crate::TransportProvider`]; the builtin transports cover the
 //! ordinary deployment space and are installed by the registry's explicit
 //! default path under their scheme names, with no privilege over a
 //! caller registration:

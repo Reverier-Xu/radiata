@@ -548,7 +548,7 @@ fn builtin_tag(
 /// canonical node order. It is the default lane for label-addressed
 /// delivery: the node builder installs it under its well-known tag, and a
 /// caller that wants a different selection rule registers their own
-/// [`LoadBalancingPolicy`] and names that tag; official and
+/// [`LoadBalancingPolicy`] and names that tag; builtin and
 /// caller policies have no functional difference.
 #[derive(Debug, Default)]
 pub struct DefaultLoadBalancer;
@@ -1798,7 +1798,7 @@ mod tests {
   }
 
   /// The default path installs the built-in load balancer under its
-  /// well-known tag, and that official policy selects the first matching
+  /// well-known tag, and that builtin policy selects the first matching
   /// candidate in canonical node order.
   #[tokio::test]
   async fn register_default_installs_the_first_match_load_balancer() -> Result<()> {

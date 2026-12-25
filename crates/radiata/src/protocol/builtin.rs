@@ -37,7 +37,7 @@
 //!   TLS/WebSocket protocol, not the key.
 //! - `status` - observability counter names.
 //! - `events` - caller-owned tag-keyed event-channel keys; the crate publishes
-//!   no tagged events of its own (the official events are the sealed event
+//!   no tagged events of its own (the builtin events are the sealed event
 //!   types).
 //! - `resources` - reserved resource label keys (resource *names* are
 //!   caller-chosen and never built in).
@@ -499,7 +499,7 @@ mod tests {
         .collect()
     );
 
-    let tasks: BTreeSet<String> = crate::task::core_task_policies()
+    let tasks: BTreeSet<String> = crate::task::builtin_task_policies()
       .map(|(kind, _)| kind.as_str().to_owned())
       .collect();
     assert_eq!(
@@ -595,7 +595,7 @@ mod tests {
     assert!(inventory(CATEGORY_LABELS).is_empty());
 
     // The crate publishes no tagged events of its own: the category is
-    // caller-owned (the official events are the sealed event types).
+    // caller-owned (the builtin events are the sealed event types).
     assert!(inventory(CATEGORY_EVENTS).is_empty());
   }
 

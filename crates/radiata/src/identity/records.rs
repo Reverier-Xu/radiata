@@ -92,7 +92,7 @@ pub(crate) const FAMILIES: &[families::MetadataFamily] = &[
   families::MetadataFamily::new(
     families::MetadataDomain::Identity,
     LOCAL_IDENTITY_NAMESPACE,
-    families::core_policy(
+    families::default_policy(
       families::FamilyContest::GuardedSingleRecord,
       families::FamilyCleanup::StoreHygiene,
     ),
@@ -100,7 +100,7 @@ pub(crate) const FAMILIES: &[families::MetadataFamily] = &[
   families::MetadataFamily::new(
     families::MetadataDomain::Identity,
     IDENTITY_BINDING_NAMESPACE,
-    families::core_policy(
+    families::default_policy(
       families::FamilyContest::GuardedSingleRecord,
       families::FamilyCleanup::LeaveWipe,
     ),
@@ -108,7 +108,7 @@ pub(crate) const FAMILIES: &[families::MetadataFamily] = &[
   families::MetadataFamily::new(
     families::MetadataDomain::Identity,
     CREDENTIAL_USE_NAMESPACE,
-    families::core_policy(
+    families::default_policy(
       families::FamilyContest::GuardedSingleRecord,
       families::FamilyCleanup::LeaveWipe,
     ),
@@ -116,7 +116,7 @@ pub(crate) const FAMILIES: &[families::MetadataFamily] = &[
   families::MetadataFamily::new(
     families::MetadataDomain::Identity,
     MERGE_GRANT_NAMESPACE,
-    families::core_policy(
+    families::default_policy(
       families::FamilyContest::GuardedSingleRecord,
       families::FamilyCleanup::LeaveWipe,
     ),
@@ -124,7 +124,7 @@ pub(crate) const FAMILIES: &[families::MetadataFamily] = &[
   families::MetadataFamily::new(
     families::MetadataDomain::KeyIntent,
     KEY_CREATION_INTENT_NAMESPACE,
-    families::core_policy(
+    families::default_policy(
       families::FamilyContest::GuardedSingleRecord,
       families::FamilyCleanup::ProviderDeletionFlow,
     ),
@@ -132,7 +132,7 @@ pub(crate) const FAMILIES: &[families::MetadataFamily] = &[
   families::MetadataFamily::new(
     families::MetadataDomain::KeyIntent,
     KEY_DELETION_INTENT_NAMESPACE,
-    families::core_policy(
+    families::default_policy(
       families::FamilyContest::GuardedSingleRecord,
       families::FamilyCleanup::ProviderDeletionFlow,
     ),
@@ -140,7 +140,7 @@ pub(crate) const FAMILIES: &[families::MetadataFamily] = &[
   families::MetadataFamily::new(
     families::MetadataDomain::KeyIntent,
     KEY_DELETED_NAMESPACE,
-    families::core_policy(
+    families::default_policy(
       families::FamilyContest::GuardedSingleRecord,
       families::FamilyCleanup::ProviderDeletionFlow,
     ),

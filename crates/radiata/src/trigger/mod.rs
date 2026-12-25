@@ -102,7 +102,7 @@ impl crate::operation::Event for TriggerFired {}
 pub(crate) const FAMILIES: &[families::MetadataFamily] = &[families::MetadataFamily::new(
   families::MetadataDomain::Node,
   TRIGGER_NAMESPACE,
-  families::core_policy(
+  families::default_policy(
     families::FamilyContest::GuardedSingleRecord,
     families::FamilyCleanup::StoreHygiene,
   ),

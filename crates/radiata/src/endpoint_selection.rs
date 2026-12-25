@@ -1,5 +1,5 @@
 //! The endpoint-selection seam: one policy interface that decides which
-//! published endpoint a member dial lands on, with the three official
+//! published endpoint a member dial lands on, with the three builtin
 //! built-ins installed by the extension registry's default pass and the
 //! per-member rotation state every dial plane shares.
 //!

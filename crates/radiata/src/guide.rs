@@ -501,7 +501,7 @@
 //! the first matching candidate: the default lane for label-addressed
 //! delivery, installed by the same default path as the routing policies.
 //! A different selection rule (spread the load, prefer a same-zone peer)
-//! is one registration away, and official and caller policies have no
+//! is one registration away, and builtin and caller policies have no
 //! functional difference:
 //!
 //! ```
@@ -792,7 +792,7 @@
 //! [`ExtensionRegistry::register_signature_scheme`](crate::ExtensionRegistry::register_signature_scheme)
 //! or
 //! [`ExtensionRegistry::register_kem_scheme`](crate::ExtensionRegistry::register_kem_scheme).
-//! The official `radiata.woooo.tech/` algorithm domain is reserved for the
+//! The builtin `radiata.woooo.tech/` algorithm domain is reserved for the
 //! built-in schemes. Custom signature algorithms require a matching
 //! [`KeyProvider`](crate::extension::KeyProvider) implementation for custody;
 //! the protocol layer dispatches signature verification and record binding

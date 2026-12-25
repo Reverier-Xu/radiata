@@ -62,7 +62,7 @@ impl NodeBuilder {
 
   pub async fn start(self) -> Result<NodeHandle> {
     let mut extensions = self.extensions;
-    // The official transports, core routing policies, the built-in load
+    // The builtin transports, builtin routing policies, the built-in load
     // balancer, and the core feature definitions are installed explicitly.
     // The transports keep their own insertion rule (an explicit
     // registration survives the default pass); a caller claim on a core

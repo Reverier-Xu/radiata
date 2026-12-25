@@ -1,15 +1,15 @@
-//! Caller-registered transport over an official scheme name: integration
+//! Caller-registered transport over a builtin scheme name: integration
 //! lane.
 //!
 //! Proves there is no transport privilege: one in-memory hub medium
 //! implements [`radiata::TransportProvider`] and registers under the
-//! official `wss` scheme name through [`radiata::ExtensionRegistry::
+//! builtin `wss` scheme name through [`radiata::ExtensionRegistry::
 //! register_transport`] on every node. The registration lands before the
-//! registry's default path runs, so it occupies the name and the official
+//! registry's default path runs, so it occupies the name and the builtin
 //! WSS transport never installs; the `wss://` selector is then served end
 //! to end by the caller's implementation (an in-memory bus no built-in
 //! transport could ever reach), and two real nodes complete a full secure
-//! merge addressed by the official URL form. The control case proves the
+//! merge addressed by the builtin URL form. The control case proves the
 //! opposite direction: with no competing registration, the same flow over
 //! `tls://` is carried by the built-in transport.
 
@@ -29,8 +29,8 @@ mod common;
 use common::{MemoryStorageFactory, ScriptedKeys};
 
 /// Routes inbound streams from dialers to bound listeners by canonical
-/// endpoint text. A registration under an official scheme name receives
-/// the official URL form (`wss://host:port`), so the medium keys its
+/// endpoint text. A registration under a builtin scheme name receives
+/// the builtin URL form (`wss://host:port`), so the medium keys its
 /// routing table on the canonical text and interprets the host and port
 /// itself: here the address names a hub destination.
 #[derive(Debug, Default)]
@@ -237,16 +237,16 @@ async fn merge_over(
   )
 }
 
-/// A caller registration under an official scheme name serves the
-/// official selector end to end: both nodes claim `wss` before start, the
-/// default path skips the official transport, and a full secure merge
-/// over the official `wss://` address form completes through the caller's
+/// A caller registration under a builtin scheme name serves the
+/// builtin selector end to end: both nodes claim `wss` before start, the
+/// default path skips the builtin transport, and a full secure merge
+/// over the builtin `wss://` address form completes through the caller's
 /// implementation. The hub has no sockets, so the built-in WSS transport
 /// could not have carried any part of the session: the dial and the
 /// listen both resolved to the caller's transport, with no specialization
 /// in either direction.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn caller_registration_serves_the_official_scheme_over_the_caller_medium() {
+async fn caller_registration_serves_the_builtin_scheme_over_the_caller_medium() {
   let hub = Arc::new(Hub::default());
   let receiver = start_override_node(&hub, 30_000).await;
   let joiner = start_override_node(&hub, 40_000).await;

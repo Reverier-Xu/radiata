@@ -5,7 +5,7 @@
 //! that protocol tag, alongside caller registration of feature
 //! definitions, load-balancing policies, and next-hop routing policies,
 //! and caller registration of transport providers. The registry is born
-//! empty: [`ExtensionRegistry::register_default`] installs the official
+//! empty: [`ExtensionRegistry::register_default`] installs the builtin
 //! transports, the core routing policies, the built-in load balancer, and
 //! the core feature definitions explicitly, and the node builder calls it
 //! by default. Core protocol
@@ -27,7 +27,7 @@ use crate::{
   endpoint_selection::{OutcomeWeightedPolicy, PreferenceOrderPolicy, PublishedOrderPolicy},
   protocol::{feature::builtin_definitions, tag::require_caller_domain},
   routing::{DefaultLoadBalancer, DefaultNextHop, RoutingRegistry},
-  task::{TaskReconcilerRegistration, core_task_policies},
+  task::{TaskReconcilerRegistration, builtin_task_policies},
   transport::{
     TransportName, TransportProvider,
     registry::{Transport, TransportRegistry},
@@ -79,7 +79,7 @@ pub struct ExtensionRegistry {
   features: Mutex<BTreeMap<FeatureTag, FeatureDefinition>>,
   protocols: RwLock<BTreeMap<ProtocolTag, Arc<ProtocolRegistration>>>,
   /// The transport map: its own registry owns selector resolution,
-  /// official defaults, and caller registrations.
+  /// builtin defaults, and caller registrations.
   transports: TransportRegistry,
   /// The routing map: its own registry owns the next-hop and stream
   /// routing policies, including the core defaults.
@@ -93,9 +93,9 @@ pub struct ExtensionRegistry {
 }
 
 impl Default for ExtensionRegistry {
-  /// The empty registry: every official and caller entry is registered
+  /// The empty registry: every builtin and caller entry is registered
   /// explicitly. [`ExtensionRegistry::register_default`] installs the
-  /// official transports, the core routing policies, the built-in load
+  /// builtin transports, the builtin routing policies, the built-in load
   /// balancer, and the core feature definitions; the node builder calls
   /// it by default.
   fn default() -> Self {
@@ -119,10 +119,10 @@ impl ExtensionRegistry {
     Self::default()
   }
 
-  /// Installs the official transports, the core routing policies, the
+  /// Installs the builtin transports, the builtin routing policies, the
   /// built-in load balancer, the core feature definitions, and the core
   /// verbs' execution policies explicitly. The node builder calls this
-  /// by default, so an ordinary node keeps resolving every official
+  /// by default, so an ordinary node keeps resolving every builtin
   /// scheme and feature; a caller that builds its own registry sees
   /// exactly what it registered. The transports keep their own insertion
   /// rule (an explicit registration survives the default pass); every
@@ -148,7 +148,7 @@ impl ExtensionRegistry {
     for definition in builtin_definitions()? {
       self.register_core_feature(definition)?;
     }
-    self.register_core_task_policies()?;
+    self.register_builtin_task_policies()?;
     {
       let mut policies = self
         .endpoint_policies
@@ -177,7 +177,7 @@ impl ExtensionRegistry {
   }
 
   /// Registers one caller-provided signature algorithm implementation under
-  /// its own algorithm identifier. The official `radiata.woooo.tech/`
+  /// its own algorithm identifier. The builtin `radiata.woooo.tech/`
   /// algorithm domain is reserved for the crate's built-in schemes.
   pub fn register_signature_scheme(
     &mut self, value: Arc<dyn SignatureScheme>,
@@ -199,7 +199,7 @@ impl ExtensionRegistry {
   }
 
   /// Registers one core (runtime-owned) feature definition. Crate-private:
-  /// the default path owns the official definitions, and a caller
+  /// the default path owns the builtin definitions, and a caller
   /// registration under the built-in domain stays refused.
   pub(crate) fn register_core_feature(&mut self, value: FeatureDefinition) -> Result<()> {
     let mut features = self
@@ -214,7 +214,7 @@ impl ExtensionRegistry {
   /// contract fingerprint joins the node's negotiation registry, so its
   /// exact digest is offered and intersected at handshake time. A
   /// duplicate tag is a conflict; the built-in domain stays reserved for
-  /// the official definitions the default path installs.
+  /// the builtin definitions the default path installs.
   pub fn register_feature(&mut self, value: FeatureDefinition) -> Result<&mut Self> {
     require_caller_domain(
       value.tag().domain(),
@@ -236,7 +236,7 @@ impl ExtensionRegistry {
   }
 
   /// The registered feature definitions in canonical tag order: the
-  /// official definitions installed by [`ExtensionRegistry::register_default`]
+  /// builtin definitions installed by [`ExtensionRegistry::register_default`]
   /// and every caller registration.
   pub(crate) fn feature_definitions(&self) -> Vec<FeatureDefinition> {
     self
@@ -248,7 +248,7 @@ impl ExtensionRegistry {
 
   /// The exact negotiation digest of one feature tag (the digest offered
   /// and intersected at handshake time): the registered definition, with
-  /// no hidden official fallback.
+  /// no hidden builtin fallback.
   pub(crate) fn feature_digest(&self, tag: &FeatureTag) -> Option<Digest> {
     self
       .features
@@ -261,16 +261,16 @@ impl ExtensionRegistry {
   /// Registers one caller-defined transport under its addressing scheme
   /// name (the protocol prefix of the endpoint form `<name>://<opaque>`).
   /// The name is unique per node: a duplicate, a reserved name, or any
-  /// other conflict is rejected before use. The official scheme names are
+  /// other conflict is rejected before use. The builtin scheme names are
   /// ordinary registry names: a name claimed here before
   /// [`ExtensionRegistry::register_default`] runs occupies it, and the
   /// default path skips that scheme: the claimant's implementation serves
-  /// the official URL form with no specialization. After the default path
+  /// the builtin URL form with no specialization. After the default path
   /// has run the name is taken, so the same claim is a `Conflict`.
   ///
   /// This seam carries no reserved-domain check by design: a transport
   /// name is a bare scheme name, not a domain-qualified tag, and the
-  /// official scheme names are ordinary claimable registry names (the
+  /// builtin scheme names are ordinary claimable registry names (the
   /// reserved-name rule lives in [`TransportName::parse`]).
   ///
   /// This is the public extension surface of the transport layer: the
@@ -287,7 +287,7 @@ impl ExtensionRegistry {
   }
 
   /// Registers one transport implementation under a scheme name.
-  /// Test-only: the default path owns the official registrations in
+  /// Test-only: the default path owns the builtin registrations in
   /// production.
   #[cfg(test)]
   pub(crate) fn register_named_transport(
@@ -297,7 +297,7 @@ impl ExtensionRegistry {
     Ok(self)
   }
 
-  /// Resolves one endpoint's scheme name through the map: the official
+  /// Resolves one endpoint's scheme name through the map: the builtin
   /// transports and every caller-registered transport provider merge
   /// into one resolution namespace, and a name that resolves to nothing
   /// fails typed here at dial or listen time (endpoint parsing is purely
@@ -598,16 +598,16 @@ impl ExtensionRegistry {
 
   /// Declares the core verbs' execution policies onto the reconciler
   /// registration channel (see
-  /// [`crate::task::core_task_policies`]): policy-only records (the
+  /// [`crate::task::builtin_task_policies`]): policy-only records (the
   /// core effects are the runtime's own closures, never registered
   /// reconcilers), and never replacing an existing entry, like every
   /// other default.
-  pub(crate) fn register_core_task_policies(&mut self) -> Result<()> {
+  pub(crate) fn register_builtin_task_policies(&mut self) -> Result<()> {
     let mut reconcilers = self
       .task_reconcilers
       .lock()
       .map_err(|_| Error::poisoned("extension registry"))?;
-    for (kind, policy) in core_task_policies() {
+    for (kind, policy) in builtin_task_policies() {
       reconcilers
         .entry(kind.tag().clone())
         .or_insert(super::task::TaskReconcilerRegistration {
@@ -855,7 +855,7 @@ mod tests {
   }
 
   #[test]
-  fn register_default_installs_official_features_and_refuses_caller_builtin_definitions() {
+  fn register_default_installs_builtin_features_and_refuses_caller_builtin_definitions() {
     let mut registry = ExtensionRegistry::new();
     assert!(registry.feature_definitions().is_empty());
     registry.register_default().unwrap();
@@ -864,7 +864,7 @@ mod tests {
       crate::protocol::feature::builtin_definitions()
         .unwrap()
         .len(),
-      "the default path installs every official feature definition"
+      "the default path installs every builtin feature definition"
     );
 
     let builtin = FeatureDefinition::new(

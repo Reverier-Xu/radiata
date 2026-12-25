@@ -63,7 +63,7 @@ pub(crate) const FAMILIES: &[crate::storage::families::MetadataFamily] =
   &[crate::storage::families::MetadataFamily::new(
     crate::storage::families::MetadataDomain::Receipt,
     PENDING_NAMESPACE,
-    crate::storage::families::core_policy(
+    crate::storage::families::default_policy(
       crate::storage::families::FamilyContest::GuardedSingleRecord,
       crate::storage::families::FamilyCleanup::StorageInternal,
     ),

@@ -63,7 +63,7 @@ crate::task::declare_core_tasks! {
 pub(crate) const FAMILIES: &[families::MetadataFamily] = &[families::MetadataFamily::new(
   families::MetadataDomain::Route,
   TRACE_NAMESPACE,
-  families::core_policy(
+  families::default_policy(
     families::FamilyContest::GuardedSingleRecord,
     families::FamilyCleanup::LeaveWipe,
   ),

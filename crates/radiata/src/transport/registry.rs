@@ -2,7 +2,7 @@
 //! transport implementation.
 //!
 //! A registered [`Transport`] owns the listener/connection lifecycle for
-//! one addressing scheme name; the map merges the official transports
+//! one addressing scheme name; the map merges the builtin transports
 //! (direct TLS, WebSocket, plaintext TCP) with every caller-registered
 //! transport provider into one name-keyed namespace, and a dial or bind
 //! resolves its implementation from the endpoint's scheme name alone:
@@ -13,12 +13,12 @@
 //!
 //! The registry itself holds no hidden entries: [`TransportRegistry::new`]
 //! starts empty and [`TransportRegistry::register_default`] installs the
-//! official transports explicitly, under their scheme names like any
+//! builtin transports explicitly, under their scheme names like any
 //! caller registration. The node builder calls the default path, so an
-//! ordinary node still resolves every official scheme, while a caller
+//! ordinary node still resolves every builtin scheme, while a caller
 //! that builds its own registry sees exactly what it registered, and a
-//! caller that claims an official scheme name before the default path
-//! runs serves its own implementation in place of the official one, with
+//! caller that claims a builtin scheme name before the default path
+//! runs serves its own implementation in place of the builtin one, with
 //! no specialization either way.
 //!
 //! ## Writing a transport provider
@@ -49,13 +49,13 @@
 //!   inside the stream implementation); core never assumes it.
 //!
 //! A provider registers under an addressing scheme name it owns
-//! (`ExtensionRegistry::register_transport`). The official scheme names
+//! (`ExtensionRegistry::register_transport`). The builtin scheme names
 //! are ordinary registry names: a caller may claim one before the
 //! default path runs and serve the selector with its own implementation,
 //! with identical functionality and no special-casing in either
 //! direction.
 //!
-//! The official WSS transport is registered by the default path alongside
+//! The builtin WSS transport is registered by the default path alongside
 //! the direct-TLS default and the plaintext TCP transport; see the
 //! individual modules for when each applies.
 
@@ -81,7 +81,7 @@ use crate::{
 /// The admission plane consumes this declaration: a peer-addressed medium
 /// charges each accepted connection to its peer address and fails closed
 /// when the address is missing, while an addressless medium shares one
-/// bucket per transport class. Official and caller-defined transports
+/// bucket per transport class. Builtin and caller-defined transports
 /// declare the same value, so neither class carries a hidden privilege.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -102,7 +102,7 @@ pub enum TransportAdmission {
 /// [`TransportAdmission::PeerAddressed`] returns [`AcceptedStream::with_peer`];
 /// an addressless provider returns [`AcceptedStream::new`]. The adapter
 /// enforces the declaration: a peer-addressed medium that reports no
-/// address fails admission closed exactly like an official transport
+/// address fails admission closed exactly like a builtin transport
 /// whose kernel accept could not report one.
 #[derive(Debug)]
 pub struct AcceptedStream {
@@ -162,13 +162,13 @@ pub(crate) trait TransportListener: fmt::Debug + Send + Sync + 'static {
 /// crate's framed [`Connection`]; every dial and bind flows through this
 /// boundary, so configured attempts are observable and bounded here.
 ///
-/// This is the internal boundary: the official transports implement it
+/// This is the internal boundary: the builtin transports implement it
 /// directly, and every caller-registered [`TransportProvider`] is wrapped
 /// into it by [`TransportProviderAdapter`]. Callers never implement this
 /// trait; the public extension surface is [`TransportProvider`].
 pub(crate) trait Transport: fmt::Debug + Send + Sync + 'static {
   /// The admission state this transport declares: whether its medium
-  /// attributes accepted connections to peer addresses. Official
+  /// attributes accepted connections to peer addresses. Builtin
   /// transports declare the same value a caller-defined provider can.
   fn admission(&self) -> TransportAdmission;
 
@@ -176,7 +176,7 @@ pub(crate) trait Transport: fmt::Debug + Send + Sync + 'static {
   fn bind(&self, endpoint: Endpoint) -> BoxFuture<'static, Result<Box<dyn TransportListener>>>;
 
   /// Connects to `endpoint`. The transport owns its own channel
-  /// establishment: the official TLS transports always dial with the
+  /// establishment: the builtin TLS transports always dial with the
   /// merge-mode client configuration, whose TLS 1.3 signature validation
   /// stays unconditional while the session handshake's identity proofs
   /// authenticate the peer.
@@ -217,16 +217,16 @@ pub trait ProviderListener: fmt::Debug + Send + Sync + 'static {
 /// A caller-defined transport for one medium: the public extension
 /// surface of the crate's transport layer.
 ///
-/// Implement this trait to bridge a medium the official transports do not
+/// Implement this trait to bridge a medium the builtin transports do not
 /// cover (an ESP-NOW radio, an 802.11 link, a serial bus, a tunneled
 /// socket) and register it under an addressing scheme name you own
 /// (`ExtensionRegistry::register_transport`). A name is addressed with
 /// the canonical form `<name>://<opaque>`, where the opaque address
 /// grammar is yours: the endpoint hands it to you verbatim through
 /// [`TransportProvider::connect`] and [`ProviderListener::local_endpoint`].
-/// The official scheme names (`tls`, `wss`, `tcp`) are ordinary registry
+/// The builtin scheme names (`tls`, `wss`, `tcp`) are ordinary registry
 /// names: a name claimed before the registry's default path runs serves
-/// the claimant's implementation over the official URL form, with no
+/// the claimant's implementation over the builtin URL form, with no
 /// specialization in either direction.
 ///
 /// Core wraps every stream you produce in the crate's framing: bounded
@@ -241,7 +241,7 @@ pub trait TransportProvider: fmt::Debug + Send + Sync + 'static {
   /// A medium that attributes connections to peer addresses declares
   /// [`TransportAdmission::PeerAddressed`] and returns the address from
   /// [`ProviderListener::accept`]; a missing address then fails admission
-  /// closed, exactly like an official transport.
+  /// closed, exactly like a builtin transport.
   fn admission(&self) -> TransportAdmission {
     TransportAdmission::Addressless
   }
@@ -269,7 +269,7 @@ pub(crate) struct TransportProviderAdapter {
   binding: [u8; CHANNEL_BINDING_LEN],
   /// The provider's declared admission state, carried unchanged into the
   /// internal [`Transport`] boundary so the admission plane reads one
-  /// declaration for official and caller-defined transports alike.
+  /// declaration for builtin and caller-defined transports alike.
   admission: TransportAdmission,
 }
 
@@ -368,7 +368,7 @@ impl TransportListener for ProviderListenerAdapter {
     Box::pin(async move {
       let accepted = self.inner.accept().await?;
       let (stream, peer_addr) = accepted.into_parts();
-      // Evaluated after the medium accept, exactly like the official
+      // Evaluated after the medium accept, exactly like the builtin
       // listeners. The session handshake's identity proofs carry
       // authentication over the medium.
       let hint = hint();
@@ -393,9 +393,9 @@ impl TransportListener for ProviderListenerAdapter {
 }
 
 /// The node-local transport map: the single resolution namespace for the
-/// official transports and every caller-registered transport provider.
+/// builtin transports and every caller-registered transport provider.
 ///
-/// The map is born empty. [`Self::register_default`] installs the official
+/// The map is born empty. [`Self::register_default`] installs the builtin
 /// transports explicitly under their scheme names, skipping a name a
 /// caller already claimed; every other entry arrives through an explicit
 /// registration call.
@@ -412,7 +412,7 @@ impl TransportRegistry {
     }
   }
 
-  /// Installs every official transport under its canonical scheme name.
+  /// Installs every builtin transport under its canonical scheme name.
   /// An already-occupied name (a caller registration that claimed the
   /// name first) is left untouched, so the default path never replaces
   /// an explicit decision. Idempotent.
@@ -422,7 +422,7 @@ impl TransportRegistry {
       self
         .transports
         .entry(name)
-        .or_insert_with(|| official_transport(scheme));
+        .or_insert_with(|| builtin_transport(scheme));
     }
     Ok(self)
   }
@@ -443,7 +443,7 @@ impl TransportRegistry {
   }
 
   /// Registers one transport implementation under a scheme name.
-  /// Test-only: the default path owns the official registrations in
+  /// Test-only: the default path owns the builtin registrations in
   /// production.
   #[cfg(test)]
   pub(crate) fn register_named_transport(
@@ -453,7 +453,7 @@ impl TransportRegistry {
     Ok(self)
   }
 
-  /// Resolves one endpoint's scheme name through the map: the official
+  /// Resolves one endpoint's scheme name through the map: the builtin
   /// transports and every caller-registered transport provider merge
   /// into one resolution namespace, and a name that resolves to nothing
   /// fails typed here, naming the scheme (the error context carries the
@@ -494,10 +494,10 @@ impl fmt::Debug for TransportRegistry {
   }
 }
 
-/// The official transport implementation for one scheme. A new scheme
+/// The builtin transport implementation for one scheme. A new scheme
 /// forces a compile error here, so it cannot join `TransportScheme::ALL`
 /// without an implementation and a default registration.
-fn official_transport(scheme: TransportScheme) -> Arc<dyn Transport> {
+fn builtin_transport(scheme: TransportScheme) -> Arc<dyn Transport> {
   match scheme {
     TransportScheme::Tls => Arc::new(TlsTransport::new()),
     TransportScheme::Wss => Arc::new(WssTransport::new()),
@@ -549,10 +549,10 @@ mod tests {
   }
 
   #[test]
-  fn selector_resolution_merges_officials_and_customs_into_one_namespace() {
+  fn selector_resolution_merges_builtins_and_customs_into_one_namespace() {
     let mut registry = ExtensionRegistry::new();
     registry.register_default().unwrap();
-    // Every official scheme name resolves.
+    // Every builtin scheme name resolves.
     for scheme in TransportScheme::ALL {
       assert!(
         registry
@@ -599,33 +599,33 @@ mod tests {
 
   // ---- The default path's first-come rule ----
 
-  /// The official scheme names carry no privilege: a caller registration
-  /// under an official name before the default path runs occupies the
+  /// The builtin scheme names carry no privilege: a caller registration
+  /// under a builtin name before the default path runs occupies the
   /// name, and the default path skips it: the caller's implementation
-  /// serves the official selector, with the same adapter treatment as
+  /// serves the builtin selector, with the same adapter treatment as
   /// any other registration.
   #[test]
-  fn a_caller_claimed_official_name_keeps_the_default_path_out() {
+  fn a_caller_claimed_builtin_name_keeps_the_default_path_out() {
     let mut registry = ExtensionRegistry::new();
     registry
       .register_transport(transport_name("wss"), Arc::new(test_wire()))
       .unwrap();
     registry.register_default().unwrap();
     // The claimed name still resolves to the caller's adapter (an
-    // addressless medium), while the untouched schemes seed the official
+    // addressless medium), while the untouched schemes seed the builtin
     // transports (peer-addressed media).
     let claimed = registry.resolve_transport(&transport_name("wss")).unwrap();
     assert_eq!(claimed.admission(), TransportAdmission::Addressless);
     for scheme in [TransportScheme::Tls, TransportScheme::Tcp] {
-      let official = registry
+      let builtin = registry
         .resolve_transport(&TransportName::from_scheme(scheme))
         .unwrap();
-      assert_eq!(official.admission(), TransportAdmission::PeerAddressed);
+      assert_eq!(builtin.admission(), TransportAdmission::PeerAddressed);
     }
   }
 
   /// Registration is insertion-once: once the default path has installed
-  /// the official transports, the scheme name is taken and a caller
+  /// the builtin transports, the scheme name is taken and a caller
   /// registration for it is a typed `Conflict`.
   #[test]
   fn a_caller_registration_after_the_default_path_conflicts() {
@@ -637,14 +637,14 @@ mod tests {
     assert_eq!(error.kind(), ErrorKind::Conflict);
   }
 
-  /// A caller registration under an official scheme name carries a full
-  /// dial over the official URL form: the registry resolves `wss://`
+  /// A caller registration under a builtin scheme name carries a full
+  /// dial over the builtin URL form: the registry resolves `wss://`
   /// addresses to the caller's implementation, and a framed message
-  /// round-trips over the caller's medium. An official WSS transport
+  /// round-trips over the caller's medium. A builtin WSS transport
   /// could not deliver this connection: success alone proves the
   /// caller's implementation handled the dial with no specialization.
   #[tokio::test]
-  async fn caller_registration_under_an_official_name_carries_the_dial() {
+  async fn caller_registration_under_a_builtin_name_carries_the_dial() {
     let mut registry = ExtensionRegistry::new();
     registry
       .register_transport(transport_name("wss"), Arc::new(test_wire()))
@@ -668,17 +668,17 @@ mod tests {
   }
 
   /// A caller-registered TLS-class transport (its own TLS 1.3 stack over
-  /// its own medium) reaches exactly the official connection contract:
+  /// its own medium) reaches exactly the builtin connection contract:
   /// the same adapter framing, the same frame rules, a channel binding
   /// equal on both sides, and a framed message round-trip. This is the
-  /// no-downgrade verification from the other side too: the official TLS
+  /// no-downgrade verification from the other side too: the builtin TLS
   /// transports dial with the merge-mode client configuration
   /// unconditionally (no dial carries a trust intent, no registration
-  /// replaces them through a special path), so an official TLS connection
+  /// replaces them through a special path), so a builtin TLS connection
   /// always carries its TLS 1.3 exporter binding, and a custom TLS medium
   /// gets the identical connection treatment as every other transport.
   #[tokio::test]
-  async fn a_custom_tls_class_transport_matches_the_official_connection_contract() {
+  async fn a_custom_tls_class_transport_matches_the_builtin_connection_contract() {
     let certificate = crate::transport::cert::EphemeralCertificate::generate(
       &crate::transport::testing::SeedEntropy(7),
     )
@@ -909,7 +909,7 @@ mod tests {
       let bus = Arc::clone(&self.0);
       Box::pin(async move {
         // The address grammar is the provider's own: a custom form
-        // carries an opaque address, an official scheme name carries the
+        // carries an opaque address, a builtin scheme name carries the
         // canonical host:port form. Either way the canonical endpoint
         // text identifies the destination (parsing rejected the
         // malformed forms), and this single-destination loopback bus
@@ -1082,7 +1082,7 @@ mod tests {
     assert_eq!(message.body, b"ping");
   }
 
-  // ---- The official transports are registered explicitly -------
+  // ---- The builtin transports are registered explicitly -------
 
   #[test]
   fn transport_registry_starts_empty_and_register_default_installs_every_scheme() {
@@ -1092,7 +1092,7 @@ mod tests {
         registry
           .resolve_transport(&TransportName::from_scheme(scheme))
           .is_err(),
-        "a fresh registry holds no hidden official transport"
+        "a fresh registry holds no hidden builtin transport"
       );
     }
     registry.register_default().unwrap();
@@ -1109,9 +1109,9 @@ mod tests {
   }
 
   #[test]
-  fn official_transports_declare_peer_addressed_admission() {
+  fn builtin_transports_declare_peer_addressed_admission() {
     for scheme in TransportScheme::ALL {
-      let transport = super::official_transport(scheme);
+      let transport = super::builtin_transport(scheme);
       assert_eq!(transport.admission(), TransportAdmission::PeerAddressed);
     }
   }

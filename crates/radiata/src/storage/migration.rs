@@ -19,7 +19,7 @@ pub(crate) const SCHEMA_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/store-
 pub(crate) const FAMILIES: &[families::MetadataFamily] = &[families::MetadataFamily::new(
   families::MetadataDomain::Schema,
   SCHEMA_NAMESPACE,
-  families::core_policy(
+  families::default_policy(
     families::FamilyContest::GuardedSingleRecord,
     families::FamilyCleanup::StorageInternal,
   ),

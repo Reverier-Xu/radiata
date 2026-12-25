@@ -350,7 +350,7 @@ pub(crate) async fn spawn_runtime(
   // registry) is a typed start() error, never a running node that
   // silently stopped. The registry holds exactly the definitions installed
   // by `ExtensionRegistry::register_default` plus every caller
-  // registration; there is no hidden official fallback.
+  // registration; there is no hidden builtin fallback.
   let definitions = dependencies.extensions.feature_definitions();
   // The merged registry is shared with the session driver (Arc): the same
   // set that built the node offer drives every handshake selection, so
@@ -2316,7 +2316,7 @@ pub(crate) mod test_support {
     let mut extensions = ExtensionRegistry::new();
     // Caller extensions first, then the explicit default path: the same
     // order the node builder applies, so a caller override or a
-    // caller-claimed next-hop tag wins over the official entry.
+    // caller-claimed next-hop tag wins over the builtin entry.
     prepare(&mut extensions);
     extensions.register_default().unwrap();
     let extensions = Arc::new(extensions);

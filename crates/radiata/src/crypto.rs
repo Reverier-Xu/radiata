@@ -24,9 +24,9 @@ use crate::{
   error::{Error, ProviderErrorContext, ProviderErrorKind},
 };
 
-/// The official ML-DSA-65 signature algorithm identifier.
+/// The builtin ML-DSA-65 signature algorithm identifier.
 pub const ML_DSA_65_ALGORITHM: &str = "radiata.woooo.tech/crypto/ml-dsa-65";
-/// The official ML-KEM-768 key-encapsulation algorithm identifier.
+/// The builtin ML-KEM-768 key-encapsulation algorithm identifier.
 pub const ML_KEM_768_ALGORITHM: &str = "radiata.woooo.tech/crypto/ml-kem-768";
 
 const SIGNATURE_ALGORITHM_MAX_LEN: usize = 128;
@@ -420,7 +420,7 @@ fn scheme_error(context: ProviderErrorContext) -> Error {
 /// Cloning the registry shares one underlying table, so every subsystem
 /// sees the same registrations. As with [`crate::ExtensionRegistry`], the
 /// registry is born empty and [`Self::register_default`] installs the
-/// official implementations explicitly.
+/// builtin implementations explicitly.
 #[derive(Clone)]
 pub struct CryptoRegistry {
   signatures: Arc<RwLock<BTreeMap<SignatureAlgorithmId, Arc<dyn SignatureScheme>>>>,
@@ -442,7 +442,7 @@ impl Default for CryptoRegistry {
 }
 
 impl CryptoRegistry {
-  /// An empty registry: every official and caller scheme is registered
+  /// An empty registry: every builtin and caller scheme is registered
   /// explicitly.
   pub fn new() -> Self {
     Self {
@@ -451,9 +451,9 @@ impl CryptoRegistry {
     }
   }
 
-  /// A registry with the official ML-DSA-65 and ML-KEM-768 schemes
+  /// A registry with the builtin ML-DSA-65 and ML-KEM-768 schemes
   /// installed. Tests and library-internal defaults use this direct
-  /// constructor; a node installs the official schemes through
+  /// constructor; a node installs the builtin schemes through
   /// [`Self::register_default`] during the extension registry's default pass.
   pub fn builtin() -> Self {
     let registry = Self::new();
@@ -468,16 +468,16 @@ impl CryptoRegistry {
     registry
   }
 
-  /// Installs the official signature and KEM schemes.
+  /// Installs the builtin signature and KEM schemes.
   pub fn register_default(&self) -> Result<()> {
     let signature: Arc<dyn SignatureScheme> = Arc::new(MlDsa65Scheme);
     let kem: Arc<dyn KemScheme> = Arc::new(MlKem768Scheme);
-    self.insert_official_signature(signature)?;
-    self.insert_official_kem(kem)?;
+    self.insert_builtin_signature(signature)?;
+    self.insert_builtin_kem(kem)?;
     Ok(())
   }
 
-  /// Registers one caller-provided signature scheme. The official domain
+  /// Registers one caller-provided signature scheme. The builtin domain
   /// `radiata.woooo.tech/` is reserved for the crate's built-in schemes.
   pub fn register_signature_scheme(&self, scheme: Arc<dyn SignatureScheme>) -> Result<()> {
     if scheme.id().as_str().starts_with(RESERVED_DOMAIN_PREFIX) {
@@ -495,7 +495,7 @@ impl CryptoRegistry {
     Ok(())
   }
 
-  /// Registers one caller-provided KEM scheme. The official domain is
+  /// Registers one caller-provided KEM scheme. The builtin domain is
   /// reserved for the crate's built-in schemes.
   pub fn register_kem_scheme(&self, scheme: Arc<dyn KemScheme>) -> Result<()> {
     if scheme.id().as_str().starts_with(RESERVED_DOMAIN_PREFIX) {
@@ -513,7 +513,7 @@ impl CryptoRegistry {
     Ok(())
   }
 
-  fn insert_official_signature(&self, scheme: Arc<dyn SignatureScheme>) -> Result<()> {
+  fn insert_builtin_signature(&self, scheme: Arc<dyn SignatureScheme>) -> Result<()> {
     let id = scheme.id().clone();
     let mut signatures = self
       .signatures
@@ -526,7 +526,7 @@ impl CryptoRegistry {
     Ok(())
   }
 
-  fn insert_official_kem(&self, scheme: Arc<dyn KemScheme>) -> Result<()> {
+  fn insert_builtin_kem(&self, scheme: Arc<dyn KemScheme>) -> Result<()> {
     let id = scheme.id().clone();
     let mut kems = self
       .kems
