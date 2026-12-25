@@ -5,16 +5,14 @@ use std::{
   time::Duration,
 };
 
+use radiata::Digest;
 use sha2::{Digest as ShaDigest, Sha256};
 
-use crate::{
-  Digest,
-  simulation::{
-    event::{DropReason, EventKey, EventLog, EventRecord, FrameId},
-    topology::{
-      AddressId, EndpointStamp, LinkKey, LinkPolicy, NodeKey, PartitionId, SimResult,
-      SimulationError, SimulationLimits, Topology,
-    },
+use crate::simulation::{
+  event::{DropReason, EventKey, EventLog, EventRecord, FrameId},
+  topology::{
+    AddressId, EndpointStamp, LinkKey, LinkPolicy, NodeKey, PartitionId, SimResult,
+    SimulationError, SimulationLimits, Topology,
   },
 };
 

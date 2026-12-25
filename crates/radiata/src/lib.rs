@@ -62,9 +62,6 @@ pub mod fuzz_adapters;
 #[cfg(test)]
 mod compatibility;
 
-#[cfg(test)]
-mod simulation;
-
 pub use api::BoxFuture;
 pub use config::{MergeAdmissionLimits, NodeConfig, RecoveryConfig, TraceMetadataLimits};
 pub use crypto::{

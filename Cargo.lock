@@ -787,6 +787,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "radiata-simulation"
+version = "0.0.3"
+dependencies = [
+ "radiata",
+ "radiata-test-support",
+ "sha2",
+]
+
+[[package]]
 name = "radiata-test-support"
 version = "0.0.3"
 dependencies = [

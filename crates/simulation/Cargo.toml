@@ -1,0 +1,16 @@
+[package]
+description  = "Deterministic simulation and failure-artifact lanes for the radiata workspace."
+edition      = { workspace = true }
+license      = { workspace = true }
+name         = "radiata-simulation"
+publish      = false
+rust-version = { workspace = true }
+version      = { workspace = true }
+
+[dependencies]
+radiata              = { path = "../radiata" }
+radiata-test-support = { workspace = true }
+sha2                 = "0.11"
+
+[lints.rust]
+unsafe_code = "forbid"

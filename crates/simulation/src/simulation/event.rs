@@ -1,8 +1,8 @@
+use radiata::Digest;
 use sha2::{Digest as ShaDigest, Sha256};
 
-use crate::{
-  Digest,
-  simulation::topology::{AddressId, LinkKey, NodeKey, PartitionId, SimResult, SimulationError},
+use crate::simulation::topology::{
+  AddressId, LinkKey, NodeKey, PartitionId, SimResult, SimulationError,
 };
 
 const EVENT_STREAM_DOMAIN: &str = "radiata.woooo.tech/simulation/event-stream/v2";
