@@ -27,7 +27,10 @@ use crate::{ErrorKind, TraceId, routing::forward::PendingAck};
 /// and every pump, hop, and read loop that resolves an entry.
 #[derive(Clone)]
 pub(crate) struct PendingAdmissions {
-  entries: Arc<Mutex<HashMap<TraceId, PendingAck>>>,
+  /// `None` reserves a retired relay's trace until its outstanding wire
+  /// acknowledgement arrives or the session ends. It counts against the
+  /// same bound but owns no sender and cannot keep the session alive.
+  entries: Arc<Mutex<HashMap<TraceId, Option<PendingAck>>>>,
   /// The concurrent-admission bound (see the module docs).
   bound: usize,
 }
@@ -55,7 +58,7 @@ impl PendingAdmissions {
     if entries.len() >= self.bound {
       return Err(ErrorKind::Overloaded);
     }
-    entries.insert(trace_id.clone(), ack);
+    entries.insert(trace_id.clone(), Some(ack));
     Ok(())
   }
 
@@ -76,7 +79,32 @@ impl PendingAdmissions {
     let Ok(mut entries) = self.entries.lock() else {
       return false;
     };
-    if matches!(entries.get(trace_id), Some(PendingAck::Relay { .. })) {
+    if matches!(entries.get(trace_id), Some(Some(PendingAck::Relay { .. }))) {
+      entries.remove(trace_id);
+      return true;
+    }
+    false
+  }
+
+  /// The open reached the wire but its hop retired before admission. The
+  /// wire ACK carries no generation, so this session cannot reuse the trace
+  /// until that ACK is accounted for.
+  pub(crate) fn retire_relay(&self, trace_id: &TraceId) -> bool {
+    let Ok(mut entries) = self.entries.lock() else {
+      return false;
+    };
+    let Some(slot @ Some(PendingAck::Relay { .. })) = entries.get_mut(trace_id) else {
+      return false;
+    };
+    *slot = None;
+    true
+  }
+
+  pub(crate) fn consume_retired(&self, trace_id: &TraceId) -> bool {
+    let Ok(mut entries) = self.entries.lock() else {
+      return false;
+    };
+    if matches!(entries.get(trace_id), Some(None)) {
       entries.remove(trace_id);
       return true;
     }
@@ -91,6 +119,7 @@ impl PendingAdmissions {
       .lock()
       .ok()
       .and_then(|mut entries| entries.remove(trace_id))
+      .flatten()
   }
 
   /// Whether the trace's pending entry is a relay: the attribution test a
@@ -103,7 +132,7 @@ impl PendingAdmissions {
       .and_then(|entries| {
         entries
           .get(trace_id)
-          .map(|entry| matches!(entry, PendingAck::Relay { .. }))
+          .map(|entry| matches!(entry, Some(PendingAck::Relay { .. })))
       })
       .unwrap_or(false)
   }
@@ -116,6 +145,7 @@ impl PendingAdmissions {
     self.entries.lock().ok().and_then(|entries| {
       entries
         .values()
+        .flatten()
         .filter_map(|entry| match entry {
           PendingAck::Wait { queued_at, .. } => Some(*queued_at),
           PendingAck::Relay { .. } => None,
@@ -124,12 +154,12 @@ impl PendingAdmissions {
     })
   }
 
-  /// Whether the map holds no entry at all.
+  /// Whether the session has no live admission work.
   pub(crate) fn is_empty(&self) -> bool {
     self
       .entries
       .lock()
-      .map(|entries| entries.is_empty())
+      .map(|entries| entries.values().all(Option::is_none))
       .unwrap_or(false)
   }
 
@@ -137,7 +167,10 @@ impl PendingAdmissions {
   /// local waiters and relays the forwarded hops upstream.
   pub(crate) fn drain(&self) -> Vec<(TraceId, PendingAck)> {
     match self.entries.lock() {
-      Ok(mut entries) => mem::take(&mut *entries).into_iter().collect(),
+      Ok(mut entries) => mem::take(&mut *entries)
+        .into_iter()
+        .filter_map(|(trace, slot)| slot.map(|ack| (trace, ack)))
+        .collect(),
       Err(_) => Vec::new(),
     }
   }

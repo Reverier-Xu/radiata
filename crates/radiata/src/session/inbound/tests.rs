@@ -705,6 +705,86 @@ mod ack_attribution_tests {
     assert!(frames_rx.recv().now_or_never().is_none());
   }
 
+  #[tokio::test]
+  async fn retired_discovery_holds_only_its_wire_ack_slot_until_the_ack_arrives() {
+    use crate::routing::forward::close_for_session;
+
+    let grant = grant();
+    let context = context();
+    let pending = PendingAdmissions::new(1);
+    let (upstream, _acks) = test_queue(8, usize::MAX);
+    let reserve = |id| {
+      pending.try_reserve_admission(
+        &trace(id),
+        PendingAck::Relay {
+          upstream: upstream.clone(),
+        },
+      )
+    };
+    reserve(9).unwrap();
+    let hop = hop_on(
+      upstream.clone(),
+      test_queue(8, usize::MAX).0,
+      pending.clone(),
+      grant.identity().clone(),
+    );
+    let feeder = hop.upstream_session.clone();
+    register(&context.routing.forwarding, trace(9), hop).unwrap();
+    close_for_session(&context.routing.forwarding, &feeder).await;
+    assert!(
+      pending.is_empty(),
+      "retired traces do not hold the session open"
+    );
+    assert_eq!(reserve(9), Err(crate::ErrorKind::Conflict));
+    assert_eq!(reserve(10), Err(crate::ErrorKind::Overloaded));
+
+    let body = crate::packet::wire::encode_ack(&AckFrame {
+      trace_id: trace(9),
+      status: AckStatus::Admitted,
+      admitted_at_millis: 0,
+    })
+    .unwrap();
+    deliver_ack(&grant, &context, &pending, body).await;
+    reserve(9).unwrap();
+    assert!(pending.holds_relay(&trace(9)));
+  }
+
+  #[tokio::test]
+  async fn admitted_relay_leaves_a_local_reply_ack_to_its_waiter() {
+    let grant = grant();
+    let context = context();
+    let pending = PendingAdmissions::new(1);
+    let hop = admitted_hop_on(
+      test_queue(8, usize::MAX).0,
+      test_queue(8, usize::MAX).0,
+      pending.clone(),
+      grant.identity().clone(),
+    );
+    register(&context.routing.forwarding, trace(9), hop).unwrap();
+    let (notify, mut outcome) = tokio::sync::oneshot::channel();
+    pending
+      .try_reserve_admission(
+        &trace(9),
+        PendingAck::Wait {
+          notify,
+          queued_at: 1,
+        },
+      )
+      .unwrap();
+    let body = crate::packet::wire::encode_ack(&AckFrame {
+      trace_id: trace(9),
+      status: AckStatus::Admitted,
+      admitted_at_millis: 42,
+    })
+    .unwrap();
+    deliver_ack(&grant, &context, &pending, body).await;
+    assert_eq!(
+      outcome.try_recv().unwrap(),
+      Ok(crate::time::from_millis(42))
+    );
+    assert!(pending.is_empty());
+  }
+
   /// A mid-stream failure arriving after the destination admitted the
   /// stream belongs to the hop that owns it, even though its one-shot
   /// admission waiter was consumed by the admission acknowledgement: the
@@ -1358,6 +1438,52 @@ mod slow_consumer_tests {
       Arc::new(Mutex::new(std::collections::BTreeMap::new())),
       None,
     )
+  }
+
+  #[tokio::test]
+  async fn local_body_and_end_stay_on_their_session_when_a_relay_shares_the_trace() {
+    use futures_util::FutureExt as _;
+
+    use crate::routing::forward::{self, ForwardingHop, HopPhase};
+
+    let consumer = Arc::new(DrainingConsumer::new(None));
+    let context = session_for(consumer.clone());
+    let grant = grant();
+    let (downstream, mut drain) = test_queue(8, usize::MAX);
+    let hop = ForwardingHop {
+      upstream: test_queue(8, usize::MAX).0,
+      downstream,
+      downstream_acks: PendingAdmissions::new(8),
+      upstream_session: SessionIdentity::new(
+        grant.peer().clone(),
+        crate::SessionId::parse("session-000000000000000000001").unwrap(),
+      ),
+      downstream_session: SessionIdentity::new(
+        node(3),
+        crate::SessionId::parse("session-000000000000000000003").unwrap(),
+      ),
+      relay_lock: Arc::default(),
+      phase: HopPhase::Admitted,
+      deadline: None,
+    };
+    forward::register(&context.routing.forwarding, trace(9), hop).unwrap();
+
+    let mut source = FramesSource {
+      messages: [open_frame(9), chunk_frame(9, 0), end_frame(9)].into(),
+    };
+    let (frames, _acks) = test_queue(8, usize::MAX);
+    read_loop(
+      &mut source,
+      &grant,
+      &context,
+      &frames,
+      &PendingAdmissions::new(8),
+      &Arc::default(),
+    )
+    .await;
+    assert_eq!(consumer.body_of(&trace(9)).await, (vec![7; 8], None));
+    assert!(forward::contains(&context.routing.forwarding, &trace(9)));
+    assert!(drain.recv().now_or_never().is_none());
   }
 
   /// Regression: the local leg's terminal must reach a consumer whose

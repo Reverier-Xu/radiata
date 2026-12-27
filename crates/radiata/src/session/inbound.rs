@@ -260,8 +260,17 @@ async fn read_loop_frames(
         )
         .await
       }
-      PacketKind::Chunk => handle_chunk(&message.body, context, &mut incoming, frames).await,
-      PacketKind::End => handle_end(&message.body, context, &mut incoming).await,
+      PacketKind::Chunk => {
+        handle_chunk(
+          &message.body,
+          grant.identity(),
+          context,
+          &mut incoming,
+          frames,
+        )
+        .await
+      }
+      PacketKind::End => handle_end(&message.body, grant.identity(), context, &mut incoming).await,
       PacketKind::Ack => handle_ack(&message.body, context, pending_acks).await,
     };
     if !open_session {
@@ -319,17 +328,18 @@ async fn handle_open(
 /// incoming stream. A malformed chunk, or a sequence violation, closes
 /// the session.
 async fn handle_chunk(
-  body: &[u8], context: &SessionPacketContext, incoming: &mut HashMap<TraceId, AdmittedStream>,
-  frames: &BoundedSender,
+  body: &[u8], source: &SessionIdentity, context: &SessionPacketContext,
+  incoming: &mut HashMap<TraceId, AdmittedStream>, frames: &BoundedSender,
 ) -> FrameVerdict {
   let Ok(chunk) = wire::decode_chunk(body, context.parser_limits()) else {
     warn!("malformed packet chunk frame");
     return false;
   };
   let trace = chunk.trace_id.clone();
-  if forward::contains(&context.routing.forwarding, &trace) {
-    forward::relay_chunk(&context.routing.forwarding, chunk).await;
-  } else if !deliver_chunk_local(
+  if forward::relay_chunk(&context.routing.forwarding, source, &chunk).await {
+    return true;
+  }
+  if !deliver_chunk_local(
     chunk,
     incoming,
     frames,
@@ -347,15 +357,15 @@ async fn handle_chunk(
 /// downstream; otherwise it terminates the admitted incoming stream with
 /// its typed terminal. A malformed end closes the session.
 async fn handle_end(
-  body: &[u8], context: &SessionPacketContext, incoming: &mut HashMap<TraceId, AdmittedStream>,
+  body: &[u8], source: &SessionIdentity, context: &SessionPacketContext,
+  incoming: &mut HashMap<TraceId, AdmittedStream>,
 ) -> FrameVerdict {
   let Ok(end) = wire::decode_end(body, context.parser_limits()) else {
     warn!("malformed packet end frame");
     return false;
   };
   trace!(trace_id = %end.trace_id, reason = ?end.reason, "incoming stream ended");
-  if forward::contains(&context.routing.forwarding, &end.trace_id) {
-    forward::relay_end(&context.routing.forwarding, end).await;
+  if forward::relay_end(&context.routing.forwarding, source, &end).await {
     return true;
   }
   if let Some(admitted) = incoming.remove(&end.trace_id) {
