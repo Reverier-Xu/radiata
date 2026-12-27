@@ -27,12 +27,10 @@ use crate::{
   membership::{store, tombstone},
   node::{EventHub, MemberRevisionSignal},
   protocol::feature::DATA_MESSAGES,
-  routing::RouteTable,
   runtime::RuntimeClient,
   session::stream::SessionTable,
   sync_common::{
-    PumpContext, alive_peers, decode_kinded_sync_envelope, drain_body, encode_sync_envelope,
-    send_pumped_payload,
+    alive_peers, decode_kinded_sync_envelope, drain_body, encode_sync_envelope, send_pumped_payload,
   },
 };
 
@@ -260,8 +258,7 @@ const LEAVE_FLUSH_WAIT: Duration = Duration::from_secs(5);
 /// documented silent leave, which the cleanup path covers.
 pub(crate) async fn announce_leave(
   context: &LocalIdentityContext, entropy: &Arc<dyn Entropy>, record: &LeaveRecord,
-  sessions: &SessionTable, routes: &RouteTable, events: &Arc<EventHub>,
-  leave_applied: &LeaveAppliedSignal,
+  sessions: &SessionTable, leave_applied: &LeaveAppliedSignal,
 ) -> Result<()> {
   let peers = alive_peers(sessions)?;
   if peers.is_empty() {
@@ -309,18 +306,7 @@ pub(crate) async fn announce_leave(
     let Some(entry) = entry else {
       continue;
     };
-    let (ack, pump) = send_pumped_payload(
-      PumpContext {
-        entry,
-        local: &local,
-        routes,
-        events,
-      },
-      entropy,
-      &peer,
-      &protocol,
-      &encoded,
-    )?;
+    let (ack, pump) = send_pumped_payload(entry, &local, entropy, &peer, &protocol, &encoded)?;
     let acked = Arc::clone(&acked);
     tokio::spawn(async move {
       if matches!(ack.await, Ok(Ok(_))) {

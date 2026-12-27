@@ -1084,16 +1084,13 @@ mod authorization_boundary_tests {
 #[cfg(test)]
 mod pending_admission_tests {
   use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{Arc, atomic::AtomicBool},
     time::{Duration, UNIX_EPOCH},
   };
 
   use tokio::sync::{oneshot, watch};
 
-  use super::{
-    BoundedSender, DialClass, DialDirection, PendingAck, RouteTable, SessionEntry, SessionMeta,
-  };
+  use super::{BoundedSender, DialClass, DialDirection, PendingAck, SessionEntry, SessionMeta};
   use crate::{
     ErrorKind, NodeId, ProtocolTag, StreamMetadata, StreamTarget, TraceId,
     packet::StaticBody,
@@ -1160,17 +1157,7 @@ mod pending_admission_tests {
       internal: true,
       ack_notify: ack_tx,
     };
-    let routes: RouteTable = Arc::new(Mutex::new(BTreeMap::new()));
-    run_outbound(
-      DeliveryLeg::Session(entry),
-      node(1),
-      request,
-      routes,
-      None,
-      None,
-      Arc::new(crate::node::EventHub::new()),
-    )
-    .await;
+    run_outbound(DeliveryLeg::Session(entry), node(1), request, None, None).await;
     assert_eq!(
       ack_rx.await.ok().and_then(|outcome| outcome.err()),
       Some(ErrorKind::Overloaded)

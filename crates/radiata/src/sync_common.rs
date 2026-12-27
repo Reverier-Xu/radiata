@@ -14,12 +14,11 @@ use minicbor::{Decode, Encode, bytes::ByteVec};
 use crate::{
   Error, ErrorKind, NodeId, ProtocolTag, Result, RoutingPolicy, StreamTarget, TraceId,
   api::Entropy,
-  node::EventHub,
   packet::{
     BodyStream, MAX_CHUNK_BYTES, OutboundRequest, RoutedAckOutcome, StaticBody, StreamMetadata,
   },
   protocol::{CONTROL_CBOR_LIMITS, decode_canonical_strict, encode_canonical},
-  routing::{RouteTable, outbound},
+  routing::outbound,
   runtime::RuntimeClient,
   session::{
     DeliveryLeg,
@@ -229,22 +228,13 @@ fn outbound_request(
   (request, ack_rx)
 }
 
-/// The session-pump context one pumped payload needs: the live session
-/// entry plus the node-scoped collaborators the pump runs against.
-pub(crate) struct PumpContext<'a> {
-  pub(crate) entry: SessionEntry,
-  pub(crate) local: &'a NodeId,
-  pub(crate) routes: &'a RouteTable,
-  pub(crate) events: &'a Arc<EventHub>,
-}
-
 /// The leave lane's dispatch: the same bounded request as
 /// [`send_payload`], but the session pump is spawned here and its
 /// handle returned: the leaver must hold the pump's lifetime so the
 /// record body flushes before the session teardown the lane drives.
 pub(crate) fn send_pumped_payload(
-  context: PumpContext<'_>, entropy: &Arc<dyn Entropy>, peer: &NodeId, protocol: &ProtocolTag,
-  encoded: &[u8],
+  entry: SessionEntry, local: &NodeId, entropy: &Arc<dyn Entropy>, peer: &NodeId,
+  protocol: &ProtocolTag, encoded: &[u8],
 ) -> Result<(
   tokio::sync::oneshot::Receiver<RoutedAckOutcome>,
   tokio::task::JoinHandle<()>,
@@ -256,16 +246,14 @@ pub(crate) fn send_pumped_payload(
   let (request, ack_rx) = outbound_request(peer, protocol, trace_id, body);
   // The pump runs as its own task: the acknowledgement channel resolves
   // at admission and the task itself completes after the record body
-  // flushed to the session. Control traffic is a single direct hop, so it
-  // carries no route envelope and teaches the topology graph nothing.
+  // flushed to the session. This direct dispatch bypasses route
+  // admission: it has neither a tracked record nor a planned route.
   let pump = tokio::spawn(outbound::run_outbound(
-    DeliveryLeg::Session(context.entry),
-    context.local.clone(),
+    DeliveryLeg::Session(entry),
+    local.clone(),
     request,
-    context.routes.clone(),
     None,
     None,
-    context.events.clone(),
   ));
   Ok((ack_rx, pump))
 }

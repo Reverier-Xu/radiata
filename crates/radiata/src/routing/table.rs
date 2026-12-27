@@ -67,19 +67,18 @@ fn insert_locked(
   Ok(())
 }
 
-/// Applies one update to a route record, when present.
-pub(crate) fn update_route(
-  routes: &RouteTable, trace_id: &TraceId, update: impl FnOnce(&mut RouteRecord),
-) {
-  // A failed route is final: an interruption discovered after the local
-  // enqueue completed still terminates the observation as failed, while no
-  // later success can overwrite a recorded failure.
-  if let Ok(mut table) = routes.lock()
-    && let Some(record) = table.get_mut(trace_id)
-    && !matches!(record.state, RouteState::Failed(_))
-  {
-    update(record);
+/// Returns the applied update's result under the same lock as the
+/// decision. Only the winning writer may publish the transition. A late
+/// interruption may override `Delivered`, but `Failed` is final.
+pub(crate) fn update_route<T>(
+  routes: &RouteTable, trace_id: &TraceId, update: impl FnOnce(&mut RouteRecord) -> T,
+) -> Option<T> {
+  let mut table = routes.lock().ok()?;
+  let record = table.get_mut(trace_id)?;
+  if matches!(record.state, RouteState::Failed(_)) {
+    return None;
   }
+  Some(update(record))
 }
 
 /// Records one bounded terminal route failure: an already-tracked route

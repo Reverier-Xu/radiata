@@ -950,9 +950,8 @@ mod durable_mirror_tests {
 
     // The in-memory flip still happens (routing correctness is identical
     // for internal traffic).
-    let memory = routes.lock().unwrap().get(&trace_id).cloned().unwrap();
     assert_eq!(
-      memory.state,
+      routes.lock().unwrap()[&trace_id].state,
       RouteState::Failed(ErrorKind::StreamInterrupted)
     );
     // The durable twin stays untouched: no row, no revision.
@@ -989,9 +988,8 @@ mod durable_mirror_tests {
     let records = deliver_failed_ack(&sink, &routes, &trace_id).await;
 
     // The in-memory record ends failed (the terminal contract).
-    let memory = routes.lock().unwrap().get(&trace_id).cloned().unwrap();
     assert_eq!(
-      memory.state,
+      routes.lock().unwrap()[&trace_id].state,
       RouteState::Failed(ErrorKind::StreamInterrupted)
     );
     // The durable twin converged with it: revised in place, identity
@@ -1025,9 +1023,8 @@ mod durable_mirror_tests {
 
     let records = deliver_failed_ack(&sink, &routes, &trace_id).await;
 
-    let memory = routes.lock().unwrap().get(&trace_id).cloned().unwrap();
     assert_eq!(
-      memory.state,
+      routes.lock().unwrap()[&trace_id].state,
       RouteState::Failed(ErrorKind::StreamInterrupted)
     );
     assert_eq!(records.len(), 1);

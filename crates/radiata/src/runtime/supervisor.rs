@@ -43,7 +43,7 @@ use crate::{
   reconcile::plane::{ReconcileConsumer, ReconcilePlane},
   routing::{
     RouteTable,
-    outbound::run_outbound,
+    outbound::{PumpTracking, run_outbound},
     trace::{TraceSink, terminate_stale},
   },
   runtime::{Control, LeaveSignal, LifecycleSnapshot, RuntimeClient},
@@ -908,9 +908,12 @@ fn pump_outbound(supervisor: &Supervisor, tasks: &mut JoinSet<()>, handoff: Pump
   } else {
     Some(supervisor.trace_sink.clone())
   };
-  tasks.spawn(async move {
-    run_outbound(leg, local, request, routes, route, trace, events).await;
-  });
+  let tracking = PumpTracking {
+    routes,
+    events,
+    trace,
+  };
+  tasks.spawn(run_outbound(leg, local, request, Some(tracking), route));
 }
 
 /// Reaps one finished packet task (an admission or its pump) as it completes,

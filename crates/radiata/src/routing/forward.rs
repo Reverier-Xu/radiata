@@ -911,40 +911,26 @@ pub(crate) async fn on_session_ack(
 /// so when the report reaches this node the origin's record ends
 /// `Failed(StreamInterrupted)` under either ordering.
 fn flip_terminal_route(context: &SessionAckContext<'_>, ack: &AckFrame) {
-  // The pre-read decides what this flip owns: a record that is not
-  // `Failed` transitions here, so subscribers get the `RouteChanged` nudge
-  // the refused pump tail skips. The durable twin mirrors exactly
-  // the flip: the revision fires only for caller traffic with an origin-side
-  // identity (an already-failed record is final, a relay hop or a
-  // destination rejection carries no identity to persist, and internal
-  // control traffic stays out of the durable trace store on this path too),
-  // so the same trace id's durable terminal ends `Failed(StreamInterrupted)`
-  // under either writer ordering.
-  let prior = context.routes.lock().ok().and_then(|table| {
-    let record = table.get(&ack.trace_id)?;
-    if matches!(record.state, RouteState::Failed(_)) {
-      None
-    } else {
-      Some((record.selected_node.clone(), record.internal))
-    }
-  });
-  update_route(context.routes, &ack.trace_id, |record| {
+  // Take the durable identity from the record we actually changed.
+  // Internal traffic and destination rejections have no durable twin.
+  let Some(destination) = update_route(context.routes, &ack.trace_id, |record| {
     record.update(RouteState::Failed(ErrorKind::StreamInterrupted));
-  });
-  if let Some((destination, internal)) = prior {
-    context
-      .events
-      .emit(RouteChanged::new(RouteHandle::from_trace_id(
-        ack.trace_id.clone(),
-      )));
-    if let (Some(trace), Some(destination)) = (context.trace, destination.filter(|_| !internal)) {
-      trace.revise_terminal_failure(
-        ack.trace_id.clone(),
-        context.local.clone(),
-        destination,
-        ErrorKind::StreamInterrupted,
-      );
-    }
+    record.selected_node.clone().filter(|_| !record.internal)
+  }) else {
+    return;
+  };
+  context
+    .events
+    .emit(RouteChanged::new(RouteHandle::from_trace_id(
+      ack.trace_id.clone(),
+    )));
+  if let (Some(trace), Some(destination)) = (context.trace, destination) {
+    trace.revise_terminal_failure(
+      ack.trace_id.clone(),
+      context.local.clone(),
+      destination,
+      ErrorKind::StreamInterrupted,
+    );
   }
 }
 

@@ -604,8 +604,6 @@ async fn reconcile_leave(deps: Arc<OperationDeps>) -> Result<EffectOutcome> {
     &planes.entropy,
     &journaled.record,
     &planes.sessions,
-    &planes.routes,
-    deps.events(),
     &planes.leave_applied,
   )
   .await?;

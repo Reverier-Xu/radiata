@@ -791,13 +791,16 @@ pub(crate) fn channel_body(receiver: tokio::sync::mpsc::Receiver<StreamItem>) ->
 }
 
 /// One in-memory route record (bounded trace metadata, never payload).
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct RouteRecord {
   pub(crate) trace_id: TraceId,
   pub(crate) selected_node: Option<NodeId>,
   pub(crate) state: RouteState,
   pub(crate) bytes_forwarded: u64,
   pub(crate) updated_at: SystemTime,
+  /// Held only while streaming. Closing the channel releases a pump
+  /// blocked on the caller's body or the session queue.
+  streaming: Option<oneshot::Sender<()>>,
   /// Core-internal control traffic (membership sync): routed
   /// identically, but kept out of durable trace persistence: the pump
   /// receives no trace sink for it, and the read loop's late-failure
@@ -810,6 +813,7 @@ impl RouteRecord {
     Self {
       trace_id,
       selected_node: Some(selected_node),
+      streaming: None,
       state: RouteState::Routing,
       bytes_forwarded: 0,
       updated_at: now(),
@@ -829,6 +833,7 @@ impl RouteRecord {
     Self {
       trace_id,
       selected_node: None,
+      streaming: None,
       state: RouteState::Routing,
       bytes_forwarded: 0,
       updated_at: now(),
@@ -836,9 +841,17 @@ impl RouteRecord {
     }
   }
 
+  pub(crate) fn start_streaming(&mut self) -> oneshot::Receiver<()> {
+    let (sender, stopped) = oneshot::channel();
+    self.update(RouteState::Streaming);
+    self.streaming = Some(sender);
+    stopped
+  }
+
   pub(crate) fn update(&mut self, state: RouteState) {
     self.state = state;
     self.updated_at = now();
+    self.streaming = None;
   }
 
   pub(crate) fn forward(&mut self, bytes: u64) {

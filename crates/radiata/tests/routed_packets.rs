@@ -1071,11 +1071,10 @@ async fn relay_leg_death_surfaces_typed_interruption_at_the_destination() {
 }
 
 /// A relay losing its admitted downstream must notify the origin even
-/// when the body is paused. Releasing the pump afterwards cannot resurrect
-/// the route. The reverse ordering (failure after `Delivered`) is covered
-/// by the terminal-state tests in `routing::outbound`.
+/// when the body is paused. The origin must release the body itself,
+/// not just mark the route failed while its pump stays parked forever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn relay_leg_death_leaves_the_origin_record_failed_regardless_of_ordering() {
+async fn relay_leg_death_terminates_the_origin_and_releases_a_parked_body() {
   init_tracing();
   let (nodes, table) = boot_linear_four(true).await;
 
@@ -1102,7 +1101,11 @@ async fn relay_leg_death_leaves_the_origin_record_failed_regardless_of_ordering(
 
   let protocol = ProtocolTag::parse(PROTOCOL_TAG).unwrap();
   let policy = StreamPolicy::new(RoutingPolicy::DIRECT, 8).unwrap();
-  let (body, open_flag, notify) = gated_body();
+  let (held, released) = tokio::sync::oneshot::channel::<()>();
+  let body = futures_util::stream::once(async move {
+    let _held = held;
+    std::future::pending::<radiata::Result<Arc<[u8]>>>().await
+  });
   let packet = nodes[0]
     .handle
     .open_stream(
@@ -1197,26 +1200,10 @@ async fn relay_leg_death_leaves_the_origin_record_failed_regardless_of_ordering(
       .bytes_forwarded(),
     0
   );
-  open_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-  notify.notify_waiters();
-
-  // The failure terminal must stay final: sample past the acknowledgement
-  // window (loopback latency is milliseconds; the window is seconds) and
-  // require `Failed(StreamInterrupted)` as the final answer throughout:
-  // any `Delivered` here would resurrect the ordering race.
-  let settle_deadline = std::time::Instant::now() + Duration::from_secs(2);
-  while std::time::Instant::now() < settle_deadline {
-    let state = nodes[0]
-      .handle
-      .routes()
-      .get(&route_handle)
-      .map(|view| view.state().clone());
-    assert!(
-      matches!(state, Ok(RouteState::Failed(ErrorKind::StreamInterrupted))),
-      "the recorded failure must survive the pump's tail, got {state:?}"
-    );
-    tokio::time::sleep(Duration::from_millis(20)).await;
-  }
+  tokio::time::timeout(Duration::from_secs(5), released)
+    .await
+    .expect("the failed route must release the parked body before node shutdown")
+    .unwrap_err();
 
   for node in &nodes {
     let _ = node.handle.shutdown().await;

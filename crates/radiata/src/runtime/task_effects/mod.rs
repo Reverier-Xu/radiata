@@ -53,7 +53,6 @@ use crate::{
     sync::{LeaveAppliedSignal, ensure_local_descriptor},
   },
   node::{EventHub, MemberRevisionSignal},
-  routing::RouteTable,
   session::{
     SessionDriver,
     stream::{SessionPacketContext, SessionTable},
@@ -85,8 +84,6 @@ pub(crate) struct EffectPlanes {
   pub(crate) packet: Arc<SessionPacketContext>,
   /// The live authenticated sessions.
   pub(crate) sessions: SessionTable,
-  /// The in-memory route records the leave announcement dispatches over.
-  pub(crate) routes: RouteTable,
   /// The supervisor signals shutdown once. Effects clone the original
   /// receiver: subscribing after a slow bind would miss the signal.
   pub(crate) shutdown: watch::Sender<()>,
@@ -189,7 +186,6 @@ impl OperationDeps {
         driver,
         packet,
         sessions: dependencies.sessions.clone(),
-        routes: dependencies.routes.clone(),
         shutdown_rx,
         shutdown,
         connection_tasks: Arc::clone(&dependencies.connection_tasks),

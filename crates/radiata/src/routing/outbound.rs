@@ -20,14 +20,9 @@
 //! A downstream death, when its report reaches this node,
 //! deterministically ends the record `Failed(StreamInterrupted)` under
 //! either ordering. The durable route-trace twin mirrors that contract:
-//! a refused end-of-stream update
-//! skips the durable `Delivered` write here, and the read loop's late
-//! failure handler revises the same trace id's durable terminal to
-//! `Failed(StreamInterrupted)`, so the durable evidence converges with
-//! the in-memory record under either writer ordering. The pump
-//! deliberately does not poll the record mid-flight (at-most-once data
-//! plane; the consumer-facing interruption is the typed end reason), so
-//! finishing the tail into a route already known dead is accepted here.
+//! only an applied transition publishes an event and durable write.
+//! A late failure also releases the streaming pump, even when its caller
+//! never produces another chunk.
 
 use std::{future, sync::Arc};
 
@@ -44,13 +39,21 @@ use crate::{
   ErrorKind, NodeId, Result, RouteChanged, RouteHandle, TraceId,
   node::EventHub,
   packet::{
-    AckOutcome, BodyStream, MAX_CHUNK_BYTES, OutboundRequest, RouteState, RoutedAck,
+    AckOutcome, BodyStream, MAX_CHUNK_BYTES, OutboundRequest, RouteRecord, RouteState, RoutedAck,
     RoutedAckOutcome, StreamTarget,
     wire::{ChunkFrame, EndReason, OpenFrame},
   },
   routing::trace::{TraceRecord, TraceSink},
   session::{DeliveryLeg, stream::clock_seconds},
 };
+
+/// Present only for dispatches admitted through the route table. Internal
+/// traffic can be tracked without a durable trace sink.
+pub(crate) struct PumpTracking {
+  pub(crate) routes: RouteTable,
+  pub(crate) events: Arc<EventHub>,
+  pub(crate) trace: Option<TraceSink>,
+}
 
 /// Registers one outbound open's admission slot in the leg's pending
 /// map: typed backpressure beyond the leg's bound, internal failure if
@@ -77,7 +80,7 @@ fn register_admission(
 /// caller's body deliverable. Returns the wire failure if the leg's queue dies
 /// mid-stream.
 async fn pump_chunks(
-  leg: &DeliveryLeg, routes: &RouteTable, trace_id: &TraceId, mut body: BodyStream,
+  leg: &DeliveryLeg, tracking: Option<&PumpTracking>, trace_id: &TraceId, mut body: BodyStream,
 ) -> Result<(), ErrorKind> {
   let mut sequence = 0_u64;
   loop {
@@ -91,9 +94,11 @@ async fn pump_chunks(
           };
           sequence = sequence.saturating_add(1);
           leg.deliver_chunk(chunk).await?;
-          update_route(routes, trace_id, |record| {
-            record.forward(slice.len() as u64);
-          });
+          if let Some(tracking) = tracking {
+            update_route(&tracking.routes, trace_id, |record| {
+              record.forward(slice.len() as u64);
+            });
+          }
         }
         trace!(sequence, bytes = bytes.len(), "packet chunk queued");
       }
@@ -127,8 +132,8 @@ async fn pump_chunks(
   local = %local,
 ))]
 pub(crate) async fn run_outbound(
-  mut leg: DeliveryLeg, local: NodeId, request: OutboundRequest, routes: RouteTable,
-  route: Option<PlannedRoute>, trace: Option<TraceSink>, events: Arc<EventHub>,
+  mut leg: DeliveryLeg, local: NodeId, request: OutboundRequest, tracking: Option<PumpTracking>,
+  route: Option<PlannedRoute>,
 ) {
   // The supervisor resolves selector targets before spawning the pump; a
   // matching-node request that reaches this point is an internal error.
@@ -159,9 +164,7 @@ pub(crate) async fn run_outbound(
   macro_rules! terminal {
     ($kind:expr) => {{
       record_route_terminal(
-        &routes,
-        &events,
-        &trace,
+        tracking.as_ref(),
         &trace_id,
         &source,
         &destination,
@@ -267,37 +270,42 @@ pub(crate) async fn run_outbound(
     terminal_routed!(kind);
     return;
   }
-  update_route(&routes, &trace_id, |record| {
-    record.update(RouteState::Streaming);
-  });
-  events.emit(RouteChanged::new(RouteHandle::from_trace_id(
-    trace_id.clone(),
-  )));
-
-  if let Err(kind) = pump_chunks(&leg, &routes, &trace_id, request.body).await {
-    // The destination already runs a consumer for this stream: the failure
-    // must terminate it explicitly on the wire, so the consumer never waits
-    // on a body that will never continue. The route carried the
-    // open, so the failure is the caller's payload and records no graph
-    // outcome.
-    debug!(
-      trace_id = %trace_id,
-      kind = ?kind,
-      "outbound body failed; interrupting the remote stream"
-    );
-    if !leg.deliver_end(&trace_id, EndReason::Interrupted).await {
-      trace!(
-        trace_id = %trace_id,
-        "interrupted end could not be queued; the session teardown carries the interruption"
-      );
+  // Arm only after admission has released its pending slot. A failure
+  // that already landed refuses the transition; a later one closes the
+  // channel even if the caller never wakes its body stream again.
+  let stream = async {
+    let result = pump_chunks(&leg, tracking.as_ref(), &trace_id, request.body).await;
+    let reason = match result {
+      Ok(()) => EndReason::Completed,
+      Err(_) => EndReason::Interrupted,
+    };
+    (result, leg.deliver_end(&trace_id, reason).await)
+  };
+  let (result, ended) = match &tracking {
+    Some(tracking) => {
+      let Some(stopped) = update_route(&tracking.routes, &trace_id, RouteRecord::start_streaming)
+      else {
+        return;
+      };
+      tracking
+        .events
+        .emit(RouteChanged::new(RouteHandle::from_trace_id(
+          trace_id.clone(),
+        )));
+      tokio::select! {
+        biased;
+        _ = stopped => return,
+        result = stream => result,
+      }
     }
+    None => stream.await,
+  };
+  if let Err(kind) = result {
+    debug!(?kind, ended, "outbound body failed");
     terminal!(kind);
     return;
   }
-
-  // The authenticated sender completed the body: the normal completed
-  // terminal.
-  if !leg.deliver_end(&trace_id, EndReason::Completed).await {
+  if !ended {
     // The completed end never reached the queue, so the destination cannot
     // observe a clean completion: the local terminal answer is the typed
     // interruption of this stream, and the route failed after its open was
@@ -305,28 +313,16 @@ pub(crate) async fn run_outbound(
     terminal_routed!(ErrorKind::StreamInterrupted);
     return;
   }
-  // End-of-stream terminal: enqueue completion records `Delivered`
-  // through the route table's monotonic terminal machine. When a late
-  // mid-flight failure already terminalised the record, that machine
-  // refuses this update and keeps `Failed(StreamInterrupted)` final:
-  // `Delivered` states that the full body and end left this node, never
-  // that the peer consumed them. The refused tail also skips the
-  // `RouteChanged` emit and the durable `Delivered` twin, and the read
-  // loop's late-failure flip emits the nudge and persists the durable
-  // revision instead (the other half of the durable twin's mirror), so the
-  // durable trace ends `Failed(StreamInterrupted)` under either writer
-  // ordering. A poisoned table lock keeps emitting and persisting the tail.
-  record_route_terminal(
-    &routes,
-    &events,
-    &trace,
+  if record_route_terminal(
+    tracking.as_ref(),
     &trace_id,
     &source,
     &destination,
     RouteState::Delivered,
-  );
-  record_route_outcome(&route, &destination, &source, RouteOutcome::Delivered);
-  debug!(trace_id = %trace_id, "packet stream finished");
+  ) {
+    record_route_outcome(&route, &destination, &source, RouteOutcome::Delivered);
+    debug!(trace_id = %trace_id, "packet stream finished");
+  }
 }
 
 /// Records one attempt's terminal outcome in the learned topology: the
@@ -344,48 +340,28 @@ fn record_route_outcome(
   }
 }
 
-/// Records one terminal route fact for an origin-side pump: the in-memory
-/// record, the change event, and the durable trace twin. A recorded
-/// `Failed` is final and refuses a later `Delivered`, and a refused
-/// `Delivered` skips the event and the durable twin so the record keeps
-/// the failure's answer. Every origin-side delivery leg shares this body,
-/// so their terminal paths cannot drift.
-pub(crate) fn record_route_terminal(
-  routes: &RouteTable, events: &EventHub, trace: &Option<TraceSink>, trace_id: &TraceId,
-  source: &NodeId, destination: &NodeId, state: RouteState,
-) {
-  update_route(routes, trace_id, |record| {
-    record.update(state.clone());
-  });
-  if matches!(state, RouteState::Delivered) {
-    let refused = routes
-      .lock()
-      .map(|table| {
-        table
-          .get(trace_id)
-          .is_some_and(|record| matches!(record.state, RouteState::Failed(_)))
-      })
-      .unwrap_or(false);
-    if refused {
-      return;
-    }
-  }
-  events.emit(RouteChanged::new(RouteHandle::from_trace_id(
-    trace_id.clone(),
-  )));
-  record_terminal_trace(trace, trace_id, source, destination, state);
-}
-
-/// Fire-and-forget persistence of one durable terminal fact per packet:
-/// the data plane never waits on metadata storage and intermediate
-/// progress stays an in-memory observation. The sink admits the
-/// persistence task only while its queue bound has room; a full queue
-/// drops the record and counts the drop.
-fn record_terminal_trace(
-  trace: &Option<TraceSink>, trace_id: &TraceId, source: &NodeId, destination: &NodeId,
+/// Publish a pump terminal only if the table accepted it. A stale pump
+/// owns no side effects, even if its failed record has since been evicted.
+fn record_route_terminal(
+  tracking: Option<&PumpTracking>, trace_id: &TraceId, source: &NodeId, destination: &NodeId,
   state: RouteState,
-) {
-  if let Some(trace) = trace {
+) -> bool {
+  let Some(tracking) = tracking else {
+    return false;
+  };
+  if update_route(&tracking.routes, trace_id, |record| {
+    record.update(state.clone())
+  })
+  .is_none()
+  {
+    return false;
+  }
+  tracking
+    .events
+    .emit(RouteChanged::new(RouteHandle::from_trace_id(
+      trace_id.clone(),
+    )));
+  if let Some(trace) = &tracking.trace {
     let updated = TraceRecord::new(
       trace_id.clone(),
       source.clone(),
@@ -395,6 +371,7 @@ fn record_terminal_trace(
     .with_transition(state, trace.clock_now());
     trace.record_terminal(updated);
   }
+  true
 }
 
 /// Resolves the pump's admission wait with an explicit outcome: the
@@ -530,15 +507,42 @@ mod pump_tail_durable_tests {
     sink.persisted_records().await
   }
 
-  /// The refused tail must not persist a durable `Delivered`: when a late
-  /// mid-flight failure already terminalises the route record `Failed`, the
-  /// pump's end-of-stream `Delivered` is refused by the monotonic terminal
-  /// machine, and the refused tail skips the durable `Delivered` twin too,
-  /// so the durable trace keeps the read loop's revised
-  /// `Failed(StreamInterrupted)`.
+  /// A tail already running when failure wins can still reach its
+  /// terminal decision, even after capacity pressure evicts the record.
   #[tokio::test]
-  async fn refused_tail_skips_the_durable_delivered_twin() {
-    let sink = crate::routing::trace::TraceSink::test_sink().await;
+  async fn failed_and_evicted_routes_refuse_both_pump_terminals_without_side_effects() {
+    let sink = TraceSink::test_sink().await;
+    let events = Arc::new(EventHub::new());
+    let mut changes = events.subscribe::<RouteChanged>(crate::EventOptions::new());
+    let routes = RouteTable::default();
+    let trace_id = trace(30);
+    crate::routing::insert_route(&routes, 1, RouteRecord::new(trace_id.clone(), node(2))).unwrap();
+    crate::routing::record_terminal_failure(&routes, 1, &trace_id, ErrorKind::StreamInterrupted);
+
+    let tracking = PumpTracking {
+      routes: routes.clone(),
+      events,
+      trace: Some(sink.clone()),
+    };
+    let finish = |state| {
+      record_route_terminal(Some(&tracking), &trace_id, &node(1), &node(2), state);
+    };
+    finish(RouteState::Failed(ErrorKind::InvalidInput));
+    finish(RouteState::Delivered);
+    crate::routing::insert_route(&routes, 1, RouteRecord::new(trace(33), node(2))).unwrap();
+    finish(RouteState::Failed(ErrorKind::InvalidInput));
+    finish(RouteState::Delivered);
+
+    assert!(matches!(
+      changes.try_recv().unwrap(),
+      crate::EventReceive::Empty
+    ));
+    assert!(drained_records(&sink).await.is_empty());
+  }
+
+  /// The failure report can beat the pump out of the admission wait.
+  #[tokio::test]
+  async fn failure_before_streaming_prevents_body_delivery() {
     let trace_id = trace(31);
     let routes: RouteTable = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
     crate::routing::insert_route(&routes, 8, RouteRecord::new(trace_id.clone(), node(2))).unwrap();
@@ -547,7 +551,7 @@ mod pump_tail_durable_tests {
       record.update(RouteState::Failed(ErrorKind::StreamInterrupted));
     });
 
-    let (entry, _receiver) =
+    let (entry, mut frames) =
       crate::session::stream::test_entry(&crate::identity::testing::SequenceEntropy::default());
     let (ack_tx, _ack_rx) = oneshot::channel();
     let request = crate::packet::OutboundRequest {
@@ -573,27 +577,20 @@ mod pump_tail_durable_tests {
         DeliveryLeg::Session(entry),
         node(1),
         request,
-        routes.clone(),
+        Some(PumpTracking {
+          routes,
+          events,
+          trace: None,
+        }),
         None,
-        Some(sink.clone()),
-        events,
       ),
     )
     .await
     .expect("the pump finishes its tail within the deadline");
     armed.await.unwrap();
 
-    // The in-memory terminal stays the late failure's answer ...
-    assert_eq!(
-      state_of(&routes, &trace_id),
-      RouteState::Failed(ErrorKind::StreamInterrupted)
-    );
-    // ... and the durable twin never received the contradicted
-    // `Delivered`.
-    assert!(
-      drained_records(&sink).await.is_empty(),
-      "a refused tail must not persist a durable Delivered"
-    );
+    let _open = frames.recv().await.expect("open frame");
+    assert!(frames.recv().await.is_none(), "no body after failure");
   }
 
   /// The normal tail is untouched: an admitted, unfailed route still
@@ -631,10 +628,12 @@ mod pump_tail_durable_tests {
         DeliveryLeg::Session(entry),
         node(1),
         request,
-        routes.clone(),
+        Some(PumpTracking {
+          routes: routes.clone(),
+          events,
+          trace: Some(sink.clone()),
+        }),
         None,
-        Some(sink.clone()),
-        events,
       ),
     )
     .await
@@ -706,10 +705,12 @@ mod body_failure_tests {
         DeliveryLeg::Session(entry),
         node(1),
         request,
-        routes.clone(),
+        Some(PumpTracking {
+          routes: routes.clone(),
+          events: Arc::default(),
+          trace: None,
+        }),
         None,
-        None,
-        Arc::new(crate::node::EventHub::new()),
       ),
     )
     .await
@@ -779,10 +780,12 @@ mod body_failure_tests {
         DeliveryLeg::Session(entry),
         node(1),
         request,
-        routes.clone(),
+        Some(PumpTracking {
+          routes: routes.clone(),
+          events: Arc::default(),
+          trace: None,
+        }),
         None,
-        None,
-        Arc::new(crate::node::EventHub::new()),
       ),
     )
     .await
@@ -870,10 +873,12 @@ mod learned_topology_tests {
       DeliveryLeg::Session(entry),
       node(1),
       req,
-      Arc::clone(&routes),
+      Some(PumpTracking {
+        routes: routes.clone(),
+        events: Arc::default(),
+        trace: None,
+      }),
       None,
-      None,
-      Arc::new(crate::node::EventHub::new()),
     )
     .await;
     let elapsed = started.elapsed();
@@ -937,10 +942,12 @@ mod learned_topology_tests {
         DeliveryLeg::Session(entry),
         node(1),
         request(trace_id, &destination),
-        routes,
+        Some(PumpTracking {
+          routes,
+          events: Arc::default(),
+          trace: None,
+        }),
         Some(planned),
-        None,
-        Arc::new(crate::node::EventHub::new()),
       ),
     )
     .await
@@ -984,10 +991,12 @@ mod learned_topology_tests {
         DeliveryLeg::Session(entry),
         node(1),
         request(trace_id, &destination),
-        routes,
+        Some(PumpTracking {
+          routes,
+          events: Arc::default(),
+          trace: None,
+        }),
         Some(planned),
-        None,
-        Arc::new(crate::node::EventHub::new()),
       ),
     )
     .await
@@ -1039,10 +1048,12 @@ mod learned_topology_tests {
         DeliveryLeg::Session(entry),
         node(1),
         failing,
-        routes,
+        Some(PumpTracking {
+          routes,
+          events: Arc::default(),
+          trace: None,
+        }),
         Some(planned),
-        None,
-        Arc::new(crate::node::EventHub::new()),
       ),
     )
     .await
@@ -1082,10 +1093,12 @@ mod learned_topology_tests {
         DeliveryLeg::Session(entry),
         node(1),
         request(trace_id, &destination),
-        routes,
+        Some(PumpTracking {
+          routes,
+          events: Arc::default(),
+          trace: None,
+        }),
         Some(planned),
-        None,
-        Arc::new(crate::node::EventHub::new()),
       ),
     )
     .await
