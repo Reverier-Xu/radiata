@@ -776,69 +776,44 @@ async fn serve_control_command(
       let result = supervisor.connection_degree_view().await;
       let _ = reply.send(result);
     }
-    Control::PageMembers {
-      cursor,
-      limit,
-      reply,
-    } => {
-      let result = supervisor.page_members(cursor, limit).await;
+    Control::PageMembers { page, reply } => {
+      let result = supervisor.page_members(page).await;
       let _ = reply.send(result);
     }
     Control::SelectResources {
       selector,
-      cursor,
-      limit,
+      page,
       reply,
     } => {
-      let result = supervisor.select_resources(&selector, cursor, limit).await;
+      let result = supervisor.select_resources(&selector, page).await;
       let _ = reply.send(result);
     }
     Control::GetResource { name, reply } => {
       let result = supervisor.get_resource(&name).await;
       let _ = reply.send(result);
     }
-    Control::PageResources {
-      cursor,
-      limit,
-      reply,
-    } => {
-      let result = supervisor.page_resources(cursor, limit).await;
+    Control::PageResources { page, reply } => {
+      let result = supervisor.page_resources(page).await;
       let _ = reply.send(result);
     }
     Control::WatchResources { options, reply } => {
       let result = supervisor.watch_resources(options).await;
       let _ = reply.send(result);
     }
-    Control::PageListeners {
-      cursor,
-      limit,
-      reply,
-    } => {
-      let result = supervisor.page_listeners(cursor, limit).await;
+    Control::PageListeners { page, reply } => {
+      let result = supervisor.page_listeners(page).await;
       let _ = reply.send(result);
     }
-    Control::PageSessions {
-      cursor,
-      limit,
-      reply,
-    } => {
-      let result = supervisor.page_sessions(cursor, limit).await;
+    Control::PageSessions { page, reply } => {
+      let result = supervisor.page_sessions(page).await;
       let _ = reply.send(result);
     }
-    Control::PageTopology {
-      cursor,
-      limit,
-      reply,
-    } => {
-      let result = supervisor.page_topology(cursor, limit).await;
+    Control::PageTopology { page, reply } => {
+      let result = supervisor.page_topology(page).await;
       let _ = reply.send(result);
     }
-    Control::PageTrust {
-      cursor,
-      limit,
-      reply,
-    } => {
-      let result = supervisor.page_trust(cursor, limit).await;
+    Control::PageTrust { page, reply } => {
+      let result = supervisor.page_trust(page).await;
       let _ = reply.send(result);
     }
     Control::Observability { reply } => {

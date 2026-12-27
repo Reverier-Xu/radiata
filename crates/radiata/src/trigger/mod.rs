@@ -21,9 +21,8 @@
 //! triggers are evaluated push-driven against the live change stream,
 //! reusing the emit-side predicate evaluation (one matching path).
 //!
-//! Schedules name their frame explicitly (`Z`, a fixed offset, or an
-//! IANA zone): the core refuses a device-local pattern at registration,
-//! fail-closed, so fire times never depend on the host's timezone.
+//! Schedules may name their frame (`Z`, a fixed offset, or an IANA
+//! zone). Without an explicit zone, `sched` uses the device-local zone.
 
 use std::{
   collections::{BTreeMap, BTreeSet},
@@ -36,14 +35,13 @@ use sched::{Schedule, TaskId, Timestamp};
 use tokio::sync::{Notify, mpsc};
 
 use crate::{
-  CommitOutcome, Error, ProviderErrorContext, ProviderErrorKind, Result, StoreKey, StoreNamespace,
-  StoreOperation, StoreValue, SubscriptionPredicate, TransactionId,
+  CommitOutcome, Error, ProviderErrorContext, ProviderErrorKind, Result, StoreExpectation,
+  StoreKey, StoreNamespace, StoreOperation, StoreValue, SubscriptionPredicate, TransactionId,
   api::Entropy,
   extension_registry::ExtensionRegistry,
   protocol::{
     CborLimits, QualifiedTag, decode_canonical_strict, encode_canonical, tag::BUILTIN_DOMAIN,
   },
-  provider::snapshot_expectation,
   storage::{MetadataStore, families},
   time::now_millis,
 };
@@ -119,10 +117,7 @@ const TRIGGER_RECORD_VERSION: u16 = 2;
 /// flat record families.
 const TRIGGER_LIMITS: CborLimits = CborLimits::new(4, 64, 8 * 1024);
 
-/// The bounded trigger-row population one evaluation pass considers: a
-/// node whose trigger table grew past this cap evaluates the first cap
-/// rows in canonical key order every pass (the bound degrades
-/// bounded, never unbounded).
+/// Maximum distinct trigger names per node, shared by time and event triggers.
 pub(crate) const TRIGGER_ROW_CAP: usize = 256;
 
 /// The depth of the fire queue between the evaluation pass (and the
@@ -138,9 +133,7 @@ const TRIGGER_NAME_MAX_BYTES: usize = 128;
 /// clock, or a subscription predicate against the live change stream.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum TriggerSource {
-  /// A `sched` schedule expression in its declared frame (`Z`, a fixed
-  /// offset, or an IANA zone; the device-local frame is refused at
-  /// registration).
+  /// A `sched` expression in its declared frame or the device-local default.
   Time { pattern: String },
   /// A subscription predicate over resource changes.
   Event { predicate: SubscriptionPredicate },
@@ -173,7 +166,7 @@ pub(crate) struct EventTrigger {
 #[derive(Clone)]
 pub(crate) struct TriggerState {
   event_rows: Arc<Mutex<BTreeMap<String, EventTrigger>>>,
-  fires: Arc<mpsc::Sender<TriggerFire>>,
+  fires: mpsc::Sender<TriggerFire>,
   scheduler: Arc<Mutex<TriggerScheduler>>,
   wake: Arc<Notify>,
 }
@@ -201,12 +194,7 @@ impl Default for TriggerState {
     // The default fire queue is closed: with no dispatch engine, every
     // enqueue fails and the caller's drop path (warn) is the behavior.
     let (fires, _receiver) = mpsc::channel(TRIGGER_FIRE_QUEUE);
-    Self {
-      event_rows: Arc::new(Mutex::new(BTreeMap::new())),
-      fires: Arc::new(fires),
-      scheduler: Arc::new(Mutex::new(TriggerScheduler::default())),
-      wake: Arc::new(Notify::new()),
-    }
+    Self::new(fires)
   }
 }
 
@@ -216,7 +204,7 @@ impl TriggerState {
   pub(crate) fn new(fires: mpsc::Sender<TriggerFire>) -> Self {
     Self {
       event_rows: Arc::new(Mutex::new(BTreeMap::new())),
-      fires: Arc::new(fires),
+      fires,
       scheduler: Arc::new(Mutex::new(TriggerScheduler::default())),
       wake: Arc::new(Notify::new()),
     }
@@ -237,14 +225,6 @@ impl TriggerState {
       .lock()
       .map(|guard| guard.clone())
       .unwrap_or_default()
-  }
-
-  /// Enqueues one fire for dispatch. `false` when the queue is full or
-  /// the engine is gone: a time trigger's tick is dropped (the `sched`
-  /// table has already advanced, and missed ticks are never replayed) and
-  /// an event fire follows the transient stream's own contract.
-  pub(crate) fn try_enqueue_fire(&self, fire: TriggerFire) -> bool {
-    self.fires.try_send(fire).is_ok()
   }
 
   /// The soonest pending time-trigger instant, if any. Computes each
@@ -443,12 +423,8 @@ pub(crate) fn validate_trigger_target(
   Ok(())
 }
 
-/// Builds one time-trigger row: the schedule must parse and bind in a
-/// declared frame (the core resolves no device-local timezone: the
-/// pattern's frame must name its zone, so fire times never depend on
-/// the host's timezone). The row is declaration-only: the runtime's
-/// next window is computed from the clock when the `sched` table
-/// registers it.
+/// Builds one time-trigger row: the schedule must parse and bind. The
+/// runtime computes the next window when it registers the declaration.
 pub(crate) fn prepare_time_trigger(
   name: &str, pattern: &str, target: QualifiedTag,
 ) -> Result<TriggerRow> {
@@ -540,15 +516,27 @@ pub(crate) async fn put_trigger_row(
     // idempotent no-op. A corrupt stored row is hygiene, not a
     // declaration: the registration overwrites it outright (the repair
     // path).
-    if let Some(existing) = stored.as_ref() {
+    let expected = if let Some(existing) = stored {
       match TriggerRow::decode(existing.as_bytes()) {
         Ok(decoded) if decoded == *row => return Ok(()),
         Ok(_) => {}
         Err(_) => tracing::warn!(trigger = row.name(), "replacing an undecodable trigger row"),
       }
-    }
+      StoreExpectation::Exact(existing.digest().clone())
+    } else {
+      // Count occupied keys, including damaged declarations, on the same
+      // writer-protected snapshot that supplies the commit revision.
+      let mut scan = snapshot.scan(&namespace, &[]).await?;
+      let mut count = 0;
+      while scan.next().await?.is_some() {
+        count += 1;
+        if count == TRIGGER_ROW_CAP {
+          return Err(Error::resource_exhausted("trigger names"));
+        }
+      }
+      StoreExpectation::Absent
+    };
     let value = StoreValue::new(Arc::from(row.encode()?));
-    let expected = snapshot_expectation(snapshot.as_ref(), &namespace, &key).await?;
     let revision = snapshot.revision().clone();
     drop(snapshot);
     let transaction = store.prepare_core_verb_transaction(
@@ -781,18 +769,23 @@ impl TriggerState {
         if let Some(entry) = scheduler.registered.remove(row.name()) {
           scheduler.trigger.deregister(entry.task);
         }
-        let state = self.clone();
+        // The scheduler owns this callback: capturing the state would
+        // keep the scheduler alive after the node shuts down.
+        let fires = self.fires.clone();
         let name = row.name().to_owned();
         let target = row.target().clone();
         let callback = move |_scheduled_at: Timestamp| {
-          if !state.try_enqueue_fire(TriggerFire {
-            trigger: name.clone(),
-            source: TriggerSourceKind::Time,
-            target: target.clone(),
-          }) {
+          if fires
+            .try_send(TriggerFire {
+              trigger: name.clone(),
+              source: TriggerSourceKind::Time,
+              target: target.clone(),
+            })
+            .is_err()
+          {
             tracing::warn!(
               trigger = %name,
-              "trigger fire dropped: the dispatch queue is full"
+              "trigger fire dropped: the dispatch queue is full or closed"
             );
           }
           async {}
@@ -1127,6 +1120,88 @@ mod tests {
       .await
       .expect("remove again");
     assert!(list_trigger_rows(&store).await.expect("rows").is_empty());
+  }
+
+  #[tokio::test]
+  async fn trigger_capacity_is_shared_and_allows_replacement_and_removal() {
+    let mut extensions = ExtensionRegistry::new();
+    let target = registered_target(&mut extensions);
+    let factory = Arc::new(ReferenceFactory::new(
+      crate::storage::contract::required_capabilities(),
+    ));
+    let node = crate::NodeBuilder::new(factory.clone())
+      .extensions(extensions)
+      .start()
+      .await
+      .expect("start");
+    let triggers = node.triggers();
+    for index in 1..TRIGGER_ROW_CAP {
+      triggers
+        .register_event(
+          &format!("event-{index}"),
+          SubscriptionPredicate::new(),
+          target.clone(),
+        )
+        .await
+        .expect("admit event")
+        .wait()
+        .await
+        .expect("store event");
+    }
+    triggers
+      .register_time("last", EVERY_TEST_SECOND, target.clone())
+      .await
+      .expect("admit time")
+      .wait()
+      .await
+      .expect("last slot");
+    let error = triggers
+      .register_event("extra", SubscriptionPredicate::new(), target.clone())
+      .await
+      .expect("admit overflow")
+      .wait()
+      .await
+      .expect_err("full table");
+    assert_eq!(error.kind(), crate::ErrorKind::ResourceExhausted);
+    triggers
+      .register_event("last", SubscriptionPredicate::new(), target.clone())
+      .await
+      .expect("admit replacement")
+      .wait()
+      .await
+      .expect("replace time with event");
+    {
+      let state = factory.state.lock().unwrap();
+      let namespace = namespace().unwrap();
+      assert!(
+        !state
+          .entries
+          .contains_key(&(namespace.clone(), trigger_key("extra")))
+      );
+      let stored = &state.entries[&(namespace, trigger_key("last"))];
+      let replacement = TriggerRow::decode(stored.as_bytes()).unwrap();
+      assert!(matches!(replacement.source(), TriggerSource::Event { .. }));
+    }
+    triggers.remove("last").await.unwrap().wait().await.unwrap();
+    triggers
+      .register_event("extra", SubscriptionPredicate::new(), target)
+      .await
+      .expect("admit retry")
+      .wait()
+      .await
+      .expect("reuse freed slot");
+    node.shutdown().await.expect("shutdown");
+  }
+
+  #[tokio::test]
+  async fn dropping_trigger_state_releases_registered_callbacks() {
+    let (fires, rx) = mpsc::channel(TRIGGER_FIRE_QUEUE);
+    let state = TriggerState::new(fires);
+    let row = prepare_time_trigger("tick", EVERY_TEST_SECOND, target()).expect("row");
+    state.sync_time_rows(vec![row]).await;
+    assert!(state.next_fire(timestamp_now()).is_some());
+    drop(state);
+    assert!(rx.is_closed(), "the scheduler must drop its fire sender");
   }
 
   /// The evaluation pass rebuilds the `sched` table from the durable

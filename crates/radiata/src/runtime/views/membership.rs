@@ -1,11 +1,11 @@
 use super::{super::supervisor::Supervisor, connected_peers};
 use crate::{
-  MemberPage, MemberView, NodeId, PageCursor, Result,
+  MemberPage, MemberView, NodeId, PageCursor, PageSpec, Result,
   membership::{
     descriptor_namespace, member_connectivity, member_view, page::decode_stored_row,
     store as membership_store,
   },
-  paging::{MAX_VIEW_PAGE_ITEMS, finish_page, scan_paged},
+  paging::{finish_page, scan_paged},
 };
 
 impl Supervisor {
@@ -48,11 +48,8 @@ impl Supervisor {
   }
   /// Pages the signed descriptors, annotating connectivity from the
   /// session table.
-  pub(in crate::runtime) async fn page_members(
-    &mut self, cursor: Option<PageCursor>, limit: usize,
-  ) -> Result<MemberPage> {
+  pub(in crate::runtime) async fn page_members(&mut self, page: PageSpec) -> Result<MemberPage> {
     self.kick_self_descriptor();
-    let limit = limit.clamp(1, MAX_VIEW_PAGE_ITEMS);
     // Snapshot the connected set under the lock, then release it before
     // any await so the supervisor future stays `Send`.
     let connected = connected_peers(&self.dependencies.sessions)?;
@@ -69,8 +66,8 @@ impl Supervisor {
       snapshot.as_ref(),
       &namespace,
       &[],
-      cursor.as_ref().map(|cursor| cursor.as_bytes()),
-      limit,
+      page.cursor().map(PageCursor::as_bytes),
+      page.limit(),
       |_key, bytes| {
         let descriptor = decode_stored_row(bytes)?;
         let status = departed.status(descriptor.node());
@@ -88,7 +85,7 @@ mod connectivity_tests {
   use std::sync::Arc;
 
   use crate::{
-    ConnectivityStatus,
+    ConnectivityStatus, PageSpec,
     runtime::supervisor::test_support::{
       install_member, member_id, reference_and_config, supervisor_over,
     },
@@ -130,7 +127,10 @@ mod connectivity_tests {
       .expect("the installed member has a descriptor");
     assert_eq!(view.connectivity(), ConnectivityStatus::Reachable);
 
-    let page = supervisor.page_members(None, 8).await.expect("member page");
+    let page = supervisor
+      .page_members(PageSpec::first(8).expect("page spec"))
+      .await
+      .expect("member page");
     let paged = page
       .items()
       .iter()

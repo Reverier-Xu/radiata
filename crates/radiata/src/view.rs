@@ -1,4 +1,4 @@
-use crate::{Error, PageCursor, Result};
+use crate::{Error, PageCursor, Result, paging::MAX_VIEW_PAGE_ITEMS};
 
 /// Generates one bounded page type over its item view: the same
 /// nominal public type, docs, and accessor shape for every paged
@@ -59,7 +59,10 @@ impl PageSpec {
     if limit == 0 {
       return Err(Error::invalid_input("page limit"));
     }
-    Ok(Self { cursor, limit })
+    Ok(Self {
+      cursor,
+      limit: limit.min(MAX_VIEW_PAGE_ITEMS),
+    })
   }
 
   pub(crate) const fn cursor(&self) -> Option<&PageCursor> {

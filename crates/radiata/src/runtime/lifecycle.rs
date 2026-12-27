@@ -3,11 +3,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 use super::task_manager::TaskClient;
 use crate::{
   ConnectionDegreeView, Error, ErrorKind, ListenerPage, MemberPage, MemberView, NodeId,
-  ObservabilitySnapshot, PageCursor, PublicKey, RecoveryView, ResourceName, ResourcePage,
+  ObservabilitySnapshot, PageSpec, PublicKey, RecoveryView, ResourceName, ResourcePage,
   ResourceView, ResourceWatch, ResourceWatchOptions, Result, RouteStatusView, Selector,
   SessionPage, TaskId, TaskPage, TaskView, TopologyPage, TrustPage,
   packet::{OutboundRequest, RouteHandle},
-  paging::MAX_VIEW_PAGE_ITEMS,
   routing::RouteTable,
 };
 
@@ -151,14 +150,12 @@ pub(crate) enum Control {
     reply: oneshot::Sender<Result<ConnectionDegreeView>>,
   },
   PageMembers {
-    cursor: Option<PageCursor>,
-    limit: usize,
+    page: PageSpec,
     reply: oneshot::Sender<Result<MemberPage>>,
   },
   SelectResources {
     selector: Selector,
-    cursor: Option<PageCursor>,
-    limit: usize,
+    page: PageSpec,
     reply: oneshot::Sender<Result<ResourcePage>>,
   },
   GetResource {
@@ -166,8 +163,7 @@ pub(crate) enum Control {
     reply: oneshot::Sender<Result<Option<ResourceView>>>,
   },
   PageResources {
-    cursor: Option<PageCursor>,
-    limit: usize,
+    page: PageSpec,
     reply: oneshot::Sender<Result<ResourcePage>>,
   },
   WatchResources {
@@ -175,23 +171,19 @@ pub(crate) enum Control {
     reply: oneshot::Sender<Result<ResourceWatch>>,
   },
   PageListeners {
-    cursor: Option<PageCursor>,
-    limit: usize,
+    page: PageSpec,
     reply: oneshot::Sender<Result<ListenerPage>>,
   },
   PageSessions {
-    cursor: Option<PageCursor>,
-    limit: usize,
+    page: PageSpec,
     reply: oneshot::Sender<Result<SessionPage>>,
   },
   PageTopology {
-    cursor: Option<PageCursor>,
-    limit: usize,
+    page: PageSpec,
     reply: oneshot::Sender<Result<TopologyPage>>,
   },
   PageTrust {
-    cursor: Option<PageCursor>,
-    limit: usize,
+    page: PageSpec,
     reply: oneshot::Sender<Result<TrustPage>>,
   },
   Observability {
@@ -293,14 +285,9 @@ impl RuntimeClient {
 
   /// Tasks in admission ordinal order (newest last). Local
   /// read like [`Self::get_task`]; see its shutdown note.
-  pub(crate) fn page_tasks(&self, cursor: Option<&PageCursor>, limit: usize) -> Result<TaskPage> {
+  pub(crate) fn page_tasks(&self, page: PageSpec) -> Result<TaskPage> {
     self.require_running_tasks()?;
-    let limit = limit.clamp(1, MAX_VIEW_PAGE_ITEMS);
-    self
-      .task_client()?
-      .observer
-      .table
-      .page_views(cursor.map(|cursor| cursor.as_bytes()), limit)
+    self.task_client()?.observer.table.page_views(page)
   }
 
   fn require_running_tasks(&self) -> Result<()> {

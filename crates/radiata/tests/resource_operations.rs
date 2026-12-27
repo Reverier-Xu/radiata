@@ -194,12 +194,14 @@ async fn concurrent_resource_writes_converge_to_one_winner() {
 
   // Both members write the same name concurrently with competing labels.
   let shared = resource_name(3);
+  let issuer_resources = issuer.handle.resources();
+  let member_resources = member.handle.resources();
   let (first, second) = tokio::join!(
-    issuer.handle.resources().put(ResourceWrite::new(
+    issuer_resources.put(ResourceWrite::new(
       shared.clone(),
       resource_labels("document", 3)
     )),
-    member.handle.resources().put(ResourceWrite::new(
+    member_resources.put(ResourceWrite::new(
       shared.clone(),
       resource_labels("blob", 3)
     )),

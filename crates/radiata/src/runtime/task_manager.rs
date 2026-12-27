@@ -26,7 +26,7 @@ use std::{
   fmt,
   future::Future,
   pin::Pin,
-  sync::Arc,
+  sync::{Arc, OnceLock},
   task::{Context, Poll},
   time::Duration,
 };
@@ -36,6 +36,7 @@ use tokio::{
   time::{Instant, Sleep},
 };
 
+use super::lifecycle::LeaveSignal;
 use crate::{
   BoxFuture, Endpoint, Error, ExtensionRegistry, IssuedMergeCredential, NodeId, PublicKey, Result,
   TaskChanged, TaskId, TaskKind, TaskOrdinal, TaskOutput, TaskPhase,
@@ -518,9 +519,8 @@ impl ManagerShared {
   }
 
   /// Publishes the terminal success with its payloads and its transition
-  /// observation. The terminal phase lands in the table before this
-  /// returns: the permit release, the terminal report, and the leave
-  /// signal all follow from the table, never from the observation.
+  /// observation. Publish before the worker reports completion, but
+  /// never let a late observer undo an already successful effect.
   fn publish_success(
     &self, id: &TaskId, kind: &TaskKind, output: TaskOutput, secret: Option<IssuedMergeCredential>,
   ) {
@@ -528,10 +528,7 @@ impl ManagerShared {
     let previous = self.table.update(id, |entry| {
       let from = entry.status.borrow().phase;
       let mut record = entry.status.borrow().clone();
-      record.phase = TaskPhase::Succeeded;
-      record.finished = Some(finished);
-      entry.output = Some(output);
-      entry.secret = secret;
+      record.succeed(finished, output, secret);
       entry.status.send_replace(record);
       from
     });
@@ -693,13 +690,12 @@ struct RetryTicket {
 /// worker's last action; the terminal publications themselves already
 /// ran inside the worker's own future.
 enum WorkerReport {
-  /// The task terminalized (success or typed failure). The table's
-  /// terminal phase (read when this report is processed) is the
-  /// single truth for the leave completion signal: a leave that
-  /// published `Succeeded` still signals the active-leave shutdown even
-  /// when a hook observing that publication wedges or panics (the
-  /// observations run on the observation lanes off this path).
-  Terminal { id: TaskId },
+  /// Terminal history may already be evicted when the manager receives
+  /// this report. The worker owns the successful leave decision.
+  Terminal {
+    id: TaskId,
+    leave_signal: Option<LeaveSignal>,
+  },
   /// The attempt failed retryably; re-spawn after the delay.
   Retry {
     id: TaskId,
@@ -825,7 +821,7 @@ async fn run_manager(
       LoopEvent::Report(Some(report)) => {
         outstanding -= 1;
         match report {
-          WorkerReport::Terminal { id } => {
+          WorkerReport::Terminal { id, leave_signal } => {
             coalescing.retain(|_, (in_flight, _)| in_flight != &id);
             // No observation bookkeeping runs here: the lanes pin a
             // task's observations by id, so the terminal publication's
@@ -838,13 +834,7 @@ async fn run_manager(
             if leave_task.as_ref() == Some(&id) {
               leave_task = None;
             }
-            // The active-leave signal is read off the table's own
-            // (kind, phase): never off id equality with the slot above:
-            // the terminal publication already landed inside the attempt
-            // body, so every `wait` caller observed the outcome before
-            // any teardown begins, and no other task's report can steal
-            // or suppress the leave's signal.
-            if let Some(signal) = leave_signal_for(&shared.table, &id) {
+            if let Some(signal) = leave_signal {
               // The channel is capacity-one and a leave is
               // once-per-incarnation, so a refused send only means the
               // supervisor is already shutting down.
@@ -978,7 +968,7 @@ fn admit_inner(
     shared
       .table
       .status(id)
-      .is_some_and(|(_, status)| !status.phase().is_terminal())
+      .is_some_and(|status| !status.phase().is_terminal())
   };
   if let Some(subject) = spec.coalesce_key(&policy) {
     let key = (kind.clone(), subject);
@@ -1113,9 +1103,15 @@ impl Worker {
           &self.kind,
           Error::internal("task reconcile permit"),
         );
-        return WorkerReport::Terminal { id: self.id };
+        return WorkerReport::Terminal {
+          id: self.id,
+          leave_signal: None,
+        };
       }
     };
+    // The leave effect is irreversible. Its decision must outlive both
+    // history eviction and a panic after success in the spawned body.
+    let leave_signal = (self.kind == TaskKind::LEAVE).then(|| Arc::new(OnceLock::new()));
     // The whole attempt body (the `Running` publication, the effect,
     // and the terminal publication) runs as its own spawned task, so
     // a panic anywhere in it (including inside caller-registered
@@ -1130,6 +1126,7 @@ impl Worker {
     let mut body = AbortOnDrop(tokio::spawn(
       Attempt {
         shared: Arc::clone(&self.shared),
+        leave_signal: leave_signal.clone(),
         id: self.id.clone(),
         kind: self.kind.clone(),
         policy: self.policy,
@@ -1161,19 +1158,21 @@ impl Worker {
       body.await
     };
     match joined {
-      Ok(AttemptOutcome::Terminal) => WorkerReport::Terminal { id: self.id },
-      Ok(AttemptOutcome::Retry { delay, last_error }) => WorkerReport::Retry {
-        id: self.id,
-        kind: self.kind,
-        policy: self.policy,
-        effect: self.effect,
-        // The wake runs the next attempt: the ticket carries the
-        // incremented index, so the budget is spent monotonically and
-        // the backoff schedule is keyed on the failed attempt.
-        attempt: self.attempt + 1,
-        last_error,
-        delay,
-      },
+      Ok(AttemptOutcome::Terminal) => {}
+      Ok(AttemptOutcome::Retry { delay, last_error }) => {
+        return WorkerReport::Retry {
+          id: self.id,
+          kind: self.kind,
+          policy: self.policy,
+          effect: self.effect,
+          // The wake runs the next attempt: the ticket carries the
+          // incremented index, so the budget is spent monotonically and
+          // the backoff schedule is keyed on the failed attempt.
+          attempt: self.attempt + 1,
+          last_error,
+          delay,
+        };
+      }
       Err(join_error) => {
         // The attempt body panicked (or was aborted from outside, which
         // nothing does): the typed internal terminal failure through the
@@ -1184,8 +1183,11 @@ impl Worker {
           Error::internal("reconciler cancelled")
         };
         self.shared.publish_panicked(&self.id, &self.kind, failure);
-        WorkerReport::Terminal { id: self.id }
       }
+    }
+    WorkerReport::Terminal {
+      id: self.id,
+      leave_signal: leave_signal.and_then(|signal| signal.get().copied()),
     }
   }
 }
@@ -1193,7 +1195,7 @@ impl Worker {
 /// One attempt body, run as its own spawned task (see
 /// [`Worker::run_attempt`]).
 enum AttemptOutcome {
-  /// The task terminalized; the table holds the terminal phase.
+  /// The task terminalized.
   Terminal,
   /// The attempt failed retryably; the manager re-arms the delay.
   Retry {
@@ -1204,6 +1206,7 @@ enum AttemptOutcome {
 
 struct Attempt {
   shared: Arc<ManagerShared>,
+  leave_signal: Option<Arc<OnceLock<LeaveSignal>>>,
   id: TaskId,
   kind: TaskKind,
   policy: TaskReconcilePolicy,
@@ -1234,6 +1237,9 @@ impl Attempt {
       .await;
     match outcome {
       Ok(EffectOutcome::Done { output, secret }) => {
+        if let Some(signal) = self.leave_signal {
+          let _ = signal.set(LeaveSignal::Complete);
+        }
         self
           .shared
           .publish_success(&self.id, &self.kind, output, secret);
@@ -1303,17 +1309,6 @@ fn rearm_retry_timer(timer: &mut Pin<Box<Sleep>>, retries: &BTreeMap<Instant, Ve
     Some(deadline) => timer.as_mut().reset(*deadline),
     None => timer.as_mut().reset(Instant::now() + RETRY_TIMER_IDLE),
   }
-}
-
-/// The leave plane's signal for one terminal report, read off the table's
-/// own (kind, phase): only a succeeded leave drives the active-leave
-/// shutdown. A failed leave is the caller's to retry and leaves the node
-/// running; a failure that landed after the leave's own network teardown
-/// began reports the fatal shutdown from the effect.
-fn leave_signal_for(table: &TaskTable, id: &TaskId) -> Option<super::lifecycle::LeaveSignal> {
-  let (kind, status) = table.status(id)?;
-  (kind == TaskKind::LEAVE && status.phase() == TaskPhase::Succeeded)
-    .then_some(super::lifecycle::LeaveSignal::Complete)
 }
 
 #[cfg(test)]
@@ -1386,6 +1381,68 @@ mod tests {
     deps_with(ExtensionRegistry::new()).await
   }
 
+  #[tokio::test]
+  async fn leave_report_survives_eviction_and_a_panicking_terminal_event_waker() {
+    use std::task::{Context, Wake, Waker};
+
+    // Event delivery wakes subscribers synchronously after publication
+    // but before the attempt returns. Force eviction and a panic there.
+    struct EvictOnWake(super::TaskTable);
+    impl Wake for EvictOnWake {
+      fn wake(self: Arc<Self>) {
+        self.0.retain_terminal_history(0, 0);
+        panic!("scripted late observer panic");
+      }
+    }
+
+    let (leave_signal, mut signals) = mpsc::channel(1);
+    let deps = TaskManagerDeps {
+      leave_signal,
+      ..deps().await
+    };
+    let mut events = deps
+      .operations
+      .events()
+      .subscribe::<crate::TaskChanged>(Default::default());
+    let (client, _manager) = spawn_task_manager(deps).expect("manager");
+    let release = Arc::new(Notify::new());
+    let gate = release.clone();
+    let id = client
+      .submit(
+        TaskSpec::new(TaskKind::LEAVE, TaskPayload::None),
+        Arc::new(move |_, _| {
+          let gate = gate.clone();
+          Box::pin(async move {
+            gate.notified().await;
+            let outcome = crate::LeaveOutcome::new(node('a'), node('b'));
+            Ok(EffectOutcome::new(crate::identity::leave::encode_leave(
+              &outcome,
+            )?))
+          })
+        }),
+      )
+      .await
+      .expect("admission");
+    events.recv().await.expect("pending");
+    events.recv().await.expect("running");
+    let waker = Waker::from(Arc::new(EvictOnWake(client.observer.table.clone())));
+    let mut event = std::pin::pin!(events.recv());
+    assert!(
+      event
+        .as_mut()
+        .poll(&mut Context::from_waker(&waker))
+        .is_pending()
+    );
+    release.notify_one();
+    assert_eq!(
+      tokio::time::timeout(Duration::from_secs(5), signals.recv())
+        .await
+        .expect("leave signal"),
+      Some(super::LeaveSignal::Complete)
+    );
+    assert!(client.observer.table.view(&id).is_none());
+  }
+
   /// An action hook that panics only on the terminal success transition.
   #[derive(Debug)]
   struct PanicOnSucceededHook;
@@ -1430,9 +1487,7 @@ mod tests {
     // The leave effect succeeded and published `Succeeded`; the hook
     // panicking while observing that terminal transition is contained
     // in the observation task and never rides the attempt body. The
-    // table's terminal phase (the single truth) drives the
-    // active-leave signal: the node must not hang on shutdown waiting
-    // for a leave that already succeeded.
+    // successful report drives the active-leave signal.
     handle::<crate::LeaveOutcome>(&client, &id, TaskKind::LEAVE)
       .wait()
       .await
@@ -1653,7 +1708,7 @@ mod tests {
       .observer
       .table
       .status(&wedged)
-      .is_some_and(|(_, status)| status.phase() == TaskPhase::Running)
+      .is_some_and(|status| status.phase() == TaskPhase::Running)
     {
       assert!(
         std::time::Instant::now() < deadline,
@@ -2159,7 +2214,7 @@ mod tests {
     assert_eq!(refused.kind(), ErrorKind::Conflict);
     assert_eq!(refused.context(), "leave in progress");
     // The first leave's success still signals the active-leave shutdown:
-    // the signal is the table's own (kind, phase), never the slot's id.
+    // the signal belongs to its completion report, never the slot's id.
     release.notify_one();
     handle::<crate::LeaveOutcome>(&client, &first, TaskKind::LEAVE)
       .wait()
@@ -2413,7 +2468,7 @@ mod tests {
   /// surface (`node.tasks()`) against the real manager machinery: one
   /// registry instance serves both the handle (the reconciler lookup)
   /// and the manager (the hook source).
-  async fn handle_over_manager(extensions: ExtensionRegistry) -> (crate::NodeHandle, crate::Tasks) {
+  async fn handle_over_manager(extensions: ExtensionRegistry) -> (TaskClient, crate::Tasks) {
     let (operations, extensions) = test_operations(extensions).await;
     let (leave_signal, _leave_signals) = mpsc::channel(1);
     let deps = TaskManagerDeps {
@@ -2431,7 +2486,7 @@ mod tests {
       state_rx,
       Default::default(),
       packet_tx,
-      Some(client),
+      Some(client.clone()),
     );
     let (_revision_tx, revision_rx) = watch::channel(0_u64);
     let handle = crate::NodeHandle::new(
@@ -2441,8 +2496,81 @@ mod tests {
       Arc::new(crate::node::EventHub::new()),
       crate::node::MemberRevision::new(revision_rx),
     );
-    let tasks = handle.tasks();
-    (handle, tasks)
+    (client, handle.tasks())
+  }
+
+  #[tokio::test]
+  async fn subscribed_waiters_keep_the_view_and_one_credential_claim_after_eviction() {
+    use futures_util::FutureExt;
+
+    let (client, tasks) = handle_over_manager(ExtensionRegistry::new()).await;
+    let release = Arc::new(Notify::new());
+    let gate = release.clone();
+    let id = client
+      .submit(
+        TaskSpec::new(TaskKind::ISSUE_CREDENTIAL, TaskPayload::None),
+        Arc::new(move |_, _| {
+          let gate = gate.clone();
+          Box::pin(async move {
+            gate.notified().await;
+            let issued = crate::identity::credential::MergeCredentialIssuer::new().issue(
+              &SequenceEntropy::default(),
+              std::time::SystemTime::UNIX_EPOCH,
+            )?;
+            EffectOutcome::credential(issued)
+          })
+        }),
+      )
+      .await
+      .expect("admission");
+    let typed = || handle::<crate::IssuedMergeCredential>(&client, &id, TaskKind::ISSUE_CREDENTIAL);
+    let late = typed();
+    let mut first = std::pin::pin!(typed().wait());
+    let mut second = std::pin::pin!(typed().wait());
+    let mut view = std::pin::pin!(tasks.wait(id.clone()));
+    assert!(first.as_mut().now_or_never().is_none());
+    assert!(second.as_mut().now_or_never().is_none());
+    assert!(view.as_mut().now_or_never().is_none());
+
+    // A newer task finishes first. Do not poll the subscribers again
+    // until the slow task has already fallen out of the history window.
+    let newer = client
+      .submit(
+        TaskSpec::new(TaskKind::SYNC_ROUND, TaskPayload::None),
+        ok_effect(unit_output()),
+      )
+      .await
+      .expect("newer admission");
+    handle::<()>(&client, &newer, TaskKind::SYNC_ROUND)
+      .wait()
+      .await
+      .expect("newer success");
+    release.notify_one();
+    client
+      .observer
+      .await_terminal(&id)
+      .await
+      .expect("publication");
+    client.observer.table.retain_terminal_history(1, 0);
+    assert!(tasks.get(newer).await.expect("get").is_some());
+    assert!(late.status().is_none());
+    assert_eq!(
+      late.wait().await.expect_err("evicted").kind(),
+      ErrorKind::NotFound
+    );
+    assert_eq!(
+      tasks.wait(id).await.expect_err("evicted").kind(),
+      ErrorKind::NotFound
+    );
+
+    let view = view.await.expect("subscribed view");
+    let issued = first.await.expect("one credential");
+    let expiry = super::encode_credential(issued.expires_at()).expect("expiry");
+    assert_eq!(view.output(), Some(&expiry));
+    assert_eq!(
+      second.await.expect_err("already claimed").kind(),
+      ErrorKind::InvalidInput
+    );
   }
 
   fn custom_labels() -> crate::LabelSet {
@@ -2461,7 +2589,7 @@ mod tests {
     extensions
       .register_task_reconciler(kind.clone(), RecordingReconciler::new(Vec::new()))
       .expect("registration");
-    let (_handle, tasks) = handle_over_manager(extensions).await;
+    let (_client, tasks) = handle_over_manager(extensions).await;
 
     // The builtin domain is reserved and an unregistered kind is
     // unsupported: both refuse at admission, typed.

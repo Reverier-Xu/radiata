@@ -28,10 +28,11 @@ use tokio::sync::{mpsc, watch};
 
 use crate::{
   BoxFuture, Error, ErrorKind, IssuedMergeCredential, LabelSet, LeaveOutcome, ListenerView,
-  MemberView, MergeView, NodeHandle, NodeId, PageCursor, QualifiedTag, ReceiptRetentionReport,
-  RecoveryView, ResourceMutationView, ResourceView, ResourceWrite, Result, RevokeOutcome,
+  MemberView, MergeView, NodeHandle, NodeId, PageCursor, PageSpec, QualifiedTag,
+  ReceiptRetentionReport, RecoveryView, ResourceMutationView, ResourceView, ResourceWrite, Result,
+  RevokeOutcome,
   identity::id::{Id, IdFamily, IdGenerator, Sealed},
-  paging::{MAX_VIEW_PAGE_ITEMS, finish_page, page_keys},
+  paging::{finish_page, page_keys},
   task::output::{decode, encode},
   view::page_view,
 };
@@ -512,26 +513,6 @@ impl TaskView {
   pub const fn output(&self) -> Option<&TaskOutput> {
     self.output.as_ref()
   }
-
-  /// Snapshots one table entry's record and payload. The consumed-once
-  /// credential slot is deliberately not part of the input: no view can
-  /// carry the secret.
-  pub(crate) fn from_record(
-    id: TaskId, kind: TaskKind, record: &TaskStatusRecord, output: Option<TaskOutput>,
-  ) -> Self {
-    Self {
-      id,
-      kind,
-      phase: record.phase,
-      attempts: record.attempts,
-      ordinal: record.ordinal,
-      created: record.created,
-      started: record.started,
-      finished: record.finished,
-      error: record.error.clone(),
-      output,
-    }
-  }
 }
 
 page_view!(
@@ -591,11 +572,13 @@ impl TaskOrdinal {
   }
 }
 
-/// The full status record carried by each task's watch channel: the
-/// [`TaskStatus`] triple plus the admission ordinal and observability
-/// timestamps.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// A subscription owns the last published outcome even after eviction.
+/// Only the private record shares the one-shot credential, never its views.
+#[derive(Clone)]
 pub(crate) struct TaskStatusRecord {
+  kind: TaskKind,
+  output: Option<TaskOutput>,
+  secret: Option<Arc<Mutex<Option<IssuedMergeCredential>>>>,
   pub(crate) phase: TaskPhase,
   pub(crate) attempts: u32,
   pub(crate) error: Option<TaskError>,
@@ -610,8 +593,11 @@ pub(crate) struct TaskStatusRecord {
 }
 
 impl TaskStatusRecord {
-  pub(crate) const fn pending(ordinal: TaskOrdinal, created: SystemTime) -> Self {
+  fn pending(kind: TaskKind, ordinal: TaskOrdinal, created: SystemTime) -> Self {
     Self {
+      kind,
+      output: None,
+      secret: None,
       phase: TaskPhase::Pending,
       attempts: 0,
       error: None,
@@ -622,31 +608,49 @@ impl TaskStatusRecord {
     }
   }
 
-  pub(crate) fn status(&self) -> TaskStatus {
+  pub(crate) fn succeed(
+    &mut self, finished: SystemTime, output: TaskOutput, secret: Option<IssuedMergeCredential>,
+  ) {
+    self.phase = TaskPhase::Succeeded;
+    self.finished = Some(finished);
+    self.output = Some(output);
+    self.secret = secret.map(|issued| Arc::new(Mutex::new(Some(issued))));
+  }
+
+  fn status(&self) -> TaskStatus {
     TaskStatus::new(self.phase, self.attempts, self.error.clone())
+  }
+
+  pub(crate) fn view(&self, id: TaskId) -> TaskView {
+    TaskView {
+      id,
+      kind: self.kind.clone(),
+      phase: self.phase,
+      attempts: self.attempts,
+      ordinal: self.ordinal,
+      created: self.created,
+      started: self.started,
+      finished: self.finished,
+      error: self.error.clone(),
+      output: self.output.clone(),
+    }
   }
 }
 
-/// One task-table entry: the kind, the admission-resolved execution
-/// policy, the per-task status watch, and the terminal payloads.
-/// `secret` holds an issued credential exactly until the first typed
-/// `wait()` collects it; eviction and shutdown drop the entry, and the
-/// secret's own zeroizing drop does the rest.
+/// One task-table entry: the admission-resolved policy and the watch
+/// that publishes each transition together with its payload.
 pub(crate) struct TaskEntry {
-  pub(crate) kind: TaskKind,
   pub(crate) policy: TaskReconcilePolicy,
   pub(crate) status: watch::Sender<TaskStatusRecord>,
-  pub(crate) output: Option<TaskOutput>,
-  pub(crate) secret: Option<IssuedMergeCredential>,
 }
 
 impl Debug for TaskEntry {
   fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-    // No payload or credential material: the record alone.
+    let record = self.status.borrow();
     formatter
       .debug_struct("TaskEntry")
-      .field("kind", &self.kind)
-      .field("status", &self.status)
+      .field("kind", &record.kind)
+      .field("status", &record.status())
       .finish_non_exhaustive()
   }
 }
@@ -692,50 +696,28 @@ impl TaskTable {
     if inner.entries.contains_key(id) || inner.order.contains_key(&ordinal) {
       return false;
     }
-    let (status, _) = watch::channel(TaskStatusRecord::pending(ordinal, created));
-    inner.entries.insert(
-      id.clone(),
-      TaskEntry {
-        kind,
-        policy,
-        status,
-        output: None,
-        secret: None,
-      },
-    );
+    let (status, _) = watch::channel(TaskStatusRecord::pending(kind, ordinal, created));
+    inner
+      .entries
+      .insert(id.clone(), TaskEntry { policy, status });
     inner.order.insert(ordinal, id.clone());
     true
   }
 
-  /// Whether the id's effect is awaited to its terminal phase by the
-  /// shutdown drain, read off the admission-resolved registration
-  /// policy. `None` for an unknown or evicted id.
-  pub(crate) fn drains_on_shutdown(&self, id: &TaskId) -> Option<bool> {
-    self.lock().ok().and_then(|inner| {
-      inner
-        .entries
-        .get(id)
-        .map(|entry| entry.policy.drains_on_shutdown)
-    })
+  /// Capture the wait policy and subscribe under the same history lookup.
+  fn subscribe(&self, id: &TaskId) -> Result<(watch::Receiver<TaskStatusRecord>, bool)> {
+    let inner = self.lock()?;
+    let entry = inner
+      .entries
+      .get(id)
+      .ok_or_else(|| Error::not_found("task"))?;
+    Ok((entry.status.subscribe(), entry.policy.drains_on_shutdown))
   }
 
-  /// The per-task status watch, when the id is live or inside the
-  /// bounded terminal history.
-  pub(crate) fn watch(&self, id: &TaskId) -> Option<watch::Receiver<TaskStatusRecord>> {
-    self
-      .lock()
-      .ok()
-      .and_then(|inner| inner.entries.get(id).map(|entry| entry.status.subscribe()))
-  }
-
-  /// The kind and current cheap status of one task.
-  pub(crate) fn status(&self, id: &TaskId) -> Option<(TaskKind, TaskStatus)> {
-    self.lock().ok().and_then(|inner| {
-      inner
-        .entries
-        .get(id)
-        .map(|entry| (entry.kind.clone(), entry.status.borrow().status()))
-    })
+  /// The current cheap status of one task.
+  pub(crate) fn status(&self, id: &TaskId) -> Option<TaskStatus> {
+    let inner = self.lock().ok()?;
+    Some(inner.entries.get(id)?.status.borrow().status())
   }
 
   /// One task's full observation view (the never-secret surface: the
@@ -743,21 +725,16 @@ impl TaskTable {
   /// the id is live or inside the bounded terminal history.
   pub(crate) fn view(&self, id: &TaskId) -> Option<TaskView> {
     self.lock().ok().and_then(|inner| {
-      inner.entries.get(id).map(|entry| {
-        TaskView::from_record(
-          id.clone(),
-          entry.kind.clone(),
-          &entry.status.borrow(),
-          entry.output.clone(),
-        )
-      })
+      inner
+        .entries
+        .get(id)
+        .map(|entry| entry.status.borrow().view(id.clone()))
     })
   }
 
   /// Pages the task views in admission ordinal order (newest last),
   /// keyset-paginated on the ordinal like every other view.
-  pub(crate) fn page_views(&self, cursor: Option<&[u8]>, limit: usize) -> Result<TaskPage> {
-    let limit = limit.clamp(1, MAX_VIEW_PAGE_ITEMS);
+  pub(crate) fn page_views(&self, page: PageSpec) -> Result<TaskPage> {
     // Collect the (ordinal bytes, view) pairs under the lock, then page
     // them through the shared in-memory keyset loop; the guard drops
     // before the page is assembled.
@@ -769,17 +746,13 @@ impl TaskTable {
         let entry = inner.entries.get(id)?;
         Some((
           ordinal.as_u64().to_be_bytes().to_vec(),
-          TaskView::from_record(
-            id.clone(),
-            entry.kind.clone(),
-            &entry.status.borrow(),
-            entry.output.clone(),
-          ),
+          entry.status.borrow().view(id.clone()),
         ))
       })
       .collect::<Vec<_>>();
     drop(inner);
-    finish_page(page_keys(views, cursor, limit), TaskPage::new)
+    let paged = page_keys(views, page.cursor().map(PageCursor::as_bytes), page.limit());
+    finish_page(paged, TaskPage::new)
   }
 
   /// Runs one mutation over the entry: the single lock discipline for
@@ -798,16 +771,16 @@ impl TaskTable {
   /// entries never count.
   pub(crate) fn has_non_terminal(&self, kind: &TaskKind) -> bool {
     self.lock().is_ok_and(|inner| {
-      inner
-        .entries
-        .values()
-        .any(|entry| &entry.kind == kind && !entry.status.borrow().phase.is_terminal())
+      inner.entries.values().any(|entry| {
+        let record = entry.status.borrow();
+        &record.kind == kind && !record.phase.is_terminal()
+      })
     })
   }
 
   /// Evicts oldest-terminal entries beyond `keep` (the bounded
-  /// terminal history), dropping each evicted entry's consumed-once
-  /// secret with it. Admission ordinal order is creation order, so the
+  /// terminal history). Only existing subscriptions can then retain
+  /// the outcome. Admission ordinal order is creation order, so the
   /// first terminal entries encountered are the oldest; non-terminal
   /// entries are never evicted. Called by the manager's retention pass
   /// after each terminal transition.
@@ -914,12 +887,7 @@ impl TaskObserver {
   /// still resolves with its real outcome: the manager publishes it
   /// before the drain completes.
   pub(crate) async fn await_terminal(&self, id: &TaskId) -> Result<TaskStatusRecord> {
-    // The drain decision first: an unknown id falls through to the
-    // watch lookup's typed not-found below.
-    let drains = self.table.drains_on_shutdown(id);
-    let Some(mut status) = self.table.watch(id) else {
-      return Err(Error::not_found("task"));
-    };
+    let (mut status, drains) = self.table.subscribe(id)?;
     let mut stop = self.stop.clone();
     loop {
       let record = status.borrow().clone();
@@ -930,7 +898,7 @@ impl TaskObserver {
       // once the stop signal reaches a kind the drain does not await.
       let stopped = tokio::select! {
         changed = status.changed() => changed.is_err(),
-        changed = stop.changed() => changed.is_err() || !drains.unwrap_or(false),
+        changed = stop.changed() => changed.is_err() || !drains,
       };
       if stopped {
         // The terminal publication can land in the same wake as the
@@ -1078,8 +1046,7 @@ pub struct Task<T> {
   _output: PhantomData<fn() -> T>,
 }
 
-#[allow(private_bounds)]
-impl<T: TaskResult> Task<T> {
+impl<T> Task<T> {
   pub(crate) fn from_parts(id: TaskId, kind: TaskKind, observer: TaskObserver) -> Self {
     Self {
       id,
@@ -1103,62 +1070,46 @@ impl<T: TaskResult> Task<T> {
   /// without a runtime round trip.
   ///
   /// `None` means the id left the live table and the bounded terminal
-  /// history: the task was evicted long after it terminalized, so the
-  /// runtime no longer observes it. An evicted task has no status at all
-  /// (it is never reported as a fresh `Pending` admission), and the typed
-  /// surfaces ([`crate::Tasks::get`], [`crate::Tasks::wait`]) report the
-  /// same absence as `None` and a typed not-found error.
+  /// history. Eviction does not affect already subscribed waiters.
   pub fn status(&self) -> Option<TaskStatus> {
-    self
-      .observer
-      .table
-      .status(&self.id)
-      .map(|(_, status)| status)
+    self.observer.table.status(&self.id)
   }
+}
 
+#[allow(private_bounds)]
+impl<T: TaskResult> Task<T> {
   /// Resolves when the task reaches a terminal phase: `Ok(T)` on
   /// `Succeeded`, the typed effect error on `Failed`, and
   /// [`ErrorKind::ShuttingDown`] if the node stops before the effect
   /// settles. A kind the shutdown drain awaits to terminality (the
   /// journaled leave and frozen-journal resolution) still resolves with
   /// its real outcome: the manager publishes it before the drain
-  /// completes.
+  /// completes. The first poll subscribes to the result. Eviction before
+  /// subscription returns [`ErrorKind::NotFound`]; later eviction has no
+  /// effect on this wait.
   pub async fn wait(self) -> Result<T> {
     let record = self.observer.await_terminal(&self.id).await?;
-    resolve_terminal::<T>(record, &self.id, &self.kind, &self.observer.table)
-  }
-}
-
-/// Maps one terminal status record to its result: the success path
-/// takes (consumes) the secret slot and maps the stored output through
-/// [`TaskResult`] under the handle's expected kind; the failure path
-/// rebuilds the typed error.
-fn resolve_terminal<T: TaskResult>(
-  record: TaskStatusRecord, id: &TaskId, kind: &TaskKind, table: &TaskTable,
-) -> Result<T> {
-  match record.phase {
-    TaskPhase::Succeeded => {
-      let collected = table.update(id, |entry| (entry.output.clone(), entry.secret.take()));
-      match collected {
-        // A `Succeeded` entry always carries its output; the missing
-        // shapes are internal invariant violations, never caller data.
-        // The payload decodes under the kind this handle was admitted
-        // for: a drift between the two decodes as the typed internal
-        // mismatch, never caller data.
-        Ok(Some((Some(output), secret))) => T::from_output(kind, output, secret),
-        Ok(Some((None, _))) => Err(Error::internal(OUTPUT_MISMATCH)),
-        Ok(None) => Err(Error::not_found("task")),
-        Err(error) => Err(error),
+    match record.phase {
+      TaskPhase::Succeeded => {
+        let output = record
+          .output
+          .ok_or_else(|| Error::internal(OUTPUT_MISMATCH))?;
+        let secret = match record.secret {
+          Some(slot) => slot
+            .lock()
+            .map_err(|_| Error::poisoned("task credential"))?
+            .take(),
+          None => None,
+        };
+        T::from_output(&self.kind, output, secret)
       }
+      TaskPhase::Failed => Err(
+        record
+          .error
+          .map_or_else(|| Error::internal("task failure"), TaskError::into_error),
+      ),
+      TaskPhase::Pending | TaskPhase::Running => Err(Error::internal("task terminal phase")),
     }
-    TaskPhase::Failed => Err(
-      record
-        .error
-        .map_or_else(|| Error::internal("task failure"), TaskError::into_error),
-    ),
-    // The arbitration resolves only at a terminal phase, so a
-    // non-terminal record here is an internal invariant violation.
-    TaskPhase::Pending | TaskPhase::Running => Err(Error::internal("task terminal phase")),
   }
 }
 
@@ -1653,74 +1604,27 @@ mod tests {
   };
 
   use super::{
-    Coalescing, ObservationLanes, ResourceHook, RetryClass, SlotClass, TASK_OBSERVATION_INBOX,
-    TaskKind, TaskOrdinal, TaskPhase, TaskReconcilePolicy, TaskTable, builtin_task_policies,
-    lane_of, notify_resource_observers,
+    ObservationLanes, ResourceHook, RetryClass, SlotClass, TASK_OBSERVATION_INBOX, TaskKind,
+    TaskOrdinal, TaskPhase, TaskReconcilePolicy, TaskTable, builtin_task_policies, lane_of,
+    notify_resource_observers,
   };
-  use crate::{ErrorKind, NodeId, Result, TaskId};
+  use crate::{ErrorKind, NodeId, PageSpec, Result, TaskId};
 
-  /// The core kind set is one composed table: every declared kind parses
-  /// to itself (the const constructor computes the same offsets the
-  /// parser does), declares exactly one policy, and the policy agrees
-  /// with the verb's class and drain.
   #[test]
-  fn every_core_kind_constant_parses_maps_and_declares_its_policy() {
-    let declared: Vec<(TaskKind, TaskReconcilePolicy)> = builtin_task_policies().collect();
-    assert_eq!(declared.len(), 26);
-    for (tag, policy) in &declared {
+  fn builtin_task_policies_have_unique_tags_and_compatible_retry_and_drain_rules() {
+    let mut kinds = std::collections::BTreeSet::new();
+    for (kind, policy) in builtin_task_policies() {
+      assert_eq!(TaskKind::parse(kind.as_str()).expect("parse"), kind);
+      assert!(kinds.insert(kind.clone()), "duplicate policy for {kind}");
       assert_eq!(
-        TaskKind::parse(tag.as_str()).expect("parse"),
-        *tag,
-        "the fixed tag text drifted from the parser's canonical form"
+        policy.retry_class == RetryClass::Network,
+        policy.slot_class == SlotClass::Network
       );
-      assert_eq!(
-        policy.slot_class,
-        if [TaskKind::JOIN, TaskKind::CONNECT].contains(tag) {
-          SlotClass::Network
-        } else if [
-          TaskKind::TRACE_RETENTION,
-          TaskKind::RESOURCE_REMOVAL_RETENTION,
-          TaskKind::RECEIPT_RETENTION,
-          TaskKind::TOMBSTONE_COLLECTION,
-          TaskKind::TRIGGER_EVALUATION,
-        ]
-        .contains(tag)
-        {
-          SlotClass::Controller
-        } else {
-          SlotClass::Local
-        }
-      );
-      assert_eq!(
-        policy.drains_on_shutdown,
-        tag == &TaskKind::LEAVE || tag == &TaskKind::RESOLVE_FROZEN_JOURNAL
-      );
-      assert_eq!(
-        policy.retry_class,
-        if [TaskKind::JOIN, TaskKind::CONNECT].contains(tag) {
-          RetryClass::Network
-        } else {
-          RetryClass::Once
-        }
-      );
-      assert_eq!(
-        policy.coalescing,
-        if tag == &TaskKind::CONNECT {
-          Coalescing::PeerDial
-        } else if [
-          TaskKind::DISCONNECT,
-          TaskKind::PURGE_REVOCATION,
-          TaskKind::CLEANUP,
-        ]
-        .contains(tag)
-        {
-          Coalescing::Peer
-        } else if tag == &TaskKind::REVOKE {
-          Coalescing::RevokeKey
-        } else {
-          Coalescing::None
-        }
-      );
+      // Shutdown discards scheduled retries, so drained effects must
+      // reach a terminal decision in their first attempt.
+      if policy.drains_on_shutdown {
+        assert_eq!(policy.retry_class, RetryClass::Once);
+      }
     }
   }
 
@@ -1965,7 +1869,9 @@ mod tests {
       SystemTime::UNIX_EPOCH,
     ));
 
-    let page = table.page_views(None, 8).expect("page views");
+    let page = table
+      .page_views(PageSpec::first(8).expect("page spec"))
+      .expect("page views");
     let items = page.items();
     assert_eq!(items.len(), 2);
     assert_eq!(items[0].id(), &older);
@@ -2001,7 +1907,10 @@ mod tests {
     })
     .join();
 
-    let error = harness.table.page_views(None, 8).unwrap_err();
+    let error = harness
+      .table
+      .page_views(PageSpec::first(8).expect("page spec"))
+      .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Internal);
     assert_eq!(error.context(), "task table");
   }

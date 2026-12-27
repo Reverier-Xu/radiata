@@ -48,7 +48,7 @@ impl Members {
   }
 
   /// Queries one member's public observation.
-  pub async fn get(self, node: NodeId) -> Result<Option<MemberView>> {
+  pub async fn get(&self, node: NodeId) -> Result<Option<MemberView>> {
     self
       .runtime
       .send_command(move |reply| Control::GetMember { node, reply })
@@ -56,16 +56,10 @@ impl Members {
   }
 
   /// Pages the public membership observations.
-  pub async fn list(self, page: PageSpec) -> Result<MemberPage> {
-    let cursor = page.cursor().cloned();
-    let limit = page.limit();
+  pub async fn list(&self, page: PageSpec) -> Result<MemberPage> {
     self
       .runtime
-      .send_command(move |reply| Control::PageMembers {
-        cursor,
-        limit,
-        reply,
-      })
+      .send_command(move |reply| Control::PageMembers { page, reply })
       .await
   }
 }
@@ -88,7 +82,7 @@ impl Resources {
   }
 
   /// Reads the live winner of one named resource, when present.
-  pub async fn get(self, name: ResourceName) -> Result<Option<ResourceView>> {
+  pub async fn get(&self, name: ResourceName) -> Result<Option<ResourceView>> {
     self
       .runtime
       .send_command(move |reply| Control::GetResource { name, reply })
@@ -96,29 +90,20 @@ impl Resources {
   }
 
   /// Pages the live resource winners in canonical name order.
-  pub async fn list(self, page: PageSpec) -> Result<ResourcePage> {
-    let cursor = page.cursor().cloned();
-    let limit = page.limit();
+  pub async fn list(&self, page: PageSpec) -> Result<ResourcePage> {
     self
       .runtime
-      .send_command(move |reply| Control::PageResources {
-        cursor,
-        limit,
-        reply,
-      })
+      .send_command(move |reply| Control::PageResources { page, reply })
       .await
   }
 
   /// Pages the live resource winners matching one selector.
-  pub async fn select(self, selector: Selector, page: PageSpec) -> Result<ResourcePage> {
-    let cursor = page.cursor().cloned();
-    let limit = page.limit();
+  pub async fn select(&self, selector: Selector, page: PageSpec) -> Result<ResourcePage> {
     self
       .runtime
       .send_command(move |reply| Control::SelectResources {
         selector,
-        cursor,
-        limit,
+        page,
         reply,
       })
       .await
@@ -135,7 +120,7 @@ impl Resources {
   /// a malformed write, a resource hook's rejection); the frozen-store
   /// refusal and every commit failure are effect-time and surface on
   /// the returned task's [`Task::wait`].
-  pub async fn put(self, write: ResourceWrite) -> Result<Task<ResourceMutationView>> {
+  pub async fn put(&self, write: ResourceWrite) -> Result<Task<ResourceMutationView>> {
     runtime::put_resource(&self.extensions, self.runtime.admit()?, write, None).await
   }
 
@@ -152,7 +137,7 @@ impl Resources {
   /// (never written, or removal evidence already swept) as
   /// [`crate::ErrorKind::NotFound`], never `Conflict`).
   pub async fn put_expected(
-    self, write: ResourceWrite, expected: ResourceVersion,
+    &self, write: ResourceWrite, expected: ResourceVersion,
   ) -> Result<Task<ResourceMutationView>> {
     runtime::put_resource(
       &self.extensions,
@@ -175,7 +160,7 @@ impl Resources {
   /// effect-time and surface on the returned task's [`Task::wait`] (an
   /// absent register as [`crate::ErrorKind::NotFound`], never `Conflict`).
   pub async fn delete(
-    self, name: ResourceName, expected: ResourceVersion,
+    &self, name: ResourceName, expected: ResourceVersion,
   ) -> Result<Task<ResourceMutationView>> {
     runtime::delete_resource(self.runtime.admit()?, name, expected).await
   }
@@ -204,7 +189,7 @@ impl Listeners {
   /// an endpoint whose transport selector does not resolve in the
   /// registry); the bind syscall and the frozen-store refusal are
   /// effect-time and surface on the task's `wait`.
-  pub async fn create(self, endpoint: Endpoint) -> Result<Task<ListenerView>> {
+  pub async fn create(&self, endpoint: Endpoint) -> Result<Task<ListenerView>> {
     runtime::listen(&self.extensions, self.runtime.admit()?, endpoint).await
   }
 
@@ -214,21 +199,15 @@ impl Listeners {
   /// Admission-time failures are the pure shape checks only (a stopped
   /// node); an unknown listener id is effect-time and surfaces on the
   /// task's `wait` as [`crate::ErrorKind::NotFound`].
-  pub async fn delete(self, listener: ListenerId) -> Result<Task<()>> {
+  pub async fn delete(&self, listener: ListenerId) -> Result<Task<()>> {
     runtime::stop_listener(self.runtime.admit()?, listener).await
   }
 
   /// Pages the node's bound listeners.
-  pub async fn list(self, page: PageSpec) -> Result<ListenerPage> {
-    let cursor = page.cursor().cloned();
-    let limit = page.limit();
+  pub async fn list(&self, page: PageSpec) -> Result<ListenerPage> {
     self
       .runtime
-      .send_command(move |reply| Control::PageListeners {
-        cursor,
-        limit,
-        reply,
-      })
+      .send_command(move |reply| Control::PageListeners { page, reply })
       .await
   }
 }
@@ -246,16 +225,10 @@ impl Sessions {
   }
 
   /// Pages the live authenticated sessions.
-  pub async fn list(self, page: PageSpec) -> Result<SessionPage> {
-    let cursor = page.cursor().cloned();
-    let limit = page.limit();
+  pub async fn list(&self, page: PageSpec) -> Result<SessionPage> {
     self
       .runtime
-      .send_command(move |reply| Control::PageSessions {
-        cursor,
-        limit,
-        reply,
-      })
+      .send_command(move |reply| Control::PageSessions { page, reply })
       .await
   }
 }
@@ -273,16 +246,10 @@ impl Topology {
   }
 
   /// Pages the public topology edges.
-  pub async fn list(self, page: PageSpec) -> Result<TopologyPage> {
-    let cursor = page.cursor().cloned();
-    let limit = page.limit();
+  pub async fn list(&self, page: PageSpec) -> Result<TopologyPage> {
     self
       .runtime
-      .send_command(move |reply| Control::PageTopology {
-        cursor,
-        limit,
-        reply,
-      })
+      .send_command(move |reply| Control::PageTopology { page, reply })
       .await
   }
 }
@@ -300,16 +267,10 @@ impl Trust {
   }
 
   /// Pages the public trust observations.
-  pub async fn list(self, page: PageSpec) -> Result<TrustPage> {
-    let cursor = page.cursor().cloned();
-    let limit = page.limit();
+  pub async fn list(&self, page: PageSpec) -> Result<TrustPage> {
     self
       .runtime
-      .send_command(move |reply| Control::PageTrust {
-        cursor,
-        limit,
-        reply,
-      })
+      .send_command(move |reply| Control::PageTrust { page, reply })
       .await
   }
 }
@@ -342,7 +303,7 @@ impl Credentials {
   /// failures are the pure shape checks only (a stopped node); the
   /// frozen-store refusal is effect-time and surfaces on the task's
   /// `wait`.
-  pub async fn issue(self) -> Result<Task<IssuedMergeCredential>> {
+  pub async fn issue(&self) -> Result<Task<IssuedMergeCredential>> {
     runtime::issue_merge_credential(self.runtime.admit()?).await
   }
 
@@ -358,7 +319,7 @@ impl Credentials {
   /// generation's expiry. Admission-time failures are the pure shape
   /// checks only (a stopped node); the frozen-store refusal is
   /// effect-time and surfaces on the task's `wait`.
-  pub async fn rotate(self) -> Result<Task<IssuedMergeCredential>> {
+  pub async fn rotate(&self) -> Result<Task<IssuedMergeCredential>> {
     runtime::rotate_merge_credential(self.runtime.admit()?).await
   }
 }
@@ -377,7 +338,7 @@ impl Routes {
 
   /// Reads the in-memory route status of one packet route handle
   /// (bounded trace metadata only, no durability claim).
-  pub fn get(self, handle: &RouteHandle) -> Result<RouteStatusView> {
+  pub fn get(&self, handle: &RouteHandle) -> Result<RouteStatusView> {
     self.runtime.route_status(handle)
   }
 }
@@ -420,14 +381,14 @@ impl Tasks {
   /// Tasks in admission ordinal order (newest last).
   /// Local read like [`Tasks::get`]; see its shutdown note.
   pub async fn list(&self, page: PageSpec) -> Result<TaskPage> {
-    let cursor = page.cursor().cloned();
-    self.runtime.page_tasks(cursor.as_ref(), page.limit())
+    self.runtime.page_tasks(page)
   }
 
   /// Awaits one task's terminal phase and resolves with its terminal
   /// view (value-based: an already-terminal task resolves immediately,
   /// so there is no missed-transition race). [`crate::ErrorKind::NotFound`]
-  /// for an unknown or evicted id; [`crate::ErrorKind::ShuttingDown`] if
+  /// for an unknown id or eviction before subscription. Later eviction
+  /// does not affect this wait. [`crate::ErrorKind::ShuttingDown`] if
   /// the node stops before the effect settles (a kind the shutdown drain
   /// awaits to terminality still resolves with its real outcome, exactly
   /// like [`crate::Task::wait`]). No timeout is built in: callers compose
@@ -436,15 +397,7 @@ impl Tasks {
   pub async fn wait(&self, id: TaskId) -> Result<TaskView> {
     self.require_running()?;
     let client = self.client()?;
-    // The watch/shutdown arbitration is the observer's own (shared
-    // with [`crate::Task::wait`]); only the terminal read differs: this
-    // wait resolves with the view.
-    client.observer.await_terminal(&id).await?;
-    client
-      .observer
-      .table
-      .view(&id)
-      .ok_or_else(|| Error::not_found("task"))
+    Ok(client.observer.await_terminal(&id).await?.view(id))
   }
 
   /// Submits one custom-kind task. The kind tag must live under a
@@ -544,9 +497,14 @@ impl Tasks {
 /// while the node was down is skipped under the `sched` stale-tick
 /// policy.
 ///
+/// Time and event triggers share a limit of 256 distinct names per node.
+/// At capacity, registering a new name fails on the returned task's `wait()`
+/// with [`crate::ErrorKind::ResourceExhausted`]. Existing names can still
+/// be replaced or removed.
+///
 /// Schedule expressions are forwarded to `sched` as written: `Z`, a
-/// fixed offset, an IANA zone, and the device-local frame all resolve
-/// through the library's timezone handling.
+/// fixed offset, or an IANA zone selects the time zone explicitly.
+/// Without a zone, `sched` uses the device-local time zone.
 pub struct Triggers {
   runtime: RuntimeClient,
   /// The node-local extension registry: the target reconciler lookup
@@ -571,7 +529,7 @@ impl Triggers {
   /// durable write landed; a registration that keeps losing commit races
   /// fails typed.
   pub async fn register_time(
-    self, name: &str, pattern: &str, target: QualifiedTag,
+    &self, name: &str, pattern: &str, target: QualifiedTag,
   ) -> Result<Task<()>> {
     trigger::validate_trigger_target(&self.extensions, &target)?;
     // Parsing and zone binding are CPU work plus a possible first
@@ -594,7 +552,7 @@ impl Triggers {
   /// resolves only after the durable write landed, and a registration
   /// that keeps losing commit races fails typed.
   pub async fn register_event(
-    self, name: &str, predicate: SubscriptionPredicate, target: QualifiedTag,
+    &self, name: &str, predicate: SubscriptionPredicate, target: QualifiedTag,
   ) -> Result<Task<()>> {
     let row = trigger::prepare_event_trigger(name, predicate, target.clone())?;
     trigger::validate_trigger_target(&self.extensions, &target)?;
@@ -609,7 +567,7 @@ impl Triggers {
   /// re-registered under the removal re-drives bounded and then fails
   /// typed: the caller learns a live declaration still carries the
   /// name.
-  pub async fn remove(self, name: &str) -> Result<Task<()>> {
+  pub async fn remove(&self, name: &str) -> Result<Task<()>> {
     let client = self.admit_client().await?;
     runtime::remove_trigger(&client, name.to_owned()).await
   }

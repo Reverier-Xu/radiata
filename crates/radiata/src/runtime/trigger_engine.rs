@@ -30,11 +30,28 @@ use super::task_effects::OperationDeps;
 use crate::{
   CustomTaskSpec, LabelSet, NodeHandle, ResourceChanged, TaskId, TriggerFired, TriggerSourceKind,
   node::{EventOptions, EventReceive},
+  task::TaskTable,
   trigger::{self, TriggerFire},
 };
 
 /// The engine's overlap bookkeeping: one live target run per trigger.
 type InFlight = BTreeMap<String, TaskId>;
+
+fn overlaps(in_flight: &mut InFlight, name: &str, table: &TaskTable) -> bool {
+  let live = |id: &TaskId| {
+    table
+      .status(id)
+      .is_some_and(|status| !status.phase().is_terminal())
+  };
+  if in_flight.len() >= trigger::TRIGGER_ROW_CAP {
+    // Deleted names may never fire again. Keep only live runs (bounded
+    // by task admission), including those whose names might be reused.
+    in_flight.retain(|_, id| live(id));
+    in_flight.contains_key(name)
+  } else {
+    in_flight.get(name).is_some_and(live)
+  }
+}
 
 /// Runs the engine until the incarnation shuts down (or the fire
 /// queue's senders are all gone). Before the loop, one evaluation pass
@@ -149,19 +166,12 @@ async fn dispatch_fire(
   deps: &Arc<OperationDeps>, tasks: &super::task_manager::TaskClient, handle: &NodeHandle,
   in_flight: &mut InFlight, fire: TriggerFire,
 ) {
-  if let Some(id) = in_flight.get(&fire.trigger) {
-    match tasks.observer.table.status(id) {
-      Some((_, status)) if !status.phase().is_terminal() => {
-        tracing::debug!(
-          trigger = %fire.trigger,
-          "trigger fire skipped: the target is already in flight"
-        );
-        return;
-      }
-      _ => {
-        in_flight.remove(&fire.trigger);
-      }
-    }
+  if overlaps(in_flight, &fire.trigger, &tasks.observer.table) {
+    tracing::debug!(
+      trigger = %fire.trigger,
+      "trigger fire skipped: the target is already in flight"
+    );
+    return;
   }
   match handle
     .tasks()
@@ -181,5 +191,48 @@ async fn dispatch_fire(
         "trigger target admission failed"
       );
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::time::SystemTime;
+
+  use super::*;
+  use crate::{
+    TaskKind, TaskOrdinal, TaskPhase, identity::testing::SequenceEntropy, task::TaskReconcilePolicy,
+  };
+
+  #[test]
+  fn name_churn_reclaims_finished_runs_but_preserves_live_overlap() {
+    let table = TaskTable::new();
+    let mut in_flight = InFlight::new();
+    let entropy = SequenceEntropy::default();
+    for index in 0..trigger::TRIGGER_ROW_CAP * 2 {
+      let name = format!("trigger-{index}");
+      assert!(!overlaps(&mut in_flight, &name, &table));
+      let id = TaskId::generate(&entropy).unwrap();
+      assert!(table.insert_pending(
+        &id,
+        TaskOrdinal::new(index as u64),
+        TaskKind::SYNC_ROUND,
+        TaskReconcilePolicy::EXTENSION,
+        SystemTime::UNIX_EPOCH,
+      ));
+      if index != 0 {
+        table
+          .update(&id, |entry| {
+            entry
+              .status
+              .send_modify(|record| record.phase = TaskPhase::Succeeded);
+          })
+          .unwrap()
+          .unwrap();
+      }
+      in_flight.insert(name, id);
+      assert!(in_flight.len() <= trigger::TRIGGER_ROW_CAP);
+    }
+    assert!(overlaps(&mut in_flight, "trigger-0", &table));
+    assert!(!overlaps(&mut in_flight, "trigger-1", &table));
   }
 }

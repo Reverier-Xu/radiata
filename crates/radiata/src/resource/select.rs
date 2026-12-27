@@ -10,70 +10,41 @@
 
 use super::{RESERVED_TYPE_LABEL_KEY, RESERVED_URI_LABEL_KEY, ResourceRecord};
 use crate::{
-  LabelKey, PageCursor, QualifiedTag, ResourceLabels, ResourcePage, ResourceVersion, ResourceView,
-  Result, Selector,
-  paging::{MAX_VIEW_PAGE_ITEMS, finish_page, scan_paged},
+  LabelKey, LabelSet, LabelValue, PageCursor, PageSpec, ResourceLabels, ResourcePage, ResourceUri,
+  ResourceVersion, ResourceView, Result, Selector,
+  paging::{finish_page, scan_paged},
   storage::MetadataStore,
 };
 
-/// The accessor resolving one reserved label to its record field.
-type ReservedLabelAccessor = fn(&ResourceRecord) -> &str;
-
-/// The reserved labels and the record field each resolves to. A reserved
-/// label is data here, so adding one never touches the lookup.
-const RESERVED_LABELS: [(&str, ReservedLabelAccessor); 2] = [
-  (RESERVED_TYPE_LABEL_KEY, resource_type_label),
-  (RESERVED_URI_LABEL_KEY, resource_uri_label),
-];
-
-fn resource_type_label(record: &ResourceRecord) -> &str {
-  record.resource_type().as_str()
+/// Queries, feed replay and live events resolve the same borrowed fields.
+fn matches_fields(
+  selector: &Selector, resource_type: &LabelValue, uri: &ResourceUri, custom: &LabelSet,
+) -> bool {
+  selector.matches_with(|tag| match tag.as_str() {
+    RESERVED_TYPE_LABEL_KEY => Some(resource_type.as_str()),
+    RESERVED_URI_LABEL_KEY => Some(uri.as_str()),
+    _ => LabelKey::from_label_tag(tag)
+      .and_then(|key| custom.get(&key))
+      .map(LabelValue::as_str),
+  })
 }
 
-fn resource_uri_label(record: &ResourceRecord) -> &str {
-  record.resource_uri().as_str()
-}
-
-/// Whether `record`'s full label space satisfies `selector`: the reserved
-/// type/URI labels resolve to the record's reserved fields and every other
-/// key resolves against the custom labels.
 pub(crate) fn record_matches(record: &ResourceRecord, selector: &Selector) -> bool {
-  fn lookup<'a>(record: &'a ResourceRecord) -> impl Fn(&QualifiedTag) -> Option<&'a str> {
-    move |tag| {
-      RESERVED_LABELS
-        .iter()
-        .find(|(key, _)| *key == tag.as_str())
-        .map(|(_, accessor)| accessor(record))
-        .or_else(|| {
-          LabelKey::from_label_tag(tag)
-            .and_then(|key| record.labels().get(&key))
-            .map(|value| value.as_str())
-        })
-    }
-  }
-  selector.matches_with(lookup(record))
+  matches_fields(
+    selector,
+    record.resource_type(),
+    record.resource_uri(),
+    record.labels(),
+  )
 }
 
-/// Whether one record's public label view satisfies `selector`: the
-/// same reserved-aware resolution as [`record_matches`] (the reserved
-/// type/URI labels resolve to their fields, every other key to the
-/// custom labels) over a [`ResourceLabels`] projection already in hand
-/// (the resource-change event's labels).
 pub(crate) fn labels_match(labels: &ResourceLabels, selector: &Selector) -> bool {
-  fn lookup<'a>(labels: &'a ResourceLabels) -> impl Fn(&QualifiedTag) -> Option<&'a str> {
-    move |tag| {
-      if tag.as_str() == RESERVED_TYPE_LABEL_KEY {
-        Some(labels.resource_type().as_str())
-      } else if tag.as_str() == RESERVED_URI_LABEL_KEY {
-        Some(labels.uri().as_str())
-      } else {
-        LabelKey::from_label_tag(tag)
-          .and_then(|key| labels.custom_labels().get(&key))
-          .map(|value| value.as_str())
-      }
-    }
-  }
-  selector.matches_with(lookup(labels))
+  matches_fields(
+    selector,
+    labels.resource_type(),
+    labels.uri(),
+    labels.custom_labels(),
+  )
 }
 
 /// The public view of one live winner record.
@@ -89,17 +60,16 @@ pub(crate) fn resource_view(record: &ResourceRecord) -> ResourceView {
 /// order: deterministic unsigned-byte key order, bounded
 /// pages, cursor continuation, and no whole-population output.
 pub(crate) async fn select_page(
-  store: &MetadataStore, selector: &Selector, cursor: Option<&PageCursor>, limit: usize,
+  store: &MetadataStore, selector: &Selector, page: PageSpec,
 ) -> Result<ResourcePage> {
-  let limit = limit.clamp(1, MAX_VIEW_PAGE_ITEMS);
   let namespace = super::store::namespace()?;
   let snapshot = store.snapshot().await?;
   let paged = scan_paged(
     snapshot.as_ref(),
     &namespace,
     &[],
-    cursor.map(|cursor| cursor.as_bytes()),
-    limit,
+    page.cursor().map(PageCursor::as_bytes),
+    page.limit(),
     |_key, bytes| {
       let Ok(record) = super::store::decode_stored_row(bytes) else {
         return Ok(None);
@@ -120,7 +90,7 @@ mod tests {
 
   use super::{super::store, select_page};
   use crate::{
-    LabelKey, LabelSet, LabelValue, NodeId, ResourceName, ResourceUri, Selector,
+    LabelKey, LabelSet, LabelValue, NodeId, PageSpec, ResourceName, ResourceUri, Selector,
     api::SystemEntropy, provider::StorageFactory, storage::MetadataStore,
   };
 
@@ -194,11 +164,9 @@ mod tests {
   /// Every selected name across the full cursor walk.
   async fn select_all(store: &MetadataStore, selector: &Selector, limit: usize) -> Vec<String> {
     let mut names = Vec::new();
-    let mut cursor = None;
+    let mut spec = PageSpec::first(limit).unwrap();
     loop {
-      let page = select_page(store, selector, cursor.as_ref(), limit)
-        .await
-        .unwrap();
+      let page = select_page(store, selector, spec).await.unwrap();
       names.extend(
         page
           .items()
@@ -206,7 +174,7 @@ mod tests {
           .map(|view| view.name().as_str().to_owned()),
       );
       match page.next() {
-        Some(next) => cursor = Some(next.clone()),
+        Some(next) => spec = PageSpec::after(next.clone(), limit).unwrap(),
         None => break,
       }
     }
@@ -248,6 +216,15 @@ mod tests {
         .map(|seed| name(*seed).as_str().to_owned())
         .collect();
       assert_eq!(selected, expected, "selector {selector_text:?}");
+      for seed in 1..=4 {
+        let row = record(seed, 1_000, &writer(), 0, false);
+        let labels = crate::ResourceLabels::from_record(&row);
+        assert_eq!(
+          super::labels_match(&labels, &selector),
+          expected_seeds.contains(&seed),
+          "event selector {selector_text:?} for {seed}"
+        );
+      }
     }
   }
 
@@ -265,11 +242,12 @@ mod tests {
 
     // Requesting more than the view bound clamps to it: one 64-item page
     // plus one 6-item page.
-    let first = select_page(&store, &all, None, 1_000).await.unwrap();
-    assert_eq!(first.items().len(), crate::paging::MAX_VIEW_PAGE_ITEMS);
-    let second = select_page(&store, &all, first.next(), 1_000)
+    let first = select_page(&store, &all, PageSpec::first(1_000).unwrap())
       .await
       .unwrap();
+    assert_eq!(first.items().len(), crate::paging::MAX_VIEW_PAGE_ITEMS);
+    let spec = PageSpec::after(first.next().unwrap().clone(), 1_000).unwrap();
+    let second = select_page(&store, &all, spec).await.unwrap();
     assert_eq!(second.items().len(), 6);
     assert!(second.next().is_none());
 

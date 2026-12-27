@@ -1,17 +1,16 @@
 use super::{super::supervisor::Supervisor, connected_peers};
 use crate::{
-  Error, ListenerPage, ListenerView, PageCursor, Result, SessionFeatureView, SessionPage,
+  Error, ListenerPage, ListenerView, PageCursor, PageSpec, Result, SessionFeatureView, SessionPage,
   SessionView, TopologyEdgeView, TopologyPage,
-  paging::{MAX_VIEW_PAGE_ITEMS, finish_page, page_keys},
+  paging::{finish_page, page_keys},
   time::now,
 };
 
 impl Supervisor {
   /// Pages the node's bound listeners in canonical id order.
   pub(in crate::runtime) async fn page_listeners(
-    &mut self, cursor: Option<PageCursor>, limit: usize,
+    &mut self, page: PageSpec,
   ) -> Result<ListenerPage> {
-    let limit = limit.clamp(1, MAX_VIEW_PAGE_ITEMS);
     let entries = self
       .dependencies
       .listeners
@@ -27,18 +26,15 @@ impl Supervisor {
       .collect::<Vec<_>>();
     let paged = page_keys(
       entries,
-      cursor.as_ref().map(|cursor| cursor.as_bytes()),
-      limit,
+      page.cursor().map(PageCursor::as_bytes),
+      page.limit(),
     );
     finish_page(paged, ListenerPage::new)
   }
   /// Pages the live authenticated sessions in canonical peer order;
   /// selected features resolve their exact definition digests at query
   /// time.
-  pub(in crate::runtime) async fn page_sessions(
-    &mut self, cursor: Option<PageCursor>, limit: usize,
-  ) -> Result<SessionPage> {
-    let limit = limit.clamp(1, MAX_VIEW_PAGE_ITEMS);
+  pub(in crate::runtime) async fn page_sessions(&mut self, page: PageSpec) -> Result<SessionPage> {
     let connected = connected_peers(&self.dependencies.sessions)?;
     let entries: Vec<(Vec<u8>, SessionView)> = {
       let sessions = self
@@ -77,16 +73,13 @@ impl Supervisor {
     };
     let paged = page_keys(
       entries,
-      cursor.as_ref().map(|cursor| cursor.as_bytes()),
-      limit,
+      page.cursor().map(PageCursor::as_bytes),
+      page.limit(),
     );
     finish_page(paged, SessionPage::new)
   }
   /// Pages the authenticated sessions as directed topology edges.
-  pub(in crate::runtime) async fn page_topology(
-    &mut self, cursor: Option<PageCursor>, limit: usize,
-  ) -> Result<TopologyPage> {
-    let limit = limit.clamp(1, MAX_VIEW_PAGE_ITEMS);
+  pub(in crate::runtime) async fn page_topology(&mut self, page: PageSpec) -> Result<TopologyPage> {
     // Build the edge list entirely under the lock (no await inside), so the
     // guard drops before the future completes.
     let context_node = self.context()?.identity().node().clone();
@@ -104,8 +97,8 @@ impl Supervisor {
           )
         })
         .collect::<Vec<_>>(),
-      cursor.as_ref().map(|cursor| cursor.as_bytes()),
-      limit,
+      page.cursor().map(PageCursor::as_bytes),
+      page.limit(),
     );
     finish_page(paged, TopologyPage::new)
   }
