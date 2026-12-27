@@ -501,7 +501,10 @@ impl IncomingStream {
   /// the endpoints are swapped and the incoming `TraceId` is reused. Core
   /// assigns no return meaning, never completes another stream by
   /// correlation, and the derived stream targets the exact source node
-  /// with the caller-supplied protocol and metadata.
+  /// with the caller-supplied protocol and metadata. Because both reply
+  /// variants reuse the trace, admission rejects a second send with
+  /// [`ErrorKind::Conflict`] while this node has an active or failed
+  /// route for it. Open a fresh stream for an independent retry.
   ///
   /// The reply carries a single-hop budget: it is delivered directly
   /// whenever the source is directly connected, and it may pass through

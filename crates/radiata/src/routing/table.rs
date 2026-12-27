@@ -41,7 +41,13 @@ pub(crate) fn insert_route(
 fn insert_locked(
   table: &mut BTreeMap<TraceId, RouteRecord>, capacity: usize, record: RouteRecord,
 ) -> Result<()> {
-  if !table.contains_key(&record.trace_id) && table.len() >= capacity {
+  // A derived reply can reuse a trace. Never grant a second pump
+  // ownership of a live record or silently accept a failed one.
+  if let Some(existing) = table.get(&record.trace_id) {
+    if !matches!(existing.state, RouteState::Delivered) {
+      return Err(Error::conflict("route trace"));
+    }
+  } else if table.len() >= capacity {
     let oldest = table
       .iter()
       .filter(|(_, entry)| matches!(entry.state, RouteState::Delivered | RouteState::Failed(_)))
@@ -53,15 +59,6 @@ fn insert_locked(
       }
       None => return Err(Error::resource_exhausted("route records")),
     }
-  }
-  // A recorded failure is final at insert time too: a late insert for an
-  // already-failed trace is a no-op, exactly like [`update_route`] on the
-  // same state, so fresh route progress can never overwrite the first
-  // terminal fact.
-  if let Some(existing) = table.get(&record.trace_id)
-    && matches!(existing.state, RouteState::Failed(_))
-  {
-    return Ok(());
   }
   table.insert(record.trace_id.clone(), record);
   Ok(())
@@ -215,16 +212,14 @@ mod insert_route_tests {
     TraceId::parse(&format!("trace-{seed:021}")).unwrap()
   }
 
-  /// A recorded failure is final at insert time too: a late insert for an
-  /// already-failed trace succeeds as a no-op and never replaces the
-  /// terminal fact, the same stickiness `update_route` enforces.
   #[test]
-  fn insert_route_never_overwrites_a_recorded_failure() {
+  fn repeated_reply_cannot_take_over_an_active_or_failed_trace() {
     let routes: RouteTable = Arc::new(Mutex::new(BTreeMap::new()));
     insert_route(&routes, 8, RouteRecord::new(trace(1), node(7))).unwrap();
+    let retry = || insert_route(&routes, 8, RouteRecord::new(trace(1), node(9)));
+    assert_eq!(retry().unwrap_err().kind(), ErrorKind::Conflict);
     record_terminal_failure(&routes, 8, &trace(1), ErrorKind::StreamInterrupted);
-
-    insert_route(&routes, 8, RouteRecord::new(trace(1), node(9))).unwrap();
+    assert_eq!(retry().unwrap_err().kind(), ErrorKind::Conflict);
 
     let table = routes.lock().unwrap();
     assert_eq!(table.len(), 1);
