@@ -165,9 +165,8 @@ impl ConsumerBudget {
     self.limit
   }
 
-  /// The number of slots currently held by live consumers (regression
-  /// tests observe the lifecycle release through it).
-  #[cfg(test)]
+  /// The number of slots currently held by live consumers, excluding
+  /// completed tasks that have not yet been reaped.
   pub(crate) fn in_use(&self) -> usize {
     self.limit.saturating_sub(self.slots.available_permits())
   }
@@ -342,7 +341,7 @@ pub(crate) struct SessionPacketContext {
   /// [`MAX_LIVE_CONSUMERS`]): shared by every session of this node, so a
   /// consumer that outlives its wire stream (including across session
   /// replacement) still occupies its slot.
-  pub(super) live_consumers: ConsumerBudget,
+  pub(crate) live_consumers: ConsumerBudget,
   pub(super) parser_limits: crate::protocol::CborLimits,
   /// The node-level local-delivery plane (see [`LocalDelivery`]): the
   /// shared admitted-stream table and pending-admission map every local

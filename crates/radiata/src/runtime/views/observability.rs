@@ -139,7 +139,10 @@ impl Supervisor {
       .lock()
       .map_err(|_| Error::poisoned("connection tasks"))?
       .len();
-    let background_tasks = tasks.len() + connection_tasks + usize::from(self.sync_driver.is_some());
+    let background_tasks = tasks.len()
+      + connection_tasks
+      + self.packet.live_consumers.in_use()
+      + usize::from(self.sync_driver.is_some());
     let trace_records = self.trace_records.load(Ordering::Relaxed);
     let trace_records_dropped = self.trace_sink.dropped();
     let pending_transactions = pending_transaction_count(context.store()).await?;
@@ -176,12 +179,61 @@ impl Supervisor {
 }
 
 #[cfg(test)]
-mod shared_table_poison_tests {
+mod tests {
   use std::sync::Arc;
 
   use tokio::task::JoinSet;
 
-  use crate::{ErrorKind, NodeConfig, runtime::supervisor::test_support::supervisor_over};
+  use super::ObservabilitySnapshot;
+  use crate::{
+    ErrorKind, NodeConfig, QualifiedTag,
+    runtime::supervisor::test_support::{reference_and_config, supervisor_over},
+  };
+
+  #[tokio::test]
+  async fn background_tasks_count_live_consumers_but_not_unreaped_completions() {
+    let (factory, config) = reference_and_config();
+    let (mut supervisor, ..) = supervisor_over(factory, config).await;
+    let tag = QualifiedTag::parse(ObservabilitySnapshot::BACKGROUND_TASKS).unwrap();
+    let tasks = JoinSet::new();
+    let baseline = supervisor
+      .observability_snapshot(&tasks)
+      .await
+      .unwrap()
+      .counter(&tag)
+      .unwrap();
+    let permit = supervisor.packet.live_consumers.reserve().unwrap();
+    let (finish, wait) = tokio::sync::oneshot::channel::<()>();
+    let (done, finished) = tokio::sync::oneshot::channel();
+    supervisor
+      .packet
+      .consumers
+      .lock()
+      .unwrap()
+      .spawn(async move {
+        let _ = wait.await;
+        drop(permit);
+        let _ = done.send(());
+      });
+    assert_eq!(
+      supervisor
+        .observability_snapshot(&tasks)
+        .await
+        .unwrap()
+        .counter(&tag),
+      Some(baseline + 1)
+    );
+    finish.send(()).unwrap();
+    finished.await.unwrap();
+    assert_eq!(
+      supervisor
+        .observability_snapshot(&tasks)
+        .await
+        .unwrap()
+        .counter(&tag),
+      Some(baseline)
+    );
+  }
 
   /// A poisoned connection-task list reports the list's named internal
   /// error, so the lock-poison diagnostic stays uniform with the other
