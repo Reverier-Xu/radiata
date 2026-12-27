@@ -20,16 +20,8 @@
 //!   KiB chunk bound ([`crate::packet::MAX_CHUNK_BYTES`]) and the 256 KiB
 //!   receive bound ([`crate::sync_common::MAX_SYNC_BYTES`] with
 //!   [`crate::sync_common::MAX_SYNC_CHUNKS`]) bound the framing around it.
-//!
-//! The page envelope below (`encode_page`, `decode_page`) is a **test
-//! fixture**: it round-trips the page shapes the page tests exercise and
-//! no production lane encodes it. Production pages come from the
-//! reconcile plane.
 
 use std::sync::Arc;
-
-#[cfg(test)]
-use minicbor::{Decode, Encode, bytes::ByteVec};
 
 use crate::{Error, Result};
 
@@ -40,22 +32,6 @@ use crate::{Error, Result};
 /// that supplies no limit gets this cap, so one full-catalog walk costs
 /// the fewest round trips the item cap allows.
 pub(crate) const PAGE_MAX_ITEMS: usize = 64;
-
-/// The test-fixture page envelope: one positional array layout shared by
-/// the membership and resource page round-trip tests. It is **not** a
-/// wire schema: no production lane encodes it; the shipped anti-entropy
-/// wire is [`crate::reconcile::wire`].
-#[cfg(test)]
-#[derive(Encode, Decode)]
-#[cbor(array)]
-struct TestPageEnvelope {
-  #[n(0)]
-  schema: String,
-  #[n(1)]
-  items: Vec<ByteVec>,
-  #[n(2)]
-  cursor: Option<ByteVec>,
-}
 
 /// The page shape policy (single source): capacity is a typed resource
 /// exhaustion and an empty page cannot carry a continuation cursor.
@@ -69,79 +45,6 @@ pub(crate) fn check_page_shape(
     return Err(Error::invalid_input(context));
   }
   Ok(())
-}
-
-/// Encodes one page envelope over pre-encoded items for the page
-/// round-trip tests (a test fixture: production pages are encoded by the
-/// reconcile plane).
-///
-/// The framing bounds around any control body, for reference:
-///
-/// 1. **64 KiB body bound** ([`crate::protocol::CONTROL_CBOR_LIMITS`]): one
-///    control body must encode inside it.
-/// 2. **32 KiB chunk bound** ([`crate::packet::MAX_CHUNK_BYTES`]): the pump
-///    forwards each body chunk as one frame. The sender splits an encoded
-///    payload at this bound (`crate::sync_common::chunk_payload`); the receiver
-///    reassembles the chunk stream.
-/// 3. **256 KiB receive bound** ([`crate::sync_common::MAX_SYNC_BYTES`] with
-///    [`crate::sync_common::MAX_SYNC_CHUNKS`]): the receiver-side defense for
-///    one drained sync body.
-///
-/// The byte budget of one shipped page is the reconcile plane's
-/// (`reconcile::engine::ROW_BYTES_BUDGET`), not a property of this
-/// fixture.
-#[cfg(test)]
-pub(crate) fn encode_page(
-  schema: &str, items: &[Vec<u8>], cursor: Option<&[u8]>,
-) -> Result<Vec<u8>> {
-  crate::protocol::encode_canonical(
-    &TestPageEnvelope {
-      schema: schema.to_owned(),
-      items: items
-        .iter()
-        .map(|item| ByteVec::from(item.clone()))
-        .collect(),
-      cursor: cursor.map(|value| ByteVec::from(value.to_vec())),
-    },
-    crate::protocol::CONTROL_CBOR_LIMITS,
-  )
-}
-
-/// The decoded content of one test-fixture page envelope: pre-decoded
-/// items plus the continuation cursor.
-#[cfg(test)]
-type DecodedTestPage = (Vec<Vec<u8>>, Option<Vec<u8>>);
-
-/// Decodes one test-fixture page envelope, rejecting unknown schemas,
-/// non-canonical encodings, and over-capacity item lists (fail closed).
-#[cfg(test)]
-pub(crate) fn decode_page(
-  bytes: &[u8], schema: &str, max_items: usize, context: &'static str,
-) -> Result<DecodedTestPage> {
-  let wire: TestPageEnvelope =
-    crate::protocol::decode_canonical_strict(bytes, crate::protocol::CONTROL_CBOR_LIMITS, context)?;
-  if wire.schema != schema {
-    return Err(Error::invalid_input(context));
-  }
-  let cursor = wire.cursor.map(|value| {
-    let bytes: &[u8] = value.as_ref();
-    bytes.to_vec()
-  });
-  // The shared shape policy checks the decoded cursor too: an empty page
-  // carrying a continuation cursor fails closed right here, not only in
-  // the lanes' constructor round-trips.
-  check_page_shape(wire.items.len(), max_items, &cursor, context)?;
-  Ok((
-    wire
-      .items
-      .iter()
-      .map(|item| {
-        let bytes: &[u8] = item.as_ref();
-        bytes.to_vec()
-      })
-      .collect(),
-    cursor,
-  ))
 }
 
 /// One decoded page of items plus the continuation cursor (the last

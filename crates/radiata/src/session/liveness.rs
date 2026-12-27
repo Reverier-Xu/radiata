@@ -123,13 +123,44 @@ mod liveness_tests {
     time::{Duration, UNIX_EPOCH},
   };
 
-  use tokio::sync::{oneshot, watch};
+  use tokio::{
+    sync::{oneshot, watch},
+    task::JoinHandle,
+  };
 
   use super::liveness_observer;
   use crate::{session::pending::PendingAdmissions, storage::contract::helpers::ManualClock};
 
   fn no_pending() -> PendingAdmissions {
     PendingAdmissions::new(crate::session::stream::MAX_PENDING_ADMISSIONS)
+  }
+
+  fn pending_since(queued_at: u64) -> PendingAdmissions {
+    let pending = no_pending();
+    let (notify, _wait) = oneshot::channel();
+    pending
+      .try_reserve_admission(
+        &crate::TraceId::parse("trace-000000000000000000001").unwrap(),
+        crate::routing::forward::PendingAck::Wait { notify, queued_at },
+      )
+      .unwrap();
+    pending
+  }
+
+  fn start_idle_observer(clock: Arc<ManualClock>, pending: PendingAdmissions) -> JoinHandle<()> {
+    tokio::spawn(async move {
+      let (ping_tx, _) = watch::channel(());
+      liveness_observer(
+        &Arc::new(AtomicU64::new(100)),
+        &pending,
+        clock,
+        Duration::from_secs(10),
+        None,
+        Duration::ZERO,
+        &ping_tx,
+      )
+      .await
+    })
   }
 
   /// A bound keepalive schedule firing every `step` seconds at the
@@ -145,33 +176,33 @@ mod liveness_tests {
     Some(Arc::new(schedule.bind().expect("bind")))
   }
 
+  async fn start_keepalive_observer(
+    clock: Arc<ManualClock>, last_activity: Arc<AtomicU64>,
+  ) -> (JoinHandle<()>, watch::Receiver<()>) {
+    let (ping_tx, ping_rx) = watch::channel(());
+    let handle = tokio::spawn(async move {
+      liveness_observer(
+        &last_activity,
+        &no_pending(),
+        clock,
+        Duration::ZERO,
+        keepalive_every(5),
+        Duration::from_secs(10),
+        &ping_tx,
+      )
+      .await
+    });
+    tokio::task::yield_now().await;
+    (handle, ping_rx)
+  }
+
   /// While host wall time advances normally, only sessions without
   /// authenticated traffic or owned in-flight work close after the
   /// configured idle deadline.
   #[tokio::test(start_paused = true)]
   async fn idle_closes_at_the_deadline_only_without_owned_work() {
     let clock = Arc::new(ManualClock::new(UNIX_EPOCH + Duration::from_secs(100)));
-    let last_activity = Arc::new(AtomicU64::new(100));
-    let pending = no_pending();
-    let (ping_tx, _) = watch::channel(());
-    let handle = tokio::spawn({
-      let last_activity = Arc::clone(&last_activity);
-      let pending = pending.clone();
-      let clock = clock.clone();
-      let ping_tx = ping_tx.clone();
-      async move {
-        liveness_observer(
-          &last_activity,
-          &pending,
-          clock,
-          Duration::from_secs(10),
-          None,
-          Duration::ZERO,
-          &ping_tx,
-        )
-        .await
-      }
-    });
+    let handle = start_idle_observer(clock.clone(), no_pending());
     tokio::task::yield_now().await;
 
     // Before the deadline the observer stays alive.
@@ -179,35 +210,17 @@ mod liveness_tests {
     tokio::time::advance(Duration::from_secs(2)).await;
     assert!(!handle.is_finished());
 
-    // Owned in-flight work holds the session past the deadline.
-    let held = no_pending();
-    let held_handle = tokio::spawn({
-      let last_activity = Arc::clone(&last_activity);
-      let held = held.clone();
-      let clock = clock.clone();
-      let ping_tx = ping_tx.clone();
-      async move {
-        liveness_observer(
-          &last_activity,
-          &held,
-          clock,
-          Duration::from_secs(10),
-          None,
-          Duration::ZERO,
-          &ping_tx,
-        )
-        .await
-      }
-    });
-    tokio::task::yield_now().await;
-    clock.set(UNIX_EPOCH + Duration::from_secs(200));
-    tokio::time::advance(Duration::from_secs(2)).await;
-    assert!(!held_handle.is_finished());
-
-    // At the deadline with no work the observer resolves.
+    // At the same idle deadline only the session with fresh work stays open.
+    let mut held = start_idle_observer(clock.clone(), pending_since(109));
     clock.set(UNIX_EPOCH + Duration::from_secs(110));
     tokio::time::advance(Duration::from_secs(2)).await;
     handle.await.unwrap();
+    assert!(
+      tokio::time::timeout(Duration::from_secs(2), &mut held)
+        .await
+        .is_err()
+    );
+    held.abort();
   }
 
   /// Clock rollback or freeze delays closure and a forward jump makes it
@@ -215,27 +228,7 @@ mod liveness_tests {
   #[tokio::test(start_paused = true)]
   async fn idle_respects_clock_rollback_and_forward_jumps() {
     let clock = Arc::new(ManualClock::new(UNIX_EPOCH + Duration::from_secs(100)));
-    let last_activity = Arc::new(AtomicU64::new(100));
-    let (ping_tx, _) = watch::channel(());
-    let pending = no_pending();
-    let handle = tokio::spawn({
-      let last_activity = Arc::clone(&last_activity);
-      let pending = pending.clone();
-      let clock = clock.clone();
-      let ping_tx = ping_tx.clone();
-      async move {
-        liveness_observer(
-          &last_activity,
-          &pending,
-          clock,
-          Duration::from_secs(10),
-          None,
-          Duration::ZERO,
-          &ping_tx,
-        )
-        .await
-      }
-    });
+    let handle = start_idle_observer(clock.clone(), no_pending());
     tokio::task::yield_now().await;
 
     // Rollback keeps the session alive (deadline recedes).
@@ -255,27 +248,7 @@ mod liveness_tests {
   async fn keepalive_closes_a_peer_missing_the_result() {
     let clock = Arc::new(ManualClock::new(UNIX_EPOCH + Duration::from_secs(1_000)));
     let last_activity = Arc::new(AtomicU64::new(1_000));
-    let (ping_tx, mut ping_rx) = watch::channel(());
-    let pending = no_pending();
-    let handle = tokio::spawn({
-      let last_activity = Arc::clone(&last_activity);
-      let pending = pending.clone();
-      let clock = clock.clone();
-      let ping_tx = ping_tx.clone();
-      async move {
-        liveness_observer(
-          &last_activity,
-          &pending,
-          clock,
-          Duration::ZERO,
-          keepalive_every(5),
-          Duration::from_secs(10),
-          &ping_tx,
-        )
-        .await
-      }
-    });
-    tokio::task::yield_now().await;
+    let (handle, mut ping_rx) = start_keepalive_observer(clock.clone(), last_activity).await;
 
     // After the keepalive interval a ping fires.
     clock.set(UNIX_EPOCH + Duration::from_secs(1_005));
@@ -297,27 +270,8 @@ mod liveness_tests {
     let start = UNIX_EPOCH + Duration::from_secs(1_000);
     let clock = Arc::new(ManualClock::new(start));
     let last_activity = Arc::new(AtomicU64::new(1_000));
-    let (ping_tx, mut ping_rx) = watch::channel(());
-    let pending = no_pending();
-    let handle = tokio::spawn({
-      let last_activity = Arc::clone(&last_activity);
-      let pending = pending.clone();
-      let clock = clock.clone();
-      let ping_tx = ping_tx.clone();
-      async move {
-        liveness_observer(
-          &last_activity,
-          &pending,
-          clock,
-          Duration::ZERO,
-          keepalive_every(5),
-          Duration::from_secs(10),
-          &ping_tx,
-        )
-        .await
-      }
-    });
-    tokio::task::yield_now().await;
+    let (handle, mut ping_rx) =
+      start_keepalive_observer(clock.clone(), last_activity.clone()).await;
 
     // Answer only the first ping, then stay silent forever.
     let mut answered = false;
@@ -336,8 +290,6 @@ mod liveness_tests {
       }
     }
     let closed_at = closed_at.expect("a peer that stops answering must close");
-    // Past the first probe's deadline (second 11): the answer reset it.
-    assert!(closed_at > 11, "closed_at = {closed_at}");
     // The next probe opens at the second ping (second 6), so its deadline
     // is due at second 16.
     assert!(closed_at >= 16, "closed_at = {closed_at}");
@@ -351,27 +303,8 @@ mod liveness_tests {
     let start = UNIX_EPOCH + Duration::from_secs(1_000);
     let clock = Arc::new(ManualClock::new(start));
     let last_activity = Arc::new(AtomicU64::new(1_000));
-    let (ping_tx, mut ping_rx) = watch::channel(());
-    let pending = no_pending();
-    let handle = tokio::spawn({
-      let last_activity = Arc::clone(&last_activity);
-      let pending = pending.clone();
-      let clock = clock.clone();
-      let ping_tx = ping_tx.clone();
-      async move {
-        liveness_observer(
-          &last_activity,
-          &pending,
-          clock,
-          Duration::ZERO,
-          keepalive_every(5),
-          Duration::from_secs(10),
-          &ping_tx,
-        )
-        .await
-      }
-    });
-    tokio::task::yield_now().await;
+    let (handle, mut ping_rx) =
+      start_keepalive_observer(clock.clone(), last_activity.clone()).await;
 
     // Every ping is answered by traffic at the current stamp: four full
     // keepalive timeouts pass and the session stays open.
@@ -393,39 +326,7 @@ mod liveness_tests {
   #[tokio::test(start_paused = true)]
   async fn stale_owned_work_no_longer_blocks_the_idle_close() {
     let clock = Arc::new(ManualClock::new(UNIX_EPOCH + Duration::from_secs(100)));
-    let last_activity = Arc::new(AtomicU64::new(100));
-    let pending = no_pending();
-    {
-      let (notify, _wait) = oneshot::channel();
-      pending
-        .try_reserve_admission(
-          &crate::TraceId::parse("trace-000000000000000000001").unwrap(),
-          crate::routing::forward::PendingAck::Wait {
-            notify,
-            queued_at: 100,
-          },
-        )
-        .unwrap();
-    }
-    let (ping_tx, _) = watch::channel(());
-    let handle = tokio::spawn({
-      let last_activity = Arc::clone(&last_activity);
-      let pending = pending.clone();
-      let clock = clock.clone();
-      let ping_tx = ping_tx.clone();
-      async move {
-        liveness_observer(
-          &last_activity,
-          &pending,
-          clock,
-          Duration::from_secs(10),
-          None,
-          Duration::ZERO,
-          &ping_tx,
-        )
-        .await
-      }
-    });
+    let handle = start_idle_observer(clock.clone(), pending_since(100));
     tokio::task::yield_now().await;
 
     // Fresh owned work still holds the session open.

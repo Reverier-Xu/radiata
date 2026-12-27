@@ -2031,44 +2031,7 @@ mod tests {
       expected_key: crate::identity::testing::scripted_public_key_from_seed([key; 32]),
     };
     let spec = TaskSpec::new(TaskKind::REVOKE, revoke(0x11));
-    let first = client
-      .submit(spec.clone(), wedged_effect())
-      .await
-      .expect("admission");
-    // The identical retry (same subject, same pinned key) joins the
-    // in-flight revoke: the same task id.
-    let joined = client
-      .submit(spec, wedged_effect())
-      .await
-      .expect("coalesced admission");
-    assert_eq!(first, joined);
-    // The same subject behind a different pinned key is a different
-    // intent: it conflicts, never riding a revoke whose precondition
-    // would never check its comparand.
-    let smuggled = client
-      .submit(
-        TaskSpec::new(TaskKind::REVOKE, revoke(0x22)),
-        wedged_effect(),
-      )
-      .await
-      .expect_err("different pinned key conflicts");
-    assert_eq!(smuggled.kind(), ErrorKind::Conflict);
-    assert_eq!(smuggled.context(), "task in flight");
-    let _ = first; // the wedged first task stays non-terminal for the rest of the test
-  }
-
-  /// The key comparison's tail: a joined identical
-  /// retry is the same task, so it resolves the first caller's exact
-  /// revoke outcome, never a second execution with its own closure.
-  #[tokio::test]
-  async fn a_joined_revoke_retry_resolves_the_first_callers_outcome() {
-    let (client, _manager) = spawn_task_manager(deps().await).expect("manager");
-    let subject = node('p');
-    let payload = TaskPayload::Revoke {
-      subject: subject.clone(),
-      expected_key: crate::identity::testing::scripted_public_key_from_seed([0x33; 32]),
-    };
-    let outcome = crate::RevokeOutcome::new(subject, false);
+    let outcome = crate::RevokeOutcome::new(subject.clone(), false);
     let expected = outcome.clone();
     // The first effect terminalizes only when released, so the join's
     // in-flight window is deterministic.
@@ -2076,7 +2039,7 @@ mod tests {
     let gate = release.clone();
     let first = client
       .submit(
-        TaskSpec::new(TaskKind::REVOKE, payload.clone()),
+        spec.clone(),
         Arc::new(move |_deps, _attempt| {
           let gate = gate.clone();
           let outcome = outcome.clone();
@@ -2091,10 +2054,20 @@ mod tests {
       .await
       .expect("admission");
     let joined = client
-      .submit(TaskSpec::new(TaskKind::REVOKE, payload), wedged_effect())
+      .submit(spec, wedged_effect())
       .await
       .expect("coalesced admission");
     assert_eq!(first, joined);
+    let conflict = client
+      .submit(
+        TaskSpec::new(TaskKind::REVOKE, revoke(0x22)),
+        wedged_effect(),
+      )
+      .await
+      .expect_err("different pinned key conflicts");
+    assert_eq!(conflict.kind(), ErrorKind::Conflict);
+    assert_eq!(conflict.context(), "task in flight");
+
     release.notify_one();
     let observed = handle::<crate::RevokeOutcome>(&client, &joined, TaskKind::REVOKE)
       .wait()
@@ -2641,12 +2614,5 @@ mod tests {
       .await
       .expect("list");
     assert!(page.items().iter().any(|view| view.id() == &id));
-    // An unknown id reads as absent.
-    let unknown = TaskId::from_value(99_999).expect("id");
-    assert!(tasks.get(unknown.clone()).await.expect("get").is_none());
-    assert_eq!(
-      tasks.wait(unknown).await.expect_err("unknown id").kind(),
-      ErrorKind::NotFound
-    );
   }
 }

@@ -1388,11 +1388,6 @@ async fn exercise_cancelled_receipt_operation(phase: FaultedReceiptOperation) {
 }
 
 #[tokio::test]
-async fn storage_contract_reference_provider_covers_raw_storage_semantics() {
-  super::run_storage_contract(|| Arc::new(ReferenceFactory::new(required_capabilities()))).await;
-}
-
-#[tokio::test]
 async fn storage_contract_reference_provider_holds_exclusive_lock_for_storage_lifetime() {
   let factory = ReferenceFactory::new(required_capabilities());
   let storage = factory.open(StoreRequirements::metadata()).await.unwrap();

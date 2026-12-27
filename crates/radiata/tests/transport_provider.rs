@@ -8,157 +8,25 @@
 //! merge across it, addressed by the canonical custom form
 //! `<name>://<opaque>`. No built-in transport participates.
 
-use std::{
-  collections::HashMap,
-  sync::{Arc, Mutex},
-};
-
-use radiata::{
-  AcceptedStream, Endpoint, MergeCredential, NodeBuilder, NodeHandle, ProviderListener,
-  TransportName, TransportProvider, TransportStream,
-};
-use tokio::sync::mpsc;
+use radiata::{Endpoint, MergeCredential};
 
 mod common;
+#[path = "common/transport_hub.rs"]
+mod transport_hub;
 
-use common::{MemoryStorageFactory, ScriptedKeys};
+use transport_hub::Hub;
 
-/// The caller-owned tag of the demonstration medium.
-/// The protocol prefix (scheme) the demonstration medium registers.
 const HUB_SCHEME: &str = "hub";
-
-/// Routes inbound streams from dialers to bound listeners by opaque
-/// address, exactly like a real medium's addressing layer.
-#[derive(Debug, Default)]
-struct Hub {
-  listeners: Mutex<HashMap<String, mpsc::Sender<Box<dyn TransportStream>>>>,
-}
-
-impl Hub {
-  fn register(&self, opaque: &str, sender: mpsc::Sender<Box<dyn TransportStream>>) {
-    self
-      .listeners
-      .lock()
-      .unwrap()
-      .insert(opaque.to_owned(), sender);
-  }
-
-  fn deliver(&self, opaque: &str, stream: Box<dyn TransportStream>) -> radiata::Result<()> {
-    let sender = self
-      .listeners
-      .lock()
-      .unwrap()
-      .get(opaque)
-      .cloned()
-      .ok_or_else(|| radiata::Error::caller("hub listener not bound"))?;
-    sender
-      .try_send(stream)
-      .map_err(|_| radiata::Error::caller("hub listener queue full"))
-  }
-}
-
-#[derive(Debug)]
-struct HubTransport(Arc<Hub>);
-
-impl TransportProvider for HubTransport {
-  fn bind(
-    &self, endpoint: Endpoint,
-  ) -> radiata::BoxFuture<'static, radiata::Result<Box<dyn ProviderListener>>> {
-    let hub = Arc::clone(&self.0);
-    Box::pin(async move {
-      let opaque = endpoint
-        .opaque()
-        .ok_or_else(|| radiata::Error::caller("hub endpoint without opaque address"))?
-        .to_owned();
-      let (sender, receiver) = mpsc::channel(1);
-      hub.register(&opaque, sender);
-      Ok(Box::new(HubListener {
-        endpoint,
-        receiver: tokio::sync::Mutex::new(receiver),
-      }) as Box<dyn ProviderListener>)
-    })
-  }
-
-  fn connect(
-    &self, endpoint: Endpoint,
-  ) -> radiata::BoxFuture<'static, radiata::Result<Box<dyn TransportStream>>> {
-    let hub = Arc::clone(&self.0);
-    Box::pin(async move {
-      let opaque = endpoint
-        .opaque()
-        .ok_or_else(|| radiata::Error::caller("hub endpoint without opaque address"))?
-        .to_owned();
-      let (client_side, server_side) = tokio::io::duplex(64 * 1024);
-      hub.deliver(&opaque, Box::new(server_side))?;
-      Ok(Box::new(client_side) as Box<dyn TransportStream>)
-    })
-  }
-}
-
-#[derive(Debug)]
-struct HubListener {
-  endpoint: Endpoint,
-  receiver: tokio::sync::Mutex<mpsc::Receiver<Box<dyn TransportStream>>>,
-}
-
-impl ProviderListener for HubListener {
-  fn local_endpoint(&self) -> Endpoint {
-    self.endpoint.clone()
-  }
-
-  fn accept(&self) -> radiata::BoxFuture<'_, radiata::Result<AcceptedStream>> {
-    Box::pin(async move {
-      let mut receiver = self.receiver.lock().await;
-      receiver
-        .recv()
-        .await
-        .map(AcceptedStream::new)
-        .ok_or_else(|| radiata::Error::caller("hub listener closed"))
-    })
-  }
-
-  fn close(&self) -> radiata::BoxFuture<'_, radiata::Result<()>> {
-    Box::pin(async { Ok(()) })
-  }
-}
-
-/// Routes crate diagnostics into the libtest capture for the calling
-/// test, so failures print their own session traces.
-fn init_tracing() {
-  use std::sync::Once;
-  static INIT: Once = Once::new();
-  INIT.call_once(|| {
-    tracing_subscriber::fmt()
-      .with_env_filter(tracing_subscriber::EnvFilter::new("radiata=debug"))
-      .with_test_writer()
-      .init();
-  });
-}
-
-async fn start_node(hub: &Arc<Hub>, seed: u64) -> NodeHandle {
-  init_tracing();
-  let factory: Arc<dyn radiata::extension::StorageFactory> =
-    Arc::new(MemoryStorageFactory::new(common::required_capabilities()));
-  let mut extensions = radiata::ExtensionRegistry::new();
-  extensions
-    .register_transport(
-      TransportName::parse(HUB_SCHEME).unwrap(),
-      Arc::new(HubTransport(Arc::clone(hub))),
-    )
-    .unwrap();
-  NodeBuilder::new(factory)
-    .keys(Arc::new(ScriptedKeys::full_at(seed)))
-    .extensions(extensions)
-    .start()
-    .await
-    .unwrap()
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transport_provider_carries_a_full_secure_merge() {
-  let hub = Arc::new(Hub::default());
-  let receiver = start_node(&hub, 10_000).await;
-  let joiner = start_node(&hub, 20_000).await;
+  let hub = Hub::new(HUB_SCHEME, |endpoint| {
+    endpoint
+      .opaque()
+      .ok_or_else(|| radiata::Error::caller("hub endpoint without opaque address"))
+  });
+  let receiver = hub.start_node(10_000).await;
+  let joiner = hub.start_node(20_000).await;
 
   let endpoint = Endpoint::parse(&format!("{HUB_SCHEME}://receiver")).unwrap();
   let listener = receiver
@@ -182,13 +50,12 @@ async fn transport_provider_carries_a_full_secure_merge() {
   let secret = issued.credential().expose_secret().to_owned();
 
   let merge = joiner
-    .join(endpoint.clone(), MergeCredential::parse(&secret).unwrap())
+    .join(endpoint, MergeCredential::parse(&secret).unwrap())
     .await
     .unwrap()
     .wait()
     .await
     .unwrap();
-  let _ = listener;
 
   // Both sides observe the adopted binding through their local views.
   let joiner_local = joiner.local_node().await.unwrap();

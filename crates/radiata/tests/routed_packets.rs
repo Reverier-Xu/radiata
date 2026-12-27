@@ -1,13 +1,10 @@
-//! Three-hop routed packet streams over real TLS, in two lanes.
+//! Multi-hop routed packet streams over real TLS, in two lanes.
 //!
-//! Four nodes form a linear topology A-B-C-D with sessions only
-//! between adjacent members. The explicit lane registers a shared
-//! next-hop policy and selects it through the configuration; the default
-//! lane installs no policy anywhere and still relays through the
-//! built-in `DefaultNextHop`. A synchronous send from A targeting D
-//! crosses all three hops: the body arrives in order at D's consumer,
-//! the acknowledgement names the selected destination, and no
-//! intermediate consumer runs.
+//! Four nodes form a chain A-B-C-D with an additional A-C session.
+//! The explicit policy pins the three-hop chain; the built-in
+//! `DefaultNextHop` can also use the A-C shortcut. In either case the
+//! body arrives in order at D's consumer, the acknowledgement names
+//! the selected destination, and no intermediate consumer runs.
 
 use std::{
   collections::{BTreeMap, BTreeSet},
@@ -319,6 +316,26 @@ fn init_tracing() {
   });
 }
 
+async fn wait_until_streaming(handle: &NodeHandle, route: &radiata::RouteHandle) {
+  wait_for(
+    || match handle.routes().get(route) {
+      Ok(view) => {
+        assert!(
+          !matches!(view.state(), RouteState::Failed(_)),
+          "the stream failed before reaching its in-flight phase"
+        );
+        matches!(view.state(), RouteState::Streaming)
+      }
+      // The supervisor inserts the route asynchronously after send_async.
+      Err(error) if error.kind() == ErrorKind::NotFound => false,
+      Err(error) => panic!("route query failed: {error:?}"),
+    },
+    Duration::from_secs(15),
+    "the stream's in-flight phase",
+  )
+  .await;
+}
+
 async fn wait_until_terminal(handle: &NodeHandle, route: &radiata::RouteHandle) -> RouteState {
   let deadline = std::time::Instant::now() + Duration::from_secs(30);
   loop {
@@ -528,31 +545,29 @@ async fn settle_linear_chain(nodes: &[Node]) {
   }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn routed_packets_cross_three_hops_and_interrupt_explicitly() {
-  init_tracing();
+/// Pin A-B-C-D despite the A-C shortcut: every route toward a later
+/// member goes through the origin's right-hand neighbour.
+async fn boot_pinned_chain() -> Vec<Node> {
   let (nodes, table) = boot_linear_four(true).await;
-
-  // Per-node linear chain policy over the concrete identities: for every
-  // origin, the way toward a later member is its right-hand neighbour.
   {
     let mut guard = table.lock().unwrap();
-    for origin in 0..4_usize {
-      for destination in (origin + 1)..4_usize {
-        let next = origin + 1;
+    for (origin, node) in nodes.iter().enumerate() {
+      for destination in &nodes[origin + 1..] {
         guard.insert(
-          format!(
-            "{}|{}",
-            nodes[origin].id().as_str(),
-            nodes[destination].id.as_ref().unwrap().as_str()
-          ),
-          nodes[next].id().as_str().to_owned(),
+          format!("{}|{}", node.id().as_str(), destination.id().as_str()),
+          nodes[origin + 1].id().as_str().to_owned(),
         );
       }
     }
   }
-
   settle_linear_chain(&nodes).await;
+  nodes
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn routed_packets_cross_three_hops_and_interrupt_explicitly() {
+  init_tracing();
+  let nodes = boot_pinned_chain().await;
 
   let protocol = ProtocolTag::parse(PROTOCOL_TAG).unwrap();
   let policy = StreamPolicy::new(RoutingPolicy::DIRECT, 8).unwrap();
@@ -604,38 +619,7 @@ async fn routed_packets_cross_three_hops_and_interrupt_explicitly() {
     .unwrap();
   let route_handle = packet.send_async(body).unwrap();
 
-  // Wait until the stream is observably in flight before breaking the
-  // last leg: a fixed sleep races the scheduler, the route state is the
-  // contract.
-  let inflight_deadline = std::time::Instant::now() + Duration::from_secs(15);
-  loop {
-    // The supervisor inserts the route record asynchronously after
-    // `send_async` queues the request; keep waiting until it exists.
-    let view = match nodes[0].handle.routes().get(&route_handle) {
-      Ok(view) => view,
-      Err(error) if error.kind() == radiata::ErrorKind::NotFound => {
-        assert!(
-          std::time::Instant::now() < inflight_deadline,
-          "the stream never reached its in-flight phase"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        continue;
-      }
-      Err(error) => panic!("route query failed: {error:?}"),
-    };
-    if matches!(view.state(), radiata::RouteState::Streaming) {
-      break;
-    }
-    assert!(
-      !matches!(view.state(), radiata::RouteState::Failed(_)),
-      "the stream failed before reaching its in-flight phase"
-    );
-    assert!(
-      std::time::Instant::now() < inflight_deadline,
-      "the stream never reached its in-flight phase"
-    );
-    tokio::time::sleep(Duration::from_millis(5)).await;
-  }
+  wait_until_streaming(&nodes[0].handle, &route_handle).await;
 
   // Break the last leg while the body is still gated.
   nodes[2]
@@ -726,28 +710,7 @@ async fn routed_packets_cross_three_hops_and_interrupt_explicitly() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_registered_stream_routing_policy_delivers_along_its_chain() {
   init_tracing();
-  let (nodes, table) = boot_linear_four(true).await;
-
-  // Per-node linear chain policy over the concrete identities: for every
-  // origin, the way toward a later member is its right-hand neighbour.
-  {
-    let mut guard = table.lock().unwrap();
-    for origin in 0..4_usize {
-      for destination in (origin + 1)..4_usize {
-        let next = origin + 1;
-        guard.insert(
-          format!(
-            "{}|{}",
-            nodes[origin].id().as_str(),
-            nodes[destination].id.as_ref().unwrap().as_str()
-          ),
-          nodes[next].id().as_str().to_owned(),
-        );
-      }
-    }
-  }
-
-  settle_linear_chain(&nodes).await;
+  let nodes = boot_pinned_chain().await;
 
   let protocol = ProtocolTag::parse(PROTOCOL_TAG).unwrap();
 
@@ -844,18 +807,18 @@ async fn default_policy_relays_routed_packets_without_configuration() {
   let (nodes, _table) = boot_linear_four(false).await;
   settle_linear_chain(&nodes).await;
 
-  let protocol = ProtocolTag::parse(PROTOCOL_TAG).unwrap();
-  let policy = StreamPolicy::new(RoutingPolicy::DIRECT, 8).unwrap();
-  let packet = nodes[0]
-    .handle
-    .open_stream(
-      StreamTarget::Exact(nodes[3].id().clone()),
-      protocol,
-      policy,
-      StreamMetadata::new(),
-    )
-    .unwrap();
-  let ack = packet.send_sync(vec_body(&[b"one", b"two"])).await.unwrap();
+  let open = || {
+    nodes[0]
+      .handle
+      .open_stream(
+        StreamTarget::Exact(nodes[3].id().clone()),
+        ProtocolTag::parse(PROTOCOL_TAG).unwrap(),
+        StreamPolicy::new(RoutingPolicy::DIRECT, 8).unwrap(),
+        StreamMetadata::new(),
+      )
+      .unwrap()
+  };
+  let ack = open().send_sync(vec_body(&[b"one", b"two"])).await.unwrap();
   assert_eq!(ack.destination(), nodes[3].id());
 
   wait_for(
@@ -866,50 +829,17 @@ async fn default_policy_relays_routed_packets_without_configuration() {
         .lock()
         .unwrap()
         .first()
-        .map(|(_, body)| body == &b"onetwo".to_vec())
-        .unwrap_or(false)
+        .is_some_and(|(_, body)| body.as_slice() == b"onetwo")
     },
     Duration::from_secs(30),
     "the ordered body must reach D through the default policy",
   )
   .await;
 
-  // No intermediate consumer ran anywhere along the route.
-  for node in &nodes[..3] {
-    assert!(node.collector.packets.lock().unwrap().is_empty());
-  }
-
-  for node in &nodes {
-    let _ = node.handle.shutdown().await;
-  }
-}
-
-/// A caller body above the wire's 32 KiB chunk bound must cross three
-/// hops byte-exact: the pump re-chunks it, every relay re-forwards the
-/// ordered slices, and the receiver reassembles the original sequence.
-/// The pattern is position-derived, so a dropped, duplicated, or
-/// reordered slice cannot survive the comparison.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn a_body_above_the_chunk_bound_crosses_three_hops_byte_exact() {
-  init_tracing();
-  let (nodes, _table) = boot_linear_four(false).await;
-  settle_linear_chain(&nodes).await;
-
-  // 300 KiB in one caller chunk: ten wire slices at the 32 KiB bound.
+  // One 300 KiB caller chunk becomes ten wire slices at the 32 KiB
+  // bound. The position-derived pattern detects reordered slices.
   let expected: Vec<u8> = (0..300 * 1024).map(|i| (i % 251) as u8).collect();
-
-  let protocol = ProtocolTag::parse(PROTOCOL_TAG).unwrap();
-  let policy = StreamPolicy::new(RoutingPolicy::DIRECT, 8).unwrap();
-  let packet = nodes[0]
-    .handle
-    .open_stream(
-      StreamTarget::Exact(nodes[3].id().clone()),
-      protocol,
-      policy,
-      StreamMetadata::new(),
-    )
-    .unwrap();
-  let ack = packet
+  let ack = open()
     .send_sync(oversized_body(expected.clone()))
     .await
     .unwrap();
@@ -922,12 +852,11 @@ async fn a_body_above_the_chunk_bound_crosses_three_hops_byte_exact() {
         .packets
         .lock()
         .unwrap()
-        .first()
-        .map(|(_, body)| body.as_slice() == expected.as_slice())
-        .unwrap_or(false)
+        .get(1)
+        .is_some_and(|(_, body)| body == &expected)
     },
     Duration::from_secs(60),
-    "the multi-chunk body must reach D byte-exact across three hops",
+    "the re-chunked body must reach D byte-exact through the default policy",
   )
   .await;
 
@@ -941,163 +870,12 @@ async fn a_body_above_the_chunk_bound_crosses_three_hops_byte_exact() {
   }
 }
 
-/// A mid-route relay leg death: while a gated
-/// body is in flight from A toward D across the A-B-C-D chain, the B-C
-/// leg dies. The relay at C must synthesize a typed *interrupted* end for
-/// D. D's consumer observes exactly one typed `StreamInterrupted` and
-/// no complete body, while the origin's route ends explicitly.
+/// When B-C dies, C must signal interruption to D and B must notify A
+/// even while the body is paused. A must release the parked body itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn relay_leg_death_surfaces_typed_interruption_at_the_destination() {
+async fn relay_leg_death_interrupts_both_ends_and_releases_a_parked_body() {
   init_tracing();
-  let (nodes, table) = boot_linear_four(true).await;
-
-  // Per-node linear chain policy over the concrete identities: for every
-  // origin, the way toward a later member is its right-hand neighbour.
-  // The default policy ranks peers by a per-trace hash, so the route (and
-  // with it which leg is mid-route) would be random per stream; the
-  // linear policy pins A->B->C->D deterministically for this scenario.
-  {
-    let mut guard = table.lock().unwrap();
-    for origin in 0..4_usize {
-      for destination in (origin + 1)..4_usize {
-        let next = origin + 1;
-        guard.insert(
-          format!(
-            "{}|{}",
-            nodes[origin].id().as_str(),
-            nodes[destination].id.as_ref().unwrap().as_str()
-          ),
-          nodes[next].id().as_str().to_owned(),
-        );
-      }
-    }
-  }
-
-  settle_linear_chain(&nodes).await;
-
-  let protocol = ProtocolTag::parse(PROTOCOL_TAG).unwrap();
-  let policy = StreamPolicy::new(RoutingPolicy::DIRECT, 8).unwrap();
-  let (body, open_flag, notify) = gated_body();
-  let packet = nodes[0]
-    .handle
-    .open_stream(
-      StreamTarget::Exact(nodes[3].id().clone()),
-      protocol,
-      policy,
-      StreamMetadata::new(),
-    )
-    .unwrap();
-  let route_handle = packet.send_async(body).unwrap();
-
-  // Wait until the stream is observably streaming (the admission ack
-  // from D resolved), so the relay at C is a pure relay before the middle
-  // leg dies; breaking earlier would exercise the pre-admission branch
-  // search.
-  let inflight_deadline = std::time::Instant::now() + Duration::from_secs(15);
-  loop {
-    let view = match nodes[0].handle.routes().get(&route_handle) {
-      Ok(view) => view,
-      Err(error) if error.kind() == radiata::ErrorKind::NotFound => {
-        assert!(
-          std::time::Instant::now() < inflight_deadline,
-          "the stream never reached its in-flight phase"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        continue;
-      }
-      Err(error) => panic!("route query failed: {error:?}"),
-    };
-    if matches!(view.state(), radiata::RouteState::Streaming) {
-      break;
-    }
-    assert!(
-      !matches!(view.state(), radiata::RouteState::Failed(_)),
-      "the stream failed before reaching its in-flight phase"
-    );
-    assert!(
-      std::time::Instant::now() < inflight_deadline,
-      "the stream never reached its in-flight phase"
-    );
-    tokio::time::sleep(Duration::from_millis(5)).await;
-  }
-
-  // Break the middle leg B-C from both sides: the relay at C observes its
-  // feeding session die mid-stream and synthesizes the typed interrupted
-  // end for D.
-  nodes[1]
-    .handle
-    .disconnect(nodes[2].id().clone())
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
-  nodes[2]
-    .handle
-    .disconnect(nodes[1].id().clone())
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
-
-  // D's consumer observes the typed interruption, so the truncated body
-  // cannot masquerade as a complete one.
-  wait_for(
-    || !nodes[3].collector.interruptions.lock().unwrap().is_empty(),
-    Duration::from_secs(30),
-    "the destination must observe the typed interruption",
-  )
-  .await;
-  {
-    let interruptions = nodes[3].collector.interruptions.lock().unwrap();
-    assert_eq!(interruptions.len(), 1);
-    assert_eq!(interruptions[0].1, ErrorKind::StreamInterrupted);
-  }
-  assert!(
-    nodes[3].collector.packets.lock().unwrap().is_empty(),
-    "an interrupted multi-hop stream must never deliver a body"
-  );
-
-  // Release the gated body; whatever the origin-side enqueue race
-  // produced, the route must end explicitly and never continue.
-  open_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-  notify.notify_waiters();
-  let _terminal = wait_until_terminal(&nodes[0].handle, &route_handle).await;
-
-  for node in &nodes {
-    let _ = node.handle.shutdown().await;
-  }
-}
-
-/// A relay losing its admitted downstream must notify the origin even
-/// when the body is paused. The origin must release the body itself,
-/// not just mark the route failed while its pump stays parked forever.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn relay_leg_death_terminates_the_origin_and_releases_a_parked_body() {
-  init_tracing();
-  let (nodes, table) = boot_linear_four(true).await;
-
-  // Per-node linear chain policy over the concrete identities: for every
-  // origin, the way toward a later member is its right-hand neighbour.
-  {
-    let mut guard = table.lock().unwrap();
-    for origin in 0..4_usize {
-      for destination in (origin + 1)..4_usize {
-        let next = origin + 1;
-        guard.insert(
-          format!(
-            "{}|{}",
-            nodes[origin].id().as_str(),
-            nodes[destination].id.as_ref().unwrap().as_str()
-          ),
-          nodes[next].id().as_str().to_owned(),
-        );
-      }
-    }
-  }
-
-  settle_linear_chain(&nodes).await;
+  let nodes = boot_pinned_chain().await;
 
   let protocol = ProtocolTag::parse(PROTOCOL_TAG).unwrap();
   let policy = StreamPolicy::new(RoutingPolicy::DIRECT, 8).unwrap();
@@ -1120,7 +898,8 @@ async fn relay_leg_death_terminates_the_origin_and_releases_a_parked_body() {
   let route_handle = packet.send_async(body).unwrap();
 
   // Streaming is published before polling the body. Wait for the actual
-  // first poll so the disconnect has to wake an already parked pump.
+  // first poll too so the disconnect has to wake an already parked pump.
+  wait_until_streaming(&nodes[0].handle, &route_handle).await;
   tokio::time::timeout(Duration::from_secs(15), parked)
     .await
     .expect("the pump never polled its body")

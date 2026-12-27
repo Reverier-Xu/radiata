@@ -127,51 +127,26 @@ mod terminal_failure_tests {
     TraceId::parse(&format!("trace-{seed:021}")).unwrap()
   }
 
-  /// A terminal failure on an already-tracked route moves only the state
-  /// to the typed failure: the real selected node and the forwarded
-  /// bytes survive so `GetRoute` still answers with the true
-  /// destination.
   #[test]
-  fn terminal_failure_keeps_the_selected_node() {
+  fn terminal_failure_is_final_and_keeps_the_selected_node_and_progress() {
     let routes: RouteTable = Arc::new(Mutex::new(BTreeMap::new()));
-    insert_route(&routes, 8, RouteRecord::new(trace(1), node(7))).unwrap();
-    if let Ok(mut table) = routes.lock()
-      && let Some(record) = table.get_mut(&trace(1))
-    {
-      record.forward(128);
+    let mut record = RouteRecord::new(trace(1), node(7));
+    record.forward(128);
+    insert_route(&routes, 8, record).unwrap();
+
+    for kind in [ErrorKind::StreamInterrupted, ErrorKind::Unsupported] {
+      record_terminal_failure(&routes, 8, &trace(1), kind);
+
+      let table = routes.lock().unwrap();
+      assert_eq!(table.len(), 1);
+      let record = table.get(&trace(1)).unwrap();
+      assert_eq!(
+        record.state,
+        RouteState::Failed(ErrorKind::StreamInterrupted)
+      );
+      assert_eq!(record.selected_node.as_ref(), Some(&node(7)));
+      assert_eq!(record.bytes_forwarded, 128);
     }
-
-    record_terminal_failure(&routes, 8, &trace(1), ErrorKind::StreamInterrupted);
-
-    let table = routes.lock().unwrap();
-    assert_eq!(table.len(), 1);
-    let record = table.get(&trace(1)).unwrap();
-    assert_eq!(record.selected_node.as_ref(), Some(&node(7)));
-    assert!(matches!(
-      record.state,
-      RouteState::Failed(ErrorKind::StreamInterrupted)
-    ));
-    assert_eq!(record.bytes_forwarded, 128);
-  }
-
-  /// A recorded failure is final: a later terminal fact for the same
-  /// trace neither overwrites the first typed failure nor resurrects a
-  /// cleared selected node.
-  #[test]
-  fn terminal_failure_is_final() {
-    let routes: RouteTable = Arc::new(Mutex::new(BTreeMap::new()));
-    insert_route(&routes, 8, RouteRecord::new(trace(1), node(7))).unwrap();
-    record_terminal_failure(&routes, 8, &trace(1), ErrorKind::StreamInterrupted);
-
-    record_terminal_failure(&routes, 8, &trace(1), ErrorKind::Unsupported);
-
-    let table = routes.lock().unwrap();
-    let record = table.get(&trace(1)).unwrap();
-    assert!(matches!(
-      record.state,
-      RouteState::Failed(ErrorKind::StreamInterrupted)
-    ));
-    assert_eq!(record.selected_node.as_ref(), Some(&node(7)));
   }
 
   /// A terminal failure on an untracked trace inserts exactly one

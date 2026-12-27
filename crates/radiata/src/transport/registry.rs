@@ -448,17 +448,6 @@ impl TransportRegistry {
     Ok(self)
   }
 
-  /// Registers one transport implementation under a scheme name.
-  /// Test-only: the default path owns the builtin registrations in
-  /// production.
-  #[cfg(test)]
-  pub(crate) fn register_named_transport(
-    &mut self, name: TransportName, value: Arc<dyn Transport>,
-  ) -> Result<&mut Self> {
-    insert_once(&mut self.transports, name, value, "transport registration")?;
-    Ok(self)
-  }
-
   /// Resolves one endpoint's scheme name through the map: the builtin
   /// transports and every caller-registered transport provider merge
   /// into one resolution namespace, and a name that resolves to nothing
@@ -470,13 +459,6 @@ impl TransportRegistry {
       .get(name)
       .cloned()
       .ok_or_else(|| Error::not_found(format!("transport scheme {name}")))
-  }
-
-  /// The registered transport for one scheme name. Test-only: production
-  /// resolves through [`Self::resolve_transport`].
-  #[cfg(test)]
-  pub(crate) fn transport(&self, name: &TransportName) -> Option<&Arc<dyn Transport>> {
-    self.transports.get(name)
   }
 
   /// The number of registered transports.
@@ -538,23 +520,6 @@ mod tests {
   // ---- Transport registration by scheme name ----
 
   #[test]
-  fn transport_registry_rejects_duplicate_scheme_names() {
-    let mut registry = ExtensionRegistry::new();
-    registry
-      .register_named_transport(transport_name("alpha"), Arc::new(WssTransport::new()))
-      .unwrap();
-    let error = registry
-      .register_named_transport(transport_name("alpha"), Arc::new(WssTransport::new()))
-      .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Conflict);
-
-    registry
-      .register_named_transport(transport_name("beta"), Arc::new(WssTransport::new()))
-      .unwrap();
-    assert!(registry.transport(&transport_name("beta")).is_some());
-  }
-
-  #[test]
   fn selector_resolution_merges_builtins_and_customs_into_one_namespace() {
     let mut registry = ExtensionRegistry::new();
     registry.register_default().unwrap();
@@ -585,9 +550,12 @@ mod tests {
         .is_ok()
     );
 
-    // A second transport registers under its own name; names never
-    // collide and each resolves independently (many transports, many
-    // prefixes).
+    let error = registry
+      .register_transport(transport_name("espnow"), Arc::new(test_wire()))
+      .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Conflict);
+
+    // A distinct scheme still registers and resolves after the conflict.
     let wire = test_wire();
     registry
       .register_transport(transport_name("ieee80211"), Arc::new(wire))
@@ -597,10 +565,6 @@ mod tests {
         .resolve_transport(&transport_name("ieee80211"))
         .is_ok()
     );
-    let error = registry
-      .register_transport(transport_name("espnow"), Arc::new(test_wire()))
-      .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Conflict);
   }
 
   // ---- The default path's first-come rule ----
@@ -960,11 +924,7 @@ mod tests {
   }
 
   fn test_wire() -> WireTransport {
-    let (tx, rx) = mpsc::channel(1);
-    WireTransport(Arc::new(WireBus {
-      tx,
-      rx: tokio::sync::Mutex::new(rx),
-    }))
+    WireTransport(test_bus())
   }
 
   fn test_bus() -> Arc<WireBus> {
@@ -1111,78 +1071,5 @@ mod tests {
       let transport = super::builtin_transport(scheme);
       assert_eq!(transport.admission(), TransportAdmission::PeerAddressed);
     }
-  }
-}
-
-/// A transport wrapper that counts dial attempts at the registry boundary:
-/// bounded configured attempts are visible to a caller without touching
-/// the session layer.
-#[cfg(test)]
-#[derive(Debug)]
-pub(crate) struct CountingTransport {
-  inner: Arc<dyn Transport>,
-  connects: std::sync::atomic::AtomicUsize,
-}
-
-#[cfg(test)]
-impl CountingTransport {
-  pub(crate) fn new(inner: Arc<dyn Transport>) -> Self {
-    Self {
-      inner,
-      connects: std::sync::atomic::AtomicUsize::new(0),
-    }
-  }
-
-  pub(crate) fn connects(&self) -> usize {
-    self.connects.load(std::sync::atomic::Ordering::Relaxed)
-  }
-}
-
-#[cfg(test)]
-impl Transport for CountingTransport {
-  fn admission(&self) -> TransportAdmission {
-    self.inner.admission()
-  }
-
-  fn bind(&self, endpoint: Endpoint) -> BoxFuture<'static, Result<Box<dyn TransportListener>>> {
-    self.inner.bind(endpoint)
-  }
-
-  fn connect(&self, endpoint: Endpoint) -> BoxFuture<'static, Result<Connection>> {
-    self
-      .connects
-      .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    self.inner.connect(endpoint)
-  }
-}
-
-#[cfg(test)]
-mod counting_tests {
-  use std::sync::Arc;
-
-  use super::{CountingTransport, Transport};
-  use crate::{Endpoint, transport::wss::WssTransport};
-
-  /// The counting wrapper observes every connect attempt made through the
-  /// registered boundary and delegates the establishment unchanged.
-  #[tokio::test]
-  async fn counting_transport_observes_each_connect_attempt() {
-    let counting = Arc::new(CountingTransport::new(Arc::new(WssTransport::new())));
-    assert_eq!(counting.connects(), 0);
-
-    // A loopback listener plus one dial produces exactly one observed
-    // attempt and one established framed connection on both sides.
-    let listener = counting
-      .bind(Endpoint::parse("wss://127.0.0.1:0").unwrap())
-      .await
-      .unwrap();
-    let bound = listener.local_endpoint();
-
-    let dial_side = Arc::clone(&counting);
-    let (client, accepted) =
-      tokio::join!(dial_side.connect(bound.clone()), listener.accept(&|| None),);
-    assert!(client.is_ok());
-    assert!(accepted.is_ok());
-    assert_eq!(counting.connects(), 1);
   }
 }

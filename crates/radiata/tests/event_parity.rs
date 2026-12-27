@@ -350,7 +350,6 @@ async fn existing_events_fire_exactly_once_for_the_scripted_sequence() {
     .wait()
     .await
     .unwrap();
-  let secret = issued.credential().expose_secret().to_owned();
 
   // Listener: the first publication of the local descriptor (with the
   // listener's endpoint) is one member-set change on the issuer.
@@ -364,7 +363,12 @@ async fn existing_events_fire_exactly_once_for_the_scripted_sequence() {
     .unwrap();
 
   // Join: one authenticated session on each side.
-  common::merge_with_retry(&member, &issuer, listener.endpoint().clone()).await;
+  common::merge_with_secret_retry(
+    &member,
+    listener.endpoint().clone(),
+    issued.credential().expose_secret(),
+  )
+  .await;
 
   // One local resource write: the writer's first descriptor install
   // (the member never listens) then exactly one committed-candidate
@@ -537,5 +541,4 @@ async fn existing_events_fire_exactly_once_for_the_scripted_sequence() {
   );
 
   issuer.shutdown().await.unwrap();
-  let _ = secret;
 }

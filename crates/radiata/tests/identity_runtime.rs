@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use radiata::{
-  Error, ErrorKind, KeyCapabilities, KeyOperationId, NodeBuilder, NodeHandle, NodeStatus, StoreKey,
+  ErrorKind, KeyCapabilities, KeyOperationId, NodeBuilder, NodeHandle, NodeStatus, StoreKey,
   extension::{KeyProvider, StorageFactory},
 };
 
@@ -157,73 +157,51 @@ async fn identity_runtime_fresh_start_provisions_once_and_restart_reloads_same_i
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn identity_runtime_missing_handle_stops_before_running_without_replacement() {
+async fn identity_runtime_missing_handle_or_mismatched_public_key_stops_without_replacement() {
   let providers = Providers::new();
   let handle = start(&providers).await;
   let calls = providers.keys.take_calls();
-  let [KeyCall::Create(_), KeyCall::PublicKey(handle_bytes)] = calls.as_slice() else {
+  let [KeyCall::Create(operation), KeyCall::PublicKey(handle_bytes)] = calls.as_slice() else {
     panic!("unexpected key calls: {calls:?}");
   };
-  let handle_bytes = handle_bytes.clone();
+  let created = providers.keys.lookup_operation(operation).unwrap();
+  assert_eq!(
+    created.handle().expose_provider_handle(),
+    handle_bytes.as_slice()
+  );
   let stored = local_identity_bytes(&providers.factory).unwrap();
+  let commits = providers.factory.commit_calls();
   handle.shutdown().await.unwrap();
 
   let missing = Arc::new(ScriptedKeys::full());
-  let error: Error = builder(
-    factory_arc(&providers),
-    Arc::clone(&missing),
-    Arc::clone(&providers.entropy),
-  )
-  .start()
-  .await
-  .err()
-  .unwrap();
+  let mismatched = Arc::new(ScriptedKeys::full());
+  let wrong_key = common::scripted_public_key(9_999);
+  assert_ne!(created.public_key(), &wrong_key);
+  mismatched.override_public_key(wrong_key);
+  for keys in [missing, mismatched] {
+    let error = builder(
+      factory_arc(&providers),
+      Arc::clone(&keys),
+      Arc::clone(&providers.entropy),
+    )
+    .start()
+    .await
+    .err()
+    .unwrap();
 
-  assert_eq!(error.kind(), ErrorKind::Internal);
-  assert_eq!(error.context(), "key public key");
-  assert_eq!(
-    missing.take_calls(),
-    vec![KeyCall::PublicKey(handle_bytes)],
-    "no replacement create, sign, or delete may run",
-  );
-  assert_eq!(providers.factory.commit_calls(), 4);
-  assert_eq!(
-    local_identity_bytes(&providers.factory).as_deref(),
-    Some(stored.as_slice()),
-  );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn identity_runtime_mismatched_public_key_stops_before_running_without_replacement() {
-  let providers = Providers::new();
-  let handle = start(&providers).await;
-  let calls = providers.keys.take_calls();
-  let [KeyCall::Create(_), KeyCall::PublicKey(handle_bytes)] = calls.as_slice() else {
-    panic!("unexpected key calls: {calls:?}");
-  };
-  let handle_bytes = handle_bytes.clone();
-  handle.shutdown().await.unwrap();
-
-  let mismatched = ScriptedKeys::full();
-  mismatched.override_public_key(common::scripted_public_key(9_999));
-  let mismatched = Arc::new(mismatched);
-  let error = builder(
-    factory_arc(&providers),
-    Arc::clone(&mismatched),
-    Arc::clone(&providers.entropy),
-  )
-  .start()
-  .await
-  .err()
-  .unwrap();
-
-  assert_eq!(error.kind(), ErrorKind::Internal);
-  assert_eq!(error.context(), "key public key");
-  assert_eq!(
-    mismatched.take_calls(),
-    vec![KeyCall::PublicKey(handle_bytes)],
-  );
-  assert_eq!(providers.factory.commit_calls(), 4);
+    assert_eq!(error.kind(), ErrorKind::Internal);
+    assert_eq!(error.context(), "key public key");
+    assert_eq!(
+      keys.take_calls(),
+      vec![KeyCall::PublicKey(handle_bytes.clone())],
+      "no replacement create, sign, or delete may run",
+    );
+    assert_eq!(providers.factory.commit_calls(), commits);
+    assert_eq!(
+      local_identity_bytes(&providers.factory).as_deref(),
+      Some(stored.as_slice()),
+    );
+  }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

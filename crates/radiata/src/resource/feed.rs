@@ -750,7 +750,7 @@ mod tests {
   /// nothing on the `Unknown` arm, so the watch's bounded re-check is what
   /// carries the change.
   #[tokio::test]
-  async fn a_parked_watch_observes_an_indeterminate_commit_after_reconcile() {
+  async fn a_reconciled_indeterminate_commit_appends_once_and_reaches_a_parked_watch() {
     use std::sync::atomic::AtomicUsize;
 
     use crate::storage::contract::{
@@ -803,6 +803,16 @@ mod tests {
       .unwrap();
     assert_eq!(change.version(), 1);
     assert_eq!(change.name(), &name(1));
+
+    assert_eq!(
+      read_head(store.snapshot().await.unwrap().as_ref())
+        .await
+        .unwrap(),
+      1,
+      "the resolved commit appends exactly one entry"
+    );
+    let mut replay = subscribe(&store, Some(0)).await;
+    assert_eq!(next(&mut replay).await.unwrap(), change);
   }
 
   async fn delete_feed_keys(
@@ -1010,64 +1020,6 @@ mod tests {
         .is_none(),
       "a superseded write must not append a feed entry"
     );
-  }
-
-  /// An indeterminate commit that later resolves to installed appends
-  /// exactly once: the entry rode the record's own transaction, so the
-  /// pending-transaction reconciliation resolves both together.
-  #[tokio::test]
-  async fn an_indeterminate_commit_appends_exactly_once_when_it_resolves_installed() {
-    use std::sync::atomic::AtomicUsize;
-
-    use crate::storage::contract::{
-      ReferenceFactory,
-      fault::{UnknownFaultFactory, UnknownFaultMode},
-      required_capabilities,
-    };
-
-    // Stamp the base schema through a plain reference open first: the
-    // unknown fault must hit the register commit, not the open-time stamp.
-    let reference = Arc::new(ReferenceFactory::new(required_capabilities()));
-    let plain: Arc<dyn StorageFactory> = reference.clone();
-    drop(
-      crate::storage::MetadataStore::open(&plain, Duration::from_secs(10))
-        .await
-        .unwrap(),
-    );
-
-    let fault: Arc<dyn StorageFactory> = Arc::new(UnknownFaultFactory {
-      reference,
-      // The faulted commit lands and reports Unknown.
-      mode: UnknownFaultMode::Applied,
-      commit_calls: Arc::new(AtomicUsize::new(0)),
-    });
-    let store = open(&fault).await;
-    match commit_expected_record(
-      &store,
-      &SystemEntropy,
-      &record(&name(1), 1_000, false),
-      None,
-    )
-    .await
-    .unwrap()
-    {
-      ResourceCommitOutcome::Indeterminate { .. } => {}
-      other => panic!("the faulted commit must be indeterminate, got {other:?}"),
-    }
-    // The record and its entry landed together; the reconciliation
-    // resolves the frozen identity as committed.
-    store.reconcile_if_frozen().await.unwrap();
-
-    let snapshot = store.snapshot().await.unwrap();
-    assert_eq!(
-      read_head(snapshot.as_ref()).await.unwrap(),
-      1,
-      "the resolved commit appends exactly one entry"
-    );
-    let mut watch = subscribe(&store, Some(0)).await;
-    let change = next(&mut watch).await.unwrap();
-    assert_eq!(change.version(), 1);
-    assert_eq!(change.name(), &name(1));
   }
 
   /// An empty batch appends nothing, and an entry round-trips canonically

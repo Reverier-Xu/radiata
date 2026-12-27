@@ -119,15 +119,3 @@ impl Storage for UnknownFaultStorage {
     self.reference.flush()
   }
 }
-
-/// Runs the full storage contract suite against the reference factory
-/// (contract-evidence only; the fuzz build consumes the factory itself).
-/// The public, always-compiled runner lives in
-/// [`crate::storage::contract_suite`]; this test-only twin is the same
-/// five-suite body over the crate-internal fixtures.
-#[cfg(test)]
-pub(crate) async fn run_reference_storage_contract<F>(fresh: F)
-where
-  F: Fn() -> Arc<dyn StorageFactory>, {
-  crate::storage::contract_suite::run_storage_contract(fresh).await;
-}

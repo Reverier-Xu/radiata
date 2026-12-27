@@ -13,9 +13,9 @@ C1 identity pin   - every identity resource carries its own node's id
                     (pinned, never re-homed)
 C2 announcements  - announcements created on different nodes converge
                     everywhere; invalid bodies fail closed
-C3 dm & receipts  - delivery does NOT mean read: the receipt exists only
-                    after the recipient executes `list messages`; a
-                    second list is receipt-idempotent
+C3 dm & receipts  - delivery does NOT mean read: listing messages and
+                    explicitly reading a DM each emit one receipt, even
+                    when repeated
 C4 dm offline     - a DM to a stopped node queues as `pending`, survives
                     the wait, flushes on return, and still gets its
                     user-driven receipt
@@ -98,13 +98,6 @@ def user_of(node: int) -> str:
 
 def node_id_of(node: int) -> str:
     return http("GET", node, "/whoami")["node_id"]
-
-
-def sessions_of(node: int) -> int:
-    try:
-        return http("GET", node, "/whoami", timeout=3).get("sessions", -1) or sessions_via_status(node)
-    except Exception:
-        return -1
 
 
 def sessions_via_status(node: int) -> int:
@@ -234,10 +227,14 @@ def phase_dm_and_receipts(report: dict) -> None:
         "a repeated view must not re-receipt"
     print("[dm] delivery, user-driven receipt, and idempotence verified")
 
-    # The explicit read command covers a message already seen.
+    # Explicitly reading a fresh message must also emit just one receipt.
     dm2 = http("POST", 1, "/dm", {"to": "u2", "body": "second"})["msg_id"]
-    http("GET", 2, "/messages?unread=true")
+    # Admission can precede inbox persistence; /read is idempotent.
+    wait(lambda: http("POST", 2, "/read", {"msg_id": dm2})["receipt_sent"] is True,
+         "explicit read emits a receipt", deadline_s=30)
     wait_outbox_state(1, dm2, "read")
+    repeated = http("POST", 2, "/read", {"msg_id": dm2})
+    assert repeated["receipt_sent"] is False, f"re-reading must not emit a receipt: {repeated}"
     print("[dm] list-view receipt and explicit read both land")
 
 

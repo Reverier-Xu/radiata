@@ -24,12 +24,6 @@ pub(crate) mod receipt_refs;
 #[cfg(test)]
 pub(crate) mod unknown;
 
-// The contract runner is exercised by Unix-gated adapter lanes and the
-// engine closure; on platforms where those lanes compile out, the
-// re-export stays intentionally available for cross-platform callers.
-#[cfg(test)]
-#[allow(unused_imports)]
-pub(crate) use fault::run_reference_storage_contract as run_storage_contract;
 pub(crate) use helpers::required_capabilities;
 
 pub(crate) use crate::storage::memory::ReferenceFactory;

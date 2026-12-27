@@ -1805,40 +1805,6 @@ mod tests {
     );
   }
 
-  #[test]
-  fn file_try_lock_excludes_a_second_handle_while_held() {
-    // The cross-process half of `cluster_gate` rests on this primitive
-    // semantic: one open file description holding the kernel lock
-    // excludes a second opener with `WouldBlock`, and closing the
-    // holder releases it. Pinned on a scratch file so the shared gate
-    // lock is untouched.
-    let path = std::env::temp_dir().join(format!(
-      "radiata-test-support-gate-{}-{}",
-      std::process::id(),
-      line!()
-    ));
-    let open = || {
-      std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-    };
-    let first = open().unwrap();
-    assert!(first.try_lock().is_ok());
-    let second = open().unwrap();
-    assert!(matches!(
-      second.try_lock(),
-      Err(std::fs::TryLockError::WouldBlock)
-    ));
-    drop(first);
-    let third = open().unwrap();
-    assert!(third.try_lock().is_ok());
-    drop(third);
-    drop(second);
-    let _ = std::fs::remove_file(&path);
-  }
-
   #[tokio::test]
   async fn cluster_gate_acquires_releases_and_reacquires() {
     // The composed gate end-to-end over a PRIVATE lock file: the unit
@@ -1850,7 +1816,15 @@ mod tests {
       std::process::id()
     ));
     let gate = crate::cluster_gate_with_lock_path(path.clone()).await;
+    let probe = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    assert!(matches!(
+      probe.try_lock(),
+      Err(std::fs::TryLockError::WouldBlock)
+    ));
     drop(gate);
+    probe.try_lock().unwrap();
+    drop(probe);
+
     let gate = crate::cluster_gate_with_lock_path(path.clone()).await;
     drop(gate);
     let _ = std::fs::remove_file(&path);

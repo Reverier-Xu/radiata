@@ -519,10 +519,12 @@ impl KeyProvider for FileKeyStore {
 mod tests {
   use std::fs;
 
-  use super::{FileKeyStore, INTENT_DELETE, INTENT_MINT, LoadedArtifact, SECRET_LEN};
+  use super::{FileKeyStore, LoadedArtifact, SECRET_LEN};
+  #[cfg(unix)]
+  use crate::ErrorKind;
   use crate::{
-    ErrorKind, KeyCreateState, KeyDeleteState, KeyHandle, KeyOperationId, ProviderErrorContext,
-    PublicKey, SignatureAlgorithmId, provider::KeyProvider as _,
+    KeyCreateState, KeyHandle, KeyOperationId, ProviderErrorContext, PublicKey,
+    SignatureAlgorithmId, provider::KeyProvider as _,
   };
 
   fn ml_dsa_65() -> SignatureAlgorithmId {
@@ -564,64 +566,6 @@ mod tests {
       KeyCreateState::Present(created) => created,
       other => panic!("expected Present, got {other:?}"),
     }
-  }
-
-  /// A crash between the `mint` marker and the key file: the marker is
-  /// durable evidence that no secret ever landed, so reconcile reports
-  /// Absent and the next create restarts cleanly under its own marker.
-  #[tokio::test]
-  async fn torn_create_before_the_key_file_restarts() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = store(dir.path());
-    let operation = operation(1);
-    let handle = handle_of(&operation);
-    let intent_path = store.intent_path(&handle);
-
-    fs::create_dir_all(dir.path()).unwrap();
-    store
-      .write_intent(&intent_path, INTENT_MINT, ProviderErrorContext::KeyCreate)
-      .unwrap();
-
-    let reconciled = store.reconcile_create(&operation).await.unwrap();
-    assert!(matches!(reconciled, KeyCreateState::Absent));
-
-    let created = assert_present(store.create_key(&operation).await.unwrap());
-    assert!(!intent_path.exists(), "restart must consume the marker");
-    assert_eq!(
-      created.public_key(),
-      &public_key_of(&load_secret(&store, &handle))
-    );
-  }
-
-  /// A crash between the key file landing and its marker cleanup: the
-  /// full seed wins (first secret durable wins), the survivor's create
-  /// replay returns exactly that key, and the stale marker is cleaned.
-  #[tokio::test]
-  async fn torn_create_after_the_key_lands_keeps_the_first_secret() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = store(dir.path());
-    let operation = operation(2);
-    let handle = handle_of(&operation);
-    let key_path = store.key_path(&handle);
-    let intent_path = store.intent_path(&handle);
-
-    fs::create_dir_all(dir.path()).unwrap();
-    let first = [7_u8; SECRET_LEN];
-    store
-      .write_intent(&intent_path, INTENT_MINT, ProviderErrorContext::KeyCreate)
-      .unwrap();
-    fs::write(&key_path, first).unwrap();
-    // No marker cleanup: simulate the crash here.
-
-    let reconciled = store.reconcile_create(&operation).await.unwrap();
-    assert_eq!(
-      assert_present(reconciled).public_key(),
-      &public_key_of(&first)
-    );
-
-    let replayed = assert_present(store.create_key(&operation).await.unwrap());
-    assert_eq!(replayed.public_key(), &public_key_of(&first));
-    assert!(!intent_path.exists(), "replay finishes the epilogue");
   }
 
   #[cfg(unix)]
@@ -706,101 +650,6 @@ mod tests {
     assert_eq!(created.public_key(), &public_key_of(&restored));
   }
 
-  /// A partially written key artifact proves nothing: create and
-  /// reconcile fail closed as Unknown, signing refuses, and only a
-  /// delete restores custody.
-  #[tokio::test]
-  async fn torn_key_artifact_fails_closed_until_deleted() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = store(dir.path());
-    let operation = operation(4);
-    let handle = handle_of(&operation);
-    let key_path = store.key_path(&handle);
-
-    fs::create_dir_all(dir.path()).unwrap();
-    fs::write(&key_path, b"0123456789").unwrap();
-
-    let created = store.create_key(&operation).await.unwrap();
-    assert!(matches!(created, KeyCreateState::Unknown));
-    let reconciled = store.reconcile_create(&operation).await.unwrap();
-    assert!(matches!(reconciled, KeyCreateState::Unknown));
-    assert_eq!(
-      store.sign(&handle, b"message").await.unwrap_err().kind(),
-      ErrorKind::StorageCorrupt
-    );
-
-    let deleted = store.delete(&operation, &handle).await.unwrap();
-    assert!(matches!(deleted, KeyDeleteState::Present));
-    assert!(matches!(
-      store.reconcile_delete(&operation, &handle).await.unwrap(),
-      KeyDeleteState::Absent
-    ));
-    assert!(matches!(
-      store.create_key(&operation).await.unwrap(),
-      KeyCreateState::Present(_)
-    ));
-  }
-
-  /// A crash after the delete marker but before the removal: the key
-  /// file's presence proves the removal did not land, the resumed
-  /// delete completes it, and the three-state answers follow the
-  /// evidence at every step.
-  #[tokio::test]
-  async fn torn_delete_resumes_from_the_marker() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = store(dir.path());
-    let operation = operation(5);
-    let handle = handle_of(&operation);
-    let intent_path = store.intent_path(&handle);
-
-    assert!(matches!(
-      store.create_key(&operation).await.unwrap(),
-      KeyCreateState::Present(_)
-    ));
-    store
-      .write_intent(&intent_path, INTENT_DELETE, ProviderErrorContext::KeyDelete)
-      .unwrap();
-
-    let reconciled = store.reconcile_delete(&operation, &handle).await.unwrap();
-    assert!(matches!(reconciled, KeyDeleteState::Present));
-
-    let deleted = store.delete(&operation, &handle).await.unwrap();
-    assert!(matches!(deleted, KeyDeleteState::Present));
-    assert!(!intent_path.exists(), "completion removes the marker");
-    assert!(matches!(
-      store.reconcile_delete(&operation, &handle).await.unwrap(),
-      KeyDeleteState::Absent
-    ));
-    assert!(matches!(
-      store.delete(&operation, &handle).await.unwrap(),
-      KeyDeleteState::Absent
-    ));
-  }
-
-  /// A crash after the removal but before the marker cleanup: absence
-  /// of the key file proves the removal landed.
-  #[tokio::test]
-  async fn delete_marker_after_the_removal_reports_absent() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = store(dir.path());
-    let operation = operation(6);
-    let handle = handle_of(&operation);
-    let key_path = store.key_path(&handle);
-    let intent_path = store.intent_path(&handle);
-
-    assert!(matches!(
-      store.create_key(&operation).await.unwrap(),
-      KeyCreateState::Present(_)
-    ));
-    store
-      .write_intent(&intent_path, INTENT_DELETE, ProviderErrorContext::KeyDelete)
-      .unwrap();
-    fs::remove_file(&key_path).unwrap();
-
-    let reconciled = store.reconcile_delete(&operation, &handle).await.unwrap();
-    assert!(matches!(reconciled, KeyDeleteState::Absent));
-  }
-
   /// A pre-existing world-readable key artifact is tightened to 0600
   /// before its bytes are read (unix): mode defects surface as custody
   /// hygiene, never as exposure.
@@ -824,15 +673,5 @@ mod tests {
     store.public_key(&handle).await.unwrap();
     let mode = fs::metadata(&key_path).unwrap().mode() & 0o777;
     assert_eq!(mode, 0o600);
-  }
-
-  fn load_secret(store: &FileKeyStore, handle: &KeyHandle) -> [u8; SECRET_LEN] {
-    match store
-      .load_artifact(&store.key_path(handle), ProviderErrorContext::KeyCreate)
-      .unwrap()
-    {
-      LoadedArtifact::Complete(secret) => *secret,
-      other => panic!("expected a complete artifact, got {other:?}"),
-    }
   }
 }

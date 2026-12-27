@@ -1424,7 +1424,7 @@ mod tests {
     let grant = merge_grant();
     grant.verify(&issuer_key()).unwrap();
 
-    let signature = grant_signature(&grant);
+    let signature = &grant.signature;
     let other_merge = MergeId::parse("merge-500000000000000000000").unwrap();
     let other_generation = GenerationId::parse("gen-500000000000000000000").unwrap();
     let other_node = node("node-900000000000000000000");
@@ -1483,10 +1483,6 @@ mod tests {
     );
   }
 
-  fn grant_signature(grant: &MergeGrant) -> Signature {
-    grant.signature.clone()
-  }
-
   #[test]
   fn identity_records_debug_redacts_handles_and_signatures_and_shows_ids() {
     let identity_debug = format!("{:?}", local_identity());
@@ -1497,35 +1493,26 @@ mod tests {
       .collect();
     assert!(!identity_debug.contains(&handle_hex));
 
-    let grant_debug = format!("{:?}", merge_grant());
-    let signature = grant_signature(&merge_grant());
-    let signature_hex: String = signature
+    let grant = merge_grant();
+    let grant_debug = format!("{grant:?}");
+    let signature_hex: String = grant
+      .signature
       .as_bytes()
       .iter()
       .map(|byte| format!("{byte:02x}"))
       .collect();
     assert!(!grant_debug.contains(&signature_hex));
     assert!(grant_debug.contains("Signature(..)"));
-
-    let use_debug = format!("{:?}", credential_use());
-    assert!(use_debug.contains(GENERATION));
-    assert!(use_debug.contains(ADMISSION));
-    assert!(use_debug.contains("GenerationId(\"gen-"));
-    assert!(use_debug.contains("MergeId(\"merge-"));
-
-    let grant_debug = format!("{:?}", merge_grant());
     assert!(grant_debug.contains(GENERATION));
     assert!(grant_debug.contains(ADMISSION));
-    assert!(!grant_debug.contains(&signature_hex));
 
-    assert_eq!(
-      format!("{:?}", generation()),
-      format!("GenerationId(\"{GENERATION}\")")
-    );
-    assert_eq!(
-      format!("{:?}", merge()),
-      format!("MergeId(\"{ADMISSION}\")")
-    );
+    let generation_debug = format!("{:?}", generation());
+    let merge_debug = format!("{:?}", merge());
+    assert_eq!(generation_debug, format!("GenerationId(\"{GENERATION}\")"));
+    assert_eq!(merge_debug, format!("MergeId(\"{ADMISSION}\")"));
+    let use_debug = format!("{:?}", credential_use());
+    assert!(use_debug.contains(&generation_debug));
+    assert!(use_debug.contains(&merge_debug));
   }
 
   #[test]

@@ -1901,47 +1901,32 @@ mod tests {
   /// One row, one delivery, never two.
   #[test]
   fn reconcile_converging_wavefronts_deliver_the_row_once() {
-    let mut a = Engine::new(LaneId::Descriptors);
-    let mut b = Engine::new(LaneId::Descriptors);
+    let mut pair = Pair::new(&[(b"row", b"v")], &[]);
     let mut c = Engine::new(LaneId::Descriptors);
-    for engine in [&mut a, &mut b] {
-      engine.insert_row(b"row", b"v").unwrap();
-    }
-    let hint_a = a.drive(Drive::LocalChange).unwrap().remove(0);
-    let hint_b = b.drive(Drive::LocalChange).unwrap().remove(0);
-    // A's hint opens C's round; B's hint waits it out.
-    let mut to_a: VecDeque<Message> = c.drive(Drive::Message(hint_a)).unwrap().into();
-    let _ = c.drive(Drive::Message(hint_b)).unwrap();
-    assert!(c.round_open && c.pending_hints.len() == 1);
-    // Pump the C<->A settlement: C's outbound questions go to A, A's
-    // replies come back to C, until quiet (C pulls the row from A).
-    let mut delivered_rows = 0_usize;
-    let mut guard = 0;
-    while let Some(message) = to_a.pop_front() {
-      guard += 1;
-      assert!(guard < 100);
-      for response in a.drive(Drive::Message(message)).unwrap() {
-        if let Message::Rows { rows, .. } = &response {
-          delivered_rows += rows.len();
-        }
-        for reply in c.drive(Drive::Message(response)).unwrap() {
-          to_a.push_back(reply);
-        }
-      }
-    }
-    for _ in 0..4 {
-      let _ = c.drive(Drive::Drain).unwrap();
-      let _ = a.drive(Drive::Drain).unwrap();
-    }
-    assert!(
-      c.rows().any(|(key, _)| key == b"row"),
-      "the row arrived through the single negotiation"
-    );
-    assert!(c.pending_hints.is_empty(), "the replay spent the set");
-    // B's engine never sent its row: no second negotiation opened.
-    let after = b.drive(Drive::Drain).unwrap();
-    assert!(after.is_empty(), "no residual work toward B: {:?}", after);
-    let _ = delivered_rows;
+    c.insert_row(b"row", b"v").unwrap();
+    // B receives both hints before A can answer its first request.
+    let hint_a = pair.a.drive(Drive::LocalChange).unwrap().remove(0);
+    let hint_c = c.drive(Drive::LocalChange).unwrap().remove(0);
+    pair.deliver_raw(Peer::B, hint_a);
+    pair.deliver_raw(Peer::B, hint_c);
+    assert!(pair.b.round_open && pair.b.pending_hints.len() == 1);
+
+    // Pump every reply and drain, including any work from replaying C's hint.
+    pair.pump();
+    let delivered_rows: usize = pair
+      .log
+      .iter()
+      .map(|message| match message {
+        Message::Rows { rows, .. } => rows.len(),
+        _ => 0,
+      })
+      .sum();
+    assert_eq!(delivered_rows, 1);
+    assert_eq!(row_set(&pair.b), row_set(&pair.a));
+    assert_eq!(pair.count_kind(Message::kind_is_need), 1);
+    assert_eq!(pair.count_kind(Message::kind_is_offer), 0);
+    assert!(pair.b.pending_hints.is_empty(), "the replay spent the set");
+    assert!(!pair.b.round_open, "no second negotiation opened");
   }
 
   #[derive(Clone, Copy, Debug, Eq, PartialEq)]

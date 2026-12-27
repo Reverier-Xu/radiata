@@ -62,7 +62,6 @@ impl radiata::PacketConsumer for Collector {
   }
 }
 
-/// Selects the first matching candidate in canonical order.
 /// A small opaque body for the echo packet.
 fn echo_body(
   chunks: &[&'static [u8]],
@@ -123,25 +122,18 @@ async fn start_node(seed: u64, full_surface: bool) -> Node {
 
 /// A node that additionally requires `feature`: its own offer carries the
 /// requirement, so a peer without the feature must refuse the session.
-async fn start_node_requiring(seed: u64, feature: &str, register: bool) -> Node {
+async fn start_node_requiring(seed: u64, feature: &str) -> Node {
   let keys: Arc<dyn KeyProvider> = Arc::new(ScriptedKeys::full_at(2_400_000 + seed * 1_000));
   let factory: Arc<dyn radiata::extension::StorageFactory> =
     Arc::new(MemoryStorageFactory::new(common::required_capabilities()));
   let mut extensions = radiata::ExtensionRegistry::new();
-  if register {
-    extensions
-      .register_feature(
-        FeatureDefinition::new(
-          FeatureTag::parse(feature).unwrap(),
-          radiata::Digest::from_bytes([0xC2; 32]),
-        )
-        .unwrap(),
-      )
-      .unwrap();
-  }
-  let config = NodeConfig::new()
-    .require_feature(FeatureTag::parse(feature).unwrap())
+  let feature = FeatureTag::parse(feature).unwrap();
+  extensions
+    .register_feature(
+      FeatureDefinition::new(feature.clone(), radiata::Digest::from_bytes([0xC2; 32])).unwrap(),
+    )
     .unwrap();
+  let config = NodeConfig::new().require_feature(feature).unwrap();
   let handle = NodeBuilder::new(factory)
     .keys(keys)
     .config(config)
@@ -666,17 +658,8 @@ async fn full_initiator_interops_with_narrow_responder() {
   issuer.handle.shutdown().await.unwrap();
 }
 
-/// Incompatible required features are refused in both
-/// initiator roles without retrying a weaker offer, and no session
-/// survives the refusal on either side.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn incompatible_required_features_are_refused_in_both_roles() {
-  // The full-surface initiator requires the extension feature; the
-  // narrow responder never published it.
-  let mut issuer = start_node(5, false).await;
-  issuer.id = Some(issuer.handle.local_node().await.unwrap().node_id().clone());
+async fn assert_join_refused(mut issuer: Node, joiner: Node) {
   issuer.listen().await;
-  let joiner = start_node_requiring(6, EXTENSION_FEATURE, true).await;
   let issued = issuer
     .handle
     .credentials()
@@ -686,93 +669,44 @@ async fn incompatible_required_features_are_refused_in_both_roles() {
     .wait()
     .await
     .unwrap();
-  let error = joiner
-    .handle
-    .join(
-      issuer.endpoint().clone(),
-      radiata::MergeCredential::parse(issued.credential().expose_secret()).unwrap(),
-    )
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap_err();
-  assert_eq!(error.kind(), ErrorKind::AuthenticationFailed);
-  let deadline = std::time::Instant::now() + Duration::from_secs(10);
-  loop {
-    let empty = matches!(
-      issuer
-        .handle
-        .sessions()
-        .list(PageSpec::first(8).unwrap())
-        .await,
-      Ok(page) if page.items().is_empty()
-    );
-    if empty {
-      break;
-    }
-    assert!(
-      std::time::Instant::now() < deadline,
-      "a session survived the full-initiator refusal"
-    );
-    tokio::time::sleep(POLL).await;
-  }
-  issuer.handle.shutdown().await.unwrap();
-
-  // The narrow initiator requires the unoffered feature; the full
-  // responder has never published it.
-  let mut narrow_issuer = start_node(7, false).await;
-  narrow_issuer.id = Some(
-    narrow_issuer
+  let error = tokio::time::timeout(PROBE_TIMEOUT, async {
+    joiner
       .handle
-      .local_node()
+      .join(
+        issuer.endpoint().clone(),
+        radiata::MergeCredential::parse(issued.credential().expose_secret()).unwrap(),
+      )
       .await
       .unwrap()
-      .node_id()
-      .clone(),
-  );
-  narrow_issuer.listen().await;
-  let narrow_joiner = start_node_requiring(8, UNOFFERED_FEATURE, true).await;
-  let issued = narrow_issuer
-    .handle
-    .credentials()
-    .rotate()
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
-  let error = narrow_joiner
-    .handle
-    .join(
-      narrow_issuer.endpoint().clone(),
-      radiata::MergeCredential::parse(issued.credential().expose_secret()).unwrap(),
-    )
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap_err();
+      .wait()
+      .await
+  })
+  .await
+  .expect("incompatible join did not terminate")
+  .unwrap_err();
   assert_eq!(error.kind(), ErrorKind::AuthenticationFailed);
-  let deadline = std::time::Instant::now() + Duration::from_secs(10);
-  loop {
-    let empty = matches!(
-      narrow_issuer
-        .handle
-        .sessions()
-        .list(PageSpec::first(8).unwrap())
-        .await,
-      Ok(page) if page.items().is_empty()
-    );
-    if empty {
-      break;
-    }
-    assert!(
-      std::time::Instant::now() < deadline,
-      "a session survived the narrow-initiator refusal"
-    );
-    tokio::time::sleep(POLL).await;
+  for (role, node) in [("issuer", &issuer), ("joiner", &joiner)] {
+    let page = node
+      .handle
+      .sessions()
+      .list(PageSpec::first(8).unwrap())
+      .await
+      .unwrap();
+    assert!(page.items().is_empty(), "{role} retained a refused session");
   }
-  narrow_joiner.handle.shutdown().await.unwrap();
-  narrow_issuer.handle.shutdown().await.unwrap();
+  joiner.handle.shutdown().await.unwrap();
+  issuer.handle.shutdown().await.unwrap();
+}
+
+/// Neither side may retry a weaker offer or retain a session when the
+/// other side lacks a required feature.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn incompatible_required_features_are_refused_in_both_roles() {
+  let issuer = start_node(5, false).await;
+  let joiner = start_node_requiring(6, EXTENSION_FEATURE).await;
+  assert_join_refused(issuer, joiner).await;
+
+  let issuer = start_node_requiring(7, UNOFFERED_FEATURE).await;
+  let joiner = start_node(8, false).await;
+  assert_join_refused(issuer, joiner).await;
 }

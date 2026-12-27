@@ -443,19 +443,8 @@ async fn session_member_reconnect_preserves_exact_feature_selection() {
     "reconnect must reproduce the prior exact feature selection"
   );
   assert!(!reconnect.selected_features().is_empty());
-  assert_eq!(
-    member_responder.await.unwrap().unwrap().peer(),
-    &peer_return_marker(&merger)
-  );
-
-  // The responder side of the reconnect observed the identical selection.
-  let (address, _) = listen(&receiver, false).await;
-  let mut connection = connect(address).await;
-  let responder_side = merger
-    .driver
-    .initiate_member(&mut connection, &issuer_id)
-    .await
-    .unwrap();
+  let responder_side = member_responder.await.unwrap().unwrap();
+  assert_eq!(responder_side.peer(), &peer_return_marker(&merger));
   assert_eq!(responder_side.selected_features(), &merge_features[..]);
 }
 
@@ -529,8 +518,8 @@ fn expected_mixed_selection() -> Vec<FeatureTag> {
   tags
 }
 
-/// Merges `initiator` (prior offer) into `responder` (current offer) and
-/// asserts the exact intersection on both sides.
+/// Merges the prior and current offers in either direction and asserts
+/// the exact intersection on both sides.
 async fn merge_and_assert_mixed_selection(responder: &Node, initiator: &Node) -> MergeView {
   let issued = responder
     .issuer
@@ -550,28 +539,19 @@ async fn merge_and_assert_mixed_selection(responder: &Node, initiator: &Node) ->
     )
     .await
     .unwrap();
+  let expected = expected_mixed_selection();
   assert_eq!(
     session.selected_features(),
-    expected_mixed_selection().as_slice(),
-    "the prior initiator must select exactly the prior/current intersection"
+    expected.as_slice(),
+    "the initiator must select exactly the prior/current intersection"
   );
   let established = responder_task.await.unwrap().unwrap();
   assert_eq!(
     established.selected_features(),
-    expected_mixed_selection().as_slice(),
-    "the current responder must expose the identical pair-scoped selection"
+    expected.as_slice(),
+    "the responder must expose the identical pair-scoped selection"
   );
   view
-}
-
-/// A prior-offer initiator negotiates a current responder;
-/// both sides expose the identical signed optional-feature intersection
-/// and the routed-delivery label outside the prior offer stays unselected.
-#[tokio::test]
-async fn mixed_prior_initiator_negotiates_current_responder() {
-  let current = node().await;
-  let prior = node_with_offer(prior_offer()).await;
-  merge_and_assert_mixed_selection(&current, &prior).await;
 }
 
 /// A current initiator negotiates a prior-offer responder with
@@ -580,10 +560,36 @@ async fn mixed_prior_initiator_negotiates_current_responder() {
 #[tokio::test]
 async fn mixed_current_initiator_negotiates_prior_responder() {
   let prior = node_with_offer(prior_offer()).await;
-  let current =
-    node_with_offer(node_offer(&FeatureRegistry::builtin().unwrap(), &Default::default()).unwrap())
-      .await;
+  let current = node().await;
   merge_and_assert_mixed_selection(&prior, &current).await;
+}
+
+async fn assert_required_feature_refused(responder: &Node, initiator: &Node) {
+  let issued = responder
+    .issuer
+    .lock()
+    .unwrap()
+    .rotate(responder.entropy.as_ref(), SystemTime::now())
+    .unwrap();
+  let (address, responder_task) = listen(responder, true).await;
+  let mut connection = connect(address).await;
+  let hint = connection.merge_hint().unwrap().clone();
+  let merge_error = initiator
+    .driver
+    .merge(
+      &mut connection,
+      &hint,
+      CredentialSecret::from_credential(issued.credential()),
+    )
+    .await
+    .unwrap_err();
+  assert_eq!(merge_error.kind(), ErrorKind::AuthenticationFailed);
+  let responder_error = responder_task.await.unwrap().unwrap_err();
+  assert_eq!(responder_error.kind(), ErrorKind::AuthenticationFailed);
+  assert!(
+    responder_error.to_string().contains("required"),
+    "the refusal must name the required-feature clause: {responder_error}"
+  );
 }
 
 /// With the current initiator, a required label outside the prior offer
@@ -593,31 +599,7 @@ async fn mixed_current_initiator_negotiates_prior_responder() {
 async fn mixed_current_required_routed_delivery_is_refused() {
   let prior = node_with_offer(prior_offer()).await;
   let current = node_with_offer(current_routed_required_offer()).await;
-  let issued = prior
-    .issuer
-    .lock()
-    .unwrap()
-    .rotate(prior.entropy.as_ref(), SystemTime::now())
-    .unwrap();
-  let (address, responder_task) = listen(&prior, true).await;
-  let mut connection = connect(address).await;
-  let hint = connection.merge_hint().unwrap().clone();
-  let merge_error = current
-    .driver
-    .merge(
-      &mut connection,
-      &hint,
-      CredentialSecret::from_credential(issued.credential()),
-    )
-    .await
-    .unwrap_err();
-  assert_eq!(merge_error.kind(), ErrorKind::AuthenticationFailed);
-  let responder_error = responder_task.await.unwrap().unwrap_err();
-  assert_eq!(responder_error.kind(), ErrorKind::AuthenticationFailed);
-  assert!(
-    responder_error.to_string().contains("required"),
-    "the refusal must name the required-feature clause: {responder_error}"
-  );
+  assert_required_feature_refused(&prior, &current).await;
 }
 
 /// With the prior initiator, a required label this registry never
@@ -626,31 +608,7 @@ async fn mixed_current_required_routed_delivery_is_refused() {
 async fn mixed_prior_required_unknown_feature_is_refused() {
   let current = node().await;
   let prior = node_with_offer(prior_only_offer()).await;
-  let issued = current
-    .issuer
-    .lock()
-    .unwrap()
-    .rotate(current.entropy.as_ref(), SystemTime::now())
-    .unwrap();
-  let (address, responder_task) = listen(&current, true).await;
-  let mut connection = connect(address).await;
-  let hint = connection.merge_hint().unwrap().clone();
-  let merge_error = prior
-    .driver
-    .merge(
-      &mut connection,
-      &hint,
-      CredentialSecret::from_credential(issued.credential()),
-    )
-    .await
-    .unwrap_err();
-  assert_eq!(merge_error.kind(), ErrorKind::AuthenticationFailed);
-  let responder_error = responder_task.await.unwrap().unwrap_err();
-  assert_eq!(responder_error.kind(), ErrorKind::AuthenticationFailed);
-  assert!(
-    responder_error.to_string().contains("required"),
-    "the refusal must name the required-feature clause: {responder_error}"
-  );
+  assert_required_feature_refused(&current, &prior).await;
 }
 
 /// A mixed pair's member-mode reconnect reproduces the exact

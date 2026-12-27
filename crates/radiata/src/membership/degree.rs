@@ -271,9 +271,6 @@ mod tests {
     assert_eq!(plan.state, ConnectionDegreeState::Healthy);
     assert_eq!(plan.dial_budget, 0);
 
-    // Zero means derived, per the setter's contract.
-    assert_eq!(degree_plan(5, 0, 1).target, degree_plan(5, 0, 1).target);
-
     // Healthy: at target the budget is empty.
     let plan = degree_plan(64, 0, 7);
     assert_eq!(plan.target, 7);
@@ -358,6 +355,7 @@ mod tests {
   fn selection_respects_budget_exclusions_distinctness_and_endpoints() {
     let local = node(0);
     let members = member_map(&[
+      (0, &["wss://127.0.0.1:9000"]),
       (1, &["wss://127.0.0.1:9001"]),
       (2, &["wss://127.0.0.1:9002"]),
       (3, &["wss://127.0.0.1:9003", "wss://10.0.0.3:9003"]),
@@ -398,6 +396,7 @@ mod tests {
   fn selection_covers_every_candidate_and_is_deterministic() {
     let local = node(0);
     let members = member_map(&[
+      (0, &["wss://127.0.0.1:9000"]),
       (1, &["wss://127.0.0.1:9001"]),
       (2, &["wss://127.0.0.1:9002", "wss://10.0.0.2:9002"]),
       (3, &["wss://127.0.0.1:9003"]),
@@ -406,16 +405,13 @@ mod tests {
 
     let first = select_degree_dials(9, &local, &members, &connected, &Xorshift::new(0xAB)).unwrap();
     assert_eq!(first.len(), 3, "budget above the candidate count saturates");
+    assert!(first.iter().all(|(peer, _)| peer != &local));
     let second =
       select_degree_dials(9, &local, &members, &connected, &Xorshift::new(0xAB)).unwrap();
     assert_eq!(first, second, "the same seed must reproduce the same dials");
 
     let empty = select_degree_dials(0, &local, &members, &connected, &Xorshift::new(0xAB)).unwrap();
     assert!(empty.is_empty());
-
-    // The local node is never its own candidate even when unconnected.
-    let solo = select_degree_dials(4, &local, &members, &connected, &Xorshift::new(0xAB)).unwrap();
-    assert!(solo.iter().all(|(peer, _)| peer != &local));
   }
 
   /// An entropy fault fails the tick's selection (the tick logs and

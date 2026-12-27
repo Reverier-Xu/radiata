@@ -267,19 +267,21 @@ async fn cleanup_converges_and_excludes_the_subject() {
   // generic authentication failure (no handshake detail leaks).
   assert_eq!(error.kind(), ErrorKind::AuthenticationFailed);
 
-  // The subject's binding remains as permanent verification evidence.
-  let page = issuer
-    .handle
-    .trust()
-    .list(PageSpec::first(64).unwrap())
-    .await
-    .unwrap();
-  assert!(
-    page
-      .items()
-      .iter()
-      .any(|view| view.node_id() == &subject_id && view.public_key() == &subject_key)
-  );
+  // Both sides retain the binding as evidence until checkpoint GC retires it.
+  for node in [&issuer, &observer] {
+    let page = node
+      .handle
+      .trust()
+      .list(PageSpec::first(64).unwrap())
+      .await
+      .unwrap();
+    assert!(
+      page
+        .items()
+        .iter()
+        .any(|view| { view.node_id() == &subject_id && view.public_key() == &subject_key })
+    );
+  }
 
   for node in [&issuer, &subject, &observer] {
     node.handle.shutdown().await.unwrap();
@@ -366,7 +368,6 @@ async fn checkpoint_converges_and_keeps_the_cluster_compositional() {
   let _subject_endpoint = listen(&subject).await;
   common::merge_with_retry(&subject.handle, &issuer.handle, issuer_endpoint.clone()).await;
   let subject_id = local_id(&subject.handle).await;
-  let subject_key = trusted_key(&issuer.handle, &subject_id).await;
 
   let observer = start_node(23).await;
   let _observer_endpoint = listen(&observer).await;
@@ -433,22 +434,7 @@ async fn checkpoint_converges_and_keeps_the_cluster_compositional() {
   let late = start_node(24).await;
   common::merge_with_retry(&late.handle, &issuer.handle, issuer_endpoint.clone()).await;
   let late_id = local_id(&late.handle).await;
-  let _ = trusted_key(&observer.handle, &late_id).await;
-
-  // The cleaned subject's binding stays as permanent evidence everywhere.
-  let page = observer
-    .handle
-    .trust()
-    .list(PageSpec::first(64).unwrap())
-    .await
-    .unwrap();
-  assert!(
-    page
-      .items()
-      .iter()
-      .any(|view| view.node_id() == &subject_id && view.public_key() == &subject_key),
-    "the cleaned subject's binding stays as permanent evidence"
-  );
+  trusted_key(&observer.handle, &late_id).await;
 
   for node in [&issuer, &subject, &observer, &late] {
     node.handle.shutdown().await.unwrap();

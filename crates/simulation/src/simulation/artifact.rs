@@ -452,68 +452,44 @@ mod tests {
   }
 
   #[test]
-  fn simulation_failure_artifact_security_first_directory_barrier_failure_is_conservative() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-      .join("target")
-      .join(format!("radiata-first-barrier-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).unwrap();
-    let final_path = root.join("artifact.json");
-    let barriers = Cell::new(0);
+  fn simulation_failure_artifact_security_directory_barrier_failures_are_conservative() {
+    // Only the first barrier precedes removal of the temporary link.
+    for (fail_at, expected_entries) in [(1, 2), (2, 1)] {
+      let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("radiata-barrier-test-{}-{fail_at}", process::id()));
+      let _ = fs::remove_dir_all(&root);
+      fs::create_dir_all(&root).unwrap();
+      let final_path = root.join("artifact.json");
+      let mut barriers = 0;
 
-    let result = publish_new_file_with_sync(
-      &final_path,
-      |file| file.write_all(b"complete"),
-      |directory| {
-        assert_eq!(directory, root);
-        barriers.set(barriers.get() + 1);
-        Err(io::Error::other("injected first barrier failure"))
-      },
-    );
+      let result = publish_new_file_with_sync(
+        &final_path,
+        |file| file.write_all(b"complete"),
+        |directory| {
+          assert_eq!(directory, root);
+          barriers += 1;
+          if barriers == fail_at {
+            Err(io::Error::other("injected directory barrier failure"))
+          } else {
+            Ok(())
+          }
+        },
+      );
 
-    assert_eq!(result, Err(FailureCaptureError::Write));
-    assert_eq!(barriers.get(), 1);
-    assert_eq!(fs::read(&final_path).unwrap(), b"complete");
-    let entries = fs::read_dir(&root)
-      .unwrap()
-      .collect::<Result<Vec<_>, _>>()
-      .unwrap();
-    assert_eq!(entries.len(), 2);
-    for entry in entries {
-      assert_eq!(fs::read(entry.path()).unwrap(), b"complete");
+      assert_eq!(result, Err(FailureCaptureError::Write));
+      assert_eq!(barriers, fail_at);
+      assert_eq!(fs::read(&final_path).unwrap(), b"complete");
+      let entries = fs::read_dir(&root)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+      assert_eq!(entries.len(), expected_entries, "barrier {fail_at}");
+      for entry in entries {
+        assert_eq!(fs::read(entry.path()).unwrap(), b"complete");
+      }
+      fs::remove_dir_all(root).unwrap();
     }
-    fs::remove_dir_all(root).unwrap();
-  }
-
-  #[test]
-  fn simulation_failure_artifact_security_second_directory_barrier_failure_is_conservative() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-      .join("target")
-      .join(format!("radiata-second-barrier-test-{}", process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).unwrap();
-    let final_path = root.join("artifact.json");
-    let barriers = Cell::new(0);
-
-    let result = publish_new_file_with_sync(
-      &final_path,
-      |file| file.write_all(b"complete"),
-      |directory| {
-        assert_eq!(directory, root);
-        barriers.set(barriers.get() + 1);
-        if barriers.get() == 2 {
-          Err(io::Error::other("injected second barrier failure"))
-        } else {
-          Ok(())
-        }
-      },
-    );
-
-    assert_eq!(result, Err(FailureCaptureError::Write));
-    assert_eq!(barriers.get(), 2);
-    assert_eq!(fs::read(&final_path).unwrap(), b"complete");
-    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
-    fs::remove_dir_all(root).unwrap();
   }
 
   #[test]

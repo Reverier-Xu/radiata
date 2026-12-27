@@ -13,14 +13,13 @@ use std::{
 };
 
 use radiata::{
-  BoxFuture, Endpoint, Error, ErrorKind, EventOptions, EventReceive, IdentityReplaced,
-  KeyCapabilities, KeyCreateState, KeyDeleteState, KeyHandle, KeyOperationId, NodeBuilder,
-  NodeHandle, PageSpec, PublicKey, ReplaceIdentityAndDeleteOldCoreMetadata, ResourceLabels,
-  ResourceName, ResourceUri, ResourceWrite, Result, ShutdownReason, Signature,
-  extension::KeyProvider,
+  BoxFuture, Endpoint, Error, EventOptions, EventReceive, IdentityReplaced, KeyCapabilities,
+  KeyCreateState, KeyDeleteState, KeyHandle, KeyOperationId, NodeBuilder, PageSpec, PublicKey,
+  ReplaceIdentityAndDeleteOldCoreMetadata, ResourceLabels, ResourceName, ResourceUri,
+  ResourceWrite, Result, ShutdownReason, Signature, extension::KeyProvider,
 };
 #[cfg(feature = "redb")]
-use radiata::{Selector, extension::StorageFactory};
+use radiata::{NodeHandle, Selector, extension::StorageFactory};
 
 mod common;
 
@@ -194,34 +193,7 @@ fn write(name_seed: u8) -> ResourceWrite {
   )
 }
 
-/// One resource write with bounded retries: a commit racing the
-/// anti-entropy driver's write transiently refuses with NotReady (the
-/// harness precedent for admission-sensitive commands).
-async fn put_with_retry(handle: &NodeHandle, name_seed: u8) {
-  let deadline = std::time::Instant::now() + Duration::from_secs(30);
-  loop {
-    // The ladder covers both halves of the write: the admission and the
-    // commit effect, observed through the task's `wait` (a put whose
-    // effect still runs would race the leave).
-    let committed = match handle.resources().put(write(name_seed)).await {
-      Ok(task) => task.wait().await,
-      Err(error) => Err(error),
-    };
-    match committed {
-      Ok(_) => return,
-      Err(error) if error.kind() == ErrorKind::NotReady => {
-        assert!(
-          deadline.elapsed() < Duration::from_secs(30),
-          "put never committed"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-      }
-      Err(error) => panic!("put failed persistently: {error:?}"),
-    }
-  }
-}
-
-/// An acknowledged active leave binds the exact former and
+/// With no connected peers, active leave binds the exact former and
 /// replacement identities, emits one IdentityReplaced, and shuts the node
 /// down with the ActiveLeave reason.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -236,7 +208,7 @@ async fn leave_replaces_identity_and_shuts_down_with_active_leave() {
     .create(Endpoint::parse("wss://127.0.0.1:0").unwrap())
     .await
     .unwrap();
-  put_with_retry(&handle, 1).await;
+  common::put_resource_with_retry(&handle, || write(1)).await;
   let former = handle.local_node().await.unwrap().node_id().clone();
   let mut events = handle
     .watch::<IdentityReplaced>(EventOptions::new())
@@ -588,31 +560,6 @@ async fn recovery_heals_a_disconnected_peer_whose_session_returns_and_drops() {
   b.shutdown().await.unwrap();
 }
 
-/// With no connected session the announcement has nobody to
-/// acknowledge it, so no wait engages and the leave completes immediately
-/// (silent leave degrades to the cleanup path).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn leave_without_peers_completes_without_waiting() {
-  let storage = Arc::new(common::MemoryStorageFactory::new(
-    common::required_capabilities(),
-  ));
-  let handle = NodeBuilder::new(storage)
-    .keys(Arc::new(LeaveKeys::default()))
-    .start()
-    .await
-    .unwrap();
-  let outcome = handle
-    .leave(ReplaceIdentityAndDeleteOldCoreMetadata::new())
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
-  assert_ne!(outcome.former_identity(), outcome.replacement_identity());
-  let reason = handle.wait_for_shutdown().await.unwrap();
-  assert_eq!(reason, ShutdownReason::ActiveLeave);
-}
-
 /// After the leave and a restart, the store shows no old
 /// identity metadata (no cluster, members, trust, or resources) while
 /// the replacement identity runs and the old key is provider-deleted.
@@ -852,7 +799,7 @@ async fn leave_restart_shows_only_the_replacement(storage: Arc<dyn StorageFactor
       .wait()
       .await
       .unwrap();
-    put_with_retry(&handle, 2).await;
+    common::put_resource_with_retry(&handle, || write(2)).await;
     let former = handle.local_node().await.unwrap().node_id().clone();
     former_handle_bytes = former.clone();
     let outcome = handle

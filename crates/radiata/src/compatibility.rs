@@ -9,12 +9,10 @@
 use std::sync::Arc;
 
 use crate::{
-  Endpoint, LabelKey, LabelSet, LabelValue, NodeId, ProtocolTag, PublicKey, QualifiedTag,
-  ResourceName, ResourceUri, StreamMetadata, TraceId,
+  Endpoint, LabelKey, LabelSet, LabelValue, NodeId, PublicKey, ResourceName, ResourceUri, TraceId,
   identity::records,
   membership::{NODE_DESCRIPTOR_SCHEMA, NodeDescriptor, page::decode_descriptor},
-  packet::{RouteState, wire},
-  protocol::{CONTROL_CBOR_LIMITS, wire as protocol_wire},
+  packet::RouteState,
   provider::{KeyHandle, KeyOperationId},
   resource::{RESOURCE_RECORD_SCHEMA, ResourceRecord},
   routing::trace::{TRACE_SCHEMA, TraceRecord, decode_trace_record},
@@ -28,10 +26,6 @@ fn node(value: u8) -> NodeId {
 
 fn trace() -> TraceId {
   TraceId::parse("trace-000000000000000000001").unwrap()
-}
-
-fn protocol() -> ProtocolTag {
-  ProtocolTag::parse("radiata.woooo.tech/protocols/v1/example").unwrap()
 }
 
 fn endpoint() -> Endpoint {
@@ -48,16 +42,6 @@ fn descriptor_key() -> PublicKey {
 /// the assertion does not depend on any frozen bytes.
 #[test]
 fn unsupported_format_versions_fail_closed() {
-  // Packet frames: unknown and downgraded schema/kind IDs never resolve.
-  assert!(protocol_wire::lookup(protocol_wire::BASE_SCHEMA_ID, 0x0000).is_none());
-  assert!(protocol_wire::lookup(0x0002, 0x0001).is_none());
-  assert!(protocol_wire::lookup_packet(protocol_wire::BASE_SCHEMA_ID, 0x0014).is_none());
-
-  // A noncanonical trailing element is refused before dispatch.
-  let mut trailed = open_frame_bytes();
-  trailed.push(0x00);
-  assert!(wire::decode_open(&trailed, CONTROL_CBOR_LIMITS).is_err());
-
   // Schema-tagged records: a downgraded (0) and a newer (current + 1)
   // record version at the same wire position are refused by the current
   // reader. The identity and pending-transaction families run the same
@@ -155,23 +139,4 @@ fn trace_vectors_decode_to_exact_phases() {
     .unwrap();
   let decoded = decode_trace_record(&delivered).unwrap();
   assert_eq!(decoded.phase(), &RouteState::Delivered);
-}
-
-/// One canonical direct open frame: no route element.
-fn open_frame_bytes() -> Vec<u8> {
-  let metadata = StreamMetadata::new()
-    .insert(
-      QualifiedTag::parse("radiata.woooo.tech/labels/example").unwrap(),
-      Arc::from(b"frozen".as_slice()),
-    )
-    .unwrap();
-  wire::encode_open(&wire::OpenFrame {
-    trace_id: trace(),
-    source: node(1),
-    destination: node(2),
-    protocol: protocol(),
-    metadata,
-    route: None,
-  })
-  .unwrap()
 }

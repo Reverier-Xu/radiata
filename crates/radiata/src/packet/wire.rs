@@ -439,6 +439,9 @@ mod tests {
     assert_eq!(decoded.protocol, frame.protocol);
     assert_eq!(decoded.metadata, frame.metadata);
     assert_eq!(encode_open(&decoded).unwrap(), body);
+    let mut padded = body;
+    padded.push(0x00);
+    assert!(decode_open(&padded, PACKET_CBOR_LIMITS).is_err());
   }
 
   #[test]
@@ -583,8 +586,6 @@ mod tests {
 mod route_tests {
   use std::sync::Arc;
 
-  use minicbor::bytes::ByteVec;
-
   use super::{OpenFrame, PACKET_CBOR_LIMITS, RouteWire, decode_open, encode_open};
   use crate::{
     ErrorKind, NodeId, ProtocolTag, StreamMetadata, TraceId,
@@ -635,10 +636,7 @@ mod route_tests {
   }
 
   /// A frame without a route decodes with `None` route state (direct
-  /// delivery) through the single six-field wire shape. Structurally
-  /// invalid bodies fail closed through that one path with the unified
-  /// decode context, so every structurally invalid body reports through
-  /// that one path.
+  /// delivery) through the single six-field wire shape.
   #[test]
   fn direct_open_frame_decodes_without_route_state() {
     let (trace_id, source, destination, _) = ids();
@@ -662,15 +660,12 @@ mod route_tests {
     padded.push(0x00);
     assert!(decode_open(&padded, PACKET_CBOR_LIMITS).is_err());
 
-    // A structurally invalid open body fails closed through the single
-    // decode path, whose context is the unified decode context and never
-    // "packet open decode".
+    // A seventh field makes the open frame invalid.
     let mut oversized = encode_open(&frame).unwrap();
     oversized[0] = 0x87;
     oversized.extend_from_slice(&[0x00]);
     let error = decode_open(&oversized, PACKET_CBOR_LIMITS).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidInput);
-    assert_ne!(error.context(), "packet open decode");
   }
 
   /// A duplicate-free chain is enforced at the wire boundary; reordered
@@ -720,7 +715,6 @@ mod route_tests {
     let mut truncated = body.clone();
     truncated.pop();
     assert!(decode_open(&truncated, PACKET_CBOR_LIMITS).is_err());
-    let _ = ByteVec::from(Vec::<u8>::new());
   }
 
   /// The remaining path is structurally one route: a duplicate entry

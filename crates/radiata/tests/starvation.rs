@@ -140,7 +140,8 @@ async fn reads_and_packets_flow_while_a_join_is_wedged_on_a_silent_peer() {
     .wait()
     .await
     .unwrap();
-  let credential = MergeCredential::parse(issued.credential().expose_secret()).unwrap();
+  let secret = issued.credential().expose_secret();
+  let credential = MergeCredential::parse(secret).unwrap();
   let listener = issuer
     .listeners()
     .create(Endpoint::parse("wss://127.0.0.1:0").unwrap())
@@ -149,7 +150,7 @@ async fn reads_and_packets_flow_while_a_join_is_wedged_on_a_silent_peer() {
     .wait()
     .await
     .unwrap();
-  common::merge_with_retry(&member, &issuer, listener.endpoint().clone()).await;
+  common::merge_with_secret_retry(&member, listener.endpoint().clone(), secret).await;
   let issuer_id = issuer.local_node().await.unwrap().node_id().clone();
 
   // Warm the member's lazy self-publication before the wedge: a member
@@ -326,15 +327,6 @@ async fn reads_packets_and_local_writes_flow_while_four_dials_hold_every_network
   )
   .await;
 
-  let issued = issuer
-    .credentials()
-    .rotate()
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
-  let _credential = MergeCredential::parse(issued.credential().expose_secret()).unwrap();
   let listener = issuer
     .listeners()
     .create(Endpoint::parse("wss://127.0.0.1:0").unwrap())

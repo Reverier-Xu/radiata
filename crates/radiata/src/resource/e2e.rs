@@ -7,10 +7,8 @@
 //! records by strictly-increasing owner revision and resources by the
 //! timestamp-maximum tuple. No whole-catalog materialization, no
 //! causal or freshness ordering, no population ceiling: the 1,024-record
-//! profile converges identically through paged scans. A changeless
-//! second pass installs nothing, and the emit side pages its whole
-//! catalog with no receiver knowledge, so it still re-transfers the full
-//! winner pages; the tests pin the exact re-transferred record count.
+//! profile converges identically through paged scans. A second scan of
+//! all winners installs nothing.
 
 use std::{
   sync::Arc,
@@ -111,30 +109,17 @@ async fn put_descriptor(store: &MetadataStore, descriptor: &NodeDescriptor) {
     .unwrap();
 }
 
-/// One converge's measured outcome: the records the sweeps installed,
-/// plus every record the emit side packed into pages. The emit path
-/// pages its whole catalog with no knowledge of the receiver, so a
-/// changeless converge still re-transfers full pages; the record
-/// count pins that cost exactly (the byte-level pin lives in the
-/// page-level test's first/second-pass equality).
-struct ConvergeCost {
+struct ConvergeStats {
   applied: usize,
-  /// Every record the emit side packed into pages, resources and
-  /// descriptors alike: the discriminating measure of a re-transfer
-  /// (a page count or byte total alone cannot tell a full resend from
-  /// a single record).
-  records: usize,
+  visited: usize,
 }
 
-/// Runs one full bidirectional convergence pass: A applies every page
-/// emitted by B and vice versa, until neither side applies any change,
-/// and reports the measured cost above (installs plus emitted records).
-/// Uses the same page apply path the reconciliation plane's row
-/// batches ride (the test emit pages the store directly).
-async fn converge(sides: [&MetadataStore; 2]) -> ConvergeCost {
-  let mut total = ConvergeCost {
+/// Scan both stores and apply each page to its peer until neither side
+/// changes. The counts describe this test walk, not wire traffic.
+async fn converge(sides: [&MetadataStore; 2]) -> ConvergeStats {
+  let mut total = ConvergeStats {
     applied: 0,
-    records: 0,
+    visited: 0,
   };
   loop {
     let mut applied = 0;
@@ -148,7 +133,7 @@ async fn converge(sides: [&MetadataStore; 2]) -> ConvergeCost {
           .unwrap();
         let done = page.cursor().is_none();
         cursor = page.cursor().map(|value| value.to_vec());
-        total.records += page.records().len();
+        total.visited += page.records().len();
         applied += resource_page::sync::apply_page(receiver, &SystemEntropy, &page)
           .await
           .unwrap()
@@ -172,7 +157,7 @@ async fn converge(sides: [&MetadataStore; 2]) -> ConvergeCost {
       }
       for chunk in descriptors.chunks(16) {
         let page = member_page::MembershipPage::new(chunk.to_vec(), None).unwrap();
-        total.records += chunk.len();
+        total.visited += chunk.len();
         applied += descriptor_store::apply_descriptor_batch(receiver, &SystemEntropy, &page)
           .await
           .unwrap()
@@ -288,18 +273,11 @@ async fn eight_plus_eight_components_merge_by_revision_and_tuple() {
     );
   }
 
-  // A changeless second pass installs nothing, but the emit side has no
-  // receiver knowledge: it re-transfers the full winner set of both
-  // families. Pin the exact resend volume (per direction 3 resource
-  // winners plus 11 descriptors: 8 a-nodes, the shared record, both
-  // writers), so a receiver-aware skip cannot pass silently.
+  // Each side visits 3 resources and 11 descriptors (8 nodes, the
+  // shared record and both writers).
   let second_pass = converge([&side_a, &side_b]).await;
   assert_eq!(second_pass.applied, 0, "a changeless pass installs nothing");
-  assert_eq!(
-    second_pass.records,
-    2 * (3 + 11),
-    "a changeless pass still re-transfers the full winner set on both directions"
-  );
+  assert_eq!(second_pass.visited, 2 * (3 + 11));
 }
 
 /// The 1,024-profile participates with no over-population rejection, no
@@ -397,23 +375,14 @@ async fn one_thousand_twenty_four_profile_converges_without_a_ceiling() {
       "name {seed} must converge identically on both components"
     );
   }
-  // The changeless second pass is run and measured here, not merely
-  // implied by a comment: it installs nothing while still
-  // re-transferring the full winner set (the emit side carries no
-  // receiver knowledge).
+  // Each side visits 251 resource winners and 1,026 descriptors
+  // (1,024 profile nodes and both bulk writers).
   let second_pass = converge([&side_a, &side_b]).await;
   assert_eq!(
     second_pass.applied, 0,
     "the converged pair installs nothing"
   );
-  // Pin the exact resend volume: per direction the 251 resource winners
-  // (the same count the emit walk asserts above) plus 1,026 descriptors
-  // (1,024 profile nodes and both bulk writers).
-  assert_eq!(
-    second_pass.records,
-    2 * (251 + 1_026),
-    "a changeless pass still re-transfers the full winner set on both directions"
-  );
+  assert_eq!(second_pass.visited, 2 * (251 + 1_026));
   // Hygiene guard only: this layer makes no latency qualification claim.
   // The bound tolerates parallel-test contention on slow CI runners.
   assert!(started.elapsed() < Duration::from_secs(120));
@@ -453,9 +422,9 @@ async fn restart_and_readdress_repair_through_ordinary_pages() {
   put_descriptor(&side_b, &descriptor(&writer_b(), 2, SECOND_SEED)).await;
 
   // Ordinary bounded pages heal everything after the partition.
-  let healed_cost = converge([&side_a, &side_b]).await;
+  let stats = converge([&side_a, &side_b]).await;
   assert!(
-    healed_cost.applied > 0,
+    stats.applied > 0,
     "restart and readdress must repair through ordinary pages"
   );
 

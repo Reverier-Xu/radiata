@@ -15,7 +15,6 @@ use common::{MemoryStorageFactory, ScriptedKeys};
 
 struct Node {
   handle: NodeHandle,
-  _keys: Arc<ScriptedKeys>,
 }
 
 /// Waits until `probe` reports success or the deadline passes. Admission
@@ -138,57 +137,7 @@ async fn start(storage: Arc<MemoryStorageFactory>, keys: Arc<ScriptedKeys>) -> N
   init_tracing();
   let factory: Arc<dyn radiata::extension::StorageFactory> = storage;
   let handle = NodeBuilder::new(factory).keys(keys).start().await.unwrap();
-  Node {
-    handle,
-    _keys: Arc::new(ScriptedKeys::full()),
-  }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn secure_join_completes_exporter_bound_merge_and_persists_binding() {
-  let receiver = start(
-    Arc::new(MemoryStorageFactory::new(common::required_capabilities())),
-    Arc::new(ScriptedKeys::full_at(10_000)),
-  )
-  .await;
-  let joiner = start(
-    Arc::new(MemoryStorageFactory::new(common::required_capabilities())),
-    Arc::new(ScriptedKeys::full_at(20_000)),
-  )
-  .await;
-
-  let issued = receiver
-    .handle
-    .credentials()
-    .rotate()
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
-  let listener = receiver
-    .handle
-    .listeners()
-    .create(Endpoint::parse("wss://127.0.0.1:0").unwrap())
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
-
-  let secret = issued.credential().expose_secret().to_owned();
-  let merge = merge_ok(&joiner.handle, listener.endpoint(), &secret).await;
-
-  let local = joiner.handle.local_node().await.unwrap();
-  assert_eq!(local.node_id(), merge.node());
-
-  // The receiver observes the merged peer in its own identity state: its
-  // local node view resolves to the merge peer.
-  let receiver_local = receiver.handle.local_node().await.unwrap();
-  assert_eq!(receiver_local.node_id(), merge.peer());
-
-  receiver.handle.shutdown().await.unwrap();
-  joiner.handle.shutdown().await.unwrap();
+  Node { handle }
 }
 
 /// Born-with-cluster: a freshly started node (no creation ceremony at
@@ -266,6 +215,8 @@ async fn born_with_cluster_serves_immediately_without_ceremony() {
   let merger_local = merger.handle.local_node().await.unwrap();
   assert_eq!(merger_local.node_id(), merge.node());
   assert_eq!(local.node_id(), merge.peer());
+  let receiver_local = node.handle.local_node().await.unwrap();
+  assert_eq!(receiver_local.node_id(), merge.peer());
 
   node.handle.shutdown().await.unwrap();
   merger.handle.shutdown().await.unwrap();
@@ -473,7 +424,6 @@ async fn secure_join_packet_streams_ordered_after_authentication() {
       receiver_collector,
     )
     .await,
-    _keys: Arc::new(ScriptedKeys::full()),
   };
   let collector = Arc::new(Collector::default());
   let joiner_handle = start_with_protocol(
@@ -553,7 +503,6 @@ async fn secure_join_packet_rejects_unknown_target_and_unregistered_protocol() {
       Arc::new(Collector::default()),
     )
     .await,
-    _keys: Arc::new(ScriptedKeys::full()),
   };
 
   // No session to any node: routing to an unknown exact node fails before
@@ -678,12 +627,11 @@ async fn secure_join_rotation_keeps_members_and_reconnect_is_credential_free() {
   let receiver = Node {
     handle: start_with_protocol(
       Arc::new(MemoryStorageFactory::new(common::required_capabilities())),
-      receiver_keys.clone(),
+      receiver_keys,
       protocol("test-echo"),
       Arc::clone(&receiver_collector),
     )
     .await,
-    _keys: receiver_keys.clone(),
   };
   let issued = receiver
     .handle
@@ -715,7 +663,6 @@ async fn secure_join_rotation_keeps_members_and_reconnect_is_credential_free() {
       Arc::clone(&joiner_collector),
     )
     .await,
-    _keys: joiner_keys.clone(),
   };
   let secret = issued.credential().expose_secret().to_owned();
   let merge = merge_ok(&joiner.handle, listener.endpoint(), &secret).await;
@@ -745,12 +692,11 @@ async fn secure_join_rotation_keeps_members_and_reconnect_is_credential_free() {
   let restarted = Node {
     handle: restart_with_protocol(
       joiner_storage,
-      joiner_keys.clone(),
+      joiner_keys,
       "test-echo",
       Arc::clone(&joiner_collector),
     )
     .await,
-    _keys: joiner_keys.clone(),
   };
   let authenticated = restarted
     .handle
@@ -939,7 +885,6 @@ async fn secure_join_packets_flow_concurrently_in_both_directions() {
       Arc::clone(&receiver_collector),
     )
     .await,
-    _keys: Arc::new(ScriptedKeys::full()),
   };
   let collector = Arc::new(Collector::default());
   let joiner_handle = start_with_protocol(
@@ -1020,7 +965,6 @@ async fn secure_join_derived_return_stream_reuses_trace_id() {
       Arc::clone(&reply_consumer),
     )
     .await,
-    _keys: Arc::new(ScriptedKeys::full()),
   };
   let joiner_handle = start_with_protocol(
     Arc::new(MemoryStorageFactory::new(common::required_capabilities())),
@@ -1130,7 +1074,6 @@ async fn secure_join_incoming_stream_capacity_returns_backpressure_and_recovers(
       config,
     )
     .await,
-    _keys: Arc::new(ScriptedKeys::full()),
   };
   let joiner_handle = start_with_protocol(
     Arc::new(MemoryStorageFactory::new(common::required_capabilities())),
@@ -1231,7 +1174,6 @@ async fn secure_join_merge_rate_window_refuses_before_signing() {
       Arc::new(Collector::default()),
     )
     .await,
-    _keys: receiver_keys.clone(),
   };
   receiver
     .handle
@@ -1424,7 +1366,6 @@ async fn secure_join_peer_shutdown_interrupts_inflight_stream_explicitly() {
       receiver_collector,
     )
     .await,
-    _keys: Arc::new(ScriptedKeys::full()),
   };
   let collector = Arc::new(Collector::default());
   let joiner_handle = start_with_protocol(
@@ -1658,7 +1599,6 @@ async fn secure_join_crossed_dial_converges_to_one_session() {
       Arc::clone(&receiver_collector),
     )
     .await,
-    _keys: Arc::new(ScriptedKeys::full()),
   };
   let issued = receiver
     .handle
@@ -1688,7 +1628,6 @@ async fn secure_join_crossed_dial_converges_to_one_session() {
       Arc::clone(&joiner_collector),
     )
     .await,
-    _keys: Arc::new(ScriptedKeys::full()),
   };
   let secret = issued.credential().expose_secret().to_owned();
   let merge = merge_ok(&joiner.handle, receiver_listener.endpoint(), &secret).await;

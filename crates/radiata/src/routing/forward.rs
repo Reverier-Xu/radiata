@@ -1902,27 +1902,6 @@ mod retry_tests {
     assert!(acks.recv().now_or_never().is_none());
   }
 
-  /// Once the destination admits a branch, the hop is a pure relay: a
-  /// later failure is never retried, it surfaces upstream immediately.
-  #[test]
-  fn an_admitted_hop_stops_discovering() {
-    let table = new_table();
-    assert!(!owns_discovering(&table, &trace(99)));
-    let (upstream_tx, _upstream_rx) = test_queue(16, usize::MAX);
-    let (downstream_tx, _downstream_rx) = test_queue(16, usize::MAX);
-    let acks: super::PendingAdmissions =
-      super::PendingAdmissions::new(crate::session::stream::MAX_PENDING_ADMISSIONS);
-    register(
-      &table,
-      trace(99),
-      hop_with_retry(upstream_tx, downstream_tx, acks, Vec::new()),
-    )
-    .unwrap();
-    assert!(owns_discovering(&table, &trace(99)));
-    super::mark_admitted(super::locked(&table).get_mut(&trace(99)).unwrap());
-    assert!(!owns_discovering(&table, &trace(99)));
-  }
-
   /// A silent downstream expires at the configured hop budget: the
   /// pending entry is consumed and the branch search proceeds (the
   /// next live candidate is re-dispatched) exactly as if the
@@ -2287,6 +2266,7 @@ mod retry_tests {
   #[tokio::test(start_paused = true)]
   async fn the_hop_deadline_timer_is_owned_and_cancelled_on_resolution() {
     let table = new_table();
+    assert!(!owns_discovering(&table, &trace(99)));
     let sessions: SessionTable = Arc::new(std::sync::Mutex::new(Default::default()));
     let (upstream_tx, mut upstream_rx) = test_queue(16, usize::MAX);
     let acks: super::PendingAdmissions =
@@ -2310,6 +2290,7 @@ mod retry_tests {
       ),
     )
     .unwrap();
+    assert!(owns_discovering(&table, &trace(99)));
 
     // Arming registers the attempt's timer on the hop.
     arm_attempt(&table, &sessions);
@@ -2320,9 +2301,10 @@ mod retry_tests {
       .clone();
     assert!(armed.is_some(), "arming must register the timer on the hop");
 
-    // An admission resolves the attempt: the handle comes off the hop
-    // and the sleeping task is aborted, not left to linger.
+    // Admission ends discovery: the handle comes off the hop and the
+    // sleeping task is aborted, not left to linger.
     super::mark_admitted(super::locked(&table).get_mut(&trace(99)).unwrap());
+    assert!(!owns_discovering(&table, &trace(99)));
     assert!(
       super::locked(&table)
         .get(&trace(99))

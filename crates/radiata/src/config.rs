@@ -1033,18 +1033,6 @@ mod tests {
       )
       .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidInput);
-    // A configured keepalive requires a timeout, and an unparsable
-    // expression is refused at construction.
-    assert!(
-      NodeConfig::new()
-        .with_session_liveness(Duration::ZERO, &every_seconds(5), Duration::ZERO)
-        .is_err()
-    );
-    assert!(
-      NodeConfig::new()
-        .with_session_liveness(Duration::ZERO, "not-a-schedule", Duration::from_secs(15))
-        .is_err()
-    );
     // The smallest whole-second policy stays valid.
     assert!(
       NodeConfig::new()
@@ -1174,21 +1162,17 @@ mod tests {
   #[test]
   fn session_liveness_rejects_broken_policies() {
     let every_five = every_seconds(5);
-    for (idle_timeout, keepalive_schedule, keepalive_timeout) in [
-      (Duration::ZERO, "", Duration::from_secs(15)),
-      (Duration::from_secs(30), "", Duration::from_secs(15)),
-      (Duration::ZERO, every_five.as_str(), Duration::ZERO),
-      (Duration::from_secs(30), every_five.as_str(), Duration::ZERO),
-      (
-        Duration::from_secs(30),
-        "not-a-schedule",
-        Duration::from_secs(15),
-      ),
-    ] {
-      let error = NodeConfig::new()
-        .with_session_liveness(idle_timeout, keepalive_schedule, keepalive_timeout)
-        .unwrap_err();
-      assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    for idle_timeout in [Duration::ZERO, Duration::from_secs(30)] {
+      for (keepalive_schedule, keepalive_timeout) in [
+        ("", Duration::from_secs(15)),
+        (every_five.as_str(), Duration::ZERO),
+        ("not-a-schedule", Duration::from_secs(15)),
+      ] {
+        let error = NodeConfig::new()
+          .with_session_liveness(idle_timeout, keepalive_schedule, keepalive_timeout)
+          .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+      }
     }
   }
 

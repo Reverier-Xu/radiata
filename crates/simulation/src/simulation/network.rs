@@ -1088,7 +1088,6 @@ mod tests {
       assert_eq!(simulator.pending_bytes(), 0);
     }
     assert_eq!(delivered_frames(simulator.records()).len(), 20);
-    assert_eq!(20 * 8, 160);
   }
 
   #[test]

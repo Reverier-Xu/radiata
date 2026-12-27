@@ -1304,48 +1304,24 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn sweep_counts_a_conflicted_batch_as_zero() {
-    let store = scripted_sweep_store(2, &[ScriptedBatch::Conflict]).await;
-    let removed = sweep(
-      &store,
-      &SystemEntropy,
-      expired_sweep_clock().as_ref(),
-      128,
-      Duration::from_secs(1),
-    )
-    .await
-    .unwrap();
-    assert_eq!(removed, 0);
-  }
-
-  #[tokio::test]
-  async fn sweep_counts_an_aborted_batch_as_zero() {
-    let store = scripted_sweep_store(2, &[ScriptedBatch::Aborted]).await;
-    let removed = sweep(
-      &store,
-      &SystemEntropy,
-      expired_sweep_clock().as_ref(),
-      128,
-      Duration::from_secs(1),
-    )
-    .await
-    .unwrap();
-    assert_eq!(removed, 0);
-  }
-
-  #[tokio::test]
-  async fn sweep_counts_an_indeterminate_batch_as_zero() {
-    let store = scripted_sweep_store(2, &[ScriptedBatch::Unknown]).await;
-    let removed = sweep(
-      &store,
-      &SystemEntropy,
-      expired_sweep_clock().as_ref(),
-      128,
-      Duration::from_secs(1),
-    )
-    .await
-    .unwrap();
-    assert_eq!(removed, 0);
+  async fn sweep_counts_unconfirmed_batches_as_zero() {
+    for outcome in [
+      ScriptedBatch::Conflict,
+      ScriptedBatch::Aborted,
+      ScriptedBatch::Unknown,
+    ] {
+      let store = scripted_sweep_store(2, &[outcome]).await;
+      let removed = sweep(
+        &store,
+        &SystemEntropy,
+        expired_sweep_clock().as_ref(),
+        128,
+        Duration::from_secs(1),
+      )
+      .await
+      .unwrap();
+      assert_eq!(removed, 0, "{outcome:?}");
+    }
   }
 
   // A multi-batch sweep whose later batch fails credits only the
@@ -1624,37 +1600,7 @@ mod tests {
     sink.persisted_records().await
   }
 
-  /// A revision moves an existing durable `Delivered` terminal to the
-  /// explicit failure while keeping the row's bound identity: the
-  /// durable twin of the in-memory monotonic terminal machine's rule that
-  /// a late failure overrides a recorded `Delivered`. A relay-leg death
-  /// would otherwise leave the durable trace claiming `Delivered` for the
-  /// whole retention window while the in-memory record ends
-  /// `Failed(StreamInterrupted)`.
-  #[tokio::test]
-  async fn revision_moves_a_delivered_terminal_to_the_failure_kind() {
-    let sink = TraceSink::test_sink().await;
-    sink
-      .record(
-        TraceRecord::new(trace(11), node(1), node(9), sink.clock_now())
-          .with_transition(super::RouteState::Delivered, sink.clock_now()),
-      )
-      .await;
-
-    sink.revise_terminal_failure(trace(11), node(1), node(9), ErrorKind::StreamInterrupted);
-
-    let records = drained_records(&sink).await;
-    assert_eq!(records.len(), 1, "one row, revised in place");
-    assert_eq!(records[0].trace_id(), &trace(11));
-    assert_eq!(records[0].source(), &node(1));
-    assert_eq!(records[0].destination(), &node(9));
-    assert_eq!(
-      records[0].phase(),
-      &RouteState::Failed(ErrorKind::StreamInterrupted)
-    );
-  }
-
-  /// The revision also writes a fresh terminal row when the durable twin
+  /// The revision writes a fresh terminal row when the durable twin
   /// is still absent: the origin pump's terminal write may be in flight
   /// when the late failure lands, and the revision must win that ordering
   /// too, even if the accepted pump write runs last.

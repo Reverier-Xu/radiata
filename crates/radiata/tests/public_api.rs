@@ -5,8 +5,9 @@ use std::{collections::VecDeque, sync::Arc};
 use futures_util::TryStreamExt;
 use radiata::{
   BoxFuture, Error, ErrorKind, ExtensionRegistry, KemAlgorithmId, KemPublicKey, KemSecretKey,
-  LabelValue, NodeBuilder, PageSpec, QualifiedTag, ResourceLabels, ResourceName, ResourceUri,
-  ResourceVersion, ResourceWrite, Result, StoreEntry, StoreKey, StoreNamespace, StoreValue,
+  LabelValue, NodeBuilder, PageSpec, ProviderErrorContext, ProviderErrorKind, QualifiedTag,
+  ResourceLabels, ResourceName, ResourceUri, ResourceVersion, ResourceWrite, Result, StoreEntry,
+  StoreKey, StoreNamespace, StoreValue,
   adapters::memory_store,
   extension::{KemKeyPair, StoreScan},
   store_scan_stream,
@@ -88,16 +89,37 @@ async fn store_scan_stream_is_externally_drivable() -> Result<()> {
     }
   }
 
-  let entry = StoreEntry::new(
-    StoreNamespace::new(QualifiedTag::parse("example.org/metadata/scan")?),
-    StoreKey::new(Arc::from(b"key".as_slice())),
-    StoreValue::new(Arc::from(b"value".as_slice())),
-  );
-  let mut rows = VecDeque::from([Ok(entry.clone()), Err(Error::caller("scan interrupted"))]);
+  let namespace = StoreNamespace::new(QualifiedTag::parse("example.org/metadata/scan")?);
+  let entry = |index: u8| {
+    StoreEntry::new(
+      namespace.clone(),
+      StoreKey::new(Arc::from([index])),
+      StoreValue::new(Arc::from([index])),
+    )
+  };
+  let expected = [entry(1), entry(2), entry(3)];
+  let mut rows = VecDeque::from(expected.clone().map(Ok));
   let mut stream = store_scan_stream(Box::new(Scan(&mut rows)));
-  assert_eq!(stream.try_next().await?, Some(entry));
-  let error = stream.try_next().await.unwrap_err();
-  assert_eq!(error.kind(), ErrorKind::CallerError);
+  for item in expected {
+    assert_eq!(stream.try_next().await?, Some(item));
+  }
   assert!(stream.try_next().await?.is_none());
+
+  for (error, kind) in [
+    (Error::caller("scan interrupted"), ErrorKind::CallerError),
+    (
+      Error::provider(
+        ProviderErrorKind::Internal,
+        ProviderErrorContext::StorageScan,
+      ),
+      ErrorKind::Internal,
+    ),
+  ] {
+    let mut rows = VecDeque::from([Ok(entry(9)), Err(error)]);
+    let mut stream = store_scan_stream(Box::new(Scan(&mut rows)));
+    assert_eq!(stream.try_next().await?, Some(entry(9)));
+    assert_eq!(stream.try_next().await.unwrap_err().kind(), kind);
+    assert!(stream.try_next().await?.is_none());
+  }
   Ok(())
 }

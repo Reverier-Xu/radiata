@@ -413,61 +413,6 @@ async fn arm_admission(entry: &crate::session::stream::SessionEntry, trace_id: &
 }
 
 #[cfg(test)]
-mod route_terminal_contract_tests {
-  use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
-  };
-
-  use super::*;
-  use crate::packet::RouteRecord;
-
-  fn node(value: u8) -> NodeId {
-    NodeId::parse(&format!("node-{value:021}")).unwrap()
-  }
-
-  fn trace(seed: u32) -> TraceId {
-    TraceId::parse(&format!("trace-{seed:021}")).unwrap()
-  }
-
-  fn tracked_table(trace_id: &TraceId) -> RouteTable {
-    let routes: RouteTable = Arc::new(Mutex::new(BTreeMap::new()));
-    crate::routing::insert_route(&routes, 8, RouteRecord::new(trace_id.clone(), node(7))).unwrap();
-    routes
-  }
-
-  fn state_of(routes: &RouteTable, trace_id: &TraceId) -> RouteState {
-    routes
-      .lock()
-      .unwrap()
-      .get(trace_id)
-      .map(|record| record.state.clone())
-      .unwrap()
-  }
-
-  /// A failure reported after the pump's `Delivered` (the realistic
-  /// ordering, since the post-admission failure report trails the tail)
-  /// still overrides the recorded success.
-  #[test]
-  fn late_failure_overrides_a_recorded_delivered() {
-    let trace_id = trace(2);
-    let routes = tracked_table(&trace_id);
-    update_route(&routes, &trace_id, |record| {
-      record.update(RouteState::Delivered);
-    });
-
-    update_route(&routes, &trace_id, |record| {
-      record.update(RouteState::Failed(ErrorKind::StreamInterrupted));
-    });
-
-    assert_eq!(
-      state_of(&routes, &trace_id),
-      RouteState::Failed(ErrorKind::StreamInterrupted)
-    );
-  }
-}
-
-#[cfg(test)]
 mod pump_tail_durable_tests {
   use std::{collections::BTreeMap, sync::Arc, time::Duration};
 

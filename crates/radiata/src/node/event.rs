@@ -632,51 +632,6 @@ mod tests {
     assert!(subscription.next().await.is_none());
   }
 
-  /// The tag-keyed channel round-trips the publisher's payload under the
-  /// publishing tag, isolates tags from each other, drops publishes with
-  /// no live subscriber, and keeps the bounded per-subscription lag
-  /// behavior of the typed channel.
-  #[tokio::test]
-  async fn tagged_publish_subscribe_round_trips_isolates_and_lags() {
-    let hub = EventHub::new();
-    let alpha = EventTag::parse("example.com/events/alpha").unwrap();
-    let beta = EventTag::parse("example.com/events/beta").unwrap();
-    let options = EventOptions::new().capacity(2).unwrap();
-    let mut subscription = hub.subscribe_tagged(alpha.clone(), options);
-
-    // A publish with no live subscriber is dropped, not buffered.
-    hub.publish(&beta, Arc::from([9_u8]));
-    assert!(matches!(
-      subscription.try_recv().unwrap(),
-      EventReceive::Empty
-    ));
-
-    hub.publish(&alpha, Arc::from([1_u8]));
-    hub.publish(&alpha, Arc::from([2_u8]));
-    hub.publish(&alpha, Arc::from([3_u8]));
-    // One tag's publishes never land on another tag's subscribers.
-    hub.publish(&beta, Arc::from([9_u8]));
-
-    assert!(matches!(
-      subscription.try_recv().unwrap(),
-      EventReceive::Lagged { missed: 1 }
-    ));
-    let first = subscription.recv().await.unwrap();
-    assert!(
-      matches!(&first, EventReceive::Item(event)
-        if event.tag() == &alpha && event.payload().as_ref() == [2_u8]),
-      "the round trip carries the publishing tag and payload"
-    );
-    assert!(matches!(
-      subscription.recv().await.unwrap(),
-      EventReceive::Item(_)
-    ));
-    assert!(matches!(
-      subscription.try_recv().unwrap(),
-      EventReceive::Empty
-    ));
-  }
-
   /// Dropping the last subscription for a tag prunes its sender on the
   /// next publish or subscription: the hub does not accumulate dead
   /// channels.
@@ -686,6 +641,11 @@ mod tests {
     let alpha = EventTag::parse("example.com/events/alpha").unwrap();
     drop(hub.subscribe_tagged(alpha.clone(), EventOptions::new()));
     hub.publish(&alpha, Arc::from([1_u8]));
+    assert!(
+      EventHub::lock(&hub.tagged)
+        .get(&alpha)
+        .is_none_or(Vec::is_empty)
+    );
     // The pruned map re-subscribes cleanly.
     let mut resubscribed = hub.subscribe_tagged(alpha.clone(), EventOptions::new());
     hub.publish(&alpha, Arc::from([2_u8]));

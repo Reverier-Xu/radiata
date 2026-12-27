@@ -13,147 +13,16 @@
 //! opposite direction: with no competing registration, the same flow over
 //! `tls://` is carried by the built-in transport.
 
-use std::{
-  collections::HashMap,
-  sync::{Arc, Mutex},
-};
+use std::sync::Arc;
 
-use radiata::{
-  AcceptedStream, Endpoint, Error, MergeCredential, NodeBuilder, NodeHandle, ProviderListener,
-  TransportName, TransportProvider, TransportStream,
-};
-use tokio::sync::mpsc;
+use radiata::{Endpoint, MergeCredential, NodeBuilder, NodeHandle};
 
 mod common;
+#[path = "common/transport_hub.rs"]
+mod transport_hub;
 
 use common::{MemoryStorageFactory, ScriptedKeys};
-
-/// Routes inbound streams from dialers to bound listeners by canonical
-/// endpoint text. A registration under a builtin scheme name receives
-/// the builtin URL form (`wss://host:port`), so the medium keys its
-/// routing table on the canonical text and interprets the host and port
-/// itself: here the address names a hub destination.
-#[derive(Debug, Default)]
-struct Hub {
-  listeners: Mutex<HashMap<String, mpsc::Sender<Box<dyn TransportStream>>>>,
-}
-
-impl Hub {
-  fn register(&self, address: &str, sender: mpsc::Sender<Box<dyn TransportStream>>) {
-    self
-      .listeners
-      .lock()
-      .unwrap()
-      .insert(address.to_owned(), sender);
-  }
-
-  fn deliver(&self, address: &str, stream: Box<dyn TransportStream>) -> radiata::Result<()> {
-    let sender = self
-      .listeners
-      .lock()
-      .unwrap()
-      .get(address)
-      .cloned()
-      .ok_or_else(|| Error::caller("hub listener not bound"))?;
-    sender
-      .try_send(stream)
-      .map_err(|_| Error::caller("hub listener queue full"))
-  }
-}
-
-#[derive(Debug)]
-struct HubTransport(Arc<Hub>);
-
-impl TransportProvider for HubTransport {
-  fn bind(
-    &self, endpoint: Endpoint,
-  ) -> radiata::BoxFuture<'static, radiata::Result<Box<dyn ProviderListener>>> {
-    let hub = Arc::clone(&self.0);
-    Box::pin(async move {
-      let address = endpoint.as_str().to_owned();
-      let (sender, receiver) = mpsc::channel(1);
-      hub.register(&address, sender);
-      Ok(Box::new(HubListener {
-        endpoint,
-        receiver: tokio::sync::Mutex::new(receiver),
-      }) as Box<dyn ProviderListener>)
-    })
-  }
-
-  fn connect(
-    &self, endpoint: Endpoint,
-  ) -> radiata::BoxFuture<'static, radiata::Result<Box<dyn TransportStream>>> {
-    let hub = Arc::clone(&self.0);
-    Box::pin(async move {
-      let address = endpoint.as_str().to_owned();
-      let (client_side, server_side) = tokio::io::duplex(64 * 1024);
-      hub.deliver(&address, Box::new(server_side))?;
-      Ok(Box::new(client_side) as Box<dyn TransportStream>)
-    })
-  }
-}
-
-#[derive(Debug)]
-struct HubListener {
-  endpoint: Endpoint,
-  receiver: tokio::sync::Mutex<mpsc::Receiver<Box<dyn TransportStream>>>,
-}
-
-impl ProviderListener for HubListener {
-  fn local_endpoint(&self) -> Endpoint {
-    self.endpoint.clone()
-  }
-
-  fn accept(&self) -> radiata::BoxFuture<'_, radiata::Result<AcceptedStream>> {
-    Box::pin(async {
-      let mut receiver = self.receiver.lock().await;
-      receiver
-        .recv()
-        .await
-        .map(AcceptedStream::new)
-        .ok_or_else(|| Error::caller("hub listener closed"))
-    })
-  }
-
-  fn close(&self) -> radiata::BoxFuture<'static, radiata::Result<()>> {
-    Box::pin(async { Ok(()) })
-  }
-}
-
-/// Routes crate diagnostics into the libtest capture for the calling
-/// test, so failures print their own session traces.
-fn init_tracing() {
-  use std::sync::Once;
-  static INIT: Once = Once::new();
-  INIT.call_once(|| {
-    tracing_subscriber::fmt()
-      .with_env_filter(tracing_subscriber::EnvFilter::new("radiata=debug"))
-      .with_test_writer()
-      .init();
-  });
-}
-
-/// Starts one node whose `wss` selector is served by the hub medium: the
-/// registration is installed before start, so the builder's default path
-/// skips the built-in WSS transport for that node.
-async fn start_override_node(hub: &Arc<Hub>, seed: u64) -> NodeHandle {
-  init_tracing();
-  let factory: Arc<dyn radiata::extension::StorageFactory> =
-    Arc::new(MemoryStorageFactory::new(common::required_capabilities()));
-  let mut extensions = radiata::ExtensionRegistry::new();
-  extensions
-    .register_transport(
-      TransportName::parse("wss").unwrap(),
-      Arc::new(HubTransport(Arc::clone(hub))),
-    )
-    .unwrap();
-  NodeBuilder::new(factory)
-    .keys(Arc::new(ScriptedKeys::full_at(seed)))
-    .extensions(extensions)
-    .start()
-    .await
-    .unwrap()
-}
+use transport_hub::Hub;
 
 /// Runs the receiver-rotates, joiner-merges flow against `endpoint` and
 /// returns the two node identifiers: the joiner's own and the merged
@@ -208,9 +77,11 @@ async fn merge_over(
 /// in either direction.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn caller_registration_serves_the_builtin_scheme_over_the_caller_medium() {
-  let hub = Arc::new(Hub::default());
-  let receiver = start_override_node(&hub, 30_000).await;
-  let joiner = start_override_node(&hub, 40_000).await;
+  // The builtin URL form routes by canonical endpoint text, including host and
+  // port.
+  let hub = Hub::new("wss", |endpoint| Ok(endpoint.as_str()));
+  let receiver = hub.start_node(30_000).await;
+  let joiner = hub.start_node(40_000).await;
 
   let endpoint = Endpoint::parse("wss://override-hub:443").unwrap();
   let (joiner_id, receiver_id) = merge_over(&receiver, &joiner, endpoint).await;
@@ -229,7 +100,7 @@ async fn caller_registration_serves_the_builtin_scheme_over_the_caller_medium() 
 /// transport.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn builtins_serve_their_selectors_when_not_overridden() {
-  init_tracing();
+  common::init_tracing();
   let receiver = NodeBuilder::new(Arc::new(MemoryStorageFactory::new(
     common::required_capabilities(),
   )))

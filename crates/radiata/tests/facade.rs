@@ -9,15 +9,15 @@
 use std::{sync::Arc, time::Duration};
 
 use radiata::{
-  BoxFuture, Endpoint, ErrorKind, EventOptions, EventReceive, NodeBuilder, NodeConfig, NodeHandle,
-  PageSpec, ProtocolDefinition, ProtocolTag, ResourceChanged, ResourceLabels, ResourceName,
-  ResourceUri, ResourceWrite, Result, RoutingPolicy, Selector, SessionChanged, ShutdownReason,
-  StreamMetadata, StreamPolicy, StreamTarget, extension::KeyProvider,
+  Endpoint, ErrorKind, EventOptions, EventReceive, NodeBuilder, NodeConfig, NodeHandle, PageSpec,
+  ProtocolDefinition, ProtocolTag, ResourceChanged, ResourceLabels, ResourceName, ResourceUri,
+  ResourceWrite, Result, RoutingPolicy, Selector, SessionChanged, ShutdownReason, StreamMetadata,
+  StreamPolicy, StreamTarget, extension::KeyProvider,
 };
 
 mod common;
 
-use common::{MemoryStorageFactory, ScriptedKeys};
+use common::{LeaveCapableKeys, MemoryStorageFactory, ScriptedKeys};
 
 const SYNC_SCHEDULE: &str = "{*}-{*}-{*}T{*}:{*}:{*}Z";
 const ECHO_PROTOCOL: &str = "example.org/protocols/facade-echo";
@@ -98,177 +98,7 @@ async fn listen(node: &Node) -> Endpoint {
   listener.endpoint().clone()
 }
 
-/// A deterministic key provider with working deletion: the leave's
-/// custody lane needs a provider whose delete actually applies.
-#[derive(Debug, Default)]
-struct LeaveCapableKeys {
-  records: std::sync::Mutex<std::collections::BTreeMap<Vec<u8>, common::ScriptedSigningKey>>,
-  operations: std::sync::Mutex<std::collections::BTreeMap<Vec<u8>, Vec<u8>>>,
-  deleted: std::sync::Mutex<Vec<Vec<u8>>>,
-  next: std::sync::Mutex<u64>,
-}
-
-impl LeaveCapableKeys {
-  fn seed_for(base: u64) -> common::ScriptedSigningKey {
-    common::ScriptedSigningKey::from_seed(base.to_le_bytes().repeat(4)[..32].try_into().unwrap())
-  }
-
-  fn create_at(&self, operation: &radiata::KeyOperationId) -> radiata::KeyCreateState {
-    let mut operations = self.operations.lock().unwrap();
-    if let Some(handle) = operations.get(operation.as_str().as_bytes()) {
-      let signing = self.records.lock().unwrap().get(handle).cloned();
-      if let Some(signing) = signing {
-        return radiata::KeyCreateState::Present(radiata::CreatedKey::new(
-          radiata::KeyHandle::from_provider_bytes(Arc::from(handle.clone())).unwrap(),
-          signing.public_key(),
-        ));
-      }
-    }
-    let mut next = self.next.lock().unwrap();
-    let index = *next;
-    *next += 1;
-    let signing = Self::seed_for(index + 1);
-    let handle = format!("facade-handle-{index}").into_bytes();
-    let created = radiata::CreatedKey::new(
-      radiata::KeyHandle::from_provider_bytes(Arc::from(handle.clone())).unwrap(),
-      signing.public_key(),
-    );
-    operations.insert(operation.as_str().as_bytes().to_vec(), handle.clone());
-    self.records.lock().unwrap().insert(handle, signing);
-    radiata::KeyCreateState::Present(created)
-  }
-
-  fn lookup(&self, operation: &radiata::KeyOperationId) -> Option<radiata::KeyCreateState> {
-    let operations = self.operations.lock().unwrap();
-    let handle = operations.get(operation.as_str().as_bytes())?.clone();
-    drop(operations);
-    let signing = self.records.lock().unwrap().get(&handle).cloned()?;
-    Some(radiata::KeyCreateState::Present(radiata::CreatedKey::new(
-      radiata::KeyHandle::from_provider_bytes(Arc::from(handle)).unwrap(),
-      signing.public_key(),
-    )))
-  }
-
-  fn public_key_of(&self, handle: &radiata::KeyHandle) -> Option<radiata::PublicKey> {
-    let signing = self
-      .records
-      .lock()
-      .unwrap()
-      .get(handle.expose_provider_handle())
-      .cloned()?;
-    Some(signing.public_key())
-  }
-
-  fn signing_of(&self, handle: &radiata::KeyHandle) -> Option<common::ScriptedSigningKey> {
-    self
-      .records
-      .lock()
-      .unwrap()
-      .get(handle.expose_provider_handle())
-      .cloned()
-  }
-
-  fn remove(&self, handle: &radiata::KeyHandle) -> bool {
-    let removed = self
-      .records
-      .lock()
-      .unwrap()
-      .remove(handle.expose_provider_handle())
-      .is_some();
-    if removed {
-      self
-        .deleted
-        .lock()
-        .unwrap()
-        .push(handle.expose_provider_handle().to_vec());
-    }
-    removed
-  }
-
-  fn deleted_count(&self) -> usize {
-    self.deleted.lock().unwrap().len()
-  }
-
-  fn contains(&self, handle: &radiata::KeyHandle) -> bool {
-    self
-      .records
-      .lock()
-      .unwrap()
-      .contains_key(handle.expose_provider_handle())
-  }
-}
-
-impl KeyProvider for LeaveCapableKeys {
-  fn capabilities(&self) -> radiata::KeyCapabilities {
-    radiata::KeyCapabilities::new()
-      .signature_algorithm(radiata::SignatureAlgorithmId::ml_dsa_65())
-      .reconciliation(true)
-      .deletion(true)
-  }
-
-  fn create<'a>(
-    &'a self, operation: &'a radiata::KeyOperationId, _algorithm: radiata::SignatureAlgorithmId,
-  ) -> BoxFuture<'a, Result<radiata::KeyCreateState>> {
-    let created = self.create_at(operation);
-    Box::pin(async move { Ok(created) })
-  }
-
-  fn reconcile_create<'a>(
-    &'a self, operation: &'a radiata::KeyOperationId,
-  ) -> BoxFuture<'a, Result<radiata::KeyCreateState>> {
-    let created = self.lookup(operation);
-    Box::pin(async move { Ok(created.unwrap_or(radiata::KeyCreateState::Absent)) })
-  }
-
-  fn public_key<'a>(
-    &'a self, handle: &'a radiata::KeyHandle,
-  ) -> BoxFuture<'a, Result<radiata::PublicKey>> {
-    let result = self.public_key_of(handle).ok_or_else(|| {
-      radiata::Error::provider(
-        radiata::ProviderErrorKind::Internal,
-        radiata::ProviderErrorContext::KeyPublicKey,
-      )
-    });
-    Box::pin(async move { result })
-  }
-
-  fn sign<'a>(
-    &'a self, handle: &'a radiata::KeyHandle, message: &'a [u8],
-  ) -> BoxFuture<'a, Result<radiata::Signature>> {
-    let result = self
-      .signing_of(handle)
-      .map(|signing| signing.sign(message))
-      .ok_or_else(|| {
-        radiata::Error::provider(
-          radiata::ProviderErrorKind::Internal,
-          radiata::ProviderErrorContext::KeySign,
-        )
-      });
-    Box::pin(async move { result })
-  }
-
-  fn delete<'a>(
-    &'a self, _operation: &'a radiata::KeyOperationId, handle: &'a radiata::KeyHandle,
-  ) -> BoxFuture<'a, Result<radiata::KeyDeleteState>> {
-    self.remove(handle);
-    Box::pin(async move { Ok(radiata::KeyDeleteState::Absent) })
-  }
-
-  fn reconcile_delete<'a>(
-    &'a self, _operation: &'a radiata::KeyOperationId, handle: &'a radiata::KeyHandle,
-  ) -> BoxFuture<'a, Result<radiata::KeyDeleteState>> {
-    let present = self.contains(handle);
-    Box::pin(async move {
-      Ok(if present {
-        radiata::KeyDeleteState::Present
-      } else {
-        radiata::KeyDeleteState::Absent
-      })
-    })
-  }
-}
-
-fn resource_write(name_seed: u8, resource_type: &str) -> ResourceWrite {
+fn resource_write(name_seed: u8, resource_type: &str, uri: &str) -> ResourceWrite {
   ResourceWrite::new(
     ResourceName::parse(&format!(
       "radiata.woooo.tech/resources/facade-{name_seed:03}"
@@ -276,16 +106,13 @@ fn resource_write(name_seed: u8, resource_type: &str) -> ResourceWrite {
     .unwrap(),
     ResourceLabels::new(
       radiata::LabelValue::parse(resource_type).unwrap(),
-      ResourceUri::parse(&format!("file:///facade/{name_seed:03}")).unwrap(),
+      ResourceUri::parse(uri).unwrap(),
     ),
   )
 }
 
 /// Generic capability resources flow through the facade, every member
-/// converges on them, revocation preserves their content and never
-/// follows the URI, and leave replaces identities: explicit operations
-/// touch only core metadata.
-
+/// converges on them, and revocation and leave preserve the caller's file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn resources_revoke_and_leave() {
   // The caller's object the resource URI points at: core must never
@@ -293,6 +120,11 @@ async fn resources_revoke_and_leave() {
   let caller_object = tempfile::tempdir().unwrap();
   let object_path = caller_object.path().join("caller-object");
   std::fs::write(&object_path, b"caller-owned").unwrap();
+  let path = object_path
+    .to_str()
+    .unwrap()
+    .replace(std::path::MAIN_SEPARATOR, "/");
+  let object_uri = format!("file:///{}", path.trim_start_matches('/'));
 
   let issuer_storage = Arc::new(MemoryStorageFactory::new(common::required_capabilities()));
   let issuer_keys = Arc::new(LeaveCapableKeys::default());
@@ -323,7 +155,7 @@ async fn resources_revoke_and_leave() {
   member
     .handle
     .resources()
-    .put(resource_write(1, "gpu-worker"))
+    .put(resource_write(1, "gpu-worker", &object_uri))
     .await
     .unwrap()
     .wait()
@@ -357,7 +189,7 @@ async fn resources_revoke_and_leave() {
   }
 
   // Revoke the publishing member: its committed resource stays eligible,
-  // and the URI object is untouched (core never dereferences a URI).
+  // and the referenced file stays intact.
   let member_key = {
     let page = issuer
       .handle
@@ -396,10 +228,11 @@ async fn resources_revoke_and_leave() {
     1,
     "revocation is not content erasure"
   );
+  assert_eq!(still_there.items()[0].labels().uri().as_str(), object_uri);
   assert_eq!(
     std::fs::read(&object_path).unwrap(),
     b"caller-owned",
-    "core never follows the resource URI"
+    "revocation must preserve the caller's file"
   );
 
   // The issuer leaves: identity replacement only, with the caller object
@@ -610,7 +443,7 @@ async fn facade_core_only_operations() {
   issuer
     .handle
     .resources()
-    .put(resource_write(2, "storage"))
+    .put(resource_write(2, "storage", "file:///facade/002"))
     .await
     .unwrap()
     .wait()
@@ -726,7 +559,7 @@ async fn resource_labels_never_enable_protocols() {
   member
     .handle
     .resources()
-    .put(resource_write(3, ECHO_PROTOCOL))
+    .put(resource_write(3, ECHO_PROTOCOL, "file:///facade/003"))
     .await
     .unwrap()
     .wait()

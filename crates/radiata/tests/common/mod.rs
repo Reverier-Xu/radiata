@@ -55,7 +55,6 @@ pub const CHECKPOINT_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/cleanup-c
 pub async fn merge_with_retry(
   node: &radiata::NodeHandle, issuer: &radiata::NodeHandle, endpoint: radiata::Endpoint,
 ) {
-  use radiata::MergeCredential;
   let issued = issuer
     .credentials()
     .rotate()
@@ -65,12 +64,18 @@ pub async fn merge_with_retry(
     .wait()
     .await
     .unwrap();
-  let secret = issued.credential().expose_secret().to_owned();
+  merge_with_secret_retry(node, endpoint, issued.credential().expose_secret()).await;
+}
+
+/// Retry the join with an already issued secret, without rotating it again.
+pub async fn merge_with_secret_retry(
+  node: &radiata::NodeHandle, endpoint: radiata::Endpoint, secret: &str,
+) {
   let deadline = std::time::Instant::now() + Duration::from_secs(60);
   let mut attempts = 0_u32;
   loop {
     attempts += 1;
-    let credential = MergeCredential::parse(&secret).unwrap();
+    let credential = radiata::MergeCredential::parse(secret).unwrap();
     let joined = match node.join(endpoint.clone(), credential).await {
       Ok(task) => task.wait().await,
       Err(error) => Err(error),
@@ -960,6 +965,142 @@ pub fn forged_signature() -> Signature {
 
 pub fn ml_dsa_65() -> SignatureAlgorithmId {
   SignatureAlgorithmId::ml_dsa_65()
+}
+
+/// Deterministic identity keys with working deletion for active-leave tests.
+#[derive(Debug, Default)]
+pub struct LeaveCapableKeys {
+  records: Mutex<BTreeMap<Vec<u8>, ScriptedSigningKey>>,
+  operations: Mutex<BTreeMap<KeyOperationId, Vec<u8>>>,
+  deleted: AtomicUsize,
+  next: Mutex<u64>,
+}
+
+impl LeaveCapableKeys {
+  fn created(&self, handle: &[u8]) -> Option<CreatedKey> {
+    let records = self.records.lock().unwrap();
+    let signing = records.get(handle)?;
+    Some(CreatedKey::new(
+      KeyHandle::from_provider_bytes(Arc::from(handle)).unwrap(),
+      signing.public_key(),
+    ))
+  }
+
+  fn create_at(&self, operation: &KeyOperationId) -> CreatedKey {
+    let mut operations = self.operations.lock().unwrap();
+    if let Some(created) = operations
+      .get(operation)
+      .and_then(|handle| self.created(handle))
+    {
+      return created;
+    }
+    let mut next = self.next.lock().unwrap();
+    let index = *next;
+    *next += 1;
+    let signing =
+      ScriptedSigningKey::from_seed((index + 1).to_le_bytes().repeat(4).try_into().unwrap());
+    let handle = format!("leave-handle-{index}").into_bytes();
+    let created = CreatedKey::new(
+      KeyHandle::from_provider_bytes(Arc::from(handle.clone())).unwrap(),
+      signing.public_key(),
+    );
+    operations.insert(operation.clone(), handle.clone());
+    self.records.lock().unwrap().insert(handle, signing);
+    created
+  }
+
+  fn signing_of(&self, handle: &KeyHandle) -> Option<ScriptedSigningKey> {
+    self
+      .records
+      .lock()
+      .unwrap()
+      .get(handle.expose_provider_handle())
+      .cloned()
+  }
+
+  pub fn deleted_count(&self) -> usize {
+    self.deleted.load(Ordering::SeqCst)
+  }
+}
+
+impl KeyProvider for LeaveCapableKeys {
+  fn capabilities(&self) -> KeyCapabilities {
+    KeyCapabilities::new()
+      .signature_algorithm(SignatureAlgorithmId::ml_dsa_65())
+      .reconciliation(true)
+      .deletion(true)
+  }
+
+  fn create<'a>(
+    &'a self, operation: &'a KeyOperationId, _algorithm: SignatureAlgorithmId,
+  ) -> BoxFuture<'a, Result<KeyCreateState>> {
+    let created = self.create_at(operation);
+    Box::pin(async move { Ok(KeyCreateState::Present(created)) })
+  }
+
+  fn reconcile_create<'a>(
+    &'a self, operation: &'a KeyOperationId,
+  ) -> BoxFuture<'a, Result<KeyCreateState>> {
+    let operations = self.operations.lock().unwrap();
+    let created = operations
+      .get(operation)
+      .and_then(|handle| self.created(handle));
+    Box::pin(async move { Ok(created.map_or(KeyCreateState::Absent, KeyCreateState::Present)) })
+  }
+
+  fn public_key<'a>(&'a self, handle: &'a KeyHandle) -> BoxFuture<'a, Result<PublicKey>> {
+    let result = self
+      .signing_of(handle)
+      .map(|signing| signing.public_key())
+      .ok_or_else(|| {
+        Error::provider(
+          ProviderErrorKind::Internal,
+          ProviderErrorContext::KeyPublicKey,
+        )
+      });
+    Box::pin(async move { result })
+  }
+
+  fn sign<'a>(
+    &'a self, handle: &'a KeyHandle, message: &'a [u8],
+  ) -> BoxFuture<'a, Result<Signature>> {
+    let result = self
+      .signing_of(handle)
+      .map(|signing| signing.sign(message))
+      .ok_or_else(|| Error::provider(ProviderErrorKind::Internal, ProviderErrorContext::KeySign));
+    Box::pin(async move { result })
+  }
+
+  fn delete<'a>(
+    &'a self, _operation: &'a KeyOperationId, handle: &'a KeyHandle,
+  ) -> BoxFuture<'a, Result<KeyDeleteState>> {
+    let removed = self
+      .records
+      .lock()
+      .unwrap()
+      .remove(handle.expose_provider_handle());
+    if removed.is_some() {
+      self.deleted.fetch_add(1, Ordering::SeqCst);
+    }
+    Box::pin(async move { Ok(KeyDeleteState::Absent) })
+  }
+
+  fn reconcile_delete<'a>(
+    &'a self, _operation: &'a KeyOperationId, handle: &'a KeyHandle,
+  ) -> BoxFuture<'a, Result<KeyDeleteState>> {
+    let present = self
+      .records
+      .lock()
+      .unwrap()
+      .contains_key(handle.expose_provider_handle());
+    Box::pin(async move {
+      Ok(if present {
+        KeyDeleteState::Present
+      } else {
+        KeyDeleteState::Absent
+      })
+    })
+  }
 }
 
 /// A deterministic scripted `KeyProvider` with opaque handles, configurable

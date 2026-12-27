@@ -261,12 +261,12 @@ async fn credential_secrets_never_enter_the_emitted_log_stream() {
     .wait()
     .await
     .unwrap();
-  let credential_secret = issued.credential().expose_secret().to_owned();
+  let credential_secret = issued.credential().expose_secret();
   let body_marker: Arc<[u8]> = Arc::from(b"WORKFLOW-BODY-9w4e".as_slice());
   let label_value = "workflow\nlabel\x00value";
   let selector_text = "radiata.woooo.tech/labels/workflow-selector-x1q9";
 
-  common::merge_with_retry(&member.handle, &issuer.handle, issuer.endpoint.clone()).await;
+  common::merge_with_secret_retry(&member.handle, issuer.endpoint.clone(), credential_secret).await;
   member.id = Some(member.handle.local_node().await.unwrap().node_id().clone());
   listen(&mut member).await;
   let deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -353,7 +353,7 @@ async fn credential_secrets_never_enter_the_emitted_log_stream() {
   // Cryptographic secret material is the one forbidden class: the issued
   // credential secret never enters the log stream.
   assert!(
-    !captured.contains(credential_secret.as_str()),
+    !captured.contains(credential_secret),
     "the credential secret leaked into the log stream"
   );
 }

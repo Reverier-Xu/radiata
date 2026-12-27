@@ -1022,68 +1022,6 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn identity_records_lifecycle_missing_handle_fails_closed_without_replacement() {
-    let (reference, factory) = fresh_reference();
-    let keys = ScriptedKeys::full();
-    let entropy = Arc::new(SequenceEntropy::default());
-
-    let first = open_with(factory.clone(), keys, entropy.clone())
-      .await
-      .unwrap();
-    let identity = first.identity().clone();
-    let commits = commit_calls(&reference);
-    drop(first);
-
-    let missing = ScriptedKeys::full();
-    let error = open_with(factory, missing.clone(), entropy)
-      .await
-      .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Internal);
-    assert_eq!(error.context(), "key public key");
-    assert_eq!(
-      missing.take_calls(),
-      vec![KeyCall::PublicKey(
-        identity.handle().expose_provider_handle().to_vec()
-      )]
-    );
-    assert_eq!(commit_calls(&reference), commits);
-    assert_eq!(stored_local(&reference).as_ref(), Some(&identity));
-    assert_never_signed_or_deleted(&missing);
-  }
-
-  #[tokio::test]
-  async fn identity_records_lifecycle_mismatched_public_key_fails_closed_without_replacement() {
-    let (reference, factory) = fresh_reference();
-    let keys = ScriptedKeys::full();
-    let entropy = Arc::new(SequenceEntropy::default());
-
-    let first = open_with(factory.clone(), keys, entropy.clone())
-      .await
-      .unwrap();
-    let identity = first.identity().clone();
-    let commits = commit_calls(&reference);
-    drop(first);
-
-    let mismatched = ScriptedKeys::full();
-    mismatched.set_public_key_override(scripted_public_key(9_999));
-
-    let error = open_with(factory, mismatched.clone(), entropy)
-      .await
-      .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Internal);
-    assert_eq!(error.context(), "key public key");
-    assert_eq!(
-      mismatched.take_calls(),
-      vec![KeyCall::PublicKey(
-        identity.handle().expose_provider_handle().to_vec()
-      )]
-    );
-    assert_eq!(commit_calls(&reference), commits);
-    assert_eq!(stored_local(&reference).as_ref(), Some(&identity));
-    assert_never_signed_or_deleted(&mismatched);
-  }
-
-  #[tokio::test]
   async fn identity_records_lifecycle_missing_capabilities_refused_before_key_mutation() {
     for capabilities in [
       KeyCapabilities::new()

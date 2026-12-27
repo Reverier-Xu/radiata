@@ -31,11 +31,15 @@ async fn publish_reaches_the_tag_subscribers_with_the_payload() {
   let alpha = EventTag::parse("example.com/events/alpha").unwrap();
   let beta = EventTag::parse("example.com/events/beta").unwrap();
 
-  // A publish with no subscriber is dropped, never buffered.
+  // A publish with no subscriber for its tag is dropped, never buffered.
+  let mut beta_events = node.subscribe(beta.clone(), EventOptions::new()).unwrap();
   node.publish(alpha.clone(), Arc::from([1_u8])).unwrap();
+  assert!(matches!(
+    beta_events.try_recv().unwrap(),
+    EventReceive::Empty
+  ));
 
   let mut alpha_events = node.subscribe(alpha.clone(), EventOptions::new()).unwrap();
-  let mut beta_events = node.subscribe(beta.clone(), EventOptions::new()).unwrap();
 
   node.publish(alpha.clone(), Arc::from([2_u8])).unwrap();
   node.publish(beta.clone(), Arc::from([9_u8])).unwrap();
@@ -50,9 +54,7 @@ async fn publish_reaches_the_tag_subscribers_with_the_payload() {
     "the subscriber receives the publishing tag and payload"
   );
   assert!(
-    tokio::time::timeout(Duration::from_millis(50), alpha_events.recv())
-      .await
-      .is_err(),
+    matches!(alpha_events.try_recv().unwrap(), EventReceive::Empty),
     "one tag's publishes never land on another tag's subscribers"
   );
   let received = tokio::time::timeout(Duration::from_secs(5), beta_events.recv())
@@ -82,6 +84,8 @@ async fn a_slow_subscriber_lags_instead_of_blocking_the_publisher() {
   for byte in 0..4_u8 {
     node.publish(tag.clone(), Arc::from([byte])).unwrap();
   }
+  let other = EventTag::parse("example.com/events/other").unwrap();
+  node.publish(other, Arc::from([9_u8])).unwrap();
 
   assert!(
     matches!(
@@ -93,10 +97,12 @@ async fn a_slow_subscriber_lags_instead_of_blocking_the_publisher() {
   for byte in [2_u8, 3] {
     let item = events.recv().await.unwrap();
     assert!(
-      matches!(&item, EventReceive::Item(event) if event.payload().as_ref() == [byte]),
-      "the post-lag deliveries keep the payload order"
+      matches!(&item, EventReceive::Item(event)
+        if event.tag() == &tag && event.payload().as_ref() == [byte]),
+      "the post-lag deliveries keep the tag and payload order"
     );
   }
+  assert!(matches!(events.try_recv().unwrap(), EventReceive::Empty));
 
   node.shutdown().await.unwrap();
 }

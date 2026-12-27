@@ -57,51 +57,6 @@ impl MembershipPage {
   pub(crate) fn descriptors(&self) -> &[NodeDescriptor] {
     &self.descriptors
   }
-
-  #[cfg(test)]
-  pub(crate) fn cursor(&self) -> Option<&[u8]> {
-    self.cursor.as_deref()
-  }
-
-  #[cfg(test)]
-  pub(crate) fn encode(&self) -> Result<Vec<u8>> {
-    // A descriptor that cannot encode must fail the page: shipping empty
-    // bytes would produce an entry every remote peer rejects.
-    let mut items = Vec::with_capacity(self.descriptors.len());
-    for descriptor in &self.descriptors {
-      items.push(descriptor.encode()?);
-    }
-    crate::paging::encode_page(MEMBERSHIP_PAGE_SCHEMA, &items, self.cursor.as_deref())
-  }
-
-  /// Decodes one page. Entries are trusted through the authenticated
-  /// session that delivered them: decoding checks only the
-  /// canonical wire rules and page capacity.
-  #[cfg(test)]
-  pub(crate) fn decode(bytes: &[u8]) -> Result<MembershipPage> {
-    let (items, cursor) = crate::paging::decode_page(
-      bytes,
-      MEMBERSHIP_PAGE_SCHEMA,
-      MAX_PAGE_DESCRIPTORS,
-      "membership page",
-    )?;
-    let mut descriptors = Vec::with_capacity(items.len());
-    for encoded in &items {
-      let descriptor = decode_descriptor(encoded)
-        .map_err(|_| Error::invalid_input("membership page descriptor"))?;
-      descriptors.push(descriptor);
-    }
-    MembershipPage::new(descriptors, cursor)
-  }
-
-  /// True when the cursor does not advance (loop protection).
-  #[cfg(test)]
-  pub(crate) fn cursor_loops(&self, previous: Option<&[u8]>) -> bool {
-    match (previous, self.cursor()) {
-      (Some(previous), Some(next)) => previous == next,
-      _ => false,
-    }
-  }
 }
 
 /// Decodes one stored descriptor row: the row envelope's payload element
@@ -274,26 +229,17 @@ mod tests {
     crate::membership::testing::store_descriptor(&receiver, &descriptor(1, 1, "one"))
       .await
       .unwrap();
-    let fresh = crate::membership::NodeDescriptor::new(
-      node(1),
-      key(1),
-      vec![Endpoint::parse("wss://one-updated:9000").unwrap()],
-      2,
-      1,
-    );
-    let page = MembershipPage::new(vec![fresh.clone()], None).unwrap();
-    let encoded = page.encode().unwrap();
-    let decoded = MembershipPage::decode(&encoded).unwrap();
+    let page = MembershipPage::new(vec![descriptor(1, 2, "one-updated")], None).unwrap();
     // The repair slice: the page repairs the stale receiver exactly
     // once (the row applies), and re-applying is idempotent: no
     // downgrade, no duplicate install.
     assert_eq!(
-      apply_page(&receiver, &decoded).await.unwrap(),
+      apply_page(&receiver, &page).await.unwrap(),
       1,
       "the stale receiver installs the fresher revision"
     );
     assert_eq!(
-      apply_page(&receiver, &decoded).await.unwrap(),
+      apply_page(&receiver, &page).await.unwrap(),
       0,
       "re-applying installs nothing"
     );
@@ -304,31 +250,19 @@ mod tests {
     assert_eq!(current.revision(), 2);
   }
 
-  /// A dishonest page cannot loop a cursor or exceed capacities; unknown
-  /// versions fail closed at decode.
   #[test]
-  fn reject_dishonest_pages() {
-    // Over-capacity page.
-    let descriptors = (0..=super::MAX_PAGE_DESCRIPTORS)
-      .map(|index| descriptor((index % 8) as u8 + 1, 1, "x"))
+  fn membership_page_enforces_capacity_and_unique_nodes() {
+    let mut descriptors: Vec<_> = (1..=super::MAX_PAGE_DESCRIPTORS)
+      .map(|index| descriptor(u8::try_from(index).unwrap(), 1, "x"))
       .collect();
-    assert!(MembershipPage::new(descriptors, None).is_err());
+    MembershipPage::new(descriptors.clone(), Some(vec![1])).unwrap();
+    descriptors.push(descriptor(0, 1, "x"));
+    let error = MembershipPage::new(descriptors, None).unwrap_err();
+    assert_eq!(error.kind(), crate::ErrorKind::ResourceExhausted);
 
-    // Cursor loop is detected.
-    let page = MembershipPage::new(vec![descriptor(1, 1, "one")], Some(vec![1])).unwrap();
-    assert!(page.cursor_loops(Some(&[1])));
-    assert!(!page.cursor_loops(Some(&[2])));
-    assert!(!page.cursor_loops(None));
-
-    // A duplicate node row is rejected: the page is the apply unit and
-    // the batch's installed/refused split is keyed by node id.
-    assert!(
-      MembershipPage::new(
-        vec![descriptor(1, 1, "one"), descriptor(1, 2, "one-again")],
-        None
-      )
-      .is_err()
-    );
+    let duplicate = vec![descriptor(1, 1, "one"), descriptor(1, 2, "one-again")];
+    let error = MembershipPage::new(duplicate, None).unwrap_err();
+    assert_eq!(error.kind(), crate::ErrorKind::InvalidInput);
   }
 }
 

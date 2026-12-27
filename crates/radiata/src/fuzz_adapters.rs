@@ -554,13 +554,13 @@ mod replay_tests {
       .join(target);
     let manifest = std::fs::read_to_string(directory.join("manifest.toml"))
       .unwrap_or_else(|error| panic!("missing retained manifest for {target}: {error}"));
-    let manifest_digests: Vec<String> = manifest
+    let mut listed: Vec<_> = manifest
       .lines()
       .filter_map(|line| line.trim().strip_prefix("digest = \""))
-      .map(|line| line.trim_end_matches('"').to_owned())
+      .map(|line| line.trim_end_matches('"'))
       .collect();
     assert!(
-      !manifest_digests.is_empty(),
+      !listed.is_empty(),
       "the retained corpus for {target} has no manifest entries"
     );
 
@@ -583,10 +583,8 @@ mod replay_tests {
     files.sort_by(|left, right| left.0.cmp(&right.0));
 
     // Every manifest entry exists and every file is manifest-listed.
-    let mut listed = manifest_digests;
-    listed.sort();
-    let mut present: Vec<String> = files.iter().map(|(name, ..)| name.clone()).collect();
-    present.sort();
+    listed.sort_unstable();
+    let present: Vec<_> = files.iter().map(|(name, ..)| name.as_str()).collect();
     assert_eq!(listed, present, "the {target} manifest and corpus diverge");
 
     // Each file's bytes hash exactly to its frozen digest name.
@@ -622,9 +620,8 @@ mod replay_tests {
   /// Replays one input exactly once through the persisted target.
   #[test]
   fn persisted_corpus_replays_in_filename_order() {
-    for (name, path, bytes) in corpus_files("persisted_decode") {
+    for (_, _, bytes) in corpus_files("persisted_decode") {
       super::persisted_decode(&bytes);
-      let _ = (name, path);
     }
   }
 
@@ -633,9 +630,8 @@ mod replay_tests {
   /// inside the adapter, malformed entries stay typed rejections.
   #[test]
   fn reconcile_corpus_replays_in_filename_order() {
-    for (name, path, bytes) in corpus_files("reconcile_decode") {
+    for (_, _, bytes) in corpus_files("reconcile_decode") {
       let _ = super::reconcile_decode(&bytes);
-      let _ = (name, path);
     }
   }
 
@@ -644,8 +640,7 @@ mod replay_tests {
   #[test]
   fn selector_corpus_replays_in_filename_order() {
     for (name, path, bytes) in corpus_files("selector") {
-      let canonical = super::selector_parse(&bytes);
-      if let Some(canonical) = canonical {
+      if let Some(canonical) = super::selector_parse(&bytes) {
         assert!(
           !canonical.is_empty(),
           "selector corpus entry {name} ({}) parsed to an empty canonical form",
@@ -659,9 +654,8 @@ mod replay_tests {
   /// target.
   #[test]
   fn admission_corpus_replays_in_filename_order() {
-    for (name, path, bytes) in corpus_files("admission") {
+    for (_, _, bytes) in corpus_files("admission") {
       super::admission(&bytes);
-      let _ = (name, path);
     }
   }
 
@@ -669,9 +663,8 @@ mod replay_tests {
   /// state-machine target.
   #[test]
   fn feature_selection_corpus_replays_in_filename_order() {
-    for (name, path, bytes) in corpus_files("feature_selection") {
+    for (_, _, bytes) in corpus_files("feature_selection") {
       let _ = super::feature_selection(&bytes);
-      let _ = (name, path);
     }
   }
 
@@ -679,9 +672,8 @@ mod replay_tests {
   /// target.
   #[test]
   fn routing_corpus_replays_in_filename_order() {
-    for (name, path, bytes) in corpus_files("routing") {
+    for (_, _, bytes) in corpus_files("routing") {
       let _ = super::routing(&bytes);
-      let _ = (name, path);
     }
   }
 }

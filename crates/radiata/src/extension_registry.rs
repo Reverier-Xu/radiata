@@ -265,17 +265,6 @@ impl ExtensionRegistry {
     Ok(self)
   }
 
-  /// Registers one transport implementation under a scheme name.
-  /// Test-only: the default path owns the builtin registrations in
-  /// production.
-  #[cfg(test)]
-  pub(crate) fn register_named_transport(
-    &mut self, name: TransportName, value: Arc<dyn Transport>,
-  ) -> Result<&mut Self> {
-    self.transports.register_named_transport(name, value)?;
-    Ok(self)
-  }
-
   /// Resolves one endpoint's scheme name through the map: the builtin
   /// transports and every caller-registered transport provider merge
   /// into one resolution namespace, and a name that resolves to nothing
@@ -283,13 +272,6 @@ impl ExtensionRegistry {
   /// syntactic and registry-free).
   pub(crate) fn resolve_transport(&self, name: &TransportName) -> Result<Arc<dyn Transport>> {
     self.transports.resolve_transport(name)
-  }
-
-  /// The registered transport for one scheme name. Test-only: production
-  /// resolves through [`Self::resolve_transport`].
-  #[cfg(test)]
-  pub(crate) fn transport(&self, name: &TransportName) -> Option<&Arc<dyn Transport>> {
-    self.transports.transport(name)
   }
 
   /// The routing map: next-hop and stream routing policy resolution.

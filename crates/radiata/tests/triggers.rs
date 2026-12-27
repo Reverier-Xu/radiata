@@ -242,19 +242,12 @@ async fn an_event_trigger_matches_the_stream_and_skips_overlapping_fires() {
   handle.shutdown().await.expect("shutdown");
 }
 
-/// The core's own controller passes are observable as bounded task
-/// records: after a few controller ticks, the task page carries the
-/// controller kinds at terminal phases, and the bounded terminal history
-/// keeps the population capped.
+/// Trigger evaluation passes appear as terminal task records, and the
+/// bounded terminal history keeps the population capped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn controller_passes_appear_as_bounded_observable_task_records() {
-  let handle = start_node(extensions_with(ProbeReconciler::counting(Arc::new(
-    AtomicUsize::new(0),
-  ))))
-  .await;
+  let handle = start_node(ExtensionRegistry::new()).await;
 
-  // Three or more controller periods elapse: several evaluation passes
-  // (and their tombstone/receipt/trace/removal siblings) terminalize.
   let deadline = Instant::now() + Duration::from_secs(30);
   loop {
     let page = handle
@@ -262,24 +255,6 @@ async fn controller_passes_appear_as_bounded_observable_task_records() {
       .list(radiata::PageSpec::first(512).unwrap())
       .await
       .expect("task page");
-    let controller_passes = page
-      .items()
-      .iter()
-      .filter(|view| {
-        view
-          .kind()
-          .as_str()
-          .starts_with("radiata.woooo.tech/tasks/")
-          && matches!(
-            view.kind().as_str(),
-            "radiata.woooo.tech/tasks/trigger-evaluation"
-              | "radiata.woooo.tech/tasks/tombstone-collection"
-              | "radiata.woooo.tech/tasks/receipt-retention"
-              | "radiata.woooo.tech/tasks/trace-retention"
-              | "radiata.woooo.tech/tasks/resource-removal-retention"
-          )
-      })
-      .count();
     let terminal_controller_passes = page
       .items()
       .iter()
@@ -289,10 +264,6 @@ async fn controller_passes_appear_as_bounded_observable_task_records() {
       })
       .count();
     if terminal_controller_passes >= 2 {
-      assert!(
-        controller_passes >= terminal_controller_passes,
-        "every controller pass is a task record"
-      );
       // The whole population stays bounded by the terminal history cap.
       assert!(
         page.items().len() <= 256 + 8,

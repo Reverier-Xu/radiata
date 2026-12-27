@@ -121,7 +121,6 @@ struct ScriptedKeyInner {
   delete_script: Mutex<VecDeque<DeleteScript>>,
   create_script: Mutex<VecDeque<CreateScript>>,
   reconcile_unknowns: Mutex<usize>,
-  public_key_override: Mutex<Option<PublicKey>>,
   next_handle: AtomicUsize,
 }
 
@@ -200,7 +199,6 @@ impl ScriptedKeys {
         delete_script: Mutex::new(VecDeque::new()),
         create_script: Mutex::new(VecDeque::new()),
         reconcile_unknowns: Mutex::new(0),
-        public_key_override: Mutex::new(None),
         next_handle: AtomicUsize::new(base as usize),
       }),
     })
@@ -219,7 +217,6 @@ impl ScriptedKeys {
         delete_script: Mutex::new(VecDeque::new()),
         create_script: Mutex::new(VecDeque::new()),
         reconcile_unknowns: Mutex::new(0),
-        public_key_override: Mutex::new(None),
         next_handle: AtomicUsize::new(0),
       }),
     }
@@ -244,12 +241,6 @@ impl ScriptedKeys {
 
   pub(crate) fn push_create_script(&self, script: CreateScript) {
     self.inner.create_script.lock().unwrap().push_back(script);
-  }
-
-  /// Sets the key returned by `public_key` regardless of the stored handle,
-  /// for public-key mismatch tests.
-  pub(crate) fn set_public_key_override(&self, key: PublicKey) {
-    *self.inner.public_key_override.lock().unwrap() = Some(key);
   }
 
   /// Makes the next `count` reconciliation calls report `Unknown`.
@@ -415,23 +406,19 @@ impl KeyProvider for ScriptedKeys {
     self
       .inner
       .push_call(KeyCall::PublicKey(handle.expose_provider_handle().to_vec()));
-    let override_key = self.inner.public_key_override.lock().unwrap().clone();
-    let result = match &override_key {
-      Some(key) => Ok(key.clone()),
-      None => self
-        .inner
-        .records
-        .lock()
-        .unwrap()
-        .get(handle.expose_provider_handle())
-        .map(ScriptedSigningKey::public_key)
-        .ok_or_else(|| {
-          Error::provider(
-            ProviderErrorKind::Internal,
-            ProviderErrorContext::KeyPublicKey,
-          )
-        }),
-    };
+    let result = self
+      .inner
+      .records
+      .lock()
+      .unwrap()
+      .get(handle.expose_provider_handle())
+      .map(ScriptedSigningKey::public_key)
+      .ok_or_else(|| {
+        Error::provider(
+          ProviderErrorKind::Internal,
+          ProviderErrorContext::KeyPublicKey,
+        )
+      });
     Box::pin(async move { result })
   }
 

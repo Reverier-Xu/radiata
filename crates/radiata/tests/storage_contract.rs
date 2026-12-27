@@ -85,6 +85,10 @@ fn ephemeral_metadata_relaxes_only_durability() {
     requirements.required_durability(),
     DurabilityLevel::Ephemeral
   );
+  assert!(requirements.requires_conditional_batch());
+  assert!(requirements.requires_ordered_scan());
+  assert!(requirements.requires_reconciliation());
+  assert!(requirements.requires_exclusive_lifetime_lock());
   for level in [
     DurabilityLevel::Ephemeral,
     DurabilityLevel::ProcessCrashAtomic,

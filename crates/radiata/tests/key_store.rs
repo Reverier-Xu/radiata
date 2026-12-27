@@ -266,13 +266,14 @@ async fn torn_create_states_resolve_by_evidence() {
   // Crash between the marker and the key file: provably nothing
   // landed, so reconciliation reports Absent and the next create
   // mints a usable key.
-  fs::create_dir_all(dir.path()).unwrap();
-  fs::write(artifact_path(dir.path(), &handle, ".intent"), INTENT_MINT).unwrap();
+  let intent_path = artifact_path(dir.path(), &handle, ".intent");
+  fs::write(&intent_path, INTENT_MINT).unwrap();
   assert!(matches!(
     store.reconcile_create(&operation).await.unwrap(),
     KeyCreateState::Absent
   ));
   let (handle, key) = assert_present(store.create_key(&operation).await.unwrap());
+  assert!(!intent_path.exists(), "restart must consume the marker");
   assert_eq!(key, public_key_of(&read_seed(dir.path(), &handle)));
 
   // Crash after the key file but before the marker cleanup: the full
@@ -312,6 +313,10 @@ async fn torn_create_states_resolve_by_evidence() {
     KeyDeleteState::Present
   ));
   assert!(matches!(
+    store.reconcile_delete(&operation, &handle).await.unwrap(),
+    KeyDeleteState::Absent
+  ));
+  assert!(matches!(
     store.create_key(&operation).await.unwrap(),
     KeyCreateState::Present(_)
   ));
@@ -340,6 +345,16 @@ async fn torn_delete_states_resolve_by_evidence() {
   assert!(matches!(
     store.delete(&operation, &handle).await.unwrap(),
     KeyDeleteState::Present
+  ));
+
+  assert!(!artifact_path(dir.path(), &handle, ".intent").exists());
+  assert!(matches!(
+    store.reconcile_delete(&operation, &handle).await.unwrap(),
+    KeyDeleteState::Absent
+  ));
+  assert!(matches!(
+    store.delete(&operation, &handle).await.unwrap(),
+    KeyDeleteState::Absent
   ));
 
   // Crash after the removal, before the marker cleanup.

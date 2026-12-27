@@ -174,7 +174,6 @@ struct Shared {
 #[derive(Debug, Default)]
 struct Inner {
   lanes: BTreeMap<TraceId, Lane>,
-  starts: BTreeMap<TraceId, Instant>,
   arrivals: BTreeMap<TraceId, Instant>,
   decisions: BTreeMap<TraceId, Vec<Decision>>,
   reply_decisions: BTreeMap<TraceId, Vec<Decision>>,
@@ -193,15 +192,6 @@ impl Shared {
 
   fn mark(&self, trace: &TraceId, lane: Lane) {
     self.inner.lock().unwrap().lanes.insert(trace.clone(), lane);
-  }
-
-  fn begin(&self, trace: &TraceId) {
-    self
-      .inner
-      .lock()
-      .unwrap()
-      .starts
-      .insert(trace.clone(), Instant::now());
   }
 
   fn record_decision(&self, lane: Lane, trace: &TraceId, decision: Decision) {
@@ -834,13 +824,16 @@ async fn send_one(
   let trace = stream.trace_id().clone();
   shared.mark(&trace, lane);
   let started = Instant::now();
-  shared.begin(&trace);
-  let outcome = tokio::time::timeout(ACK_TIMEOUT, stream.send_sync(one_chunk_body())).await;
+  let outcome = tokio::time::timeout(ACK_TIMEOUT, stream.send_sync(one_chunk_body()))
+    .await
+    .unwrap_or_else(|_| {
+      panic!("send {origin}->{destination} with budget {budget} timed out after {ACK_TIMEOUT:?}")
+    });
   let ack_latency = started.elapsed();
   let decisions = shared.decisions_of(&trace);
   let successful_walk = decisions.iter().all(|decision| decision.chosen.is_some());
   match outcome {
-    Ok(Ok(ack)) => {
+    Ok(ack) => {
       assert_eq!(
         ack.destination(),
         &target,
@@ -857,19 +850,10 @@ async fn send_one(
         hops: successful_walk.then_some(decisions.len() + 1),
       }
     }
-    Ok(Err(error)) => Attempt {
+    Err(error) => Attempt {
       trace,
       delivered: false,
       kind: Some(error.kind()),
-      ack: ack_latency,
-      e2e: None,
-      decisions: decisions.len(),
-      hops: None,
-    },
-    Err(_) => Attempt {
-      trace,
-      delivered: false,
-      kind: Some(ErrorKind::StreamInterrupted),
       ack: ack_latency,
       e2e: None,
       decisions: decisions.len(),
@@ -1718,7 +1702,6 @@ async fn run_failure_cells(
       .unwrap();
     let trace = stream.trace_id().clone();
     shared.mark(&trace, Lane::Reply);
-    shared.begin(&trace);
     let ack = stream.send_sync(one_chunk_body()).await;
     assert!(
       ack.is_ok(),

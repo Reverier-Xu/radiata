@@ -1077,70 +1077,10 @@ mod tests {
   use std::sync::Arc;
 
   use super::{
-    StoreEntry, StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreRevision,
-    StoreTransaction, StoreValue,
+    StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreRevision, StoreTransaction,
+    StoreValue,
   };
   use crate::{Digest, QualifiedTag, TransactionId};
-
-  /// The `StoreScan` to `BoxStream` converter preserves
-  /// order, items, end-of-scan, and the typed error, matching an explicit
-  /// `next()` loop exactly.
-  #[tokio::test]
-  async fn store_scan_stream_matches_next_loop_parity() {
-    use futures_util::StreamExt;
-
-    #[derive(Debug)]
-    struct ScriptedScan {
-      items: std::vec::IntoIter<crate::Result<Option<StoreEntry>>>,
-    }
-
-    impl crate::provider::StoreScan for ScriptedScan {
-      fn next<'a>(&'a mut self) -> crate::BoxFuture<'a, crate::Result<Option<StoreEntry>>> {
-        Box::pin(async move { self.items.next().unwrap_or(Ok(None)) })
-      }
-    }
-
-    let namespace =
-      StoreNamespace::new(QualifiedTag::parse("radiata.woooo.tech/metadata/scan-parity").unwrap());
-    let entry = |index: u8| {
-      StoreEntry::new(
-        namespace.clone(),
-        StoreKey::new(Arc::from(&[index][..])),
-        StoreValue::new(Arc::from(&[index][..])),
-      )
-    };
-    let expected = [entry(1), entry(2), entry(3)];
-
-    let scan = Box::new(ScriptedScan {
-      items: vec![
-        Ok(Some(expected[0].clone())),
-        Ok(Some(expected[1].clone())),
-        Ok(Some(expected[2].clone())),
-        Ok(None),
-      ]
-      .into_iter(),
-    });
-    let collected: Vec<StoreEntry> = super::store_scan_stream(scan)
-      .collect::<Vec<crate::Result<StoreEntry>>>()
-      .await
-      .into_iter()
-      .collect::<crate::Result<Vec<_>>>()
-      .unwrap();
-    assert_eq!(collected, expected);
-
-    // A typed error surfaces as an item in place and ends nothing early.
-    let scan = Box::new(ScriptedScan {
-      items: vec![
-        Ok(Some(entry(9))),
-        Err(crate::Error::internal("scan parity")),
-      ]
-      .into_iter(),
-    });
-    let mut stream = super::store_scan_stream(scan);
-    assert_eq!(stream.next().await.unwrap().unwrap(), entry(9));
-    let error = stream.next().await.unwrap().unwrap_err();
-    assert_eq!(error.kind(), crate::ErrorKind::Internal);
-  }
 
   #[test]
   fn core_store_transaction_digest_is_canonical_and_redacted() {

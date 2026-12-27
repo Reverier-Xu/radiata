@@ -1784,10 +1784,6 @@ mod receipt_retention_tests {
     time::{Duration, UNIX_EPOCH},
   };
 
-  // The only caller is the unix-gated overflow test below: the JSON lane it
-  // rides compiles out on Windows, so the import must too.
-  #[cfg(unix)]
-  use super::encode_anchor_value;
   use super::{
     ACTIVE_MARKER_VALUE, FORGOTTEN_MARKER_VALUE, MetadataStore, RETENTION_SWEEP_BOUND,
     ReceiptCleanupOutcome, ReceiptIdentity, ReceiptReferenceChange, ReceiptReferenceToken,
@@ -1927,46 +1923,42 @@ mod receipt_retention_tests {
     assert!(!report.remaining(), "the population is fully drained");
   }
 
-  /// Regression: one anchor whose retention deadline overflows the clock
-  /// domain must not wedge the sweep. The scan reads the same verdict as
-  /// the cleanup state machine (retained, not due) and skips the entry
-  /// while still advancing the cursor, so the good anchor behind it is
-  /// collected and a second pass resumes at that position.
-  #[cfg(unix)]
   #[tokio::test]
-  async fn retention_sweep_skips_an_overflowing_anchor_and_still_advances() {
+  async fn retention_sweep_skips_unusable_anchors_and_still_advances() {
     let factory = Arc::new(ReferenceFactory::new(required_capabilities()));
     let clock = Arc::new(ManualClock::new(UNIX_EPOCH + Duration::from_secs(100)));
     let store = open_engine(&factory, Duration::from_secs(10), Arc::clone(&clock)).await;
-
-    // The good anchor: a real receipt anchored through the cleanup state
-    // machine. Its key sorts before the overflowing anchor's.
-    commit_and_anchor(&store, 1).await;
-
-    // The overflowing anchor: anchored at the last representable
-    // instant, so anchored_at + retention leaves the clock domain.
-    let overflow_id = transaction_id(2);
-    let overflow_key = eligibility_anchor_key(&overflow_id).unwrap();
-    let overflow_value = encode_anchor_value(
-      UNIX_EPOCH + Duration::from_secs(i64::MAX as u64),
-      &Digest::from_bytes([7; 32]),
-    );
-    let snapshot = store.snapshot().await.unwrap();
-    let prepared = prepare_internal_transaction(
-      overflow_id,
-      snapshot.revision().clone(),
-      vec![StoreOperation::Put {
-        namespace: internal_namespace().unwrap(),
-        key: overflow_key.clone(),
-        expected: StoreExpectation::Absent,
-        value: StoreValue::new(Arc::from(overflow_value.clone())),
-      }],
-    )
-    .unwrap();
-    drop(snapshot);
-    committed(store.commit(prepared).await.unwrap());
-
-    // Every deadline has passed at this clock except the overflowing one.
+    let namespace = internal_namespace().unwrap();
+    let skipped = [
+      (transaction_id(1), vec![0xFF, 0x00]),
+      // Adding the retention interval to this instant overflows the clock.
+      #[cfg(unix)]
+      (
+        transaction_id(2),
+        super::encode_anchor_value(
+          UNIX_EPOCH + Duration::from_secs(i64::MAX as u64),
+          &Digest::from_bytes([7; 32]),
+        ),
+      ),
+    ];
+    for (id, bytes) in &skipped {
+      let snapshot = store.snapshot().await.unwrap();
+      let prepared = prepare_internal_transaction(
+        id.clone(),
+        snapshot.revision().clone(),
+        vec![StoreOperation::Put {
+          namespace: namespace.clone(),
+          key: eligibility_anchor_key(id).unwrap(),
+          expected: StoreExpectation::Absent,
+          value: StoreValue::new(Arc::from(bytes.as_slice())),
+        }],
+      )
+      .unwrap();
+      drop(snapshot);
+      committed(store.commit(prepared).await.unwrap());
+    }
+    // The real receipt sorts after the entries the scan must skip.
+    commit_and_anchor(&store, 3).await;
     clock.set(UNIX_EPOCH + Duration::from_secs(200));
 
     let report = store.apply_receipt_retention().await.unwrap();
@@ -1977,14 +1969,15 @@ mod receipt_retention_tests {
     );
     assert!(!report.remaining(), "the scan ran to its natural end");
 
-    // The bad entry is skipped, never deleted or mistaken for a fault.
     let snapshot = store.snapshot().await.unwrap();
-    let stored = snapshot
-      .get(&internal_namespace().unwrap(), &overflow_key)
-      .await
-      .unwrap()
-      .expect("the overflowing anchor row stays");
-    assert_eq!(stored.as_bytes(), overflow_value.as_slice());
+    for (id, bytes) in &skipped {
+      let stored = snapshot
+        .get(&namespace, &eligibility_anchor_key(id).unwrap())
+        .await
+        .unwrap()
+        .expect("skipped anchors stay intact");
+      assert_eq!(stored.as_bytes(), bytes.as_slice());
+    }
     drop(snapshot);
 
     // The scan reached its natural end, so the cursor reset; the second
@@ -1995,55 +1988,6 @@ mod receipt_retention_tests {
     assert!(
       !report.remaining(),
       "a second pass makes progress instead of wedging"
-    );
-  }
-
-  /// The other half of the scan's skip policy: a corrupt anchor *value* is
-  /// skipped exactly like an overflowing deadline, the sweep completes, and
-  /// a good anchor before it is still collected. Without the per-entry skip
-  /// the decode error would abort the pass before the cursor advanced.
-  #[tokio::test]
-  async fn retention_sweep_skips_an_undecodable_anchor_value() {
-    let factory = Arc::new(ReferenceFactory::new(required_capabilities()));
-    let clock = Arc::new(ManualClock::new(UNIX_EPOCH + Duration::from_secs(100)));
-    let store = open_engine(&factory, Duration::from_secs(10), Arc::clone(&clock)).await;
-    commit_and_anchor(&store, 1).await;
-
-    let corrupt_id = transaction_id(2);
-    let corrupt_key = eligibility_anchor_key(&corrupt_id).unwrap();
-    let snapshot = store.snapshot().await.unwrap();
-    let prepared = prepare_internal_transaction(
-      corrupt_id,
-      snapshot.revision().clone(),
-      vec![StoreOperation::Put {
-        namespace: internal_namespace().unwrap(),
-        key: corrupt_key.clone(),
-        expected: StoreExpectation::Absent,
-        value: StoreValue::new(Arc::from(vec![0xFF_u8, 0x00])),
-      }],
-    )
-    .unwrap();
-    drop(snapshot);
-    committed(store.commit(prepared).await.unwrap());
-
-    clock.set(UNIX_EPOCH + Duration::from_secs(200));
-    let report = store.apply_receipt_retention().await.unwrap();
-    assert_eq!(
-      report.forgotten(),
-      1,
-      "the good anchor is collected despite the corrupt value behind it"
-    );
-    assert!(!report.remaining(), "the scan reached its natural end");
-
-    // The corrupt row is skipped, never deleted or mistaken for a fault.
-    let snapshot = store.snapshot().await.unwrap();
-    assert!(
-      snapshot
-        .get(&internal_namespace().unwrap(), &corrupt_key)
-        .await
-        .unwrap()
-        .is_some(),
-      "the corrupt anchor row stays"
     );
   }
 
