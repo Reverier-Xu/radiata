@@ -56,9 +56,8 @@ mod view;
 #[doc(hidden)]
 pub mod fuzz_adapters;
 
-/// Behavioral wire-compatibility checks. Test-only: the frozen node
-/// descriptor pin and the fail-closed assertions; the production
-/// wire/record encoders stay the single owners of their formats.
+/// Behavioral checks for unsupported versions and trace decoding. The
+/// production wire and record encoders own their formats.
 #[cfg(test)]
 mod compatibility;
 

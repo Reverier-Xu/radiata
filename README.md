@@ -141,8 +141,8 @@ admitted. The peer-trust model asks the deployment for three guarantees:
 2. **Cleanup checkpoints are issued only against a fully converged cluster.** Every node must be
    online and reachable, and node wall clocks must agree within one second: the checkpoint is a
    wall-clock watermark, and the tombstone stamps it collects are written by each subject's own
-   clock. radiata uses UNIX timestamps exclusively — there is no timezone or local-time semantics
-   anywhere in the crate — so clock agreement, not timezone configuration, is the deployment's
+   clock. Checkpoints use UNIX timestamps, independent of the timezone used to evaluate local
+   trigger schedules. Clock agreement, not timezone configuration, is the deployment's
    obligation. Deviating degrades to metadata hygiene for key-dead subjects, never to security
    failures.
 3. **Cleaned subjects stay decommissioned until their evidence is collected.** A `cleanup_node`
@@ -186,11 +186,10 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-features --locked
 ```
 
-Source-level invariants run as ordinary unit tests next to the code they pin (the built-in tag
-inventory's owner-source scan, the pending-store namespace and singleton-key exactness). The
-public API surface anchors are `tests/public_abi.rs`, an `#[ignore]`d test the dedicated CI
-`abi` job runs against the `cargo-public-api` rendering: superseded exports must never return
-and no implementation type may leak into the public surface. Only tool-dependent and long-running
+Unit tests live next to the code they exercise. Integration tests use the public API from
+outside the library. The dedicated CI `abi` job runs the ignored `tests/public_abi.rs` check
+against the `cargo-public-api` rendering to detect implementation types leaking into public
+signatures. Only tool-dependent and long-running
 lanes stay as scripts: `scripts/verify-soak.sh`,
 `scripts/verify-evidence-validator.sh`, `scripts/verify-decoder-fuzz.sh`,
 `scripts/verify-state-fuzz.sh`, `scripts/verify-simulation-artifacts.sh`, and

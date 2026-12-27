@@ -7,7 +7,7 @@ publish      = false
 rust-version = { workspace = true }
 version      = { workspace = true }
 
-[dependencies]
+[dev-dependencies]
 radiata              = { path = "../radiata" }
 radiata-test-support = { workspace = true }
 sha2                 = "0.11"

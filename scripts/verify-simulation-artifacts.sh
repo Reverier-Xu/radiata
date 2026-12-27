@@ -12,12 +12,6 @@ if (($# != 0)); then
 fi
 
 cargo test --locked --workspace --all-features simulation_failure_artifact_security
-cargo test \
-  --locked \
-  --lib \
-  'simulation::artifact::tests::simulation_failure_artifact_security_simulation_matches_golden_fixture' \
-  -- \
-  --exact
 cargo \
   --config 'env.RADIATA_SIM_SEED.value="4242"' \
   --config 'env.RADIATA_SIM_SEED.force=true' \

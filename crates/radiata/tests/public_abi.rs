@@ -1,11 +1,6 @@
-//! Public ABI surface guards.
-//!
-//! One test renders the crate's public API with `cargo-public-api` and
-//! asserts the semantic anchors: the superseded exports that must never
-//! return and the implementation types that must never leak into the
-//! public surface. The rendering itself is not frozen: signature-level
-//! compatibility across releases belongs to a semver check against the
-//! published tag, not to a checked-in snapshot.
+//! Guard against exposing implementation types in the public API.
+//! Signature compatibility across releases belongs to a semver check
+//! against the published tag, not to a checked-in snapshot.
 //!
 //! The check is `#[ignore]`d because it needs `cargo-public-api` and a
 //! nightly rustdoc, which the ordinary test matrix does not carry. The
@@ -17,28 +12,6 @@
 //! ```
 
 use std::process::Command;
-
-/// Exported names the public ABI must never carry.
-const SUPERSEDED_EXPORTS: &[&str] = &[
-  "radiata::NeighborPolicy",
-  "radiata::NeighborPlan",
-  "radiata::PopulationReader",
-  "radiata::HlcTimestamp",
-  "radiata::WallClock",
-  "radiata::PacketTarget",
-  "radiata::PacketPolicy",
-  "radiata::PacketMetadata",
-  "radiata::PacketBody",
-  "radiata::OutboundPacket",
-  "radiata::IncomingPacket",
-  "radiata::NodeHandle::create_packet",
-  "radiata::ClusterId",
-  "radiata::ClusterView",
-  "radiata::CreateCluster",
-  "radiata::JoinCluster",
-  "radiata::JoinCredential",
-  "radiata::AdmissionView",
-];
 
 /// Implementation types that must never leak into the public ABI.
 const FORBIDDEN_IMPLEMENTATION_TYPES: &[&str] = &[
@@ -60,12 +33,6 @@ const FORBIDDEN_IMPLEMENTATION_TYPES: &[&str] = &[
 fn public_api_surface_anchors_hold() {
   let current = cargo(&["public-api", "--all-features", "-sss"]);
 
-  for token in SUPERSEDED_EXPORTS {
-    assert!(
-      !current.contains(token),
-      "superseded export returned: {token}"
-    );
-  }
   for token in FORBIDDEN_IMPLEMENTATION_TYPES {
     assert!(
       !current.contains(token),

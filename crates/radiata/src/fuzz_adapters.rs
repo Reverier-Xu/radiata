@@ -301,134 +301,133 @@ pub fn admission(input: &[u8]) {
   let Ok(runtime) = runtime else {
     return;
   };
-  runtime
-    .block_on(async move {
-      let (_reference, factory) = fresh_reference();
-      let keys = ScriptedKeys::full();
-      let entropy = SharedArc::new(SequenceEntropy::default());
-      let context = SharedArc::new(match open_context(&factory, &keys, &entropy).await {
-        Ok(context) => context,
-        // A fixture failure is an environment error, not an input
-        // finding: skip the run.
-        Err(_) => return Ok::<(), Error>(()),
-      });
-      if ensure_self_binding(&context, entropy.as_ref())
-        .await
-        .is_err()
-      {
-        return Ok(());
-      }
-      let mut last: Option<(MergeProposal, MergeGrant)> = None;
-      for pair in input.chunks(2) {
-        let op = admission_op(pair[0]);
-        let subject_index = u64::from(pair.get(1).copied().unwrap_or(0)) % 4;
-        match op {
-          AdmissionOp::Propose => {
-            let (Some(generation), Some(merge_id)) = (
-              GenerationId::generate(entropy.as_ref()).ok(),
-              MergeId::generate(entropy.as_ref()).ok(),
-            ) else {
-              return Ok(());
+  runtime.block_on(async move {
+    let (_reference, factory) = fresh_reference();
+    let keys = ScriptedKeys::full();
+    let entropy = SharedArc::new(SequenceEntropy::default());
+    let context = SharedArc::new(match open_context(&factory, &keys, &entropy).await {
+      Ok(context) => context,
+      // A fixture failure is an environment error, not an input
+      // finding: skip the run.
+      Err(_) => return,
+    });
+    if ensure_self_binding(&context, entropy.as_ref())
+      .await
+      .is_err()
+    {
+      return;
+    }
+    let mut last: Option<(MergeProposal, MergeGrant)> = None;
+    for pair in input.chunks(2) {
+      let op = admission_op(pair[0]);
+      let subject_index = u64::from(pair.get(1).copied().unwrap_or(0)) % 4;
+      match op {
+        AdmissionOp::Propose => {
+          let (Some(generation), Some(merge_id)) = (
+            GenerationId::generate(entropy.as_ref()).ok(),
+            MergeId::generate(entropy.as_ref()).ok(),
+          ) else {
+            return;
+          };
+          let proposal = MergeProposal::new(
+            node(u128::from(subject_index) + 1_000),
+            crate::identity::testing::scripted_public_key(subject_index),
+            generation,
+            merge_id,
+          );
+          match commit_merge(&context, &keys.as_provider(), entropy.as_ref(), &proposal).await {
+            Ok(grant) => {
+              // The grant must verify against the issuer key and the
+              // state machine reports the exact triple consumed.
+              grant
+                .verify(context.identity().public_key())
+                .unwrap_or_else(|error| panic!("the committed grant must verify: {error:?}"));
+              match merge_state(&context, &proposal).await {
+                Ok(MergeState::Consumed(_, existing)) if *existing == grant => {}
+                other => panic!("admission state diverged after commit: {other:?}"),
+              }
+              last = Some((proposal, grant));
+            }
+            Err(error) => {
+              // Every failure is a typed error, never a panic.
+              let _ = error.kind();
+            }
+          }
+        }
+        AdmissionOp::Replay => {
+          if let Some((proposal, grant)) = &last {
+            let replayed =
+              commit_merge(&context, &keys.as_provider(), entropy.as_ref(), proposal).await;
+            match replayed {
+              Ok(existing) if existing == *grant => {}
+              _ => panic!("replay of a consumed admission diverged"),
+            }
+          }
+        }
+        AdmissionOp::DoubleBook => {
+          if let Some((proposal, grant)) = &last {
+            // Re-admission: same (generation, subject) pair, fresh
+            // merge id. The committed grant returns idempotently.
+            let Some(merge_id) = MergeId::generate(entropy.as_ref()).ok() else {
+              return;
             };
-            let proposal = MergeProposal::new(
-              node(u128::from(subject_index) + 1_000),
-              crate::identity::testing::scripted_public_key(subject_index),
-              generation,
+            let rejoin = MergeProposal::new(
+              proposal.subject().clone(),
+              proposal.subject_key().clone(),
+              proposal.generation().clone(),
               merge_id,
             );
-            match commit_merge(&context, &keys.as_provider(), entropy.as_ref(), &proposal).await {
-              Ok(grant) => {
-                // The grant verifies against the issuer key and the state
-                // machine reports the exact triple consumed.
-                grant.verify(context.identity().public_key())?;
-                match merge_state(&context, &proposal).await {
-                  Ok(MergeState::Consumed(_, existing)) if *existing == grant => {}
-                  other => panic!("admission state diverged after commit: {other:?}"),
-                }
-                last = Some((proposal, grant));
-              }
+            match commit_merge(&context, &keys.as_provider(), entropy.as_ref(), &rejoin).await {
+              Ok(existing) if existing == *grant => {}
+              other => panic!("re-admission of a committed pair diverged: {other:?}"),
+            }
+            // Conflicting reuse: the same subject with another key
+            // fails closed and never disturbs the committed triple.
+            let Some(merge_id) = MergeId::generate(entropy.as_ref()).ok() else {
+              return;
+            };
+            let double = MergeProposal::new(
+              proposal.subject().clone(),
+              crate::identity::testing::scripted_public_key(subject_index + 4),
+              proposal.generation().clone(),
+              merge_id,
+            );
+            match commit_merge(&context, &keys.as_provider(), entropy.as_ref(), &double).await {
               Err(error) => {
-                // Every failure is a typed error, never a panic.
-                let _ = error.kind();
-              }
-            }
-          }
-          AdmissionOp::Replay => {
-            if let Some((proposal, grant)) = &last {
-              let replayed =
-                commit_merge(&context, &keys.as_provider(), entropy.as_ref(), proposal).await;
-              match replayed {
-                Ok(existing) if existing == *grant => {}
-                _ => panic!("replay of a consumed admission diverged"),
-              }
-            }
-          }
-          AdmissionOp::DoubleBook => {
-            if let Some((proposal, grant)) = &last {
-              // Re-admission: same (generation, subject) pair, fresh
-              // merge id. The committed grant returns idempotently.
-              let Some(merge_id) = MergeId::generate(entropy.as_ref()).ok() else {
-                return Ok(());
-              };
-              let rejoin = MergeProposal::new(
-                proposal.subject().clone(),
-                proposal.subject_key().clone(),
-                proposal.generation().clone(),
-                merge_id,
-              );
-              match commit_merge(&context, &keys.as_provider(), entropy.as_ref(), &rejoin).await {
-                Ok(existing) if existing == *grant => {}
-                other => panic!("re-admission of a committed pair diverged: {other:?}"),
-              }
-              // Conflicting reuse: the same subject with another key
-              // fails closed and never disturbs the committed triple.
-              let Some(merge_id) = MergeId::generate(entropy.as_ref()).ok() else {
-                return Ok(());
-              };
-              let double = MergeProposal::new(
-                proposal.subject().clone(),
-                crate::identity::testing::scripted_public_key(subject_index + 4),
-                proposal.generation().clone(),
-                merge_id,
-              );
-              match commit_merge(&context, &keys.as_provider(), entropy.as_ref(), &double).await {
-                Err(error) => {
-                  if error.kind() != ErrorKind::Conflict {
-                    panic!("conflicting key reuse must fail closed as Conflict: {error:?}");
-                  }
+                if error.kind() != ErrorKind::Conflict {
+                  panic!("conflicting key reuse must fail closed as Conflict: {error:?}");
                 }
-                Ok(_) => panic!("a conflicting key reuse of an admitted subject succeeded"),
               }
-              // The original admission survives the rejected attempt.
-              match merge_state(&context, proposal).await {
-                Ok(MergeState::Consumed(..)) => {}
-                _ => panic!("the rejected attempt must not disturb the committed triple"),
-              }
+              Ok(_) => panic!("a conflicting key reuse of an admitted subject succeeded"),
+            }
+            // The original admission survives the rejected attempt.
+            match merge_state(&context, proposal).await {
+              Ok(MergeState::Consumed(..)) => {}
+              _ => panic!("the rejected attempt must not disturb the committed triple"),
             }
           }
-          AdmissionOp::WrongKey => {
-            if let Some((proposal, _)) = &last {
-              let wrong = MergeProposal::new(
-                proposal.subject().clone(),
-                crate::identity::testing::scripted_public_key(subject_index + 8),
-                proposal.generation().clone(),
-                proposal.merge().clone(),
-              );
-              match commit_merge(&context, &keys.as_provider(), entropy.as_ref(), &wrong).await {
-                Err(error) => {
-                  if error.kind() != ErrorKind::Conflict {
-                    panic!("a wrong-key replay must fail closed as Conflict: {error:?}");
-                  }
+        }
+        AdmissionOp::WrongKey => {
+          if let Some((proposal, _)) = &last {
+            let wrong = MergeProposal::new(
+              proposal.subject().clone(),
+              crate::identity::testing::scripted_public_key(subject_index + 8),
+              proposal.generation().clone(),
+              proposal.merge().clone(),
+            );
+            match commit_merge(&context, &keys.as_provider(), entropy.as_ref(), &wrong).await {
+              Err(error) => {
+                if error.kind() != ErrorKind::Conflict {
+                  panic!("a wrong-key replay must fail closed as Conflict: {error:?}");
                 }
-                Ok(_) => panic!("a wrong-key replay admitted a different subject key"),
               }
+              Ok(_) => panic!("a wrong-key replay admitted a different subject key"),
             }
           }
         }
       }
-      Ok::<(), Error>(())
-    })
-    .ok();
+    }
+  });
 }
 
 /// The routing target: derived transition

@@ -8,21 +8,18 @@
 #
 # Stages:
 #   1. quality gates       tombi, nightly rustfmt, check/clippy/test across
-#                          all targets and features, locked. This includes
-#                          tests/static_invariants.rs, which carries every
-#                          source-level invariant (namespace
-#                          single-sourcing, feature gating, residue,
-#                          single-writer callers).
-#   2. public ABI freeze   the approved 0.1 rendering, pinned to
-#                          cargo-public-api 0.52.0 and a nightly rustdoc
+#                          all targets and features, locked
+#   2. public API surface anchors
+#                          excluded implementation types via cargo-public-api
+#                          and a nightly rustdoc
 #   3. evidence validator   sealed ledger negatives
 #   4. fuzz corpus replay   every reviewed corpus through the adapters
 #   5. churn soak           bounded churn plus baseline return
 #
-# The wire-compatibility golden vectors, mixed-binary interop, and the
-# simulator fault-matrix gate all run inside the quality-gates stage or the
-# CI matrix; only the tool-dependent and long-running lanes stay explicit
-# here.
+# The behavioral wire-compatibility checks, mixed-version feature interop,
+# and the simulator fault-matrix gate all run inside the quality-gates
+# stage or the CI matrix; only the tool-dependent and long-running lanes
+# stay explicit here.
 #
 # The SLO evidence is operator-run outside this launcher, and a green CI
 # run (this launcher's quality-gates stage included) is functional

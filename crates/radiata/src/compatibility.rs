@@ -2,9 +2,9 @@
 //!
 //! Each format owner's round-trip tests cover encode/decode behavior,
 //! and accidental byte changes are visible in git history. This module
-//! pins the frozen node descriptor bytes that current encoders cannot
-//! regenerate, and asserts that unsupported format versions fail closed
-//! without depending on frozen bytes.
+//! asserts that unsupported format versions fail closed and that decoded
+//! trace records preserve their exact phase and endpoints, without
+//! depending on frozen bytes.
 
 use std::sync::Arc;
 
