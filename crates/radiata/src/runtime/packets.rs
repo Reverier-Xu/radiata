@@ -215,8 +215,7 @@ impl PacketAdmission {
             kind = ?error.kind(),
             "caller-named path rejected at admission"
           );
-          self.record_route_failure(&trace_id, error.kind());
-          request.reject(ErrorKind::RouteUnavailable);
+          fail(request, error.kind());
           return Ok(None);
         }
       },
@@ -240,14 +239,8 @@ impl PacketAdmission {
             fail(request, ErrorKind::RouteUnavailable);
             return Ok(None);
           }
-          // A failed route resolution still ends the route explicitly:
-          // bounded terminal trace metadata records the resolution
-          // failure's own kind, while the caller sees the stable
-          // route-unavailable dispatch outcome (a policy's internal
-          // rejection kind is not a caller-facing ack status).
           Err(error) => {
-            self.record_route_failure(&trace_id, error.kind());
-            request.reject(ErrorKind::RouteUnavailable);
+            fail(request, error.kind());
             return Ok(None);
           }
         },
@@ -376,25 +369,20 @@ impl PacketAdmission {
       // The stream's policy deferred: the node-level route policy keeps
       // planning (the direct policy's lane: no tag is special-cased).
       None => {
-        let tag = self.route_policy.clone();
-        match resolve_plan(
+        let Some(path) = resolve_plan(
           self.extensions.routing(),
-          &tag,
+          &self.route_policy,
           trace,
           destination,
           &local,
           &peers,
           max_hops,
         )
-        .await
-        {
-          Ok(Some(path)) => path,
-          Ok(None) => {
-            tracing::warn!(tag = %tag, "configured route policy is not registered");
-            return Ok(None);
-          }
-          Err(error) => return Err(error),
-        }
+        .await?
+        else {
+          return Ok(None);
+        };
+        path
       }
     };
     validate_planned_path(&path, max_hops)?;

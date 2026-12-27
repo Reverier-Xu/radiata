@@ -1078,7 +1078,7 @@ impl RouteNextHop for DefaultNextHop {
         .min_by_key(|peer| Self::rank(view.trace(), peer))
         .cloned()
         .map(|peer| Some(vec![peer]))
-        .ok_or_else(|| Error::caller("no live peer to relay through"))
+        .ok_or_else(|| Error::route_unavailable("no live peer to relay through"))
     })
   }
 }
@@ -1338,8 +1338,7 @@ mod tests {
   /// The built-in default policy without learned topology is the
   /// trace-keyed single relay: deterministic for a given trace
   /// (order-independent), varying across fresh traces so caller retries
-  /// explore different relay paths, and failing closed with a typed
-  /// caller error when no live peer exists.
+  /// explore different relay paths. An isolated node has no route.
   #[tokio::test]
   async fn the_unlearned_default_policy_relays_one_trace_keyed_hop() {
     use super::{DefaultNextHop, NextHopView, RouteNextHop};
@@ -1398,7 +1397,7 @@ mod tests {
       remaining_hops: 4,
     };
     let error = policy.plan(view).await.unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::CallerError);
+    assert_eq!(error.kind(), ErrorKind::RouteUnavailable);
   }
 
   /// A connected destination is planned directly, and a learned path is

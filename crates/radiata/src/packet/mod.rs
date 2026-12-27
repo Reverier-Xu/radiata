@@ -354,7 +354,7 @@ impl OutboundStream {
           admission.by,
           admission.admitted_at,
         )),
-        Ok(Err(kind)) => Err(ack_error(kind)),
+        Ok(Err(kind)) => Err(Error::from_parts(kind, "packet admission")),
         Err(_) => Err(Error::stream_interrupted("packet stream")),
       }
     })
@@ -856,24 +856,6 @@ impl RouteRecord {
       bytes_forwarded: self.bytes_forwarded,
       updated_at: self.updated_at,
     }
-  }
-}
-
-/// Maps one admission-outcome kind back to the typed error a synchronous
-/// sender observes. Two sources feed it: the wire ack status's own kinds
-/// (`AckStatus::to_kind` yields unsupported, overloaded, or
-/// stream-interrupted) and the local pre-admission rejections the pump
-/// reports before any frame moves (route-unavailable, shutting-down, and
-/// a selector or policy's own kind). The four kinds mapped explicitly
-/// keep their typed error; every other kind fails closed as an internal
-/// error and never reads as a stream interruption.
-pub(crate) fn ack_error(kind: ErrorKind) -> Error {
-  match kind {
-    ErrorKind::Unsupported => Error::unsupported("packet protocol"),
-    ErrorKind::Overloaded => Error::overloaded("packet admission"),
-    ErrorKind::RouteUnavailable => Error::route_unavailable("packet route"),
-    ErrorKind::StreamInterrupted => Error::stream_interrupted("packet stream"),
-    _ => Error::internal("packet ack status"),
   }
 }
 

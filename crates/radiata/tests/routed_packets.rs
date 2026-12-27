@@ -790,8 +790,21 @@ async fn a_registered_stream_routing_policy_delivers_along_its_chain() {
   }
   let delivered_before_failure = nodes[3].collector.packets.lock().unwrap().len();
 
-  // The empty-table lane: the same policy shape over a table with no
-  // entries plans nothing, so the route fails typed at admission.
+  // A stream policy is resolved at admission, not at open_stream.
+  let missing = RoutingPolicy::parse("example.com/route-policies/unregistered").unwrap();
+  let packet = nodes[0]
+    .handle
+    .open_stream(
+      StreamTarget::Exact(nodes[3].id().clone()),
+      protocol.clone(),
+      StreamPolicy::new(missing, 8).unwrap(),
+      StreamMetadata::new(),
+    )
+    .unwrap();
+  let error = packet.send_sync(vec_body(&[b"missing"])).await.unwrap_err();
+  assert_eq!(error.kind(), ErrorKind::InvalidInput);
+
+  // A registered policy's own typed error reaches the caller unchanged.
   let empty_policy = StreamPolicy::new(
     RoutingPolicy::from(QualifiedTag::parse(EMPTY_POLICY_TAG).unwrap()),
     8,
@@ -807,7 +820,7 @@ async fn a_registered_stream_routing_policy_delivers_along_its_chain() {
     )
     .unwrap();
   let error = packet.send_sync(vec_body(&[b"never"])).await.unwrap_err();
-  assert_eq!(error.kind(), ErrorKind::RouteUnavailable);
+  assert_eq!(error.kind(), ErrorKind::Unsupported);
   assert_eq!(
     nodes[3].collector.packets.lock().unwrap().len(),
     delivered_before_failure,
@@ -1510,7 +1523,7 @@ async fn invalid_caller_paths_are_rejected() {
   )
   .unwrap();
   let error = packet.send_sync(vec_body(&[b"unknown"])).await.unwrap_err();
-  assert_eq!(error.kind(), ErrorKind::RouteUnavailable);
+  assert_eq!(error.kind(), ErrorKind::NotFound);
 
   // A first hop without a live session fails at admission: the origin can
   // only hand the frame to a node it holds a session with.
