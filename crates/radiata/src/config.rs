@@ -483,6 +483,11 @@ impl NodeConfig {
   /// keep a k-hop attempt's latency predictable
   /// at `k *` this budget. Without a budget at all a stuck hop would hang
   /// to the transitive liveness bound of the sessions on the path.
+  ///
+  /// A timed-out relay releases its admission slot immediately, but its
+  /// trace ID remains reserved on that session until the late ACK arrives.
+  /// If too many ACKs go missing, the node retires that session, interrupting
+  /// its remaining streams rather than attributing old ACKs to new opens.
   pub fn with_relay_hop_deadline(mut self, value: Duration) -> Result<Self> {
     value.zero_checked("relay hop deadline")?;
     self.relay_hop_deadline = value;

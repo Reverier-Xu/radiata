@@ -87,7 +87,32 @@ impl Drop for Reservation {
       self.state.count.fetch_sub(1, Ordering::Relaxed);
       self.state.bytes.fetch_sub(bytes, Ordering::Relaxed);
       self.state.audit_removed.fetch_add(1, Ordering::Relaxed);
+      self.state.released.notify_one();
     }
+  }
+}
+
+/// An accounted frame that is not yet visible to the writer. Every
+/// sender charges the same count before enqueue, and the receiver only
+/// returns it after dequeue. A reservation thus guarantees a channel
+/// slot, but the receiver can still close before publication.
+pub(crate) struct PreparedFrame<'a> {
+  channel: &'a mpsc::Sender<SessionFrame>,
+  frame: SessionFrame,
+  reserved: Reservation,
+}
+
+impl PreparedFrame<'_> {
+  pub(crate) fn enqueue(self) -> Result<()> {
+    self
+      .channel
+      .try_send(self.frame)
+      .map_err(|error| match error {
+        mpsc::error::TrySendError::Closed(_) => Error::shutting_down("session queue"),
+        mpsc::error::TrySendError::Full(_) => Error::internal("session queue reservation"),
+      })?;
+    self.reserved.commit();
+    Ok(())
   }
 }
 
@@ -236,6 +261,13 @@ impl BoundedSender {
   /// is cancellation-safe: a dropped future releases any reservation it
   /// held, so a cancelled park leaves the accounting intact.
   pub(crate) async fn send_waiting(&self, frame: SessionFrame) -> Result<()> {
+    self.prepare_send(frame).await?.enqueue()
+  }
+
+  /// Reserve both queue budgets and the channel slot before exposing a
+  /// frame. A forwarding hop can now publish its ACK owner and enqueue
+  /// synchronously; dropping the unsent frame returns every reservation.
+  pub(crate) async fn prepare_send(&self, frame: SessionFrame) -> Result<PreparedFrame<'_>> {
     let bytes = FRAME_OVERHEAD.saturating_add(frame.body.len());
     if bytes > self.max_bytes {
       warn!(kind = ?frame.kind, bytes, "oversized frame exceeds session queue byte bound");
@@ -244,14 +276,11 @@ impl BoundedSender {
     loop {
       match self.reserve(bytes)? {
         Some(reserved) => {
-          if self.inner.send(frame).await.is_err() {
-            // The queue closed after admission; the guard releases the
-            // reservation on drop.
-            drop(reserved);
-            return Err(Error::shutting_down("session queue"));
-          }
-          reserved.commit();
-          return Ok(());
+          return Ok(PreparedFrame {
+            channel: &self.inner,
+            frame,
+            reserved,
+          });
         }
         None => {
           if self.inner.is_closed() {
@@ -319,6 +348,7 @@ impl Drop for BoundedReceiver {
   /// Idempotent: a receiver the caller already drained finds nothing
   /// left and subtracts nothing.
   fn drop(&mut self) {
+    self.inner.close();
     while let Ok(frame) = self.inner.try_recv() {
       self.release(&frame);
     }
@@ -348,6 +378,21 @@ mod queue_tests {
 
   fn queue(max_count: usize, max_bytes: usize) -> (BoundedSender, BoundedReceiver) {
     super::test_queue(max_count, max_bytes)
+  }
+
+  #[tokio::test]
+  async fn a_prepared_frame_is_invisible_and_rolls_back_if_the_writer_closes() {
+    let (sender, mut receiver) = queue(1, 1_000);
+    let prepared = sender.prepare_send(frame(10)).await.unwrap();
+    assert!(receiver.recv().now_or_never().is_none());
+    assert_eq!(sender.audit_delta(), 1);
+    drop(receiver);
+    assert_eq!(
+      prepared.enqueue().unwrap_err().kind(),
+      ErrorKind::ShuttingDown
+    );
+    assert_eq!(sender.audit_delta(), 0);
+    assert_eq!(sender.queued_bytes(), 0);
   }
 
   /// Count and byte bounds are checked atomically and a rejected frame is

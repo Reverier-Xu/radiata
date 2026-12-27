@@ -47,7 +47,7 @@ use crate::{
   protocol::wire::PacketKind,
   session::{
     pending::PendingAdmissions,
-    stream::{BoundedSender, SessionFrame, SessionTable},
+    stream::{BoundedSender, PreparedFrame, SessionFrame, SessionTable},
   },
   sync_common::alive_peers,
   time::from_millis,
@@ -200,6 +200,7 @@ fn locked(table: &ForwardingTable) -> MutexGuard<'_, HashMap<TraceId, Forwarding
 }
 
 /// Whether one trace is currently being forwarded through this node.
+#[cfg(test)]
 pub(crate) fn contains(table: &ForwardingTable, trace_id: &TraceId) -> bool {
   locked(table).contains_key(trace_id)
 }
@@ -264,30 +265,19 @@ pub(crate) async fn open(
     None => Err(Error::route_unavailable("route policy")),
   }) {
     Ok(RouteProgress::Continue { context, next_hop }) => {
-      if locked(forwarding).len() >= forwarding_capacity {
-        // The caller-selected bound on in-flight forwarded routes is a
-        // load condition, not a protocol violation: fail closed with the
-        // typed overload status and leave the hop unregistered.
-        debug!(
-          trace_id = %open.trace_id,
-          capacity = forwarding_capacity,
-          "forwarded route refused at capacity"
-        );
-        send_status(upstream, &open.trace_id, AckStatus::Overloaded);
-      } else {
-        relay_open(
-          &context,
-          &next_hop,
-          source,
-          &open,
-          upstream,
-          sessions,
-          forwarding,
-          &candidates,
-          relay_hop_deadline,
-        )
-        .await;
-      }
+      relay_open(
+        &context,
+        &next_hop,
+        source,
+        &open,
+        upstream,
+        sessions,
+        forwarding,
+        forwarding_capacity,
+        &candidates,
+        relay_hop_deadline,
+      )
+      .await;
       true
     }
     other => {
@@ -381,6 +371,22 @@ pub(crate) async fn relay_end(
   true
 }
 
+/// Teardown drained this session's admission entries and owns their
+/// upstream failure reports. Remove the corresponding discovering hops:
+/// their deadlines can no longer claim the drained reservations. A retry
+/// already in progress, or a new session for the same peer, is unrelated.
+pub(crate) fn close_drained_attempts(table: &ForwardingTable, acks: &PendingAdmissions) {
+  locked(table).retain(|_, hop| {
+    if hop.downstream_acks.is_same_map(acks) && matches!(hop.phase, HopPhase::Discovering(_)) {
+      if let Some(timer) = hop.deadline.take() {
+        timer.abort();
+      }
+      return false;
+    }
+    true
+  });
+}
+
 /// Terminates every hop fed by exactly this session: their downstream legs
 /// receive an explicit typed end (the interruption discriminant) so no
 /// destination consumer waits forever and none can mistake the truncated
@@ -420,6 +426,20 @@ pub(crate) async fn close_for_session(table: &ForwardingTable, upstream: &Sessio
   }
 }
 
+/// A full forwarding table is load, not a protocol violation. A duplicate
+/// trace must never displace the route already carrying it.
+fn registration_rejection(
+  table: &HashMap<TraceId, ForwardingHop>, capacity: usize, trace_id: &TraceId,
+) -> Option<AckStatus> {
+  if table.len() >= capacity {
+    Some(AckStatus::Overloaded)
+  } else if table.contains_key(trace_id) {
+    Some(AckStatus::Unsupported)
+  } else {
+    None
+  }
+}
+
 /// Queues one routed open on its validated downstream session and
 /// registers the relay hop (with its untried branches for the failure-
 /// driven branch search). The argument list mirrors the hop's
@@ -428,8 +448,14 @@ pub(crate) async fn close_for_session(table: &ForwardingTable, upstream: &Sessio
 async fn relay_open(
   context: &RouteContext, next_hop: &NodeId, source: &SessionIdentity, open: &OpenFrame,
   upstream: &BoundedSender, sessions: &SessionTable, forwarding: &ForwardingTable,
-  candidates: &[NodeId], relay_hop_deadline: Duration,
+  forwarding_capacity: usize, candidates: &[NodeId], relay_hop_deadline: Duration,
 ) {
+  // Refuse known overload before waiting for a saturated queue. Only
+  // the check under the publication lock below can admit the route.
+  let rejection = registration_rejection(&locked(forwarding), forwarding_capacity, &open.trace_id);
+  if let Some(status) = rejection {
+    return send_status(upstream, &open.trace_id, status);
+  }
   let downstream = match sessions.lock() {
     Ok(guard) => guard
       .get(next_hop)
@@ -449,30 +475,21 @@ async fn relay_open(
     debug!(next_hop = %next_hop, "routed open has no live downstream session");
     return fail_upstream(upstream, &open.trace_id);
   };
-  if contains(forwarding, &open.trace_id) {
-    // A duplicate routed open for an in-flight forwarded stream is a
-    // violation: report it and keep the existing hop untouched.
-    return reject_open(upstream, &open.trace_id);
-  }
-  {
+  let reservation = {
     // The downstream session's admission bound applies to relayed opens
     // too: beyond it the hop fails closed with typed backpressure, and a
     // duplicate routed open for one trace is the protocol violation the
     // branch search reports upstream.
-    match downstream_acks.try_reserve_admission(
-      &open.trace_id,
-      PendingAck::Relay {
-        upstream: upstream.clone(),
-      },
-    ) {
-      Ok(()) => {}
+    match downstream_acks.reserve_relay(&open.trace_id) {
+      Ok(reservation) => reservation,
       Err(ErrorKind::Overloaded) => {
         send_status(upstream, &open.trace_id, AckStatus::Overloaded);
         return;
       }
+      Err(ErrorKind::StreamInterrupted) => return fail_upstream(upstream, &open.trace_id),
       Err(_) => return reject_open(upstream, &open.trace_id),
     }
-  }
+  };
   let body = match wire::encode_open(&OpenFrame {
     trace_id: open.trace_id.clone(),
     source: open.source.clone(),
@@ -482,10 +499,7 @@ async fn relay_open(
     route: Some(context.hop.clone()),
   }) {
     Ok(body) => body,
-    Err(_) => {
-      downstream_acks.take_expired(&open.trace_id);
-      return fail_upstream(upstream, &open.trace_id);
-    }
+    Err(_) => return fail_upstream(upstream, &open.trace_id),
   };
   // The pending entry and the open frame share one lifetime under the
   // hop's own budget: a downstream whose queue stays saturated past the
@@ -494,64 +508,57 @@ async fn relay_open(
   // this hop already abandoned (the queue's admission is one critical
   // section, so a cancelled park leaves no partial enqueue, and a
   // cancelled send releases any reservation it held).
-  if !dispatch_open(
-    &downstream_frames,
-    &downstream_acks,
-    &open.trace_id,
-    body,
-    relay_hop_deadline,
-  )
-  .await
-  {
+  let Some(frame) = prepare_open(&downstream_frames, body, relay_hop_deadline).await else {
     return fail_upstream(upstream, &open.trace_id);
-  }
+  };
   let owner = RelayLock::default();
-  if register(
-    forwarding,
-    open.trace_id.clone(),
-    ForwardingHop {
-      upstream: upstream.clone(),
-      downstream: downstream_frames,
+  let hop = ForwardingHop {
+    upstream: upstream.clone(),
+    downstream: downstream_frames.clone(),
+    downstream_acks: downstream_acks.clone(),
+    upstream_session: source.clone(),
+    downstream_session,
+    relay_lock: owner.clone(),
+    // Armed below once the open is on the wire (the hop owns its
+    // attempt's timer; see [`arm_hop_deadline`]).
+    deadline: None,
+    // The untried branches of this hop: a failure acknowledgement from
+    // downstream re-dispatches here before surfacing upstream. The
+    // re-dispatch carries no path: the alternative branch plans its
+    // own remainder from itself.
+    phase: HopPhase::Discovering(Box::new(RetryState {
+      open: open.clone(),
+      context: context.clone().replanned(),
+      candidates: candidates
+        .iter()
+        .filter(|candidate| *candidate != next_hop)
+        .cloned()
+        .collect(),
       downstream_acks: downstream_acks.clone(),
-      upstream_session: source.clone(),
-      downstream_session,
-      relay_lock: owner.clone(),
-      // Armed below once the open is on the wire (the hop owns its
-      // attempt's timer; see [`arm_hop_deadline`]).
-      deadline: None,
-      // The untried branches of this hop: a failure acknowledgement from
-      // downstream re-dispatches here before surfacing upstream. The
-      // re-dispatch carries no path: the alternative branch plans its
-      // own remainder from itself.
-      phase: HopPhase::Discovering(Box::new(RetryState {
-        open: open.clone(),
-        context: context.clone().replanned(),
-        candidates: candidates
-          .iter()
-          .filter(|candidate| *candidate != next_hop)
-          .cloned()
-          .collect(),
-        downstream_acks: downstream_acks.clone(),
-      })),
-    },
-  )
-  .is_err()
+    })),
+  };
   {
-    downstream_acks.retire_relay(&open.trace_id);
-    reject_open(upstream, &open.trace_id);
-  } else {
-    // The open is on the wire and its acknowledgment is now expected:
-    // bound this hop's wait explicitly so a stuck branch fails and the
-    // search moves on.
-    arm_hop_deadline(
-      forwarding,
-      &owner,
-      &downstream_acks,
-      sessions,
-      &open.trace_id,
-      relay_hop_deadline,
-    );
+    // ACK attribution uses this same lock. Competing opens that parked
+    // concurrently cannot both hit the wire.
+    let mut table = locked(forwarding);
+    if let Some(status) = registration_rejection(&table, forwarding_capacity, &open.trace_id) {
+      drop(table);
+      return send_status(upstream, &open.trace_id, status);
+    }
+    if !reservation.publish(upstream.clone(), frame) {
+      drop(table);
+      return fail_upstream(upstream, &open.trace_id);
+    }
+    table.insert(open.trace_id.clone(), hop);
   }
+  arm_hop_deadline(
+    forwarding,
+    &owner,
+    &downstream_acks,
+    sessions,
+    &open.trace_id,
+    relay_hop_deadline,
+  );
 }
 
 /// Whether this node's forwarding table owns `trace_id` in its
@@ -589,7 +596,7 @@ fn begin_retry(
     }
     hop.deadline = None;
   } else {
-    if !retry.downstream_acks.take_expired(trace_id) {
+    if !retry.downstream_acks.resolve_failed_relay(trace_id) {
       return None;
     }
     if let Some(deadline) = hop.deadline.take() {
@@ -685,27 +692,19 @@ async fn redispatch(
     // apply to the re-dispatch exactly as to the first attempt: a
     // candidate that cannot carry the entry right now counts as a failed
     // attempt.
-    if downstream_acks
-      .try_reserve_admission(trace_id, PendingAck::Relay { upstream })
-      .is_err()
-    {
+    let Ok(reservation) = downstream_acks.reserve_relay(trace_id) else {
       continue;
-    }
-    if !dispatch_open(
-      &entry.frames,
-      &downstream_acks,
-      trace_id,
-      body,
-      relay_hop_deadline,
-    )
-    .await
-    {
+    };
+    let Some(frame) = prepare_open(&entry.frames, body, relay_hop_deadline).await else {
       continue;
-    }
+    };
     if let Some(hop) = locked(forwarding)
       .get_mut(trace_id)
       .filter(|hop| Arc::ptr_eq(&hop.relay_lock, &owner))
     {
+      if !reservation.publish(upstream, frame) {
+        continue;
+      }
       hop.downstream = entry.frames.clone();
       hop.downstream_acks = downstream_acks.clone();
       // Stream ownership follows the attempt: the hop's attribution now
@@ -714,15 +713,12 @@ async fn redispatch(
       // The re-armed retry must consume its OWN attempt's pending entry:
       // the live map is the new branch's, so a failure (or deadline) from
       // this attempt removes exactly the entry it inserted, and never a
-      // superseded branch's already-consumed map. Note the inherent swap
-      // window: a same-branch ack that lands between send_waiting returning and
-      // this table update is misattributed and dropped; the hop deadline then
-      // re-dispatches, so the window is fail-closed and self-healing.
+      // superseded branch's already-consumed map. Enqueue and swap
+      // share the ACK attribution lock, so an immediate ACK sees the new owner.
       retry.downstream_acks = downstream_acks.clone();
       hop.phase = HopPhase::Discovering(retry);
       guard.owner = None;
     } else {
-      downstream_acks.retire_relay(trace_id);
       return;
     }
     // The re-dispatched branch gets its own full hop budget.
@@ -855,7 +851,7 @@ pub(crate) async fn on_session_ack(
   // Attribution and phase transition must see the same registration.
   let retry = {
     let mut table = locked(context.forwarding);
-    if acks.consume_retired(&ack.trace_id) {
+    if acks.discard_ack(&ack.trace_id) {
       return;
     }
     if !ack_from_current_downstream(&table, acks, &ack.trace_id) {
@@ -873,10 +869,11 @@ pub(crate) async fn on_session_ack(
       }
       Some(hop) if ack.status != AckStatus::Admitted => begin_retry(hop, &ack.trace_id, false),
       hop => {
-        if let Some(hop) = hop {
+        if resolve_ack(&ack, acks)
+          && let Some(hop) = hop
+        {
           mark_admitted(hop);
         }
-        resolve_ack(&ack, acks);
         None
       }
     }
@@ -989,6 +986,7 @@ fn take(table: &ForwardingTable, trace_id: &TraceId, owner: &RelayLock) -> Optio
   Some(hop)
 }
 
+#[cfg(test)]
 pub(crate) fn register(
   table: &ForwardingTable, trace_id: TraceId, hop: ForwardingHop,
 ) -> Result<(), Error> {
@@ -1000,33 +998,12 @@ pub(crate) fn register(
   Ok(())
 }
 
-/// A cancelled, timed-out or rejected enqueue cannot receive a wire ACK,
-/// so release the reservation immediately rather than retiring its trace.
-async fn dispatch_open(
-  frames: &BoundedSender, acks: &PendingAdmissions, trace_id: &TraceId, body: Vec<u8>,
-  budget: Duration,
-) -> bool {
-  struct Unsent<'a> {
-    reservation: Option<&'a PendingAdmissions>,
-    trace_id: &'a TraceId,
-  }
-  impl Drop for Unsent<'_> {
-    fn drop(&mut self) {
-      if let Some(acks) = self.reservation {
-        acks.take_expired(self.trace_id);
-      }
-    }
-  }
-  let mut unsent = Unsent {
-    reservation: Some(acks),
-    trace_id,
-  };
-  let send = frames.send_waiting(SessionFrame::new(PacketKind::Open, body));
-  if matches!(tokio::time::timeout(budget, send).await, Ok(Ok(()))) {
-    unsent.reservation = None;
-    return true;
-  }
-  false
+/// Reserve capacity without exposing a frame to the downstream writer.
+async fn prepare_open(
+  frames: &BoundedSender, body: Vec<u8>, budget: Duration,
+) -> Option<PreparedFrame<'_>> {
+  let send = frames.prepare_send(SessionFrame::new(PacketKind::Open, body));
+  tokio::time::timeout(budget, send).await.ok()?.ok()
 }
 
 /// Arms the explicit per-hop budget for one forwarded open: after
@@ -1874,7 +1851,7 @@ mod retry_tests {
     assert_eq!(frame.kind, crate::protocol::wire::PacketKind::Open);
     // ...the expired relay no longer owns work, but its ACK is outstanding...
     assert!(acks.is_empty());
-    assert!(acks.consume_retired(&trace(99)));
+    assert!(acks.discard_ack(&trace(99)));
     // ...and nothing failed upstream (the search continues silently).
     assert!(upstream_rx.recv().now_or_never().is_none());
   }
@@ -1882,6 +1859,108 @@ mod retry_tests {
   /// A minimal filler frame for saturating a downstream test queue.
   fn filler() -> crate::session::stream::SessionFrame {
     crate::session::stream::SessionFrame::new(crate::protocol::wire::PacketKind::Chunk, Vec::new())
+  }
+
+  #[tokio::test]
+  async fn a_parked_open_losing_registration_never_reaches_the_wire() {
+    for (winner_id, capacity, status) in [
+      (trace(99), 2, super::AckStatus::Unsupported),
+      (trace(98), 1, super::AckStatus::Overloaded),
+    ] {
+      let sessions = SessionTable::default();
+      let table = new_table();
+      let (mut entry, _) = test_entry(entropy().as_ref());
+      let (frames, mut rx) = test_queue(1, usize::MAX);
+      entry.frames = frames.clone();
+      frames.send(filler()).await.unwrap();
+      let pending = entry.pending_acks.clone();
+      let peer = node(7);
+      sessions.lock().unwrap().insert(peer.clone(), entry);
+      let (upstream, mut replies) = test_queue(8, usize::MAX);
+      let winner = hop_with_retry(
+        test_queue(8, usize::MAX).0,
+        test_queue(8, usize::MAX).0,
+        super::PendingAdmissions::new(1),
+        vec![],
+      );
+      let super::HopPhase::Discovering(retry) = winner.phase.clone() else {
+        unreachable!()
+      };
+      let source = identity(1, 1);
+      let mut parked = Box::pin(super::relay_open(
+        &retry.context,
+        &peer,
+        &source,
+        &retry.open,
+        &upstream,
+        &sessions,
+        &table,
+        capacity,
+        &[],
+        Duration::from_secs(5),
+      ));
+      assert!(parked.as_mut().now_or_never().is_none());
+      assert!(pending.contains(&trace(99)));
+      register(&table, winner_id.clone(), winner).unwrap();
+      rx.recv().await.unwrap();
+      parked.await;
+      assert!(rx.recv().now_or_never().is_none());
+      assert_eq!(frames.audit_delta(), 0);
+      assert!(pending.reserve_relay(&trace(99)).is_ok());
+      let rejection = replies.recv().now_or_never().flatten().unwrap();
+      let ack =
+        crate::packet::wire::decode_ack(&rejection.body, crate::protocol::CONTROL_CBOR_LIMITS)
+          .unwrap();
+      assert_eq!(ack.status, status);
+      assert_eq!(super::locked(&table).len(), 1);
+      assert!(owns_discovering(&table, &winner_id));
+    }
+  }
+
+  #[tokio::test]
+  async fn drained_retry_candidate_cannot_publish_or_double_fail_upstream() {
+    let sessions = SessionTable::default();
+    let table = new_table();
+    let (mut entry, _) = test_entry(entropy().as_ref());
+    let (frames, mut rx) = test_queue(1, usize::MAX);
+    entry.frames = frames;
+    entry.frames.send(filler()).await.unwrap();
+    let pending = entry.pending_acks.clone();
+    sessions.lock().unwrap().insert(node(7), entry);
+    let (upstream, mut replies) = test_queue(8, usize::MAX);
+    let first = super::PendingAdmissions::new(1);
+    first
+      .try_reserve_admission(
+        &trace(99),
+        super::PendingAck::Relay {
+          upstream: upstream.clone(),
+        },
+      )
+      .unwrap();
+    let hop = hop_with_retry(
+      upstream.clone(),
+      test_queue(8, usize::MAX).0,
+      first,
+      vec![node(7)],
+    );
+    register(&table, trace(99), hop).unwrap();
+    let mut parked = Box::pin(fail_attempt(&table, &sessions, Duration::from_secs(5)));
+    assert!(parked.as_mut().now_or_never().is_none());
+    assert!(pending.contains(&trace(99)));
+    assert!(
+      pending.drain().is_empty(),
+      "the parked owner still handles failure"
+    );
+    super::close_drained_attempts(&table, &pending);
+    rx.recv().await.unwrap();
+    parked.await;
+    assert!(rx.recv().now_or_never().is_none());
+    assert!(!super::contains(&table, &trace(99)));
+    let failure = replies.recv().now_or_never().flatten().unwrap();
+    let ack =
+      crate::packet::wire::decode_ack(&failure.body, crate::protocol::CONTROL_CBOR_LIMITS).unwrap();
+    assert_eq!(ack.status, super::AckStatus::Failed);
+    assert!(replies.recv().now_or_never().is_none());
   }
 
   /// The relayed open's pending entry and frame share one lifetime under
@@ -1932,6 +2011,7 @@ mod retry_tests {
       &upstream_tx,
       &sessions,
       &forwarding,
+      1,
       &[node(8)],
       budget,
     )
@@ -2255,7 +2335,7 @@ mod retry_tests {
     ));
     // The current map after its entry was consumed (the attempt was
     // already abandoned) fails it too: the re-dispatch owns the next entry.
-    live_acks.withdraw(&trace(99));
+    assert!(live_acks.resolve_failed_relay(&trace(99)));
     assert!(!super::ack_from_current_downstream(
       &table,
       &live_acks,

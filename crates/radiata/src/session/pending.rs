@@ -16,31 +16,100 @@
 //! directly.
 
 use std::{
-  collections::HashMap,
+  collections::{HashMap, HashSet},
   mem,
   sync::{Arc, Mutex},
 };
 
+use super::stream::{BoundedSender, PreparedFrame};
 use crate::{ErrorKind, TraceId, routing::forward::PendingAck};
 
 /// One session's pending-admission map, shared between the session entry
 /// and every pump, hop, and read loop that resolves an entry.
 #[derive(Clone)]
 pub(crate) struct PendingAdmissions {
-  /// `None` reserves a retired relay's trace until its outstanding wire
-  /// acknowledgement arrives or the session ends. It counts against the
-  /// same bound but owns no sender and cannot keep the session alive.
-  entries: Arc<Mutex<HashMap<TraceId, Option<PendingAck>>>>,
+  entries: Arc<Mutex<Admissions>>,
+  retire: Option<tokio::sync::watch::Sender<()>>,
   /// The concurrent-admission bound (see the module docs).
   bound: usize,
+}
+
+#[derive(Default)]
+struct Admissions {
+  /// A relay waiting for queue capacity owns a slot but cannot yet
+  /// receive an ACK or generate a teardown failure upstream.
+  live: HashMap<TraceId, Option<PendingAck>>,
+  /// Wire ACKs have no generation. Keep only their trace IDs, separately
+  /// bounded so losing an ACK never costs a live admission slot.
+  retired: HashSet<TraceId>,
+  closed: bool,
+}
+
+/// Dropping a parked send withdraws only its unpublished reservation.
+pub(crate) struct RelayReservation<'a> {
+  pending: &'a PendingAdmissions,
+  trace_id: &'a TraceId,
+  published: bool,
+}
+
+impl RelayReservation<'_> {
+  /// Commit the frame and its reservation under the forwarding lock.
+  /// The session cannot drain between those operations, and even an
+  /// immediate ACK must wait for the caller to install the hop.
+  pub(crate) fn publish(mut self, upstream: BoundedSender, frame: PreparedFrame<'_>) -> bool {
+    let Ok(mut entries) = self.pending.entries.lock() else {
+      return false;
+    };
+    if entries.closed {
+      return false;
+    }
+    let Some(slot @ None) = entries.live.get_mut(self.trace_id) else {
+      return false;
+    };
+    if frame.enqueue().is_err() {
+      return false;
+    }
+    *slot = Some(PendingAck::Relay { upstream });
+    self.published = true;
+    true
+  }
+}
+
+impl Drop for RelayReservation<'_> {
+  fn drop(&mut self) {
+    if !self.published
+      && let Ok(mut entries) = self.pending.entries.lock()
+    {
+      entries.live.remove(self.trace_id);
+    }
+  }
 }
 
 impl PendingAdmissions {
   pub(crate) fn new(bound: usize) -> Self {
     Self {
-      entries: Arc::new(Mutex::new(HashMap::new())),
+      entries: Arc::default(),
+      retire: None,
       bound,
     }
+  }
+
+  pub(super) fn for_session(bound: usize, retire: tokio::sync::watch::Sender<()>) -> Self {
+    Self {
+      retire: Some(retire),
+      ..Self::new(bound)
+    }
+  }
+
+  pub(crate) fn reserve_relay<'a>(
+    &'a self, trace_id: &'a TraceId,
+  ) -> Result<RelayReservation<'a>, ErrorKind> {
+    self.reserve(trace_id, None)?;
+    Ok(RelayReservation {
+      pending: self,
+      trace_id,
+      published: false,
+    })
   }
 
   /// Reserves one pending entry for `trace_id`. `Overloaded` is the typed
@@ -51,36 +120,48 @@ impl PendingAdmissions {
   pub(crate) fn try_reserve_admission(
     &self, trace_id: &TraceId, ack: PendingAck,
   ) -> Result<(), ErrorKind> {
+    self.reserve(trace_id, Some(ack))
+  }
+
+  fn reserve(&self, trace_id: &TraceId, ack: Option<PendingAck>) -> Result<(), ErrorKind> {
     let mut entries = self.entries.lock().map_err(|_| ErrorKind::Internal)?;
-    if entries.contains_key(trace_id) {
+    if entries.closed {
+      return Err(ErrorKind::StreamInterrupted);
+    }
+    if entries.live.contains_key(trace_id) || entries.retired.contains(trace_id) {
       return Err(ErrorKind::Conflict);
     }
-    if entries.len() >= self.bound {
+    if entries.live.len() >= self.bound {
       return Err(ErrorKind::Overloaded);
     }
-    entries.insert(trace_id.clone(), Some(ack));
+    entries.live.insert(trace_id.clone(), ack);
     Ok(())
   }
 
-  /// Removes one entry unconditionally: a reservation whose open never
-  /// reached the wire, or an attempt the caller abandoned.
+  /// An origin withdrawing its waiter cannot withdraw a relay that has
+  /// since reserved the same trace.
   pub(crate) fn withdraw(&self, trace_id: &TraceId) {
-    if let Ok(mut entries) = self.entries.lock() {
-      entries.remove(trace_id);
+    if let Ok(mut entries) = self.entries.lock()
+      && matches!(
+        entries.live.get(trace_id),
+        Some(Some(PendingAck::Wait { .. }))
+      )
+    {
+      entries.live.remove(trace_id);
     }
   }
 
-  /// Removes one entry only if it is still a relay: an acknowledged
-  /// attempt already resolved its entry, and the deadline task's removal
-  /// then reports nothing to expire. A local waiter is never an expiring
-  /// relay, and a poisoned map conservatively reports nothing: the
-  /// session teardown owns the entries in that case.
-  pub(crate) fn take_expired(&self, trace_id: &TraceId) -> bool {
+  /// Consume a failed attempt whose wire ACK has arrived. Expiry without
+  /// an ACK must retire the trace instead.
+  pub(crate) fn resolve_failed_relay(&self, trace_id: &TraceId) -> bool {
     let Ok(mut entries) = self.entries.lock() else {
       return false;
     };
-    if matches!(entries.get(trace_id), Some(Some(PendingAck::Relay { .. }))) {
-      entries.remove(trace_id);
+    if matches!(
+      entries.live.get(trace_id),
+      Some(Some(PendingAck::Relay { .. }))
+    ) {
+      entries.live.remove(trace_id);
       return true;
     }
     false
@@ -93,33 +174,45 @@ impl PendingAdmissions {
     let Ok(mut entries) = self.entries.lock() else {
       return false;
     };
-    let Some(slot @ Some(PendingAck::Relay { .. })) = entries.get_mut(trace_id) else {
+    if !matches!(
+      entries.live.get(trace_id),
+      Some(Some(PendingAck::Relay { .. }))
+    ) {
       return false;
-    };
-    *slot = None;
+    }
+    entries.live.remove(trace_id);
+    if !entries.closed {
+      entries.retired.insert(trace_id.clone());
+      if entries.retired.len() >= self.bound {
+        // Never evict a trace or guess its ACK lifetime. Only a new
+        // session incarnation gives us a fresh wire namespace.
+        entries.closed = true;
+        drop(entries);
+        if let Some(retire) = &self.retire {
+          let _ = retire.send(());
+        }
+      }
+    }
     true
   }
 
-  pub(crate) fn consume_retired(&self, trace_id: &TraceId) -> bool {
+  /// Retired, unpublished and closed-session ACKs must not fall through
+  /// to the origin's terminal route handling.
+  pub(crate) fn discard_ack(&self, trace_id: &TraceId) -> bool {
     let Ok(mut entries) = self.entries.lock() else {
-      return false;
-    };
-    if matches!(entries.get(trace_id), Some(None)) {
-      entries.remove(trace_id);
       return true;
-    }
-    false
+    };
+    entries.closed
+      || entries.retired.remove(trace_id)
+      || matches!(entries.live.get(trace_id), Some(None))
   }
 
   /// Takes the entry one acknowledgement resolves, if it is still
   /// pending.
   pub(crate) fn take(&self, trace_id: &TraceId) -> Option<PendingAck> {
-    self
-      .entries
-      .lock()
-      .ok()
-      .and_then(|mut entries| entries.remove(trace_id))
-      .flatten()
+    let mut entries = self.entries.lock().ok()?;
+    entries.live.get(trace_id)?.as_ref()?;
+    entries.live.remove(trace_id).flatten()
   }
 
   /// Whether the trace's pending entry is a relay: the attribution test a
@@ -131,6 +224,7 @@ impl PendingAdmissions {
       .ok()
       .and_then(|entries| {
         entries
+          .live
           .get(trace_id)
           .map(|entry| matches!(entry, Some(PendingAck::Relay { .. })))
       })
@@ -144,6 +238,7 @@ impl PendingAdmissions {
   pub(crate) fn oldest_wait(&self) -> Option<u64> {
     self.entries.lock().ok().and_then(|entries| {
       entries
+        .live
         .values()
         .flatten()
         .filter_map(|entry| match entry {
@@ -159,7 +254,7 @@ impl PendingAdmissions {
     self
       .entries
       .lock()
-      .map(|entries| entries.values().all(Option::is_none))
+      .map(|entries| entries.live.is_empty())
       .unwrap_or(false)
   }
 
@@ -167,10 +262,14 @@ impl PendingAdmissions {
   /// local waiters and relays the forwarded hops upstream.
   pub(crate) fn drain(&self) -> Vec<(TraceId, PendingAck)> {
     match self.entries.lock() {
-      Ok(mut entries) => mem::take(&mut *entries)
-        .into_iter()
-        .filter_map(|(trace, slot)| slot.map(|ack| (trace, ack)))
-        .collect(),
+      Ok(mut entries) => {
+        entries.closed = true;
+        entries.retired.clear();
+        mem::take(&mut entries.live)
+          .into_iter()
+          .filter_map(|(trace, slot)| slot.map(|ack| (trace, ack)))
+          .collect()
+      }
       Err(_) => Vec::new(),
     }
   }
@@ -187,7 +286,7 @@ impl PendingAdmissions {
     self
       .entries
       .lock()
-      .map(|entries| entries.contains_key(trace_id))
+      .map(|entries| entries.live.contains_key(trace_id))
       .unwrap_or(false)
   }
 }
@@ -237,34 +336,53 @@ mod tests {
       Err(ErrorKind::Conflict)
     );
 
-    // A withdrawal frees the slot for the next reservation.
-    pending.withdraw(&trace(1));
+    // A resolved relay frees the slot for the next reservation.
+    assert!(pending.resolve_failed_relay(&trace(1)));
     let (ack, _keep) = relay();
     pending.try_reserve_admission(&trace(3), ack).unwrap();
     assert!(pending.contains(&trace(2)) && pending.contains(&trace(3)));
   }
 
-  /// Withdrawal removes a reservation that never reached the wire; the
-  /// expiry path removes only a still-pending relay, so an attempt the
-  /// acknowledgement already resolved reports nothing to expire.
   #[test]
-  fn withdraw_and_expiry_remove_exactly_their_own_entry() {
+  fn lost_relay_acks_retire_only_the_exhausted_session_incarnation() {
+    let (retire, signal) = tokio::sync::watch::channel(());
+    let pending = PendingAdmissions::for_session(2, retire);
+    let (replace, replacement_signal) = tokio::sync::watch::channel(());
+    let replacement = PendingAdmissions::for_session(2, replace);
+    for seed in 1..=2 {
+      assert!(!signal.has_changed().unwrap());
+      let id = trace(seed);
+      pending.try_reserve_admission(&id, relay().0).unwrap();
+      assert!(pending.retire_relay(&id));
+      assert!(pending.is_empty());
+    }
+    assert!(signal.has_changed().unwrap());
+    assert_eq!(
+      pending.reserve_relay(&trace(3)).err(),
+      Some(ErrorKind::StreamInterrupted)
+    );
+    assert!(!replacement_signal.has_changed().unwrap());
+    let id = trace(1);
+    replacement.try_reserve_admission(&id, relay().0).unwrap();
+    assert!(pending.discard_ack(&id));
+    assert!(replacement.holds_relay(&id));
+  }
+
+  #[test]
+  fn withdraw_and_failed_ack_remove_exactly_their_own_entry() {
     let pending = PendingAdmissions::new(MAX_PENDING_ADMISSIONS);
     let (ack, _keep) = relay();
     pending.try_reserve_admission(&trace(1), ack).unwrap();
     pending.withdraw(&trace(1));
+    assert!(
+      pending.holds_relay(&trace(1)),
+      "an origin cannot withdraw a relay"
+    );
+    assert!(pending.resolve_failed_relay(&trace(1)));
     assert!(!pending.contains(&trace(1)));
-    assert!(!pending.take_expired(&trace(1)));
+    assert!(!pending.resolve_failed_relay(&trace(1)));
 
-    let (ack, _keep) = relay();
-    pending.try_reserve_admission(&trace(2), ack).unwrap();
-    assert!(pending.take_expired(&trace(2)));
-    assert!(!pending.contains(&trace(2)));
-    // The second expiry of the same attempt finds nothing.
-    assert!(!pending.take_expired(&trace(2)));
-
-    // A local waiter is not an expiring relay: the hop deadline never
-    // consumes an origin's admission wait.
+    // A failed relay never consumes an origin's admission wait.
     let (notify, _ack_rx) = tokio::sync::oneshot::channel();
     pending
       .try_reserve_admission(
@@ -275,9 +393,11 @@ mod tests {
         },
       )
       .unwrap();
-    assert!(!pending.take_expired(&trace(3)));
+    assert!(!pending.resolve_failed_relay(&trace(3)));
     assert!(pending.contains(&trace(3)));
     assert!(!pending.holds_relay(&trace(3)));
+    pending.withdraw(&trace(3));
+    assert!(pending.is_empty());
   }
 
   /// Resolution takes one entry exactly once, and the teardown drain

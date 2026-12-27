@@ -706,12 +706,56 @@ mod ack_attribution_tests {
   }
 
   #[tokio::test]
+  async fn a_parked_open_cannot_relay_an_ack_before_its_hop_is_published() {
+    use futures_util::FutureExt as _;
+
+    let grant = grant();
+    let context = context();
+    let pending = PendingAdmissions::new(1);
+    let (upstream, mut replies) = test_queue(8, usize::MAX);
+    let id = trace(9);
+    let reservation = pending.reserve_relay(&id).unwrap();
+    let body = crate::packet::wire::encode_ack(&AckFrame {
+      trace_id: id.clone(),
+      status: AckStatus::Admitted,
+      admitted_at_millis: 42,
+    })
+    .unwrap();
+    deliver_ack(&grant, &context, &pending, body.clone()).await;
+    assert!(replies.recv().now_or_never().is_none());
+    let (downstream, mut writer) = test_queue(8, usize::MAX);
+    let frame = downstream
+      .prepare_send(crate::session::stream::SessionFrame::new(
+        crate::protocol::wire::PacketKind::Open,
+        Vec::new(),
+      ))
+      .await
+      .unwrap();
+    assert!(reservation.publish(upstream.clone(), frame));
+    assert!(writer.recv().now_or_never().flatten().is_some());
+    let hop = hop_on(
+      upstream,
+      downstream,
+      pending.clone(),
+      grant.identity().clone(),
+    );
+    register(&context.routing.forwarding, id.clone(), hop).unwrap();
+    deliver_ack(&grant, &context, &pending, body.clone()).await;
+    assert_eq!(replies.recv().now_or_never().flatten().unwrap().body, body);
+    assert!(pending.is_empty());
+    assert!(!crate::routing::forward::owns_discovering(
+      &context.routing.forwarding,
+      &id
+    ));
+  }
+
+  #[tokio::test]
   async fn retired_discovery_holds_only_its_wire_ack_slot_until_the_ack_arrives() {
     use crate::routing::forward::close_for_session;
 
     let grant = grant();
     let context = context();
-    let pending = PendingAdmissions::new(1);
+    let pending = PendingAdmissions::new(2);
     let (upstream, _acks) = test_queue(8, usize::MAX);
     let reserve = |id| {
       pending.try_reserve_admission(
@@ -736,7 +780,10 @@ mod ack_attribution_tests {
       "retired traces do not hold the session open"
     );
     assert_eq!(reserve(9), Err(crate::ErrorKind::Conflict));
-    assert_eq!(reserve(10), Err(crate::ErrorKind::Overloaded));
+    reserve(10).unwrap();
+    reserve(11).unwrap();
+    assert_eq!(reserve(12), Err(crate::ErrorKind::Overloaded));
+    assert!(pending.resolve_failed_relay(&trace(10)));
 
     let body = crate::packet::wire::encode_ack(&AckFrame {
       trace_id: trace(9),

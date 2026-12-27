@@ -31,7 +31,7 @@ use tracing::{debug, instrument, trace, warn};
 
 #[cfg(test)]
 pub(crate) use super::queue::test_queue;
-pub(crate) use super::queue::{BoundedReceiver, BoundedSender, SessionFrame};
+pub(crate) use super::queue::{BoundedReceiver, BoundedSender, PreparedFrame, SessionFrame};
 use super::{
   driver::EstablishedSession,
   inbound::{SessionGrant, read_loop},
@@ -623,9 +623,10 @@ pub(crate) async fn run_session(
   let (writer, mut reader) = connection.into_split();
   let (frames, frames_rx) =
     BoundedSender::channel(context.policy.queue_messages, context.policy.queue_bytes);
-  let pending_acks = PendingAdmissions::new(context.policy.pending_admissions);
   let alive = Arc::new(AtomicBool::new(true));
   let (retire_tx, retire_rx) = watch::channel(());
+  let pending_acks =
+    PendingAdmissions::for_session(context.policy.pending_admissions, retire_tx.clone());
   let last_activity = Arc::new(std::sync::atomic::AtomicU64::new(clock_seconds(
     context.clock.as_ref(),
   )));
@@ -715,7 +716,7 @@ pub(crate) async fn run_session(
       trace!("session ended by shutdown signal");
     }
     () = retire_observer(retire_rx) => {
-      trace!("session ended by deterministic replacement");
+      trace!("session retired");
     }
     () = liveness_observer(
       &last_activity,
@@ -783,6 +784,7 @@ async fn teardown_ended_session(
   // routes registered by a replacement session for the same peer are a
   // different identity and stay untouched.
   let (interrupted, relays) = fail_pending_waits(pending_acks);
+  forward::close_drained_attempts(&context.routing.forwarding, pending_acks);
   if interrupted > 0 {
     debug!(interrupted, "session closed pending admissions");
   }
@@ -799,8 +801,8 @@ async fn shutdown_observer(mut signal: watch::Receiver<()>) {
   let _ = signal.changed().await;
 }
 
-/// Resolves when this session is deterministically replaced (crossed dial
-/// or a newer same-direction connection).
+/// Resolves when this incarnation is retired, including when it exhausts
+/// the bounded namespace for unanswered relay ACKs.
 async fn retire_observer(mut signal: watch::Receiver<()>) {
   let _ = signal.changed().await;
 }
