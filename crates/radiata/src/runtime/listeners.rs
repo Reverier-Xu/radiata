@@ -14,6 +14,7 @@ use minicbor::{Decode, Encode};
 use super::supervisor::ListenerRegistry;
 use crate::{
   Endpoint, Error, PageCursor, Result, TaskOutput,
+  api::BoxFuture,
   identity::id::{Id, IdFamily, IdGenerator, Sealed},
   task::output::{decode, decode_field, encode},
   transport::registry::TransportListener,
@@ -101,7 +102,7 @@ pub(super) fn accept_backoff(failures: u32) -> Duration {
 }
 
 struct BoundListener {
-  listener: Option<Arc<dyn TransportListener>>,
+  close: Option<BoxFuture<'static, Result<()>>>,
   accept: tokio::task::JoinHandle<()>,
 }
 
@@ -111,8 +112,9 @@ impl Drop for BoundListener {
   }
 }
 
-/// Stop borrows the join handle in place. If its effect is cancelled at
-/// either await, the registry still owns the remaining teardown.
+/// Stop borrows both futures in place. A cancelled stop may already have
+/// consumed the provider's only close acknowledgement, so the next stop
+/// must resume that exact future, not issue another close.
 pub(crate) struct ListenerTask {
   bound: tokio::sync::Mutex<Option<BoundListener>>,
 }
@@ -124,7 +126,7 @@ impl ListenerTask {
     let accept = tokio::spawn(accept);
     Self {
       bound: tokio::sync::Mutex::new(Some(BoundListener {
-        listener: Some(listener),
+        close: Some(Box::pin(async move { listener.close().await })),
         accept,
       })),
     }
@@ -135,13 +137,13 @@ impl ListenerTask {
     let Some(binding) = bound.as_mut() else {
       return false;
     };
-    if signal_close && let Some(listener) = &binding.listener {
+    if signal_close && let Some(close) = &mut binding.close {
       // The provider may wait for the pending accept to acknowledge close.
-      let _ = listener.close().await;
+      let _ = close.await;
     }
-    // If stop is cancelled during join, leave must resume the join, not
-    // request another acknowledgement from an already aborted accept.
-    binding.listener = None;
+    // Retire the completed future before the cancellable join. Shutdown
+    // instead drops it unpolled or suspended, releasing its listener.
+    binding.close = None;
     binding.accept.abort();
     let _ = (&mut binding.accept).await;
     *bound = None;
@@ -195,14 +197,119 @@ pub(super) async fn stop_listener(
 mod stop_listener_tests {
   use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{
+      Arc, Mutex,
+      atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
   };
 
-  use super::stop_listener;
+  use tokio::sync::Notify;
+
+  use super::{ListenerTask, stop_listener};
   use crate::{
-    ErrorKind,
+    Endpoint, ErrorKind, Result,
+    api::BoxFuture,
     runtime::{ListenerId, supervisor::ListenerRegistry},
+    transport::{connection::Connection, framing::MergeHint, registry::TransportListener},
   };
+
+  #[derive(Debug, Default)]
+  struct ConfirmingListener {
+    requested: Notify,
+    confirmed: Notify,
+    consumed: Notify,
+    finish: Notify,
+    completed: AtomicBool,
+  }
+
+  impl TransportListener for ConfirmingListener {
+    fn local_endpoint(&self) -> Endpoint {
+      Endpoint::parse("tcp://127.0.0.1:1234").unwrap()
+    }
+
+    fn accept<'a>(
+      &'a self, _hint: &'a (dyn Fn() -> Option<MergeHint> + Send + Sync),
+    ) -> BoxFuture<'a, Result<Connection>> {
+      Box::pin(async move {
+        self.requested.notified().await;
+        self.confirmed.notify_one();
+        // A single pending accept can acknowledge close only once.
+        std::future::pending().await
+      })
+    }
+
+    fn close(&self) -> BoxFuture<'_, Result<()>> {
+      Box::pin(async move {
+        self.requested.notify_one();
+        self.confirmed.notified().await;
+        self.consumed.notify_one();
+        self.finish.notified().await;
+        self.completed.store(true, Ordering::Relaxed);
+        Ok(())
+      })
+    }
+  }
+
+  fn confirming_listener(provider: &Arc<ConfirmingListener>) -> ListenerTask {
+    let accept = Arc::clone(provider);
+    ListenerTask::spawn(provider.clone(), async move {
+      let _ = accept.accept(&|| None).await;
+    })
+  }
+
+  #[tokio::test]
+  async fn shutdown_drops_suspended_provider_close_and_joins_accept() {
+    let provider = Arc::new(ConfirmingListener::default());
+    let task = confirming_listener(&provider);
+    tokio::time::timeout(Duration::from_secs(2), async {
+      tokio::select! {
+        _ = task.release(true) => panic!("close is still pending"),
+        () = provider.consumed.notified() => {}
+      }
+      assert!(task.release(false).await);
+    })
+    .await
+    .expect("shutdown must not wait for provider close");
+    assert!(!provider.completed.load(Ordering::Relaxed));
+    assert_eq!(Arc::strong_count(&provider), 1);
+  }
+
+  #[tokio::test]
+  async fn cancelled_stop_resumes_provider_close_after_consuming_its_only_confirmation() {
+    let provider = Arc::new(ConfirmingListener::default());
+    let task = confirming_listener(&provider);
+    let id = ListenerId::parse("listener-000000000000000000001").unwrap();
+    let endpoint = provider.local_endpoint();
+    let published = Arc::new(Mutex::new(vec![endpoint.clone()]));
+    let listeners = Arc::new(Mutex::new(BTreeMap::from([(
+      id.clone(),
+      (endpoint, Arc::new(task)),
+    )])));
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+      tokio::select! {
+        _ = stop_listener(&listeners, &published, &id) => panic!("close is still pending"),
+        () = provider.consumed.notified() => {}
+      }
+      assert!(listeners.lock().unwrap().contains_key(&id));
+      provider.finish.notify_one();
+      // Resume the same close, then cancel again while joining accept.
+      // A final stop (e.g. leave) must not poll the completed close.
+      tokio::select! {
+        biased;
+        _ = stop_listener(&listeners, &published, &id) => panic!("accept has not joined"),
+        () = std::future::ready(()) => {}
+      }
+      assert!(provider.completed.load(Ordering::Relaxed));
+      stop_listener(&listeners, &published, &id).await.unwrap();
+    })
+    .await
+    .expect("stop must not wait for a second confirmation");
+    assert_eq!(Arc::strong_count(&provider), 1);
+    assert!(listeners.lock().unwrap().is_empty());
+    assert!(published.lock().unwrap().is_empty());
+  }
 
   /// A poisoned listener registry reports the registry's named internal
   /// error, so the lock-poison diagnostic stays uniform with the other
