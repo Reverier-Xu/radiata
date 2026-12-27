@@ -57,7 +57,6 @@ fn test_context(
       16,
       Duration::from_secs(5),
     ),
-    Arc::new(std::sync::Mutex::new(Vec::new())),
     crate::protocol::CONTROL_CBOR_LIMITS,
     crate::session::stream::AuthorizationBoundary::default(),
   )
@@ -200,13 +199,12 @@ mod read_loop_liveness_tests {
   };
 
   use futures_util::future::BoxFuture;
-  use tokio::{sync::oneshot, task::JoinSet};
 
   use super::{node, test_context};
   use crate::{
     routing::forward::SessionIdentity,
     session::{
-      inbound::{ConsumerDrainGuard, FrameSource, SessionGrant, read_loop, read_loop_frames},
+      inbound::{FrameSource, SessionGrant, read_loop},
       pending::PendingAdmissions,
       stream::{SessionPacketContext, test_queue},
     },
@@ -300,180 +298,6 @@ mod read_loop_liveness_tests {
       1_003,
       "the pong wakes must stamp the session activity mark from the injected clock"
     );
-  }
-
-  /// A frame source that never resolves: the read loop stays parked on
-  /// its receive wake until it is cancelled.
-  struct SilentSource;
-
-  impl FrameSource for SilentSource {
-    fn receive_event(&mut self) -> BoxFuture<'_, crate::Result<Option<Received>>> {
-      Box::pin(std::future::pending())
-    }
-  }
-
-  /// A read loop cancelled mid-frame (a deterministic replacement, a
-  /// shutdown signal, a liveness failure, a writer death) still hands its
-  /// consumer `JoinSet` to the node-scoped drain task: the cancellation
-  /// path must not abort the session's in-flight consumer tasks.
-  #[tokio::test]
-  async fn cancelled_read_loop_still_registers_the_consumer_drain() {
-    let clock = Arc::new(ManualClock::new(UNIX_EPOCH + Duration::from_secs(1_000)));
-    let mut source = SilentSource;
-    let grant = grant();
-    let context = context(Arc::clone(&clock) as Arc<dyn crate::time::WallClock>);
-    let (frames, _receiver) = test_queue(8, 1 << 20);
-    let pending_acks = PendingAdmissions::new(crate::session::stream::MAX_PENDING_ADMISSIONS);
-    let last_activity = Arc::new(AtomicU64::new(1));
-
-    // The silent source parks the loop; the bounded timeout cancels it.
-    let cancelled = tokio::time::timeout(
-      Duration::from_millis(100),
-      read_loop(
-        &mut source,
-        &grant,
-        &context,
-        &frames,
-        &pending_acks,
-        &last_activity,
-      ),
-    )
-    .await;
-    assert!(
-      cancelled.is_err(),
-      "the silent source must keep the read loop pending until cancelled"
-    );
-
-    // The cancellation path registered the consumer drain exactly once.
-    assert_eq!(
-      context.task_drains.lock().unwrap().len(),
-      1,
-      "a cancelled read loop must still own its consumer tasks"
-    );
-  }
-
-  /// The orderly exit registers exactly one drain, never two, so the
-  /// guard covers both paths without double-registering.
-  #[tokio::test]
-  async fn orderly_read_loop_registers_exactly_one_consumer_drain() {
-    let clock = Arc::new(ManualClock::new(UNIX_EPOCH + Duration::from_secs(1_000)));
-    let mut source = PongSource {
-      remaining: 0,
-      clock: Arc::clone(&clock),
-      second: 1_000,
-    };
-    let grant = grant();
-    let context = context(Arc::clone(&clock) as Arc<dyn crate::time::WallClock>);
-    let (frames, _receiver) = test_queue(8, 1 << 20);
-    let pending_acks = PendingAdmissions::new(crate::session::stream::MAX_PENDING_ADMISSIONS);
-    let last_activity = Arc::new(AtomicU64::new(1));
-
-    read_loop(
-      &mut source,
-      &grant,
-      &context,
-      &frames,
-      &pending_acks,
-      &last_activity,
-    )
-    .await;
-
-    assert_eq!(
-      context.task_drains.lock().unwrap().len(),
-      1,
-      "the orderly exit registers the consumer drain exactly once"
-    );
-  }
-
-  /// The long-lived read loop reaps completed consumer entries on its
-  /// receive wakes, so finished `JoinSet` entries never accumulate for
-  /// the whole session's life. Several short-lived
-  /// consumers plus one still in flight are driven through the real frame
-  /// loop with a test-owned guard (the admission path itself cannot run
-  /// here without a negotiated feature set, so the guard receives exactly
-  /// the task shape `admit_open` spawns): after the loop's in-life reap
-  /// point, exactly the still-running entry remains, the reap registered no
-  /// drain, and the guard's drop still hands that remainder to the
-  /// node-scoped drain exactly once.
-  #[tokio::test]
-  async fn read_loop_reaps_completed_consumer_entries_before_teardown() {
-    let clock = Arc::new(ManualClock::new(UNIX_EPOCH + Duration::from_secs(1_000)));
-    let grant = grant();
-    let context = context(Arc::clone(&clock) as Arc<dyn crate::time::WallClock>);
-    let (frames, _receiver) = test_queue(8, 1 << 20);
-    let pending_acks = PendingAdmissions::new(crate::session::stream::MAX_PENDING_ADMISSIONS);
-    let last_activity = Arc::new(AtomicU64::new(1));
-
-    // The loop borrows the guard, so the set stays observable between the
-    // in-life reap point and the teardown drop.
-    let mut consumers = ConsumerDrainGuard {
-      consumers: JoinSet::new(),
-      drains: Arc::clone(&context.task_drains),
-    };
-
-    // Three short-lived consumers and one still in flight. Each
-    // short-lived task reports its completion, so the set's state is
-    // deterministic at the loop's reap point (the sender's poll resolves
-    // the task before the receiver's await can resume).
-    let mut finished = Vec::new();
-    for _ in 0..3 {
-      let (done, wait) = oneshot::channel::<()>();
-      finished.push(wait);
-      consumers.consumers.spawn(async move {
-        let _ = done.send(());
-      });
-    }
-    let (release, wait) = oneshot::channel::<()>();
-    consumers.consumers.spawn(async move {
-      let _ = wait.await;
-    });
-    for wait in finished {
-      wait.await.unwrap();
-    }
-
-    // The loop's first wake reaps the three completed entries in-life, then
-    // the source ends the session orderly.
-    let mut source = PongSource {
-      remaining: 0,
-      clock: Arc::clone(&clock),
-      second: 1_000,
-    };
-    read_loop_frames(
-      &mut source,
-      &grant,
-      &context,
-      &frames,
-      &pending_acks,
-      &last_activity,
-      &mut consumers,
-    )
-    .await;
-
-    // Exactly the still-running entry remains pending; a reap that only
-    // ran at teardown would accumulate all four. The in-life reap registers no
-    // teardown drain of its own.
-    assert_eq!(
-      consumers.consumers.len(),
-      1,
-      "completed consumer entries must be reaped during the session's life"
-    );
-    assert!(
-      context.task_drains.lock().unwrap().is_empty(),
-      "the in-life reap must not register a teardown drain"
-    );
-
-    // Teardown: the drop hands the remaining set to the node-scoped drain
-    // exactly once, and that drain owns the in-flight consumer until it
-    // finishes.
-    drop(consumers);
-    assert_eq!(
-      context.task_drains.lock().unwrap().len(),
-      1,
-      "the orderly exit registers the consumer drain exactly once"
-    );
-    let _ = release.send(());
-    let drain = context.task_drains.lock().unwrap().pop().unwrap();
-    drain.await.unwrap();
   }
 }
 
@@ -2277,11 +2101,8 @@ mod consumer_lifecycle_tests {
     assert_eq!(context.live_consumers.in_use(), 0);
   }
 
-  /// Regression: a retired session hands its consumers to the
-  /// node-scoped drain, and their lifecycle reservations survive that
-  /// transfer and carry across sessions: the next session's admissions
-  /// count against the same node-wide budget, and every reservation
-  /// returns when the drained consumers finish.
+  /// Both cancellation and orderly teardown leave admitted consumers
+  /// alive and counted against the same node-wide budget.
   #[tokio::test]
   async fn retired_sessions_keep_their_reservations_through_the_node_drain() {
     let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
@@ -2293,22 +2114,28 @@ mod consumer_lifecycle_tests {
     let pending_acks = PendingAdmissions::new(crate::session::stream::MAX_PENDING_ADMISSIONS);
     let last_activity = Arc::new(std::sync::atomic::AtomicU64::new(1));
 
-    // Session A: one complete stream, then the session ends orderly and the
-    // consumer keeps running under the node drain.
+    // Cancel a real read loop after EOF, while its consumer is gated.
+    struct ParkAfterBody(FramesSource);
+    impl FrameSource for ParkAfterBody {
+      fn receive_event(&mut self) -> BoxFuture<'_, crate::Result<Option<Received>>> {
+        if self.0.messages.is_empty() {
+          Box::pin(std::future::pending())
+        } else {
+          self.0.receive_event()
+        }
+      }
+    }
     let (frames_a, _frames_a_rx) = test_queue(16, 1 << 20);
-    let mut source = FramesSource {
+    let mut source = ParkAfterBody(FramesSource {
       messages: vec![open_message(1, 2), end_message(1)].into(),
-    };
+    });
     let grant_a = grant(2, 1);
-    read_loop(
-      &mut source,
-      &grant_a,
-      &context,
-      &frames_a,
-      &pending_acks,
-      &last_activity,
-    )
-    .await;
+    tokio::select! {
+      biased;
+      () = read_loop(&mut source, &grant_a, &context, &frames_a, &pending_acks, &last_activity) => panic!("read loop ended"),
+      () = std::future::ready(()) => {}
+    }
+    assert!(source.0.messages.is_empty());
     assert_eq!(
       context.live_consumers.in_use(),
       1,
@@ -2336,19 +2163,13 @@ mod consumer_lifecycle_tests {
       2,
       "the node budget accumulates across retired sessions"
     );
-    assert_eq!(
-      context.task_drains.lock().unwrap().len(),
-      2,
-      "each retired session handed its consumers to the node drain"
-    );
-
-    // The drained consumers finish and release their reservations.
+    // Both consumers are directly joinable even though neither session remains.
+    let mut consumers = std::mem::take(&mut *context.consumers.lock().unwrap());
     gate_tx.send(true).unwrap();
-    consumers_finish(&consumer, 2).await;
-    let drains: Vec<_> = context.task_drains.lock().unwrap().drain(..).collect();
-    for drain in drains {
-      drain.await.unwrap();
+    while let Some(result) = consumers.join_next().await {
+      result.unwrap();
     }
+    assert_eq!(consumer.accepted.lock().unwrap().len(), 2);
     assert_eq!(
       context.live_consumers.in_use(),
       0,

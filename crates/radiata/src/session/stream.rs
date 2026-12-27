@@ -335,9 +335,9 @@ pub(crate) struct SessionPacketContext {
   /// forwarding table, route records, trace sink, and relay budget the
   /// read loop's routing calls attach to.
   pub(super) routing: RoutingPlaneContext,
-  /// The node-scoped tracked task vec: session-exit consumer drains join
-  /// it so a teardown cannot abort an in-flight apply unnoticed.
-  pub(super) task_drains: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+  /// The node owns admitted consumers from spawn through shutdown. A
+  /// session or local pump can disappear without aborting its applies.
+  pub(crate) consumers: Mutex<tokio::task::JoinSet<()>>,
   /// The node-wide budget on live admitted-stream consumer tasks (see
   /// [`MAX_LIVE_CONSUMERS`]): shared by every session of this node, so a
   /// consumer that outlives its wire stream (including across session
@@ -367,7 +367,6 @@ impl SessionPacketContext {
     runtime: crate::runtime::RuntimeClient, clock: Arc<dyn crate::time::WallClock>,
     entropy: Arc<dyn crate::api::Entropy>, events: Arc<crate::node::EventHub>,
     sessions: SessionTable, routing: RoutingPlaneContext,
-    task_drains: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     parser_limits: crate::protocol::CborLimits, authorization: AuthorizationBoundary,
   ) -> Self {
     let pending_admissions = policy.pending_admissions;
@@ -381,7 +380,7 @@ impl SessionPacketContext {
       events,
       sessions,
       routing,
-      task_drains,
+      consumers: Mutex::default(),
       live_consumers: ConsumerBudget::new(MAX_LIVE_CONSUMERS),
       parser_limits,
       local_delivery: Arc::new(super::inbound::LocalDelivery::new(pending_admissions)),

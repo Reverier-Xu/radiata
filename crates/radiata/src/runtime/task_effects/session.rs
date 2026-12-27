@@ -66,7 +66,7 @@ async fn reconcile_connect(
     planes.driver.clone(),
     planes.sessions.clone(),
     Arc::clone(&planes.packet),
-    planes.shutdown.subscribe(),
+    planes.shutdown_rx.clone(),
     Arc::clone(&planes.connection_tasks),
     receiver,
     &peer,

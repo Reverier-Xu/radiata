@@ -100,7 +100,7 @@ async fn reconcile_join(
       session,
       Arc::clone(&planes.packet),
       planes.sessions.clone(),
-      planes.shutdown.subscribe(),
+      planes.shutdown_rx.clone(),
       receiver,
       DialClass::Caller,
       |session_task| track_connection_task(&connection_tasks, session_task),

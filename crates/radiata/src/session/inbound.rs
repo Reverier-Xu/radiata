@@ -13,7 +13,6 @@
 
 use std::{
   collections::HashMap,
-  mem,
   sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
@@ -21,7 +20,7 @@ use std::{
   time::Duration,
 };
 
-use tokio::{sync::mpsc, task::JoinSet};
+use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 
 use super::{
@@ -133,91 +132,15 @@ impl FrameSource for ConnectionReader {
   }
 }
 
-/// Owns the read loop's consumer `JoinSet` and hands it to a node-scoped
-/// drain task when dropped, on the orderly exit AND the cancellation
-/// path. In this tokio version, dropping a `JoinSet` ABORTS its
-/// children, so a read loop dropped mid-frame (deterministic
-/// replacement, shutdown, liveness failure, writer death) would cut an
-/// in-flight apply short and leave the surviving consumer tasks with no
-/// owner: nothing would join them, shutdown would not wait for them,
-/// and the recovery tick's reaper could not see them. The guard instead
-/// MOVES the set into the drain task on every path (an ownership
-/// transfer, never a drop), so the children keep running until the drain
-/// task joins them. The guard drops inside the session task's runtime
-/// context, so the spawn is always legal.
-struct ConsumerDrainGuard {
-  consumers: JoinSet<()>,
-  drains: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
-}
-
-impl Drop for ConsumerDrainGuard {
-  fn drop(&mut self) {
-    let mut consumers = mem::take(&mut self.consumers);
-    // Graceful consumer drain: handing the session's consumer tasks to a
-    // node-scoped drain task means a teardown (Io error, deterministic
-    // replacement, shutdown, or the read loop's own cancellation) can no
-    // longer abort an in-flight apply. A fully received control payload
-    // therefore always completes its persist-and-emit (terminal evidence
-    // must not strand on a session end), and a partial body fails closed
-    // at decode instead. The drain handle joins the node's tracked task
-    // vec, so shutdown still awaits it and the recovery tick reaps it
-    // (bounded task accounting).
-    let drain = tokio::spawn(async move { while consumers.join_next().await.is_some() {} });
-    if let Ok(mut tasks) = self.drains.lock() {
-      tasks.push(drain);
-    } else {
-      // A poisoned registry cannot track the drain, and a dropped handle
-      // only detaches: abort it so no task outlives the node untracked.
-      drain.abort();
-    }
-  }
-}
-
 /// Serves incoming packet frames until the connection closes or a frame
-/// violates the wire contract (fail closed). Owns the consumer drain guard:
-/// it is created here so the cancellation path (the future being dropped)
-/// still hands the consumer set to the node-scoped drain exactly like the
-/// orderly exit below.
+/// violates the wire contract. Admitted consumers belong to the node,
+/// so cancelling this loop only closes their remaining body senders.
 pub(super) async fn read_loop(
   source: &mut impl FrameSource, grant: &SessionGrant, context: &SessionPacketContext,
   frames: &BoundedSender, pending_acks: &PendingAdmissions, last_activity: &Arc<AtomicU64>,
 ) {
-  // Registered at entry: the cancellation path must drain consumers too.
-  let mut consumers = ConsumerDrainGuard {
-    consumers: JoinSet::new(),
-    drains: Arc::clone(&context.task_drains),
-  };
-  read_loop_frames(
-    source,
-    grant,
-    context,
-    frames,
-    pending_acks,
-    last_activity,
-    &mut consumers,
-  )
-  .await;
-  // The guard drops here on the orderly exit: its `Drop` hands whatever
-  // remains (in-life completed entries were already reaped) to the
-  // node-scoped drain task.
-}
-
-/// The frame loop proper, over a caller-owned consumer guard so liveness
-/// tests can hold the guard and observe the set between the loop's in-life
-/// reap and the guard's teardown.
-async fn read_loop_frames(
-  source: &mut impl FrameSource, grant: &SessionGrant, context: &SessionPacketContext,
-  frames: &BoundedSender, pending_acks: &PendingAdmissions, last_activity: &Arc<AtomicU64>,
-  consumers: &mut ConsumerDrainGuard,
-) {
   let mut incoming: HashMap<TraceId, AdmittedStream> = HashMap::new();
   loop {
-    // Completed consumer entries are reaped on every
-    // receive wake, so finished tasks never accumulate for the whole
-    // session's life. Non-blocking on purpose: still-running consumers are
-    // left untouched for the guard's `Drop`, which keeps handing the full
-    // remaining set to the node-scoped drain on every exit path.
-    while consumers.consumers.try_join_next().is_some() {}
     let message = match source.receive_event().await {
       Ok(Some(Received::Message(message))) => message,
       Ok(Some(Received::Pong)) => {
@@ -249,17 +172,7 @@ async fn read_loop_frames(
     };
     trace!(kind = ?kind, "session frame received");
     let open_session = match kind {
-      PacketKind::Open => {
-        handle_open(
-          &message.body,
-          grant,
-          context,
-          frames,
-          &mut incoming,
-          &mut consumers.consumers,
-        )
-        .await
-      }
+      PacketKind::Open => handle_open(&message.body, grant, context, frames, &mut incoming).await,
       PacketKind::Chunk => {
         handle_chunk(
           &message.body,
@@ -277,9 +190,6 @@ async fn read_loop_frames(
       break;
     }
   }
-  // The frame loop exits without dropping the guard: `read_loop` owns it
-  // and its `Drop` hands the JoinSet to the node-scoped drain task on this
-  // orderly exit and on every cancellation path alike.
 }
 
 /// One frame-kind handler's verdict for the session: `true` keeps the
@@ -292,7 +202,7 @@ type FrameVerdict = bool;
 /// open closes the session.
 async fn handle_open(
   body: &[u8], grant: &SessionGrant, context: &SessionPacketContext, frames: &BoundedSender,
-  incoming: &mut HashMap<TraceId, AdmittedStream>, consumers: &mut JoinSet<()>,
+  incoming: &mut HashMap<TraceId, AdmittedStream>,
 ) -> FrameVerdict {
   let Ok(open) = wire::decode_open(body, context.parser_limits()) else {
     warn!("malformed packet open frame");
@@ -314,7 +224,7 @@ async fn handle_open(
       context.routing.relay_hop_deadline(),
     )
     .await;
-  } else if admit_open(open, grant, context, frames, incoming, consumers)
+  } else if admit_open(open, grant, context, frames, incoming)
     .await
     .is_err()
   {
@@ -452,7 +362,7 @@ struct StreamAdmission {
 /// fail-closed, with no consumer invocation.
 async fn admit_open(
   open: OpenFrame, grant: &SessionGrant, context: &SessionPacketContext, frames: &BoundedSender,
-  incoming: &mut HashMap<TraceId, AdmittedStream>, consumers: &mut JoinSet<()>,
+  incoming: &mut HashMap<TraceId, AdmittedStream>,
 ) -> Result<()> {
   let trace_id = open.trace_id.clone();
   let ack_protocol = open.protocol.clone();
@@ -479,7 +389,6 @@ async fn admit_open(
       |feature| grant.selected_features().contains(feature),
       context,
       incoming,
-      consumers,
     )?
   } else {
     StreamAdmission {
@@ -519,7 +428,7 @@ async fn admit_open(
 /// never held across a suspension.
 fn admit_stream(
   open: OpenFrame, owns_feature: impl Fn(&FeatureTag) -> bool, context: &SessionPacketContext,
-  incoming: &mut HashMap<TraceId, AdmittedStream>, consumers: &mut JoinSet<()>,
+  incoming: &mut HashMap<TraceId, AdmittedStream>,
 ) -> Result<StreamAdmission> {
   let trace_id = open.trace_id.clone();
   let mut reack_admitted_at: Option<i64> = None;
@@ -593,10 +502,15 @@ fn admit_stream(
         let consumer = Arc::clone(&registration.consumer);
         let consumer_trace = trace_id.clone();
         debug!(trace_id = %consumer_trace, "incoming consumer spawned");
+        // Reap at admission, not on every body frame. The same set owns
+        // local and remote consumers, even after their producers exit.
+        let mut consumers = context
+          .consumers
+          .lock()
+          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while consumers.try_join_next().is_some() {}
         consumers.spawn(async move {
-          // The admission slot is held for the consumer's whole life
-          // (including its post-wire-EOF work and the node-scoped drain
-          // that joins it after a session teardown) and released here.
+          // Hold the admission slot through any post-wire-EOF work.
           let _permit = permit;
           let result = consumer.accept(packet).await;
           if let Err(error) = &result {
@@ -663,29 +577,19 @@ impl LocalDelivery {
 /// The local node as one delivery leg of the outbound pump: the stream is
 /// admitted through the node-level [`LocalDelivery`] table (the same
 /// admission body an inbound open runs) and consumed in-process. The leg
-/// owns its delivery's consumer drain guard (its drop hands spawned
-/// consumers to the node-scoped drain) and removes its table entry on
-/// drop, so an interrupted pump cannot strand its admission in the shared
-/// table.
+/// removes its entry on drop, so an interrupted pump cannot strand
+/// its admission in the shared table.
 pub(crate) struct LocalLeg {
   plane: Arc<LocalDelivery>,
   packet: Arc<SessionPacketContext>,
-  consumers: ConsumerDrainGuard,
   trace_id: TraceId,
 }
 
 impl LocalLeg {
-  /// Builds one leg for one locally addressed stream. Born in the
-  /// admission task, moved through the pump handoff, and dropped when the
-  /// pump task ends: every drop point runs inside a runtime context, so
-  /// the guard's drain spawn is always legal.
+  /// Builds one leg for one locally addressed stream.
   pub(crate) fn new(packet: &Arc<SessionPacketContext>, trace_id: TraceId) -> Self {
     Self {
       plane: Arc::clone(&packet.local_delivery),
-      consumers: ConsumerDrainGuard {
-        consumers: JoinSet::new(),
-        drains: Arc::clone(&packet.task_drains),
-      },
       packet: Arc::clone(packet),
       trace_id,
     }
@@ -709,7 +613,6 @@ impl LocalLeg {
         |feature| self.packet.registry.feature_digest(feature).is_some(),
         &self.packet,
         &mut incoming,
-        &mut self.consumers.consumers,
       )
       .map_err(|error| error.kind())?
     };

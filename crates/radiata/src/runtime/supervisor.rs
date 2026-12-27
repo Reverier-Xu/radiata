@@ -50,8 +50,7 @@ use crate::{
   session::{
     SessionDriver,
     stream::{
-      AuthorizationBoundary, RoutingPlaneContext, SessionPacketContext, SessionPolicy,
-      SessionTable, retire_all_sessions,
+      AuthorizationBoundary, RoutingPlaneContext, SessionPacketContext, SessionPolicy, SessionTable,
     },
   },
   time::HostWallClock,
@@ -228,9 +227,8 @@ pub(crate) struct RuntimeDependencies {
   /// Requests for one immediate anti-entropy round, forwarded to the
   /// sync driver (the cursor owner) by the RunSyncRound command.
   pub(crate) sync_round_requests: tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<()>>,
-  /// Node-scoped task handles: connection tasks plus the graceful
-  /// consumer-drain tasks. Shutdown awaits them and the recovery tick
-  /// reaps finished ones (bounded task accounting).
+  /// Connection tasks. Shutdown awaits them and the recovery tick
+  /// reaps finished ones. Consumers live in the packet context.
   pub(crate) connection_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
   /// The node's bound listeners: the supervisor's pages and leave teardown
   /// read the same registry the task manager's listen/stop effects mutate.
@@ -412,11 +410,8 @@ pub(crate) async fn spawn_runtime(
   // joins the tracked task set the shutdown path drains and awaits, so
   // the engine's captures (the operation planes, the store) release
   // before the shutdown reply resolves and never race a restart's
-  // storage reopen. The shutdown receiver is created here, before the
-  // task is spawned: a receiver created after the send starts with the
-  // new value already seen, so a shutdown signaled while the engine is
-  // still waiting for its first poll must not be missed.
-  let trigger_shutdown = operations.planes().shutdown.subscribe();
+  // storage reopen.
+  let trigger_shutdown = operations.planes().shutdown_rx.clone();
   let trigger_engine = runtime.spawn(super::trigger_engine::run_trigger_engine(
     operations,
     task_client,
@@ -931,7 +926,6 @@ fn reap_packet_task(finished: Option<Result<(), tokio::task::JoinError>>) {
 
 pub(super) struct Supervisor {
   pub(super) dependencies: RuntimeDependencies,
-  pub(super) shutdown_tx: watch::Sender<()>,
   pub(super) packet: Arc<SessionPacketContext>,
   pub(super) route_capacity: usize,
   /// The recovery controller, shared with the start-recovery effect's
@@ -1133,7 +1127,6 @@ fn session_packet_context(
       trace_metadata_active,
       dependencies.config.relay_hop_deadline(),
     ),
-    Arc::clone(&dependencies.connection_tasks),
     CONTROL_CBOR_LIMITS,
     authorization,
   ))
@@ -1160,7 +1153,6 @@ pub(super) fn operation_deps(
     policy,
     authorization,
   )?);
-  let (shutdown, _) = watch::channel(());
   let driver = SessionDriver::new(
     Arc::clone(&context),
     context.keys().clone(),
@@ -1175,7 +1167,6 @@ pub(super) fn operation_deps(
     dependencies,
     driver,
     packet,
-    shutdown,
     leave_signal,
   )?))
 }
@@ -1201,7 +1192,6 @@ impl Supervisor {
     };
     let planes = operations.planes();
     let packet = Arc::clone(&planes.packet);
-    let shutdown_tx = planes.shutdown.clone();
     let exclusion_cache = Arc::clone(&planes.exclusion_cache);
     let published_endpoints = Arc::clone(&planes.published_endpoints);
     let route_capacity = dependencies.config.trace_metadata_limits().active();
@@ -1223,7 +1213,7 @@ impl Supervisor {
       RuntimeClient::routing_only(packet_tx.clone(), dependencies.routes.clone()),
       Arc::clone(&published_endpoints),
       dependencies.config.anti_entropy_schedule(),
-      shutdown_tx.subscribe(),
+      planes.shutdown_rx.clone(),
       sync_rounds,
       dependencies.events.clone(),
       dependencies.member_revision.clone(),
@@ -1232,7 +1222,6 @@ impl Supervisor {
     let recovery = Arc::clone(&operations.planes().recovery);
     Ok(Self {
       dependencies,
-      shutdown_tx,
       packet,
       route_capacity,
       recovery,
@@ -1256,10 +1245,10 @@ impl Supervisor {
       .ok_or_else(|| Error::internal("runtime operations"))?
       .clone();
     Ok(TickState {
+      shutdown: operations.planes().shutdown_rx.clone(),
       operations,
       extensions: Arc::clone(&self.dependencies.extensions),
       events: Arc::clone(&self.dependencies.events),
-      shutdown: self.shutdown_tx.subscribe(),
       trace_records: Arc::clone(&self.trace_records),
       tasks: self.dependencies.tasks.clone(),
       recovery_pending: Arc::new(AtomicUsize::new(0)),
@@ -1270,44 +1259,15 @@ impl Supervisor {
     })
   }
 
-  fn into_dependencies(mut self) -> (RuntimeDependencies, Vec<tokio::task::JoinHandle<()>>) {
-    // Every open session task observes the shutdown signal and closes its
-    // connection, so no session task is orphaned when the supervisor exits;
-    // the abortable node planes (the anti-entropy driver and the two tick
-    // workers) are aborted now and their handles returned so the shutdown
-    // path can await them and their storage captures are deterministically
-    // dropped before a restarted node reopens the same factory.
-    let _ = self.shutdown_tx.send(());
-    let mut drained = Vec::new();
-    if let Some(driver) = self.sync_driver.take() {
-      driver.abort();
-      drained.push(driver);
-    }
-    // The tick workers observe the shutdown signal above and exit
-    // cooperatively; the abort is the backstop for a worker stalled
-    // mid-tick (its storage handles drop with the task), and the
-    // returned handles keep the shutdown reply behind their teardown.
-    for worker in self.tick_workers.drain(..) {
+  fn into_dependencies(self) -> (RuntimeDependencies, Vec<tokio::task::JoinHandle<()>>) {
+    // Stop background producers now. The common shutdown path joins
+    // them before taking ownership of the connections they started.
+    let mut background = self.tick_workers;
+    background.extend(self.sync_driver);
+    for worker in &background {
       worker.abort();
-      drained.push(worker);
     }
-    // The tracked connection tasks (kept session pumps, in-flight dials,
-    // and the graceful consumer drains) are returned LIVE, not aborted:
-    // the signal above is their cooperative exit cue, and the shutdown
-    // path gives them one bounded grace window before aborting only the
-    // stragglers: an in-flight consumer apply must complete, and the
-    // reply still waits behind every handle's teardown.
-    if let Ok(mut handles) = self.dependencies.connection_tasks.lock() {
-      drained.extend(handles.drain(..));
-    }
-    // Definitive session teardown: the graceful shutdown signal lets live
-    // session tasks run their exit cleanup, but an abort landing first
-    // skips it: draining the table here drops each entry's frame sender
-    // so the detached writer task still exits and the connection closes.
-    if let Err(error) = retire_all_sessions(&self.dependencies.sessions) {
-      tracing::warn!(kind = ?error.kind(), "session table teardown failed");
-    }
-    (self.dependencies, drained)
+    (self.dependencies, background)
   }
 
   pub(super) fn context(&self) -> Result<Arc<LocalIdentityContext>> {
@@ -1568,7 +1528,7 @@ mod shutdown_drain_tests {
   };
 
   use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{mpsc, watch},
     task::JoinSet,
   };
 
@@ -1584,81 +1544,6 @@ mod shutdown_drain_tests {
     },
     storage::contract::ReferenceFactory,
   };
-
-  #[derive(Debug, Default)]
-  struct AcknowledgingListener {
-    accepting: tokio::sync::Notify,
-    close: tokio::sync::Notify,
-    acknowledged: tokio::sync::Notify,
-    closed: tokio::sync::Notify,
-  }
-
-  impl crate::transport::registry::TransportListener for AcknowledgingListener {
-    fn local_endpoint(&self) -> crate::Endpoint {
-      crate::Endpoint::parse("tcp://127.0.0.1:9").unwrap()
-    }
-
-    fn accept<'a>(
-      &'a self, _: &'a (dyn Fn() -> Option<crate::transport::framing::MergeHint> + Send + Sync),
-    ) -> BoxFuture<'a, crate::Result<crate::transport::connection::Connection>> {
-      Box::pin(async move {
-        self.accepting.notify_one();
-        self.close.notified().await;
-        self.acknowledged.notify_one();
-        Err(crate::Error::shutting_down("accept"))
-      })
-    }
-
-    fn close(&self) -> BoxFuture<'_, crate::Result<()>> {
-      Box::pin(async move {
-        self.close.notify_one();
-        self.acknowledged.notified().await;
-        self.closed.notify_one();
-        Ok(())
-      })
-    }
-  }
-
-  #[tokio::test(start_paused = true)]
-  async fn shutdown_preserves_accept_for_close_and_leave_can_resume_the_join() {
-    use crate::{
-      runtime::listeners::{ListenerTask, stop_listener},
-      transport::registry::TransportListener,
-    };
-
-    let (factory, config) = test_support::reference_and_config();
-    let (supervisor, entropy, _) = test_support::supervisor_over(factory, config).await;
-    let listener = Arc::new(AcknowledgingListener::default());
-    let accepting = Arc::clone(&listener);
-    let task = ListenerTask::spawn(listener.clone(), async move {
-      let _ = accepting.accept(&|| None).await;
-      std::future::pending::<()>().await;
-    });
-    let id = crate::ListenerId::generate(entropy.as_ref()).unwrap();
-    supervisor
-      .dependencies
-      .listeners
-      .lock()
-      .unwrap()
-      .insert(id.clone(), (listener.local_endpoint(), Arc::new(task)));
-    listener.accepting.notified().await;
-    let (dependencies, _) = supervisor.into_dependencies();
-    let endpoints = Arc::new(std::sync::Mutex::new(vec![listener.local_endpoint()]));
-    let stop = || stop_listener(&dependencies.listeners, &endpoints, &id);
-    tokio::time::timeout(Duration::from_secs(1), async {
-      // Cancel explicit stop after the provider acknowledged close, while
-      // the join is pending. A draining leave uses the same teardown.
-      tokio::select! {
-        biased;
-        _ = stop() => panic!("stop did not wait for the accept task"),
-        () = listener.closed.notified() => {}
-      }
-      stop().await.unwrap();
-    })
-    .await
-    .expect("close needs a live accept and must not be repeated after abort");
-    assert!(endpoints.lock().unwrap().is_empty());
-  }
 
   /// A storage whose `flush` (the execution completion barrier) parks on
   /// a gate until the test releases it, so the shutdown path's wait
@@ -1731,13 +1616,8 @@ mod shutdown_drain_tests {
     }
   }
 
-  /// An in-flight consumer drain's apply completes at shutdown: the
-  /// tracked drain task is handed out
-  /// live by `into_dependencies`, and `finish_shutdown`'s cooperative
-  /// window outlasts the apply's settle (the `ConsumerDrainGuard`
-  /// contract in `session::inbound`). An abort-everything
-  /// teardown would kill the parked apply with the node and leave the flag
-  /// false.
+  /// A dial can hand off a session while shutdown is waiting for it.
+  /// The session's last admitted apply must finish before storage flush.
   #[tokio::test(start_paused = true)]
   async fn shutdown_completes_an_in_flight_consumer_drain_apply() {
     let (reference, config) = test_support::reference_and_config();
@@ -1747,32 +1627,36 @@ mod shutdown_drain_tests {
     )
     .await;
 
-    // One tracked connection task shaped like the read loop's teardown
-    // drain: it owns a `JoinSet` whose single consumer is an apply parked
-    // mid-persist, and it exits only when that apply settles.
     let applied = Arc::new(AtomicBool::new(false));
-    let (release_tx, release_rx) = oneshot::channel::<()>();
     let settle = Arc::clone(&applied);
-    let drain = tokio::spawn(async move {
-      let mut consumers = tokio::task::JoinSet::new();
-      consumers.spawn(async move {
-        let _ = release_rx.await;
-        settle.store(true, Ordering::Relaxed);
+    let packet = Arc::clone(&supervisor.packet);
+    let tracked = Arc::clone(&supervisor.dependencies.connection_tasks);
+    let mut shutdown = supervisor
+      .dependencies
+      .operations
+      .as_ref()
+      .unwrap()
+      .planes()
+      .shutdown_rx
+      .clone();
+    let dial = tokio::spawn(async move {
+      shutdown.changed().await.unwrap();
+      tokio::time::sleep(Duration::from_millis(10)).await;
+      let session = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        packet.consumers.lock().unwrap().spawn(async move {
+          tokio::time::sleep(Duration::from_millis(100)).await;
+          settle.store(true, Ordering::Relaxed);
+        });
       });
-      while consumers.join_next().await.is_some() {}
+      tracked.lock().unwrap().push(session);
     });
     supervisor
       .dependencies
       .connection_tasks
       .lock()
       .unwrap()
-      .push(drain);
-    // The apply settles 100ms into the cooperative window, well inside
-    // the bound.
-    tokio::spawn(async move {
-      tokio::time::sleep(Duration::from_millis(100)).await;
-      let _ = release_tx.send(());
-    });
+      .push(dial);
 
     let (_control_tx, control_rx) = mpsc::channel(CONTROL_CAPACITY);
     let (state_tx, _state_rx) = watch::channel(LifecycleSnapshot::starting());
@@ -1815,7 +1699,14 @@ mod shutdown_drain_tests {
     )
     .await;
 
-    // A task that never settles: no signal it observes, no completion.
+    // Both generations must share one deadline. Retain the packet context
+    // so dropping the node alone cannot make this consumer disappear.
+    let packet = Arc::clone(&supervisor.packet);
+    let (held, mut released) = tokio::sync::oneshot::channel::<()>();
+    packet.consumers.lock().unwrap().spawn(async move {
+      let _held = held;
+      std::future::pending::<()>().await;
+    });
     supervisor
       .dependencies
       .connection_tasks
@@ -1826,12 +1717,7 @@ mod shutdown_drain_tests {
     let (_control_tx, control_rx) = mpsc::channel(CONTROL_CAPACITY);
     let (state_tx, _state_rx) = watch::channel(LifecycleSnapshot::starting());
     let mut lifecycle = LifecyclePublisher::new(state_tx);
-    let tracked = Arc::clone(&supervisor.dependencies.connection_tasks);
     let (dependencies, drained) = supervisor.into_dependencies();
-    assert!(
-      tracked.lock().unwrap().is_empty(),
-      "the tracked set must be drained into the shutdown path, not aborted in place"
-    );
     let started = tokio::time::Instant::now();
     finish_shutdown(
       control_rx,
@@ -1844,6 +1730,10 @@ mod shutdown_drain_tests {
     )
     .await;
     let elapsed = started.elapsed();
+    assert!(matches!(
+      released.try_recv(),
+      Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    ));
 
     assert!(
       elapsed >= CONNECTION_TASK_SHUTDOWN_GRACE,

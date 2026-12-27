@@ -13,6 +13,7 @@ use super::supervisor::{CONTROL_CAPACITY, LifecyclePublisher, RuntimeDependencie
 use crate::{
   ShutdownOutcome, ShutdownReason,
   runtime::{Control, LifecycleSnapshot},
+  session::stream::retire_all_sessions,
 };
 
 /// The bounded cooperative window the drained connection tasks get at
@@ -36,8 +37,17 @@ pub(super) async fn finish_shutdown(
   lifecycle: &mut LifecyclePublisher, first_reply: Option<oneshot::Sender<ShutdownOutcome>>,
   reason: ShutdownReason,
 ) {
+  // Also covers early startup failure, before a supervisor exists.
+  // Stop handoffs before waiting on any journaled operation. A pending
+  // accept may still be needed to acknowledge a provider's close.
+  if let Some(operations) = &dependencies.operations {
+    let _ = operations.planes().shutdown.send(());
+  }
   lifecycle.publish(LifecycleSnapshot::shutting_down());
   control.close();
+  if let Err(error) = retire_all_sessions(&dependencies.sessions) {
+    tracing::warn!(kind = ?error.kind(), "session table teardown failed");
+  }
 
   // The task manager goes first: it stops admitting, releases every
   // cancellable effect, and awaits the journaled kinds (leave,
@@ -59,37 +69,50 @@ pub(super) async fn finish_shutdown(
     queued_replies.push(reply);
   }
   tasks.shutdown().await;
-  // An accept already in progress could have handed off a connection
-  // after the supervisor drained the tracked tasks. All loops have now
-  // joined, so include those final handoffs in the same grace window.
-  drained.extend(
-    dependencies
-      .connection_tasks
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .drain(..),
-  );
-  // Drain the returned task teardown so every storage capture is dropped
-  // before the shutdown reply returns (a restarted node on the same
-  // factory must not race the release). The handles aborted upstream (the
-  // anti-entropy driver and the tick workers) resolve
-  // immediately; the live connection tasks get one shared, bounded
-  // cooperative window (the graceful signal was already broadcast) so
-  // an in-flight consumer drain finishes its apply, and only a task still
-  // unfinished at the window's edge is aborted and reaped: a wedged task
-  // can never hang the reply past the bound.
+  // Join the aborted tick workers before taking their dials. Only a
+  // tracked task can now add another handle (a dial handing off a kept
+  // session). Join each generation before taking its children: an empty
+  // registry then means no producer is left, not just a quiet instant.
   let deadline = tokio::time::Instant::now() + CONNECTION_TASK_SHUTDOWN_GRACE;
-  for mut handle in drained {
-    if tokio::time::timeout_at(deadline, &mut handle)
-      .await
-      .is_err()
+  loop {
+    for mut handle in drained {
+      if tokio::time::timeout_at(deadline, &mut handle)
+        .await
+        .is_err()
+      {
+        handle.abort();
+        let _ = handle.await;
+      }
+    }
+    drained = std::mem::take(
+      &mut *dependencies
+        .connection_tasks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    if drained.is_empty() {
+      break;
+    }
+  }
+  // No pump or session can start another consumer. Their admitted work
+  // has the remainder of the same grace window; even on timeout, join
+  // aborted consumers before crossing the storage barrier.
+  if let Some(operations) = &dependencies.operations {
+    let mut consumers = std::mem::take(
+      &mut *operations
+        .planes()
+        .packet
+        .consumers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    if tokio::time::timeout_at(deadline, async {
+      while consumers.join_next().await.is_some() {}
+    })
+    .await
+    .is_err()
     {
-      // Straggler: abort it, then reap the aborted join so its captures
-      // still drop before the reply. (A handle that settled inside the
-      // window was already joined by the timed poll; re-polling a
-      // completed `JoinHandle` panics, so only this arm awaits again.)
-      handle.abort();
-      let _ = handle.await;
+      consumers.shutdown().await;
     }
   }
   // The storage execution completion barrier:

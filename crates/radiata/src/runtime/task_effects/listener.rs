@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use super::{
   super::{
-    listeners::{ListenerTask, encode_listen},
+    listeners::{ACCEPT_BACKOFF_STEP, ListenerTask, encode_listen},
     recovery::encode_recovery,
     task_manager::{EffectOutcome, TaskClient, TaskEffect, TaskPayload, TaskSpec},
   },
@@ -57,7 +57,7 @@ async fn reconcile_listen(
   let driver = planes.driver.clone();
   let sessions = planes.sessions.clone();
   let packet = Arc::clone(&planes.packet);
-  let shutdown = planes.shutdown.subscribe();
+  let shutdown = planes.shutdown_rx.clone();
   let connection_tasks = Arc::clone(&planes.connection_tasks);
   let accept_listener = Arc::clone(&listener);
   let attachment = bound.clone();
@@ -95,12 +95,24 @@ async fn reconcile_listen(
           continue;
         }
       };
+      if shutdown.has_changed().unwrap_or(true) {
+        // Leave may still need a pending accept to acknowledge close.
+        // Keep accepting without handing off sessions or spinning on a
+        // provider that always has another connection ready.
+        drop(connection);
+        tokio::time::sleep(ACCEPT_BACKOFF_STEP).await;
+        continue;
+      }
       let driver = driver.clone();
       let packet = packet.clone();
       let sessions = sessions.clone();
       let shutdown = shutdown.clone();
       let attachment = attachment.clone();
       let task = async move {
+        // Shutdown may have raced the handoff before this first poll.
+        if shutdown.has_changed().unwrap_or(true) {
+          return;
+        }
         match driver.respond(&mut connection).await {
           Ok(session) => {
             // Keep the authenticated session open: it serves packet
@@ -272,7 +284,7 @@ async fn reconcile_start_recovery(deps: Arc<OperationDeps>) -> Result<EffectOutc
 
 #[cfg(test)]
 mod listener_lifecycle_tests {
-  use std::sync::Arc;
+  use std::{sync::Arc, time::Duration};
 
   use super::{OperationDeps, reconcile_listen, reconcile_stop_listener};
   use crate::{
@@ -331,6 +343,21 @@ mod listener_lifecycle_tests {
       .bind(endpoint)
       .await
       .expect("the failed bind must be released immediately");
+  }
+
+  #[tokio::test]
+  async fn listener_published_during_shutdown_drops_accepts_without_handing_off_connections() {
+    let deps = dependencies().await.operations.unwrap();
+    deps.planes().shutdown.send(()).unwrap();
+    let (id, endpoint) = listen(&deps).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+      let mut connection = TcpTransport::new().connect(endpoint).await.unwrap();
+      assert!(connection.receive().await.unwrap().is_none());
+    })
+    .await
+    .expect("the accepted stream must be dropped without a handshake");
+    assert!(deps.planes().connection_tasks.lock().unwrap().is_empty());
+    reconcile_stop_listener(deps, id).await.unwrap();
   }
 
   #[tokio::test]

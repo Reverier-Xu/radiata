@@ -62,9 +62,8 @@ use crate::{
   trigger::TriggerState,
 };
 
-/// The node's tracked connection tasks: the kept session tasks of the
-/// completed joins and member dials plus the accept-side drain tasks. The
-/// shutdown path aborts them and the recovery tick reaps finished ones.
+/// The recovery tick reaps completed tasks. Shutdown joins live dials
+/// and the session pumps they create before draining admitted consumers.
 pub(crate) type ConnectionTasks = Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>;
 
 /// The per-incarnation effect planes: every collaborator the verb
@@ -88,10 +87,12 @@ pub(crate) struct EffectPlanes {
   pub(crate) sessions: SessionTable,
   /// The in-memory route records the leave announcement dispatches over.
   pub(crate) routes: RouteTable,
-  /// The graceful-shutdown signal every kept session observes.
+  /// The supervisor signals shutdown once. Effects clone the original
+  /// receiver: subscribing after a slow bind would miss the signal.
   pub(crate) shutdown: watch::Sender<()>,
+  pub(crate) shutdown_rx: watch::Receiver<()>,
   /// The tracked connection tasks: kept session pumps, in-flight dials,
-  /// the graceful consumer drains, and the lazy local-descriptor
+  /// and the lazy local-descriptor
   /// publication task. The recovery tick reaps finished handles;
   /// shutdown drains them inside its bounded cooperative window and
   /// aborts only the stragglers.
@@ -167,13 +168,12 @@ pub(crate) struct OperationDeps {
 
 impl OperationDeps {
   /// Builds the shared operation handles from the runtime dependencies
-  /// plus the handles the supervisor shares with its own state (the
-  /// session driver, the packet context, and the shutdown signal).
+  /// plus the shared session driver and packet context.
   pub(super) fn new(
     dependencies: &RuntimeDependencies, driver: SessionDriver, packet: Arc<SessionPacketContext>,
-    shutdown: watch::Sender<()>,
     leave_signal: tokio::sync::mpsc::Sender<super::lifecycle::LeaveSignal>,
   ) -> Result<Self> {
+    let (shutdown, shutdown_rx) = watch::channel(());
     Ok(Self {
       events: Arc::clone(&dependencies.events),
       extensions: Arc::clone(&dependencies.extensions),
@@ -190,6 +190,7 @@ impl OperationDeps {
         packet,
         sessions: dependencies.sessions.clone(),
         routes: dependencies.routes.clone(),
+        shutdown_rx,
         shutdown,
         connection_tasks: Arc::clone(&dependencies.connection_tasks),
         member_revision: dependencies.member_revision.clone(),
@@ -405,7 +406,7 @@ pub(super) fn kick_self_descriptor_publication(deps: &Arc<OperationDeps>) {
     return;
   }
   let deps = Arc::clone(deps);
-  let mut shutdown = planes.shutdown.subscribe();
+  let mut shutdown = planes.shutdown_rx.clone();
   track_connection_task(
     &planes.connection_tasks,
     Box::pin(async move {
