@@ -62,29 +62,17 @@ impl NodeBuilder {
 
   pub async fn start(self) -> Result<NodeHandle> {
     let mut extensions = self.extensions;
-    // The builtin transports, builtin routing policies, the built-in load
-    // balancer, and the core feature definitions are installed explicitly.
-    // The transports keep their own insertion rule (an explicit
-    // registration survives the default pass); a caller claim on a core
-    // routing entry conflicts, so a caller names its own tag.
-    // Dial and listen resolve their transport from the endpoint's
-    // selector through the registry at runtime.
+    // Fill missing defaults without replacing preinstalled policies or
+    // transports the caller bound to built-in schemes.
     extensions.register_default()?;
     // The configured identity signature algorithm must be registered by the
     // default pass or a caller registration before the node starts.
     extensions
       .crypto_registry()
       .signature_scheme(self.config.signature_algorithm())?;
-    // The effective route policy resolves in the registration channel,
-    // right after the default pass installs the built-in policy: the
-    // caller's selection if configured, else the default's tag. A
-    // registry missing the default fails the start typed here, up front.
+    // Resolve both policy selections before opening storage or starting
+    // workers.
     let route_policy = extensions.effective_route_policy(self.config.route_policy())?;
-    // The effective endpoint-selection policy resolves on the same
-    // channel, the same way: the caller's selection (or preference-list
-    // shape) if configured, else the built-in published-order rotation.
-    // A registry missing the resolution target fails the start typed
-    // here, up front.
     let endpoint_policy = extensions.effective_endpoint_policy(
       self.config.endpoint_policy(),
       self.config.endpoint_preference(),

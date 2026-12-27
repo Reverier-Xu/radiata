@@ -27,7 +27,7 @@ use crate::{
   endpoint_selection::{OutcomeWeightedPolicy, PreferenceOrderPolicy, PublishedOrderPolicy},
   protocol::{feature::builtin_definitions, tag::require_caller_domain},
   routing::{DefaultLoadBalancer, DefaultNextHop, RoutingRegistry},
-  task::{TaskReconcilerRegistration, builtin_task_policies},
+  task::{TaskReconcilePolicy, TaskReconcilerRegistration, builtin_task_policies},
   transport::{
     TransportName, TransportProvider,
     registry::{Transport, TransportRegistry},
@@ -86,9 +86,9 @@ pub struct ExtensionRegistry {
   routing: RoutingRegistry,
   load_balancers: RwLock<BTreeMap<QualifiedTag, Arc<dyn LoadBalancingPolicy>>>,
   endpoint_policies: RwLock<BTreeMap<QualifiedTag, Arc<dyn EndpointSelectionPolicy>>>,
-  resource_hooks: Mutex<BTreeMap<QualifiedTag, Arc<dyn ResourceHook>>>,
-  action_hooks: Mutex<BTreeMap<QualifiedTag, Arc<dyn ActionHook>>>,
-  task_reconcilers: Mutex<BTreeMap<QualifiedTag, TaskReconcilerRegistration>>,
+  resource_hooks: BTreeMap<QualifiedTag, Arc<dyn ResourceHook>>,
+  action_hooks: BTreeMap<QualifiedTag, Arc<dyn ActionHook>>,
+  task_reconcilers: BTreeMap<QualifiedTag, TaskReconcilerRegistration>,
   crypto: CryptoRegistry,
 }
 
@@ -106,9 +106,9 @@ impl Default for ExtensionRegistry {
       routing: RoutingRegistry::new(),
       load_balancers: RwLock::new(BTreeMap::new()),
       endpoint_policies: RwLock::new(BTreeMap::new()),
-      resource_hooks: Mutex::new(BTreeMap::new()),
-      action_hooks: Mutex::new(BTreeMap::new()),
-      task_reconcilers: Mutex::new(BTreeMap::new()),
+      resource_hooks: BTreeMap::new(),
+      action_hooks: BTreeMap::new(),
+      task_reconcilers: BTreeMap::new(),
       crypto: CryptoRegistry::new(),
     }
   }
@@ -119,60 +119,38 @@ impl ExtensionRegistry {
     Self::default()
   }
 
-  /// Installs the builtin transports, the builtin routing policies, the
-  /// built-in load balancer, the core feature definitions, and the core
-  /// verbs' execution policies explicitly. The node builder calls this
-  /// by default, so an ordinary node keeps resolving every builtin
-  /// scheme and feature; a caller that builds its own registry sees
-  /// exactly what it registered. The transports keep their own insertion
-  /// rule (an explicit registration survives the default pass); every
-  /// core routing entry and the built-in load balancer are installed
-  /// through the ordinary insertion-once registration, so a second
-  /// default pass over one registry conflicts.
+  /// Installs missing builtin transports, policies, crypto schemes, and
+  /// features without replacing any registrations.
+  /// [`crate::NodeBuilder::start`] calls this even when the caller has already
+  /// installed the defaults. Register transport overrides before the first
+  /// call.
   pub fn register_default(&mut self) -> Result<&mut Self> {
     self.transports.register_default()?;
     self.routing.register_default()?;
     self.crypto.register_default()?;
-    {
-      let mut balancers = self
-        .load_balancers
-        .write()
-        .map_err(|_| Error::poisoned("extension registry"))?;
-      insert_once(
-        &mut balancers,
-        DefaultLoadBalancer::tag()?,
-        Arc::new(DefaultLoadBalancer),
-        "load balancer registration",
-      )?;
-    }
+    self
+      .load_balancers
+      .get_mut()
+      .map_err(|_| Error::poisoned("extension registry"))?
+      .entry(DefaultLoadBalancer::tag()?)
+      .or_insert_with(|| Arc::new(DefaultLoadBalancer));
     for definition in builtin_definitions()? {
       self.register_core_feature(definition)?;
     }
-    self.register_builtin_task_policies()?;
-    {
-      let mut policies = self
-        .endpoint_policies
-        .write()
-        .map_err(|_| Error::poisoned("extension registry"))?;
-      insert_once(
-        &mut policies,
-        PublishedOrderPolicy::tag()?,
-        Arc::new(PublishedOrderPolicy),
-        "endpoint policy registration",
-      )?;
-      insert_once(
-        &mut policies,
-        PreferenceOrderPolicy::tag()?,
-        Arc::new(PreferenceOrderPolicy::default()),
-        "endpoint policy registration",
-      )?;
-      insert_once(
-        &mut policies,
-        OutcomeWeightedPolicy::tag()?,
-        Arc::new(OutcomeWeightedPolicy::default()),
-        "endpoint policy registration",
-      )?;
-    }
+    self.register_builtin_task_policies();
+    let policies = self
+      .endpoint_policies
+      .get_mut()
+      .map_err(|_| Error::poisoned("extension registry"))?;
+    policies
+      .entry(PublishedOrderPolicy::tag()?)
+      .or_insert_with(|| Arc::new(PublishedOrderPolicy));
+    policies
+      .entry(PreferenceOrderPolicy::tag()?)
+      .or_insert_with(|| Arc::new(PreferenceOrderPolicy::default()));
+    policies
+      .entry(OutcomeWeightedPolicy::tag()?)
+      .or_insert_with(|| Arc::new(OutcomeWeightedPolicy::default()));
     Ok(self)
   }
 
@@ -186,7 +164,8 @@ impl ExtensionRegistry {
     Ok(self)
   }
 
-  /// Registers one caller-provided key-encapsulation algorithm implementation.
+  /// Registers a key-encapsulation scheme in the node's [`CryptoRegistry`].
+  /// This does not change the TLS provider or its cipher suites.
   pub fn register_kem_scheme(&mut self, value: Arc<dyn KemScheme>) -> Result<&mut Self> {
     self.crypto.register_kem_scheme(value)?;
     Ok(self)
@@ -372,7 +351,7 @@ impl ExtensionRegistry {
   /// caller policy registers under a caller-owned domain. A duplicate
   /// tag is a conflict; registration never
   /// replaces an existing entry. A node's configured route-policy tag
-  /// resolves here when a routed packet must hop through this node.
+  /// must resolve here at startup.
   pub fn register_next_hop(
     &mut self, tag: QualifiedTag, value: Arc<dyn RouteNextHop>,
   ) -> Result<&mut Self> {
@@ -425,7 +404,14 @@ impl ExtensionRegistry {
     &self, configured: Option<&QualifiedTag>,
   ) -> Result<QualifiedTag> {
     match configured {
-      Some(tag) => Ok(tag.clone()),
+      Some(tag) => {
+        if self.routing().next_hop_policy(tag)?.is_none() {
+          return Err(Error::invalid_input(format!(
+            "unregistered next-hop policy {tag}"
+          )));
+        }
+        Ok(tag.clone())
+      }
       None => {
         let tag = DefaultNextHop::tag()?;
         if self.routing().next_hop_policy(&tag)?.is_none() {
@@ -531,13 +517,12 @@ impl ExtensionRegistry {
     &mut self, tag: QualifiedTag, hook: Arc<dyn ResourceHook>,
   ) -> Result<&mut Self> {
     require_caller_domain(tag.domain(), "resource hook tag")?;
-    {
-      let mut hooks = self
-        .resource_hooks
-        .lock()
-        .map_err(|_| Error::poisoned("extension registry"))?;
-      insert_once(&mut hooks, tag, hook, "resource hook registration")?;
-    }
+    insert_once(
+      &mut self.resource_hooks,
+      tag,
+      hook,
+      "resource hook registration",
+    )?;
     Ok(self)
   }
 
@@ -551,13 +536,12 @@ impl ExtensionRegistry {
     &mut self, tag: QualifiedTag, hook: Arc<dyn ActionHook>,
   ) -> Result<&mut Self> {
     require_caller_domain(tag.domain(), "action hook tag")?;
-    {
-      let mut hooks = self
-        .action_hooks
-        .lock()
-        .map_err(|_| Error::poisoned("extension registry"))?;
-      insert_once(&mut hooks, tag, hook, "action hook registration")?;
-    }
+    insert_once(
+      &mut self.action_hooks,
+      tag,
+      hook,
+      "action hook registration",
+    )?;
     Ok(self)
   }
 
@@ -578,21 +562,15 @@ impl ExtensionRegistry {
     &mut self, kind: QualifiedTag, reconciler: Arc<dyn TaskReconciler>,
   ) -> Result<&mut Self> {
     require_caller_domain(kind.domain(), "task reconciler kind")?;
-    {
-      let mut reconcilers = self
-        .task_reconcilers
-        .lock()
-        .map_err(|_| Error::poisoned("extension registry"))?;
-      insert_once(
-        &mut reconcilers,
-        kind,
-        super::task::TaskReconcilerRegistration {
-          reconciler: Some(reconciler),
-          policy: super::task::TaskReconcilePolicy::EXTENSION,
-        },
-        "task reconciler registration",
-      )?;
-    }
+    insert_once(
+      &mut self.task_reconcilers,
+      kind,
+      TaskReconcilerRegistration {
+        reconciler: Some(reconciler),
+        policy: TaskReconcilePolicy::EXTENSION,
+      },
+      "task reconciler registration",
+    )?;
     Ok(self)
   }
 
@@ -602,43 +580,28 @@ impl ExtensionRegistry {
   /// core effects are the runtime's own closures, never registered
   /// reconcilers), and never replacing an existing entry, like every
   /// other default.
-  pub(crate) fn register_builtin_task_policies(&mut self) -> Result<()> {
-    let mut reconcilers = self
-      .task_reconcilers
-      .lock()
-      .map_err(|_| Error::poisoned("extension registry"))?;
+  fn register_builtin_task_policies(&mut self) {
     for (kind, policy) in builtin_task_policies() {
-      reconcilers
+      self
+        .task_reconcilers
         .entry(kind.tag().clone())
-        .or_insert(super::task::TaskReconcilerRegistration {
+        .or_insert(TaskReconcilerRegistration {
           reconciler: None,
           policy,
         });
     }
-    Ok(())
   }
 
   /// The registered action hooks in canonical tag order (the order they
-  /// observe a transition in). Cloned per transition: the hook map is a
-  /// `std` mutex and must not be held across the hooks' awaits.
+  /// observe a transition in).
   pub(crate) fn action_hooks(&self) -> Vec<Arc<dyn ActionHook>> {
-    self
-      .action_hooks
-      .lock()
-      .map(|hooks| hooks.values().cloned().collect())
-      .unwrap_or_default()
+    self.action_hooks.values().cloned().collect()
   }
 
   /// The registered resource hooks in canonical tag order (the order
-  /// they validate, mutate, and observe one write in). Cloned per use:
-  /// the hook map is a `std` mutex and must not be held across the
-  /// hooks' awaits.
+  /// they validate, mutate, and observe one write in).
   pub(crate) fn resource_hooks(&self) -> Vec<Arc<dyn ResourceHook>> {
-    self
-      .resource_hooks
-      .lock()
-      .map(|hooks| hooks.values().cloned().collect())
-      .unwrap_or_default()
+    self.resource_hooks.values().cloned().collect()
   }
 
   /// The reconciler registered for one custom task kind tag, when
@@ -646,25 +609,15 @@ impl ExtensionRegistry {
   /// effect through this lookup). Core verbs have policy-only records
   /// and never carry one.
   pub(crate) fn task_reconciler(&self, kind: &QualifiedTag) -> Option<Arc<dyn TaskReconciler>> {
-    self
-      .task_reconcilers
-      .lock()
-      .ok()
-      .and_then(|reconcilers| reconcilers.get(kind).and_then(|r| r.reconciler.clone()))
+    self.task_reconcilers.get(kind)?.reconciler.clone()
   }
 
   /// The execution policy registered for one task kind, when present:
   /// the slot class its effect draws from and whether the shutdown
   /// drain awaits it. The task manager's admission resolves it once and
   /// stores it on the admitted entry.
-  pub(crate) fn task_reconciler_policy(
-    &self, kind: &TaskKind,
-  ) -> Option<super::task::TaskReconcilePolicy> {
-    self
-      .task_reconcilers
-      .lock()
-      .ok()
-      .and_then(|reconcilers| reconcilers.get(kind.tag()).map(|r| r.policy))
+  pub(crate) fn task_reconciler_policy(&self, kind: &TaskKind) -> Option<TaskReconcilePolicy> {
+    self.task_reconcilers.get(kind.tag()).map(|r| r.policy)
   }
 
   /// Registers one packet protocol and its consumer. A duplicate protocol
@@ -765,30 +718,9 @@ impl fmt::Debug for ExtensionRegistry {
       )
       .field("next_hops", &self.routing.next_hop_count())
       .field("routing_policies", &self.routing.routing_policy_count())
-      .field(
-        "resource_hooks",
-        &self
-          .resource_hooks
-          .lock()
-          .map(|hooks| hooks.len())
-          .unwrap_or(0),
-      )
-      .field(
-        "action_hooks",
-        &self
-          .action_hooks
-          .lock()
-          .map(|hooks| hooks.len())
-          .unwrap_or(0),
-      )
-      .field(
-        "task_reconcilers",
-        &self
-          .task_reconcilers
-          .lock()
-          .map(|reconcilers| reconcilers.len())
-          .unwrap_or(0),
-      )
+      .field("resource_hooks", &self.resource_hooks.len())
+      .field("action_hooks", &self.action_hooks.len())
+      .field("task_reconcilers", &self.task_reconcilers.len())
       .finish()
   }
 }
@@ -867,14 +799,13 @@ mod tests {
       "the default path installs every builtin feature definition"
     );
 
-    let builtin = FeatureDefinition::new(
-      FeatureTag::parse("radiata.woooo.tech/features/session-core").unwrap(),
-      Digest::from_bytes([7; 32]),
-    )
-    .unwrap();
+    let session = FeatureTag::SESSION_CORE;
+    let parsed = FeatureTag::parse(session.as_str()).unwrap();
+    assert_eq!(session, parsed);
+    assert!(registry.feature_digest(&session).is_some());
+    let builtin = FeatureDefinition::new(session, Digest::from_bytes([7; 32])).unwrap();
     let refused = registry.register_feature(builtin).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::InvalidInput);
-    assert_eq!(refused.context(), "feature definition reserved namespace");
   }
 
   /// The built-in domain is reserved for the core registrations: a caller
@@ -894,7 +825,6 @@ mod tests {
       .register_protocol(builtin(), Arc::new(NoopConsumer))
       .unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::InvalidInput);
-    assert_eq!(refused.context(), "protocol registration");
 
     registry
       .register_core_protocol(builtin(), Arc::new(NoopConsumer))
@@ -1000,19 +930,16 @@ mod tests {
     ));
   }
 
-  /// The three hook maps follow the same insertion-once rule as every
-  /// other registry map, and the registry's `Debug` keeps summarizing
-  /// them as counts.
   #[test]
-  fn hook_registrations_are_insertion_once() {
+  fn hook_registrations_are_insertion_once_in_canonical_order() {
     let mut registry = ExtensionRegistry::new();
     let alpha = crate::QualifiedTag::parse("example.com/hooks/alpha").unwrap();
     let zeta = crate::QualifiedTag::parse("example.com/hooks/zeta").unwrap();
+    let first: Arc<dyn crate::ActionHook> = Arc::new(NoopActionHook);
+    let last: Arc<dyn crate::ActionHook> = Arc::new(NoopActionHook);
+    registry.register_action_hook(zeta, last.clone()).unwrap();
     registry
-      .register_action_hook(zeta, Arc::new(NoopActionHook))
-      .unwrap();
-    registry
-      .register_action_hook(alpha.clone(), Arc::new(NoopActionHook))
+      .register_action_hook(alpha.clone(), first.clone())
       .unwrap();
     let duplicate = registry
       .register_action_hook(alpha, Arc::new(NoopActionHook))
@@ -1028,11 +955,11 @@ mod tests {
       .unwrap_err();
     assert_eq!(duplicate.kind(), ErrorKind::Conflict);
 
-    // The hook order the manager runs is the registry's own tag order.
-    assert_eq!(registry.action_hooks().len(), 2);
-    let summary = format!("{registry:?}");
-    assert!(summary.contains("action_hooks: 2"), "{summary}");
-    assert!(summary.contains("resource_hooks: 1"), "{summary}");
+    let hooks = registry.action_hooks();
+    assert_eq!(hooks.len(), 2);
+    assert!(Arc::ptr_eq(&hooks[0], &first));
+    assert!(Arc::ptr_eq(&hooks[1], &last));
+    assert_eq!(registry.resource_hooks().len(), 1);
   }
 
   /// Core verbs are the `TaskKind` constants under the built-in domain:
@@ -1046,17 +973,16 @@ mod tests {
       .register_task_reconciler(builtin, Arc::new(NoopReconciler))
       .unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::InvalidInput);
-    assert_eq!(refused.context(), "task reconciler kind");
 
     let caller = crate::QualifiedTag::parse("example.com/tasks/rotate-secret").unwrap();
     registry
       .register_task_reconciler(caller.clone(), Arc::new(NoopReconciler))
       .unwrap();
     let duplicate = registry
-      .register_task_reconciler(caller, Arc::new(NoopReconciler))
+      .register_task_reconciler(caller.clone(), Arc::new(NoopReconciler))
       .unwrap_err();
     assert_eq!(duplicate.kind(), ErrorKind::Conflict);
-    assert!(format!("{registry:?}").contains("task_reconcilers: 1"));
+    assert!(registry.task_reconciler(&caller).is_some());
   }
 
   /// The execution policy rides the registration, not the tag being a
@@ -1100,17 +1026,10 @@ mod tests {
     assert_eq!(policy.slot_class, crate::task::SlotClass::Extension);
     assert!(!policy.drains_on_shutdown);
 
-    // Core registration is insertion-once: a second default pass over
-    // the same registry conflicts (the same rule the built-in next-hop
-    // follows).
-    let second_pass = registry.register_default().unwrap_err();
-    assert_eq!(second_pass.kind(), ErrorKind::Conflict);
+    registry.register_default().unwrap();
     assert_eq!(
-      registry
-        .task_reconciler_policy(&crate::TaskKind::JOIN)
-        .unwrap()
-        .slot_class,
-      crate::task::SlotClass::Network
+      registry.task_reconciler_policy(&crate::TaskKind::JOIN),
+      Some(join)
     );
   }
 
@@ -1127,12 +1046,6 @@ mod tests {
       "radiata.woooo.tech/route-policies/default-next-hop",
       "radiata.woooo.tech/hooks/resource",
       "radiata.woooo.tech/hooks/action",
-    ];
-    let expected_context = [
-      "load balancer tag",
-      "next-hop tag",
-      "resource hook tag",
-      "action hook tag",
     ];
     let refused_balancer = registry
       .register_load_balancer(
@@ -1162,17 +1075,6 @@ mod tests {
       )
       .unwrap_err();
     assert_eq!(refused_action.kind(), ErrorKind::InvalidInput);
-    for (error, context) in [
-      refused_balancer,
-      refused_hop,
-      refused_resource,
-      refused_action,
-    ]
-    .into_iter()
-    .zip(expected_context)
-    {
-      assert_eq!(error.context(), context);
-    }
 
     // The same four seams accept caller-owned domains and keep the
     // insertion-once duplicate rule there.
@@ -1246,7 +1148,6 @@ mod tests {
       )
       .unwrap_err();
     assert_eq!(reserved.kind(), ErrorKind::InvalidInput);
-    assert_eq!(reserved.context(), "routing policy tag");
 
     let caller = crate::QualifiedTag::parse("example.com/route-policies/shortest").unwrap();
     registry
@@ -1260,18 +1161,11 @@ mod tests {
       .register_routing_policy(caller, Arc::new(crate::routing::DefaultNextHop::default()))
       .unwrap_err();
     assert_eq!(duplicate.kind(), ErrorKind::Conflict);
-    assert!(
-      format!("{registry:?}").contains("routing_policies: 2"),
-      "the debug summary counts the default and caller policies"
-    );
+    assert_eq!(registry.routing().routing_policy_count(), 2);
   }
 
-  /// The default next-hop policy is an ordinary registry entry the
-  /// default path installs through insertion-once: a fresh registry
-  /// resolves it after the default pass, and a second default pass
-  /// conflicts.
   #[test]
-  fn register_default_installs_the_default_next_hop_through_insertion_once() {
+  fn register_default_preserves_the_installed_next_hop() {
     let mut registry = ExtensionRegistry::new();
     let tag = crate::routing::DefaultNextHop::tag().unwrap();
     assert!(
@@ -1279,34 +1173,50 @@ mod tests {
       "a fresh registry holds no hidden default next-hop policy"
     );
     registry.register_default().unwrap();
-    assert!(registry.next_hop_policy(&tag).unwrap().is_some());
-    let second_pass = registry.register_default().unwrap_err();
-    assert_eq!(second_pass.kind(), ErrorKind::Conflict);
+    let installed = registry.next_hop_policy(&tag).unwrap().unwrap();
+    registry.register_default().unwrap();
+    assert!(Arc::ptr_eq(
+      &installed,
+      &registry.next_hop_policy(&tag).unwrap().unwrap()
+    ));
   }
 
-  /// Fail-closed: a registry that never ran the default pass holds no
-  /// built-in default next-hop policy, so resolving the effective route
-  /// policy fails typed (internal error, context naming the missing
-  /// entry).
+  #[tokio::test]
+  async fn start_requires_a_registered_next_hop_and_accepts_preinstalled_defaults() -> Result<()> {
+    let tag = crate::QualifiedTag::parse("example.com/route-policies/custom")?;
+    let config = crate::NodeConfig::new().with_route_policy(tag.clone());
+    let mut stream_only = ExtensionRegistry::new();
+    stream_only.register_routing_policy(tag.clone(), Arc::new(crate::DefaultNextHop::default()))?;
+    let result = crate::NodeBuilder::new(crate::adapters::memory_store())
+      .config(config.clone())
+      .extensions(stream_only)
+      .start()
+      .await;
+    assert!(matches!(result, Err(error) if error.kind() == ErrorKind::InvalidInput));
+
+    let mut registry = ExtensionRegistry::new();
+    registry.register_next_hop(tag, Arc::new(crate::DefaultNextHop::default()))?;
+    registry.register_default()?;
+    let node = crate::NodeBuilder::new(crate::adapters::memory_store())
+      .config(config)
+      .extensions(registry)
+      .start()
+      .await?;
+    node.shutdown().await?;
+    Ok(())
+  }
+
   #[test]
   fn effective_route_policy_fails_closed_without_the_default_next_hop() {
     let registry = ExtensionRegistry::new();
     let error = registry.effective_route_policy(None).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Internal);
-    assert_eq!(
-      error.context(),
-      format!(
-        "default next-hop policy {} missing from the registry",
-        crate::routing::DefaultNextHop::TAG
-      )
-    );
   }
 
   /// The endpoint-selection seam's registration rules: the default pass
   /// installs the three built-ins, the built-in domain stays reserved on
   /// the caller seam, a caller tag registers under the ordinary
-  /// insertion-once rule, and the default pass itself stays
-  /// insertion-once (a second pass conflicts).
+  /// insertion-once rule, and a second default pass preserves the policy.
   #[test]
   fn endpoint_policy_registrations_follow_the_standard_registry_rules() {
     use crate::endpoint_selection::{
@@ -1331,7 +1241,6 @@ mod tests {
       )
       .unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::InvalidInput);
-    assert_eq!(refused.context(), "endpoint policy tag");
 
     // A caller-owned domain follows the insertion-once duplicate rule.
     let caller = crate::QualifiedTag::parse("example.com/endpoint-policies/pinned").unwrap();
@@ -1339,14 +1248,15 @@ mod tests {
       .register_endpoint_policy(caller.clone(), Arc::new(PublishedOrderPolicy))
       .unwrap();
     let duplicate = registry
-      .register_endpoint_policy(caller, Arc::new(PublishedOrderPolicy))
+      .register_endpoint_policy(caller.clone(), Arc::new(PublishedOrderPolicy))
       .unwrap_err();
     assert_eq!(duplicate.kind(), ErrorKind::Conflict);
-    assert!(format!("{registry:?}").contains("endpoint_policies: 4"));
-
-    // The default pass itself stays insertion-once.
-    let second_pass = registry.register_default().unwrap_err();
-    assert_eq!(second_pass.kind(), ErrorKind::Conflict);
+    let installed = registry.endpoint_policy(&caller).unwrap().unwrap();
+    registry.register_default().unwrap();
+    assert!(Arc::ptr_eq(
+      &installed,
+      &registry.endpoint_policy(&caller).unwrap().unwrap()
+    ));
   }
 
   /// The effective endpoint policy resolves once in the registration

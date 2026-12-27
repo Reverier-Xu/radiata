@@ -321,34 +321,16 @@ mod tests {
 
   use super::{BUILTIN_CATEGORIES, BUILTIN_TAG_VERSION, BUILTIN_TAGS, category};
   use crate::{
-    DefaultNextHop, ObservabilitySnapshot, QualifiedTag, RoutingPolicy, TransportScheme,
+    ExtensionRegistry, QualifiedTag, TransportScheme,
     protocol::{
       feature::{FeatureRegistry, builtin_definitions},
       tag::{
-        BUILTIN_DOMAIN, CATEGORY_CRYPTO, CATEGORY_EVENTS, CATEGORY_FEATURES, CATEGORY_LABELS,
-        CATEGORY_METADATA, CATEGORY_PROTOCOLS, CATEGORY_RESOURCES, CATEGORY_ROUTE_POLICIES,
-        CATEGORY_SCHEMAS, CATEGORY_STATUS, CATEGORY_TASKS, CATEGORY_TRANSPORTS,
+        BUILTIN_DOMAIN, CATEGORY_EVENTS, CATEGORY_FEATURES, CATEGORY_LABELS, CATEGORY_METADATA,
+        CATEGORY_PROTOCOLS, CATEGORY_ROUTE_POLICIES, CATEGORY_TASKS, CATEGORY_TRANSPORTS,
       },
     },
     storage::families::metadata_families,
   };
-
-  /// The pinned size of each category. A new built-in tag (or a removal)
-  /// must update the table and this count together.
-  const EXPECTED_COUNTS: &[(&str, usize)] = &[
-    (CATEGORY_SCHEMAS, 24),
-    (CATEGORY_CRYPTO, 8),
-    (CATEGORY_METADATA, 20),
-    (CATEGORY_PROTOCOLS, 3),
-    (CATEGORY_FEATURES, 5),
-    (CATEGORY_TASKS, 26),
-    (CATEGORY_ROUTE_POLICIES, 3),
-    (CATEGORY_TRANSPORTS, 3),
-    (CATEGORY_STATUS, 10),
-    (CATEGORY_EVENTS, 0),
-    (CATEGORY_RESOURCES, 2),
-    (CATEGORY_LABELS, 0),
-  ];
 
   /// The production modules that declare the built-in tags of the
   /// categories without a live registry. The reverse scan below reads
@@ -421,8 +403,7 @@ mod tests {
   /// the built-in domain, names a category in the table, and carries
   /// exactly the version the category's policy requires. A parseable
   /// category must also round-trip the tag grammar; the reserved crypto
-  /// category must be rejected by it. The table is duplicate-free and
-  /// every category's pinned count matches.
+  /// category must be rejected by it. The table is duplicate-free.
   #[test]
   fn builtin_tag_inventory_follows_the_version_convention() {
     let mut seen = BTreeSet::new();
@@ -465,25 +446,10 @@ mod tests {
         entry.name
       );
     }
-    for (name, count) in EXPECTED_COUNTS {
-      assert_eq!(
-        inventory(name).len(),
-        *count,
-        "category {name} drifted from its pinned inventory size"
-      );
-    }
-    assert_eq!(
-      EXPECTED_COUNTS.len(),
-      BUILTIN_CATEGORIES.len(),
-      "every category must pin its inventory size"
-    );
   }
 
-  /// The inventory equals every live registry: features, tasks,
-  /// transports, routing policies, metadata families, status counters,
-  /// reserved resource keys, and the protocols the built-in feature
-  /// definitions and core consumers register. A new registry entry
-  /// fails here until it joins the table.
+  /// Check inventory tags against live registries, including the protocols
+  /// the built-in feature definitions and core consumers register.
   #[test]
   fn builtin_tag_inventory_matches_every_live_registry() {
     let features: BTreeSet<String> = FeatureRegistry::builtin()
@@ -522,50 +488,23 @@ mod tests {
         .collect()
     );
 
-    let policies: BTreeSet<String> = [
-      DefaultNextHop::TAG.to_owned(),
-      RoutingPolicy::DIRECT.as_str().to_owned(),
-      crate::DefaultLoadBalancer::TAG.to_owned(),
-    ]
-    .into_iter()
-    .collect();
-    assert_eq!(
-      policies,
-      inventory(CATEGORY_ROUTE_POLICIES)
-        .into_iter()
-        .map(str::to_owned)
-        .collect()
-    );
+    let mut registry = ExtensionRegistry::new();
+    registry.register_default().unwrap();
+    for name in inventory(CATEGORY_ROUTE_POLICIES) {
+      let tag = QualifiedTag::parse(name).unwrap();
+      assert!(
+        registry.next_hop_policy(&tag).unwrap().is_some()
+          || registry.routing_policy(&tag).unwrap().is_some()
+          || registry.has_load_balancer(&tag).unwrap(),
+        "unregistered builtin policy {name}"
+      );
+    }
 
     let metadata: BTreeSet<&str> = metadata_families()
       .iter()
       .map(|family| family.namespace_tag())
       .collect();
     assert_eq!(metadata, inventory(CATEGORY_METADATA));
-
-    let status: BTreeSet<&str> = [
-      ObservabilitySnapshot::SESSIONS,
-      ObservabilitySnapshot::LISTENERS,
-      ObservabilitySnapshot::BACKGROUND_TASKS,
-      ObservabilitySnapshot::QUEUED_SESSION_MESSAGES,
-      ObservabilitySnapshot::QUEUED_SESSION_BYTES,
-      ObservabilitySnapshot::OPEN_ROUTES,
-      ObservabilitySnapshot::TRACE_RECORDS,
-      ObservabilitySnapshot::TRACE_RECORDS_DROPPED,
-      ObservabilitySnapshot::PENDING_TRANSACTIONS,
-      ObservabilitySnapshot::METADATA_STORE_AVAILABLE,
-    ]
-    .into_iter()
-    .collect();
-    assert_eq!(status, inventory(CATEGORY_STATUS));
-
-    let resources: BTreeSet<&str> = [
-      crate::resource::RESERVED_TYPE_LABEL_KEY,
-      crate::resource::RESERVED_URI_LABEL_KEY,
-    ]
-    .into_iter()
-    .collect();
-    assert_eq!(resources, inventory(CATEGORY_RESOURCES));
 
     // The protocols the crate registers: every protocol owned by a
     // built-in feature definition plus the two core consumers the

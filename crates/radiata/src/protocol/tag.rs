@@ -229,6 +229,11 @@ category_tag!(FeatureTag, CATEGORY_FEATURES, "feature tag");
 category_tag!(ProtocolTag, CATEGORY_PROTOCOLS, "protocol tag");
 category_tag!(TransportTag, CATEGORY_TRANSPORTS, "transport tag");
 
+impl FeatureTag {
+  /// The built-in session-core feature required on every session.
+  pub const SESSION_CORE: Self = Self(QualifiedTag::from_static(super::feature::SESSION_CORE));
+}
+
 /// Validates one tag and returns its canonical text with the domain,
 /// category, and version split offsets. The grammar admits exactly two
 /// shapes: `<domain>/<category>/<name>` and

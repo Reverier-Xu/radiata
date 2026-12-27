@@ -442,6 +442,8 @@
 //!
 //! Replacing the default is two steps: install the implementation under
 //! a qualified tag, then select that tag in the node configuration.
+//! Startup fails with [`crate::ErrorKind::InvalidInput`] if the selected
+//! tag is not registered as a next-hop policy.
 //!
 //! ```no_run
 //! # use radiata::{ExtensionRegistry, QualifiedTag, RouteNextHop};
@@ -797,6 +799,11 @@
 //! [`KeyProvider`](crate::extension::KeyProvider) implementation for custody;
 //! the protocol layer dispatches signature verification and record binding
 //! through the node's crypto registry.
+//!
+//! Custom KEMs can return [`KemKeyPair::new`](crate::extension::KemKeyPair::new)
+//! from `generate_keypair` with matching secret and public algorithm IDs.
+//! KEM registration affects only the node's [`crate::CryptoRegistry`];
+//! it does not change the TLS provider or its cipher suites.
 //!
 //! # 7. Leaving the cluster: `node.leave`
 //!

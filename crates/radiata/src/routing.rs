@@ -1105,11 +1105,7 @@ impl RouteNextHop for DirectRouting {
 ///
 /// The map is born empty. [`Self::register_default`] installs the core
 /// policies explicitly (the direct stream policy and the default next-hop
-/// policy) under the ordinary insertion-once rule, and every other entry
-/// arrives through an explicit registration call. A caller registration
-/// under the built-in domain stays refused for routing policies, and a
-/// caller-claimed core tag makes the default path conflict:
-/// there is no override mechanism.
+/// policy). Caller registrations under the built-in domain are refused.
 pub(crate) struct RoutingRegistry {
   next_hops: RwLock<BTreeMap<QualifiedTag, Arc<dyn RouteNextHop>>>,
   routing_policies: RwLock<BTreeMap<QualifiedTag, Arc<dyn RouteNextHop>>>,
@@ -1129,37 +1125,20 @@ impl RoutingRegistry {
     }
   }
 
-  /// Installs the core policies under their canonical tags, through the
-  /// same insertion-once registration every other entry uses. An
-  /// already-occupied tag (a second default pass over one registry) is a
-  /// typed conflict: the default path never replaces an existing entry
-  /// and holds no override mechanism.
+  /// Installs only missing core policies, preserving the learned topology.
   pub(crate) fn register_default(&mut self) -> Result<&mut Self> {
-    let next_hop_tag = DefaultNextHop::tag()?;
-    {
-      let mut policies = self
-        .routing_policies
-        .write()
-        .map_err(|_| Error::poisoned("extension registry"))?;
-      insert_once(
-        &mut policies,
-        RoutingPolicy::DIRECT.tag().clone(),
-        Arc::new(DirectRouting),
-        "routing policy registration",
-      )?;
-    }
-    {
-      let mut next_hops = self
-        .next_hops
-        .write()
-        .map_err(|_| Error::poisoned("extension registry"))?;
-      insert_once(
-        &mut next_hops,
-        next_hop_tag,
-        Arc::new(DefaultNextHop::with_graph(Arc::clone(&self.graph))),
-        "next-hop registration",
-      )?;
-    }
+    self
+      .routing_policies
+      .get_mut()
+      .map_err(|_| Error::poisoned("extension registry"))?
+      .entry(RoutingPolicy::DIRECT.tag().clone())
+      .or_insert_with(|| Arc::new(DirectRouting));
+    self
+      .next_hops
+      .get_mut()
+      .map_err(|_| Error::poisoned("extension registry"))?
+      .entry(DefaultNextHop::tag()?)
+      .or_insert_with(|| Arc::new(DefaultNextHop::with_graph(Arc::clone(&self.graph))));
     Ok(self)
   }
 
@@ -1805,16 +1784,15 @@ mod tests {
     let tag = crate::QualifiedTag::parse(DefaultLoadBalancer::TAG)?;
     assert!(!registry.has_load_balancer(&tag)?);
     registry.register_default()?;
-    assert!(registry.has_load_balancer(&tag)?);
-    // A second default pass is an ordinary duplicate: conflict.
-    assert_eq!(
-      registry.register_default().unwrap_err().kind(),
-      ErrorKind::Conflict
-    );
+    let policy = registry.load_balancer(&tag)?.unwrap();
+    registry.register_default()?;
+    assert!(Arc::ptr_eq(
+      &policy,
+      &registry.load_balancer(&tag)?.unwrap()
+    ));
 
     let reader = candidate_reader().await;
     let selector = Selector::parse("radiata.woooo.tech/labels/gpu=yes").unwrap();
-    let policy = registry.load_balancer(&tag).unwrap().unwrap();
     let selected = policy.select(&selector, &reader).await?;
     assert_eq!(selected, node(2), "the canonical first matching member");
 

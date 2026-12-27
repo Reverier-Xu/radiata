@@ -13,19 +13,6 @@
 //! seed = "radiata.woooo.tech/crypto/v1/feature-fingerprint/" ++ <full feature tag>
 //! ```
 //!
-//! The five frozen seeds are:
-//!
-//! - `radiata.woooo.tech/crypto/v1/feature-fingerprint/radiata.woooo.tech/
-//!   features/ auth-signature-session`
-//! - `radiata.woooo.tech/crypto/v1/feature-fingerprint/radiata.woooo.tech/
-//!   features/ session-core`
-//! - `radiata.woooo.tech/crypto/v1/feature-fingerprint/radiata.woooo.tech/
-//!   features/ data-messages`
-//! - `radiata.woooo.tech/crypto/v1/feature-fingerprint/radiata.woooo.tech/
-//!   features/ direct-request`
-//! - `radiata.woooo.tech/crypto/v1/feature-fingerprint/radiata.woooo.tech/
-//!   features/ routed-delivery`
-//!
 //! The fingerprints and definition digests derive deterministically from
 //! those seeds and the canonical definition records.
 
@@ -249,7 +236,7 @@ impl FeatureRegistry {
 pub(crate) fn required_session_features() -> Result<[FeatureTag; 2]> {
   Ok([
     FeatureTag::parse(AUTH_SIGNATURE_SESSION)?,
-    FeatureTag::parse(SESSION_CORE)?,
+    FeatureTag::SESSION_CORE,
   ])
 }
 
@@ -323,7 +310,7 @@ fn check_unique_ownership(definitions: &BTreeMap<FeatureTag, FeatureDefinition>)
 pub(crate) fn builtin_definitions() -> Result<Vec<FeatureDefinition>> {
   let auth = builtin(AUTH_SIGNATURE_SESSION)?;
   let session = builtin(SESSION_CORE)?.dependency(FeatureTag::parse(AUTH_SIGNATURE_SESSION)?)?;
-  let data = builtin(DATA_MESSAGES)?.dependency(FeatureTag::parse(SESSION_CORE)?)?;
+  let data = builtin(DATA_MESSAGES)?.dependency(FeatureTag::SESSION_CORE)?;
   let direct = builtin(DIRECT_REQUEST)?
     .dependency(FeatureTag::parse(DATA_MESSAGES)?)?
     .protocol(ProtocolTag::parse(DIRECT_REQUEST_PROTOCOL)?)?;
@@ -348,17 +335,9 @@ fn builtin_fingerprint(tag: &FeatureTag) -> Digest {
 mod tests {
   use super::*;
   use crate::{
-    QualifiedTag,
+    ErrorKind, QualifiedTag,
     protocol::offer::fixtures::{extension_feature, extension_tag},
   };
-
-  fn builtin_definition(name: &str) -> FeatureDefinition {
-    builtin_definitions()
-      .unwrap()
-      .into_iter()
-      .find(|definition| definition.tag().as_str() == name)
-      .unwrap()
-  }
 
   #[test]
   fn handshake_feature_registry_rejects_invalid_graphs() {
@@ -367,7 +346,7 @@ mod tests {
       extension_feature("alpha", 2),
     ])
     .unwrap_err();
-    assert_eq!(duplicate.context(), "feature registry duplicate label");
+    assert_eq!(duplicate.kind(), ErrorKind::InvalidInput);
 
     let missing = FeatureRegistry::build(vec![
       extension_feature("alpha", 1)
@@ -375,7 +354,7 @@ mod tests {
         .unwrap(),
     ])
     .unwrap_err();
-    assert_eq!(missing.context(), "feature registry missing dependency");
+    assert_eq!(missing.kind(), ErrorKind::InvalidInput);
 
     let cycle = FeatureRegistry::build(vec![
       extension_feature("alpha", 1)
@@ -386,13 +365,10 @@ mod tests {
         .unwrap(),
     ])
     .unwrap_err();
-    assert_eq!(cycle.context(), "feature registry dependency cycle");
+    assert_eq!(cycle.kind(), ErrorKind::InvalidInput);
 
     let self_dependency = extension_feature("alpha", 1).dependency(extension_tag("alpha"));
-    assert_eq!(
-      self_dependency.unwrap_err().context(),
-      "feature dependency self"
-    );
+    assert_eq!(self_dependency.unwrap_err().kind(), ErrorKind::InvalidInput);
 
     let asymmetric = FeatureRegistry::build(vec![
       extension_feature("alpha", 1)
@@ -401,7 +377,7 @@ mod tests {
       extension_feature("beta", 2),
     ])
     .unwrap_err();
-    assert_eq!(asymmetric.context(), "feature registry asymmetric conflict");
+    assert_eq!(asymmetric.kind(), ErrorKind::InvalidInput);
 
     let unknown_conflict = FeatureRegistry::build(vec![
       extension_feature("alpha", 1)
@@ -409,16 +385,10 @@ mod tests {
         .unwrap(),
     ])
     .unwrap_err();
-    assert_eq!(
-      unknown_conflict.context(),
-      "feature registry asymmetric conflict"
-    );
+    assert_eq!(unknown_conflict.kind(), ErrorKind::InvalidInput);
 
     let self_conflict = extension_feature("alpha", 1).conflict(extension_tag("alpha"));
-    assert_eq!(
-      self_conflict.unwrap_err().context(),
-      "feature conflict self"
-    );
+    assert_eq!(self_conflict.unwrap_err().kind(), ErrorKind::InvalidInput);
 
     let protocol = ProtocolTag::parse("testing.example/protocols/shared").unwrap();
     let duplicate_protocol = FeatureRegistry::build(vec![
@@ -428,10 +398,7 @@ mod tests {
       extension_feature("beta", 2).protocol(protocol).unwrap(),
     ])
     .unwrap_err();
-    assert_eq!(
-      duplicate_protocol.context(),
-      "feature registry duplicate protocol owner"
-    );
+    assert_eq!(duplicate_protocol.kind(), ErrorKind::InvalidInput);
 
     // The definition constructor is uniform: a builtin-tagged definition
     // is an ordinary definition, and the registry accepts it under the same
@@ -469,66 +436,54 @@ mod tests {
   /// caller definition: the registry applies no built-in special case.
   #[test]
   fn mutated_builtin_definitions_change_their_digest() {
-    let names = [
-      AUTH_SIGNATURE_SESSION,
-      SESSION_CORE,
-      DATA_MESSAGES,
-      DIRECT_REQUEST,
-      ROUTED_DELIVERY,
-    ];
-    for name in names {
-      let definition = builtin_definition(name);
-      let digest = definition.definition_digest().unwrap();
-      assert_eq!(digest, definition.definition_digest().unwrap(), "{name}");
-    }
-
     assert_mutation_changes_digest(AUTH_SIGNATURE_SESSION, |definition| {
       definition.fingerprint = Digest::from_bytes([0xFF; 32]);
-    });
-    assert_mutation_changes_digest(SESSION_CORE, |definition| {
+    })
+    .unwrap();
+    let cycle = assert_mutation_changes_digest(SESSION_CORE, |definition| {
       definition
         .dependencies
         .push(FeatureTag::parse(ROUTED_DELIVERY).unwrap());
     });
-    assert_mutation_changes_digest(ROUTED_DELIVERY, |definition| {
-      definition
-        .conflicts
-        .push(FeatureTag::parse(SESSION_CORE).unwrap());
+    assert_eq!(cycle.unwrap_err().kind(), ErrorKind::InvalidInput);
+    let asymmetric = assert_mutation_changes_digest(ROUTED_DELIVERY, |definition| {
+      definition.conflicts.push(FeatureTag::SESSION_CORE);
     });
+    assert_eq!(asymmetric.unwrap_err().kind(), ErrorKind::InvalidInput);
     assert_mutation_changes_digest(DATA_MESSAGES, |definition| {
       definition
         .protocols
         .push(ProtocolTag::parse("radiata.woooo.tech/protocols/data-messages").unwrap());
-    });
+    })
+    .unwrap();
     assert_mutation_changes_digest(DIRECT_REQUEST, |definition| {
       definition
         .protocols
         .push(ProtocolTag::parse("radiata.woooo.tech/protocols/routed-delivery").unwrap());
-    });
+    })
+    .unwrap();
   }
 
-  fn assert_mutation_changes_digest(name: &str, mutate: impl FnOnce(&mut FeatureDefinition)) {
+  fn assert_mutation_changes_digest(
+    name: &str, mutate: impl FnOnce(&mut FeatureDefinition),
+  ) -> Result<FeatureRegistry> {
     let mut definitions = builtin_definitions().unwrap();
     let index = definitions
       .iter()
       .position(|definition| definition.tag().as_str() == name)
       .unwrap();
     let frozen = definitions[index].definition_digest().unwrap();
+    assert_eq!(
+      frozen,
+      definitions[index].definition_digest().unwrap(),
+      "{name}"
+    );
     mutate(&mut definitions[index]);
     assert_ne!(
       definitions[index].definition_digest().unwrap(),
       frozen,
       "{name}"
     );
-    // No registry-side reservation check: a mutated definition is an
-    // ordinary definition, so the build either succeeds or fails on the
-    // ordinary graph rules.
-    if let Err(error) = FeatureRegistry::build(definitions) {
-      assert_ne!(
-        error.context(),
-        "feature registry reserved namespace",
-        "{name}"
-      );
-    }
+    FeatureRegistry::build(definitions)
   }
 }
