@@ -6,14 +6,9 @@
 //! unconnected members until the target is reached. The formula is the
 //! exact Poisson/isolated-vertex threshold `k(n)` = smallest `k` with
 //! `n*(1 - k/(n-1))^(n-1) <= -ln 0.9` (about `0.10536`), clamped to
-//! `[1, n-1]`
-//! (see `docs/connectivity-degree-design.md`): near the connectivity
-//! threshold, disconnection is dominated by isolated vertices, so
-//! holding the expected isolated-vertex count under `-ln(0.9)` keeps the
-//! one-vertex-loss probability at or below ten percent. The design doc's
-//! rationale records why the implementation uses the exact finite-`n`
-//! form: it never over-provisions at small `n`, where the
-//! `ln n + 2.25` asymptote does.
+//! `[1, n-1]`. Near the connectivity threshold, isolated vertices account
+//! for most disconnections. Using the finite-`n` formula instead of the
+//! `ln n + 2.25` approximation avoids extra connections in small clusters.
 //!
 //! Degree is a maintenance target, never a functional gate: below
 //! target with at least one session everything keeps working, and only
