@@ -371,20 +371,31 @@ pub(crate) async fn relay_end(
   true
 }
 
-/// Teardown drained this session's admission entries and owns their
-/// upstream failure reports. Remove the corresponding discovering hops:
-/// their deadlines can no longer claim the drained reservations. A retry
-/// already in progress, or a new session for the same peer, is unrelated.
+/// The drained admission entries already own discovering hops' failure
+/// reports. Admitted hops have no waiter and may never receive another
+/// chunk, so teardown itself must interrupt them. Removing under the table
+/// lock wins the same ownership race as `fail_hop` and `relay_end` without
+/// waiting for a relay stalled on the dead downstream.
 pub(crate) fn close_drained_attempts(table: &ForwardingTable, acks: &PendingAdmissions) {
-  locked(table).retain(|_, hop| {
-    if hop.downstream_acks.is_same_map(acks) && matches!(hop.phase, HopPhase::Discovering(_)) {
-      if let Some(timer) = hop.deadline.take() {
-        timer.abort();
-      }
-      return false;
+  let mut admitted = Vec::new();
+  locked(table).retain(|trace_id, hop| {
+    if !hop.downstream_acks.is_same_map(acks) {
+      return true;
     }
-    true
+    match hop.phase {
+      HopPhase::Redispatching => return true,
+      HopPhase::Discovering(_) => {
+        if let Some(timer) = hop.deadline.take() {
+          timer.abort();
+        }
+      }
+      HopPhase::Admitted => admitted.push((trace_id.clone(), hop.upstream.clone())),
+    }
+    false
   });
+  for (trace_id, upstream) in admitted {
+    fail_upstream(&upstream, &trace_id);
+  }
 }
 
 /// Terminates every hop fed by exactly this session: their downstream legs
@@ -1457,6 +1468,7 @@ mod tests {
     let (upstream, _acks) = crate::session::stream::test_queue(8, usize::MAX);
     let (downstream, mut drain) = crate::session::stream::test_queue(8, usize::MAX);
     let old = hop(upstream.clone(), downstream.clone());
+    let old_acks = old.downstream_acks.clone();
     let owner = old.relay_lock.clone();
     let guard = owner.lock().await;
     super::register(&table, trace(8), old).unwrap();
@@ -1473,7 +1485,8 @@ mod tests {
     assert!(finish.as_mut().now_or_never().is_none());
     assert!(close.as_mut().now_or_never().is_none());
 
-    super::take(&table, &trace(8), &owner).unwrap();
+    assert!(old_acks.drain().is_empty());
+    super::close_drained_attempts(&table, &old_acks);
     super::register(&table, trace(8), hop(upstream, downstream)).unwrap();
     drop(guard);
     assert!(send.await);
@@ -1481,6 +1494,36 @@ mod tests {
     close.await;
     assert!(super::contains(&table, &trace(8)));
     assert!(drain.recv().now_or_never().is_none());
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn downstream_teardown_wins_once_against_a_stalled_chunk_and_queued_end() {
+    let table = new_table();
+    let feeder = identity(9, 1);
+    let (upstream, mut replies) = crate::session::stream::test_queue(8, usize::MAX);
+    let (downstream, writer) = crate::session::stream::test_queue(1, usize::MAX);
+    let paused = hop(upstream.clone(), downstream);
+    let pending = paused.downstream_acks.clone();
+    super::register(&table, trace(8), paused).unwrap();
+    assert!(relay_chunk(&table, &feeder, &chunk(8, 0, 1)).await);
+    let body = chunk(8, 1, 2);
+    let end = EndFrame {
+      trace_id: trace(8),
+      reason: EndReason::Completed,
+    };
+    let mut stalled = Box::pin(relay_chunk(&table, &feeder, &body));
+    let mut finish = Box::pin(relay_end(&table, &feeder, &end));
+    assert!(stalled.as_mut().now_or_never().is_none());
+    assert!(finish.as_mut().now_or_never().is_none());
+
+    assert!(pending.drain().is_empty());
+    super::close_drained_attempts(&table, &pending);
+    assert!(!super::contains(&table, &trace(8)));
+    assert!(replies.recv().now_or_never().flatten().is_some());
+    drop(writer);
+    assert!(stalled.await);
+    assert!(finish.await);
+    assert!(replies.recv().now_or_never().is_none());
   }
 
   /// A closing session's end never passes a still-in-flight chunk: the
@@ -1631,6 +1674,61 @@ mod retry_tests {
       &trace(99),
       Duration::from_secs(5),
     );
+  }
+
+  /// A lost ACK on unrelated traffic retires the downstream while the
+  /// admitted stream is paused: no subsequent body frame can clean it up.
+  #[tokio::test]
+  async fn downstream_retirement_fails_only_its_paused_admitted_hop_once() {
+    let table = new_table();
+    let pending = super::PendingAdmissions::new(2);
+    let (upstream, mut replies) = test_queue(8, usize::MAX);
+    let (downstream, _writer) = test_queue(8, usize::MAX);
+    let make_hop = |acks| hop_with_retry(upstream.clone(), downstream.clone(), acks, vec![]);
+    let mut paused = make_hop(pending.clone());
+    super::mark_admitted(&mut paused);
+    register(&table, trace(1), paused).unwrap();
+    let mut replacement = make_hop(super::PendingAdmissions::new(2));
+    replacement.downstream_session = identity(7, 2);
+    super::mark_admitted(&mut replacement);
+    register(&table, trace(2), replacement).unwrap();
+    let mut retrying = make_hop(pending.clone());
+    retrying.phase = super::HopPhase::Redispatching;
+    register(&table, trace(3), retrying).unwrap();
+
+    // One discovering hop still has its own drain-time failure report.
+    let reserve = |seed| {
+      pending
+        .try_reserve_admission(
+          &trace(seed),
+          super::PendingAck::Relay {
+            upstream: upstream.clone(),
+          },
+        )
+        .unwrap()
+    };
+    reserve(99);
+    register(&table, trace(99), make_hop(pending.clone())).unwrap();
+    arm_attempt(&table, &SessionTable::default());
+    for seed in [4, 5] {
+      reserve(seed);
+      assert!(pending.retire_relay(&trace(seed)));
+    }
+    let drained = pending.drain();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].0, trace(99));
+    super::close_drained_attempts(&table, &pending);
+    super::close_drained_attempts(&table, &pending);
+    assert!(!super::contains(&table, &trace(1)));
+    assert!(!super::contains(&table, &trace(99)));
+    assert!(super::contains(&table, &trace(2)));
+    assert!(super::contains(&table, &trace(3)));
+    let failure = replies.recv().now_or_never().flatten().unwrap();
+    let ack =
+      crate::packet::wire::decode_ack(&failure.body, crate::protocol::CONTROL_CBOR_LIMITS).unwrap();
+    assert_eq!(ack.trace_id, trace(1));
+    assert_eq!(ack.status, super::AckStatus::Failed);
+    assert!(replies.recv().now_or_never().is_none());
   }
 
   /// A failed downstream attempt re-dispatches the open to the hop's

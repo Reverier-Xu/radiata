@@ -1070,16 +1070,10 @@ async fn relay_leg_death_surfaces_typed_interruption_at_the_destination() {
   }
 }
 
-/// The origin-side route record's terminal contract: the pump's end-of-stream
-/// `Delivered` and the relay chain's late mid-flight failure report are two
-/// writers on one record, and the route table's monotonic terminal machine must
-/// converge them to one deterministic final answer. The realistic ordering is
-/// pinned here: a post-admission failure is only reported upstream when the
-/// surviving relay's chunk relay fails (`forward::relay_chunk` -> `fail_hop`),
-/// so the pump's tail lands first and the failure report arrives late, and
-/// must still override the recorded `Delivered`. The opposite ordering
-/// (failure first) is exercised by the pump-side lib tests in
-/// `src/routing/outbound.rs`.
+/// A relay losing its admitted downstream must notify the origin even
+/// when the body is paused. Releasing the pump afterwards cannot resurrect
+/// the route. The reverse ordering (failure after `Delivered`) is covered
+/// by the terminal-state tests in `routing::outbound`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn relay_leg_death_leaves_the_origin_record_failed_regardless_of_ordering() {
   init_tracing();
@@ -1188,48 +1182,23 @@ async fn relay_leg_death_leaves_the_origin_record_failed_regardless_of_ordering(
     "an interrupted multi-hop stream must never deliver a body"
   );
 
-  // Release the body: the pump finishes its tail (chunk and end frame
-  // leave this node onto the still-alive origin leg) into a route whose
-  // downstream legs are already dead. The chunk relay failure at the
-  // surviving relay is what triggers the typed failure report upstream:
-  // the pump's `Delivered` therefore lands first, the late failure second.
+  // No chunk has left A. The failure must come from B's downstream
+  // teardown, not a subsequent attempt to forward a body frame.
+  assert_eq!(
+    wait_until_terminal(&nodes[0].handle, &route_handle).await,
+    RouteState::Failed(ErrorKind::StreamInterrupted)
+  );
+  assert_eq!(
+    nodes[0]
+      .handle
+      .routes()
+      .get(&route_handle)
+      .unwrap()
+      .bytes_forwarded(),
+    0
+  );
   open_flag.store(true, std::sync::atomic::Ordering::SeqCst);
   notify.notify_waiters();
-  wait_for(
-    || {
-      nodes[0]
-        .handle
-        .routes()
-        .get(&route_handle)
-        .ok()
-        .map(|view| view.bytes_forwarded())
-        .unwrap_or(0)
-        >= 4
-    },
-    Duration::from_secs(30),
-    "the released body chunk must leave the origin",
-  )
-  .await;
-
-  // The late mid-flight failure must override the recorded `Delivered`:
-  // the origin's final terminal answer is `Failed(StreamInterrupted)`,
-  // deterministically, whichever way the two writers interleave.
-  wait_for(
-    || {
-      matches!(
-        nodes[0]
-          .handle
-          .routes()
-          .get(&route_handle)
-          .ok()
-          .map(|view| view.state().clone()),
-        Some(RouteState::Failed(ErrorKind::StreamInterrupted))
-      )
-    },
-    Duration::from_secs(30),
-    "the late mid-flight failure must override the pump's Delivered at the origin",
-  )
-  .await;
 
   // The failure terminal must stay final: sample past the acknowledgement
   // window (loopback latency is milliseconds; the window is seconds) and
