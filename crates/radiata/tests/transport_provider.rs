@@ -2,9 +2,9 @@
 //!
 //! Exercises the public transport extension surface exactly as a caller
 //! would: one in-memory hub medium implements [`radiata::TransportProvider`]
-//! (a stream type implementing [`radiata::TransportStream`] plus a
-//! listener implementing [`radiata::ProviderListener`]), registers under a
-//! caller-owned scheme name, and two real nodes complete a full secure
+//! (a `tokio::io::DuplexStream` satisfying [`radiata::TransportStream`]
+//! plus a listener implementing [`radiata::ProviderListener`]), registers under
+//! a caller-owned scheme name, and two real nodes complete a full secure
 //! merge across it, addressed by the canonical custom form
 //! `<name>://<opaque>`. No built-in transport participates.
 
@@ -26,45 +26,6 @@ use common::{MemoryStorageFactory, ScriptedKeys};
 /// The caller-owned tag of the demonstration medium.
 /// The protocol prefix (scheme) the demonstration medium registers.
 const HUB_SCHEME: &str = "hub";
-
-/// The stream type of the hub medium: one half of an in-memory duplex
-/// pipe, wrapped in a caller-owned newtype (a real medium wraps its own
-/// device handle the same way) implementing the crate's stream contract.
-#[derive(Debug)]
-struct HubStream {
-  inner: tokio::io::DuplexStream,
-}
-
-impl TransportStream for HubStream {}
-
-impl tokio::io::AsyncRead for HubStream {
-  fn poll_read(
-    mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>,
-    buf: &mut tokio::io::ReadBuf<'_>,
-  ) -> std::task::Poll<std::io::Result<()>> {
-    std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
-  }
-}
-
-impl tokio::io::AsyncWrite for HubStream {
-  fn poll_write(
-    mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8],
-  ) -> std::task::Poll<std::result::Result<usize, std::io::Error>> {
-    std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
-  }
-
-  fn poll_flush(
-    mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>,
-  ) -> std::task::Poll<std::result::Result<(), std::io::Error>> {
-    std::pin::Pin::new(&mut self.inner).poll_flush(cx)
-  }
-
-  fn poll_shutdown(
-    mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>,
-  ) -> std::task::Poll<std::result::Result<(), std::io::Error>> {
-    std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
-  }
-}
 
 /// Routes inbound streams from dialers to bound listeners by opaque
 /// address, exactly like a real medium's addressing layer.
@@ -128,8 +89,8 @@ impl TransportProvider for HubTransport {
         .ok_or_else(|| radiata::Error::caller("hub endpoint without opaque address"))?
         .to_owned();
       let (client_side, server_side) = tokio::io::duplex(64 * 1024);
-      hub.deliver(&opaque, Box::new(HubStream { inner: server_side }))?;
-      Ok(Box::new(HubStream { inner: client_side }) as Box<dyn TransportStream>)
+      hub.deliver(&opaque, Box::new(server_side))?;
+      Ok(Box::new(client_side) as Box<dyn TransportStream>)
     })
   }
 }

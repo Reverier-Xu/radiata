@@ -190,9 +190,15 @@ pub(crate) trait Transport: fmt::Debug + Send + Sync + 'static {
 /// every wire semantic above the bytes (framing, limits, keepalive, the
 /// join hint) is owned by core. See the [`TransportProvider`] module docs
 /// for the medium requirements (ordering, completeness, frame size) and
-/// the security model.
+/// the security model. It is automatically implemented for every type
+/// that satisfies the supertraits.
 pub trait TransportStream:
   tokio::io::AsyncRead + tokio::io::AsyncWrite + fmt::Debug + Unpin + Send + 'static {
+}
+
+impl<T> TransportStream for T where
+  T: tokio::io::AsyncRead + tokio::io::AsyncWrite + fmt::Debug + Unpin + Send + 'static
+{
 }
 
 /// The listener half of a transport provider.
@@ -1044,15 +1050,6 @@ mod tests {
       Box::pin(async { Ok(()) })
     }
   }
-
-  /// The one-line integration a stream type needs: an empty marker impl
-  /// over the core's stream contract.
-  impl TransportStream for tokio::io::DuplexStream {}
-
-  /// The TLS-class test medium's stream types: real TLS streams over the
-  /// duplex pipe, marked into the core's stream contract.
-  impl TransportStream for tokio_rustls::client::TlsStream<tokio::io::DuplexStream> {}
-  impl TransportStream for tokio_rustls::server::TlsStream<Box<dyn TransportStream>> {}
 
   #[tokio::test]
   async fn transport_provider_loopback_carries_hint_and_class_binding() {

@@ -61,45 +61,6 @@ impl Hub {
   }
 }
 
-/// The stream type of the hub medium: one half of an in-memory duplex
-/// pipe behind a caller-owned newtype, the same shape a real medium's
-/// device handle takes.
-#[derive(Debug)]
-struct HubStream {
-  inner: tokio::io::DuplexStream,
-}
-
-impl TransportStream for HubStream {}
-
-impl tokio::io::AsyncRead for HubStream {
-  fn poll_read(
-    mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>,
-    buf: &mut tokio::io::ReadBuf<'_>,
-  ) -> std::task::Poll<std::io::Result<()>> {
-    std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
-  }
-}
-
-impl tokio::io::AsyncWrite for HubStream {
-  fn poll_write(
-    mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8],
-  ) -> std::task::Poll<std::result::Result<usize, std::io::Error>> {
-    std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
-  }
-
-  fn poll_flush(
-    mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>,
-  ) -> std::task::Poll<std::result::Result<(), std::io::Error>> {
-    std::pin::Pin::new(&mut self.inner).poll_flush(cx)
-  }
-
-  fn poll_shutdown(
-    mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>,
-  ) -> std::task::Poll<std::result::Result<(), std::io::Error>> {
-    std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
-  }
-}
-
 #[derive(Debug)]
 struct HubTransport(Arc<Hub>);
 
@@ -126,8 +87,8 @@ impl TransportProvider for HubTransport {
     Box::pin(async move {
       let address = endpoint.as_str().to_owned();
       let (client_side, server_side) = tokio::io::duplex(64 * 1024);
-      hub.deliver(&address, Box::new(HubStream { inner: server_side }))?;
-      Ok(Box::new(HubStream { inner: client_side }) as Box<dyn TransportStream>)
+      hub.deliver(&address, Box::new(server_side))?;
+      Ok(Box::new(client_side) as Box<dyn TransportStream>)
     })
   }
 }

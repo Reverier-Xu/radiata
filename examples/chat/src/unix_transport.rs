@@ -3,13 +3,14 @@
 //!
 //! This module is the complete caller-side recipe for a custom
 //! transport. It implements `radiata::TransportProvider` (the dial/bind
-//! surface), `radiata::ProviderListener` (the inbound surface), and
-//! `radiata::TransportStream` (the byte-stream contract) over
-//! `tokio::net::UnixListener`/`UnixStream`, and registers under the
-//! caller-owned scheme name `unix`. Peers address the transport with
-//! the canonical custom endpoint form `unix:///path/to/socket`, where
-//! the opaque remainder is the socket filesystem path interpreted by
-//! this module alone: the library never looks inside it.
+//! surface) and `radiata::ProviderListener` (the inbound surface) over
+//! `tokio::net::UnixListener`/`UnixStream` (which satisfy
+//! `radiata::TransportStream` through its blanket impl), and registers
+//! under the caller-owned scheme name `unix`. Peers address the
+//! transport with the canonical custom endpoint form
+//! `unix:///path/to/socket`, where the opaque remainder is the socket
+//! filesystem path interpreted by this module alone: the library never
+//! looks inside it.
 //!
 //! Division of labor (what the library takes care of so the medium
 //! does not have to): framing, message boundaries, receive limits,
@@ -43,45 +44,6 @@ fn socket_path(endpoint: &Endpoint) -> Result<PathBuf> {
     return Err(Error::caller("unix endpoint with an empty socket path"));
   }
   Ok(PathBuf::from(opaque))
-}
-
-/// The stream half: one established Unix socket connection. The newtype
-/// exists because `TransportStream` is a foreign trait over a foreign
-/// type; forwarding keeps the kernel's ordering and reliability
-/// guarantees intact: the entire stream contract a transport provider
-/// must satisfy.
-#[derive(Debug)]
-struct IpcStream(tokio::net::UnixStream);
-
-impl TransportStream for IpcStream {}
-
-impl tokio::io::AsyncRead for IpcStream {
-  fn poll_read(
-    mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>,
-    buf: &mut tokio::io::ReadBuf<'_>,
-  ) -> std::task::Poll<std::io::Result<()>> {
-    std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
-  }
-}
-
-impl tokio::io::AsyncWrite for IpcStream {
-  fn poll_write(
-    mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8],
-  ) -> std::task::Poll<std::result::Result<usize, std::io::Error>> {
-    std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
-  }
-
-  fn poll_flush(
-    mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>,
-  ) -> std::task::Poll<std::result::Result<(), std::io::Error>> {
-    std::pin::Pin::new(&mut self.0).poll_flush(cx)
-  }
-
-  fn poll_shutdown(
-    mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>,
-  ) -> std::task::Poll<std::result::Result<(), std::io::Error>> {
-    std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
-  }
 }
 
 /// The transport itself: stateless, because the kernel routes by socket
@@ -124,7 +86,7 @@ impl TransportProvider for UnixTransport {
       let stream = tokio::net::UnixStream::connect(&path)
         .await
         .map_err(|_| Error::caller("unix socket connect"))?;
-      Ok(Box::new(IpcStream(stream)) as Box<dyn TransportStream>)
+      Ok(Box::new(stream) as Box<dyn TransportStream>)
     })
   }
 }
@@ -159,7 +121,7 @@ impl ProviderListener for IpcListener {
         };
         match accepted {
           Ok((stream, _peer)) => {
-            return Ok(AcceptedStream::new(Box::new(IpcStream(stream))));
+            return Ok(AcceptedStream::new(Box::new(stream)));
           }
           // Transient accept interruptions retry; anything else fails
           // the accept (the runtime's bounded backoff absorbs it).

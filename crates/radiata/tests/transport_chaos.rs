@@ -119,42 +119,6 @@ fn socket_path(endpoint: &Endpoint) -> Result<PathBuf> {
   Ok(PathBuf::from(opaque))
 }
 
-/// One established Unix socket connection. The newtype exists because
-/// [`TransportStream`] is a foreign trait over a foreign type.
-#[derive(Debug)]
-struct UnixStream(tokio::net::UnixStream);
-
-impl TransportStream for UnixStream {}
-
-impl tokio::io::AsyncRead for UnixStream {
-  fn poll_read(
-    mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>,
-    buf: &mut tokio::io::ReadBuf<'_>,
-  ) -> std::task::Poll<std::io::Result<()>> {
-    std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
-  }
-}
-
-impl tokio::io::AsyncWrite for UnixStream {
-  fn poll_write(
-    mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8],
-  ) -> std::task::Poll<std::io::Result<usize>> {
-    std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
-  }
-
-  fn poll_flush(
-    mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>,
-  ) -> std::task::Poll<std::io::Result<()>> {
-    std::pin::Pin::new(&mut self.0).poll_flush(cx)
-  }
-
-  fn poll_shutdown(
-    mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>,
-  ) -> std::task::Poll<std::io::Result<()>> {
-    std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
-  }
-}
-
 /// The stateless transport provider: bind and connect by socket path.
 #[derive(Debug, Default)]
 struct UnixTransport;
@@ -180,7 +144,7 @@ impl TransportProvider for UnixTransport {
       let stream = tokio::net::UnixStream::connect(&path)
         .await
         .map_err(|_| Error::caller("unix socket connect"))?;
-      Ok(Box::new(UnixStream(stream)) as Box<dyn TransportStream>)
+      Ok(Box::new(stream) as Box<dyn TransportStream>)
     })
   }
 }
@@ -224,7 +188,7 @@ impl ProviderListener for UnixListener {
         };
         match accepted {
           Ok((stream, _peer)) => {
-            return Ok(AcceptedStream::new(Box::new(UnixStream(stream))));
+            return Ok(AcceptedStream::new(Box::new(stream)));
           }
           Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
           Err(_) => return Err(Error::caller("unix socket accept")),
