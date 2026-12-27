@@ -1101,9 +1101,11 @@ async fn relay_leg_death_terminates_the_origin_and_releases_a_parked_body() {
 
   let protocol = ProtocolTag::parse(PROTOCOL_TAG).unwrap();
   let policy = StreamPolicy::new(RoutingPolicy::DIRECT, 8).unwrap();
+  let (polled, parked) = tokio::sync::oneshot::channel();
   let (held, released) = tokio::sync::oneshot::channel::<()>();
   let body = futures_util::stream::once(async move {
     let _held = held;
+    let _ = polled.send(());
     std::future::pending::<radiata::Result<Arc<[u8]>>>().await
   });
   let packet = nodes[0]
@@ -1117,36 +1119,12 @@ async fn relay_leg_death_terminates_the_origin_and_releases_a_parked_body() {
     .unwrap();
   let route_handle = packet.send_async(body).unwrap();
 
-  // Wait until the stream is observably streaming (the admission ack
-  // from D resolved), so the mid-leg death below is a mid-flight failure
-  // report.
-  let inflight_deadline = std::time::Instant::now() + Duration::from_secs(15);
-  loop {
-    let view = match nodes[0].handle.routes().get(&route_handle) {
-      Ok(view) => view,
-      Err(error) if error.kind() == radiata::ErrorKind::NotFound => {
-        assert!(
-          std::time::Instant::now() < inflight_deadline,
-          "the stream never reached its in-flight phase"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        continue;
-      }
-      Err(error) => panic!("route query failed: {error:?}"),
-    };
-    if matches!(view.state(), RouteState::Streaming) {
-      break;
-    }
-    assert!(
-      !matches!(view.state(), RouteState::Failed(_)),
-      "the stream failed before reaching its in-flight phase"
-    );
-    assert!(
-      std::time::Instant::now() < inflight_deadline,
-      "the stream never reached its in-flight phase"
-    );
-    tokio::time::sleep(Duration::from_millis(5)).await;
-  }
+  // Streaming is published before polling the body. Wait for the actual
+  // first poll so the disconnect has to wake an already parked pump.
+  tokio::time::timeout(Duration::from_secs(15), parked)
+    .await
+    .expect("the pump never polled its body")
+    .unwrap();
 
   // Break the middle leg B-C from both sides: the relay chain reports the
   // mid-flight failure upstream while the origin pump stays parked here.

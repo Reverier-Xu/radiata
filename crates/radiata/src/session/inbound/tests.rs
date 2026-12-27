@@ -706,13 +706,9 @@ mod ack_attribution_tests {
     let relayed = crate::packet::wire::decode_ack(&relayed.body, context.parser_limits()).unwrap();
     assert_eq!(relayed.trace_id, trace_id);
     assert_eq!(relayed.status, AckStatus::Failed);
-    // The hop stays the stream's owner for its whole life: still
-    // registered, never re-searching, and nothing sent back downstream.
-    assert!(crate::routing::forward::contains(
-      &context.routing.forwarding,
-      &trace_id
-    ));
-    assert!(!crate::routing::forward::owns_discovering(
+    // There will be no End from the cancelled origin. Capacity must
+    // be available immediately for another stream.
+    assert!(!crate::routing::forward::contains(
       &context.routing.forwarding,
       &trace_id
     ));

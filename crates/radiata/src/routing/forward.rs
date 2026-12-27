@@ -822,16 +822,14 @@ fn ack_from_current_downstream(
 /// waiter was consumed when admission resolved, so the hop itself (the
 /// stream's owner for its whole life) carries the later flow-control
 /// events (a mid-stream failure).
-fn relay_admitted_ack(hop: &ForwardingHop, ack: &AckFrame) {
+fn relay_admitted_ack(upstream: &BoundedSender, ack: &AckFrame) {
   if ack.status == AckStatus::Admitted {
     // The admission itself was relayed when it resolved the waiter: a
     // repeat from the same downstream reports nothing new upstream.
     return;
   }
   if let Ok(body) = wire::encode_ack(ack) {
-    hop
-      .upstream
-      .try_send(SessionFrame::new(PacketKind::Ack, body));
+    upstream.try_send(SessionFrame::new(PacketKind::Ack, body));
   }
 }
 
@@ -874,7 +872,14 @@ pub(crate) async fn on_session_ack(
         // A local reply may reuse this trace after relay admission. Its
         // standing waiter owns the ACK before the admitted-hop fallback.
         if !resolve_ack(&ack, acks) {
-          relay_admitted_ack(hop, &ack);
+          let upstream = hop.upstream.clone();
+          // Failure ends this relay, not a local route sharing its trace.
+          // The origin cancels its body and will not send another End.
+          if ack.status == AckStatus::Failed {
+            table.remove(&ack.trace_id);
+          }
+          drop(table);
+          return relay_admitted_ack(&upstream, &ack);
         }
         None
       }
