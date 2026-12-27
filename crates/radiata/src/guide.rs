@@ -591,7 +591,13 @@
 //! Routed delivery is best-effort, and deliberately so: the library
 //! never promises a packet arrives exactly once, or that any single
 //! attempt arrives at all. The split of recovery labor is the contract.
-//! A forwarding hop whose downstream branch fails runs a bounded
+//! [`RouteState::Delivered`](crate::RouteState::Delivered) means the origin
+//! enqueued the complete stream, not that the receiver consumed it. After
+//! admission a relay reports a broken downstream link upstream on a
+//! best-effort basis. If the upstream queue is full, that report can be
+//! lost. Use an application-level receipt when delivery must be confirmed.
+//!
+//! Before admission, a relay whose downstream branch fails runs a bounded
 //! branch search over its own remaining candidates before reporting
 //! the failure upstream, so a relay that walked into a dead end
 //! mid-route heals inside the library (each alternative branch plans its

@@ -1526,6 +1526,34 @@ mod tests {
     assert!(replies.recv().now_or_never().is_none());
   }
 
+  #[tokio::test]
+  async fn saturated_upstream_does_not_block_other_failure_reports_or_hold_hops() {
+    let table = new_table();
+    let (blocked, mut full) = crate::session::stream::test_queue(1, usize::MAX);
+    let (ready, mut replies) = crate::session::stream::test_queue(1, usize::MAX);
+    let (downstream, _writer) = crate::session::stream::test_queue(1, usize::MAX);
+    blocked.try_send_status(&trace(1), super::AckStatus::Admitted);
+    let first = hop(blocked.clone(), downstream.clone());
+    let pending = first.downstream_acks.clone();
+    let mut second = hop_between(ready, downstream, 8, 7);
+    second.downstream_acks = pending.clone();
+    super::register(&table, trace(2), first).unwrap();
+    super::register(&table, trace(3), second).unwrap();
+    assert!(pending.drain().is_empty());
+    super::close_drained_attempts(&table, &pending);
+    assert!(super::locked(&table).is_empty());
+    let queued = full.recv().now_or_never().flatten().unwrap();
+    let failure = replies.recv().now_or_never().flatten().unwrap();
+    let decode = |frame: &crate::session::stream::SessionFrame| {
+      crate::packet::wire::decode_ack(&frame.body, crate::protocol::CONTROL_CBOR_LIMITS).unwrap()
+    };
+    assert_eq!(decode(&queued).trace_id, trace(1));
+    let ack = decode(&failure);
+    assert_eq!(ack.trace_id, trace(3));
+    assert_eq!(ack.status, super::AckStatus::Failed);
+    assert!(full.recv().now_or_never().is_none());
+  }
+
   /// A closing session's end never passes a still-in-flight chunk: the
   /// relay lock spans the backpressure await, so the downstream leg keeps
   /// the strict chunk-then-end prefix even when a session close races a
