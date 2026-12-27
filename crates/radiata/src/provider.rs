@@ -191,6 +191,8 @@ pub trait KeyProvider: fmt::Debug + Send + Sync + 'static {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum DurabilityLevel {
+  /// No persistence guarantee after the store and its factory are dropped.
+  Ephemeral,
   ProcessCrashAtomic,
   OsCrashDurable,
 }
@@ -212,6 +214,14 @@ impl StoreRequirements {
       ordered_scan: true,
       reconciliation: true,
       exclusive_lifetime_lock: true,
+    }
+  }
+
+  /// Requires the full metadata contract without crash durability.
+  pub const fn ephemeral_metadata() -> Self {
+    Self {
+      required_durability: DurabilityLevel::Ephemeral,
+      ..Self::metadata()
     }
   }
 
@@ -309,7 +319,8 @@ impl StoreCapabilities {
     self.exclusive_lifetime_lock
   }
 
-  pub(crate) const fn satisfies(&self, requirements: &StoreRequirements) -> bool {
+  /// Checks the minimum durability and every required metadata capability.
+  pub const fn satisfies(&self, requirements: &StoreRequirements) -> bool {
     durability_satisfies(self.durability, requirements.required_durability)
       && (!requirements.conditional_batch || self.conditional_batch)
       && (!requirements.ordered_scan || self.ordered_scan)
@@ -321,7 +332,8 @@ impl StoreCapabilities {
 const fn durability_satisfies(actual: DurabilityLevel, required: DurabilityLevel) -> bool {
   matches!(
     (actual, required),
-    (DurabilityLevel::OsCrashDurable, _)
+    (_, DurabilityLevel::Ephemeral)
+      | (DurabilityLevel::OsCrashDurable, _)
       | (
         DurabilityLevel::ProcessCrashAtomic,
         DurabilityLevel::ProcessCrashAtomic
@@ -762,11 +774,19 @@ impl StoreScan for SkippingScan<'_> {
 }
 
 pub trait StorageFactory: fmt::Debug + Send + Sync + 'static {
+  /// Metadata requires OS-crash durability by default. Ephemeral factories
+  /// must explicitly return [`StoreRequirements::ephemeral_metadata`].
+  /// Transparent wrappers should forward this method to the inner factory.
+  fn metadata_requirements(&self) -> StoreRequirements {
+    StoreRequirements::metadata()
+  }
+
+  /// The future borrows the factory; the opened store can outlive it.
   fn open<'a>(&'a self, requirements: StoreRequirements)
   -> BoxFuture<'a, Result<Box<dyn Storage>>>;
 }
 
-/// The durable, conditionally-transactional key-value storage contract.
+/// The conditionally-transactional key-value storage contract.
 ///
 /// One store owns a single key space of ([`StoreNamespace`],
 /// [`StoreKey`]) records plus the receipts of the transactions that

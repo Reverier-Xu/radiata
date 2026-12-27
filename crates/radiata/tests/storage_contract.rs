@@ -7,8 +7,11 @@
 use std::sync::Arc;
 
 use radiata::{
-  Digest, QualifiedTag, StoreExpectation, StoreKey, StoreNamespace, StoreOperation, TransactionId,
-  adapters::memory_store, contract::run_storage_contract,
+  BoxFuture, Digest, DurabilityLevel, ErrorKind, NodeBuilder, QualifiedTag, StoreCapabilities,
+  StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreRequirements, TransactionId,
+  adapters::memory_store,
+  contract::run_storage_contract,
+  extension::{Storage, StorageFactory},
 };
 
 /// The full public contract suite over the public memory store: five
@@ -16,6 +19,84 @@ use radiata::{
 #[tokio::test]
 async fn the_storage_contract_suite_runs_the_memory_store_to_green() {
   run_storage_contract(memory_store).await;
+}
+
+/// Simulate an adapter that ignores the requested durability and returns
+/// an ephemeral store without opting out of the durable default.
+#[derive(Debug)]
+struct UndeclaredEphemeral(Arc<dyn StorageFactory>);
+
+impl StorageFactory for UndeclaredEphemeral {
+  fn open<'a>(
+    &'a self, requirements: StoreRequirements,
+  ) -> BoxFuture<'a, radiata::Result<Box<dyn Storage>>> {
+    assert_eq!(
+      requirements.required_durability(),
+      DurabilityLevel::OsCrashDurable
+    );
+    self.0.open(self.0.metadata_requirements())
+  }
+}
+
+#[tokio::test]
+async fn node_rejects_undeclared_ephemeral_storage_after_open() {
+  let factory = Arc::new(UndeclaredEphemeral(memory_store()));
+  let error = NodeBuilder::new(factory).start().await.err().unwrap();
+  assert_eq!(error.kind(), ErrorKind::UnsupportedCapability);
+}
+
+#[tokio::test]
+#[should_panic(expected = "UnsupportedCapability")]
+async fn contract_rejects_undeclared_ephemeral_storage_after_open() {
+  run_storage_contract(|| Arc::new(UndeclaredEphemeral(memory_store()))).await;
+}
+
+#[tokio::test]
+async fn memory_store_preserves_metadata_across_reopen_and_outlives_factory() {
+  let factory = memory_store();
+  let requirements = factory.metadata_requirements();
+  assert_eq!(requirements, StoreRequirements::ephemeral_metadata());
+  let durable = UndeclaredEphemeral(factory.clone()).metadata_requirements();
+  let error = factory.open(durable).await.unwrap_err();
+  assert_eq!(error.kind(), ErrorKind::UnsupportedCapability);
+
+  let store = factory.open(requirements).await.unwrap();
+  let capabilities = store.capabilities();
+  assert_eq!(capabilities.durability(), DurabilityLevel::Ephemeral);
+  assert!(capabilities.satisfies(&requirements));
+  assert!(!capabilities.satisfies(&durable));
+  let initial = store.snapshot().await.unwrap().revision().clone();
+  drop(store);
+
+  let node = NodeBuilder::new(factory.clone()).start().await.unwrap();
+  node.shutdown().await.unwrap();
+  drop(node);
+  let reopened = factory.open(requirements).await.unwrap();
+  let weak = Arc::downgrade(&factory);
+  drop(factory);
+  assert!(weak.upgrade().is_none());
+  assert_ne!(reopened.snapshot().await.unwrap().revision(), &initial);
+}
+
+#[test]
+fn ephemeral_metadata_relaxes_only_durability() {
+  let requirements = StoreRequirements::ephemeral_metadata();
+  assert_eq!(
+    requirements.required_durability(),
+    DurabilityLevel::Ephemeral
+  );
+  for level in [
+    DurabilityLevel::Ephemeral,
+    DurabilityLevel::ProcessCrashAtomic,
+    DurabilityLevel::OsCrashDurable,
+  ] {
+    let full = StoreCapabilities::full_metadata(level);
+    assert!(full.satisfies(&requirements));
+    assert!(!full.conditional_batch(false).satisfies(&requirements));
+    assert!(!full.ordered_scan(false).satisfies(&requirements));
+    assert!(!full.reconciliation(false).satisfies(&requirements));
+    assert!(!full.exclusive_lifetime_lock(false).satisfies(&requirements));
+  }
 }
 
 /// The public commit-semantics derivation is callable from outside the

@@ -372,7 +372,7 @@ impl StorageFactory for MemoryStorageFactory {
       if let Some(kind) = open_error {
         return Err(Error::provider(kind, ProviderErrorContext::StorageOpen));
       }
-      if !capabilities_satisfy(capabilities, &requirements) {
+      if !capabilities.satisfies(&requirements) {
         return Err(Error::provider(
           ProviderErrorKind::UnsupportedCapability,
           ProviderErrorContext::StorageOpen,
@@ -524,28 +524,6 @@ impl StoreScan for MemoryScan<'_> {
     });
     Box::pin(async move { Ok(next) })
   }
-}
-
-fn capabilities_satisfy(capabilities: StoreCapabilities, requirements: &StoreRequirements) -> bool {
-  durability_satisfies(
-    capabilities.durability(),
-    requirements.required_durability(),
-  ) && (!requirements.requires_conditional_batch() || capabilities.has_conditional_batch())
-    && (!requirements.requires_ordered_scan() || capabilities.has_ordered_scan())
-    && (!requirements.requires_reconciliation() || capabilities.has_reconciliation())
-    && (!requirements.requires_exclusive_lifetime_lock()
-      || capabilities.has_exclusive_lifetime_lock())
-}
-
-const fn durability_satisfies(actual: DurabilityLevel, required: DurabilityLevel) -> bool {
-  matches!(
-    (actual, required),
-    (DurabilityLevel::OsCrashDurable, _)
-      | (
-        DurabilityLevel::ProcessCrashAtomic,
-        DurabilityLevel::ProcessCrashAtomic
-      )
-  )
 }
 
 fn memory_revision(generation: u64) -> StoreRevision {

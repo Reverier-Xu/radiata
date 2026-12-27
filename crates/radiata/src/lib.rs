@@ -184,12 +184,11 @@ pub mod adapters {
   /// Creates a fully in-memory metadata store factory: the crate's
   /// reference [`Storage`](crate::extension::Storage) implementation.
   ///
-  /// Every commit is atomic and receipt-tracked within the process; the
-  /// store's lifetime is the returned handle's; there is no persistence
-  /// beyond it, so **metadata written here is lost when the factory (and
-  /// every store opened from it) is dropped or the process exits**. One
-  /// factory holds one alias-safe exclusive open, exactly like the file
-  /// backends: a second concurrent open fails typed.
+  /// This factory requests [`crate::StoreRequirements::ephemeral_metadata`].
+  /// Commits are atomic and receipt-tracked, but **metadata is lost when
+  /// both the factory and its opened store are dropped or the process exits**.
+  /// An opened store can outlive its factory. As with file backends, a
+  /// second concurrent open fails with a typed error.
   ///
   /// This constructor exists for tests, examples, and nodes whose
   /// metadata is deliberately ephemeral; a production node needs a
@@ -199,7 +198,7 @@ pub mod adapters {
   /// [`crate::contract::run_storage_contract`] over both.
   pub fn memory_store() -> Arc<dyn StorageFactory> {
     Arc::new(crate::storage::memory::ReferenceFactory::new(
-      crate::StoreCapabilities::full_metadata(crate::DurabilityLevel::OsCrashDurable),
+      crate::StoreCapabilities::full_metadata(crate::DurabilityLevel::Ephemeral),
     ))
   }
 

@@ -25,10 +25,13 @@ use std::sync::Arc;
 
 use crate::{
   CommitOutcome, Digest, Error, QualifiedTag, ReconcileOutcome, StoreEntry, StoreExpectation,
-  StoreKey, StoreNamespace, StoreOperation, StoreRequirements, StoreRevision, StoreTransaction,
-  StoreValue, TransactionId,
+  StoreKey, StoreNamespace, StoreOperation, StoreRevision, StoreTransaction, StoreValue,
+  TransactionId,
   provider::{StorageFactory, StoreScan},
-  storage::families::{self, metadata_families},
+  storage::{
+    families::{self, metadata_families},
+    open_metadata_provider,
+  },
 };
 
 /// The full contract suite, five lanes in dependency order: snapshot
@@ -82,7 +85,7 @@ async fn collect_scan(mut scan: Box<dyn StoreScan + '_>) -> Vec<StoreEntry> {
 // ---- lane 1: snapshots, lookup, ordering -----------------------------
 
 async fn storage_contract_snapshot_lookup_and_ordering(factory: Arc<dyn StorageFactory>) {
-  let storage = factory.open(StoreRequirements::metadata()).await.unwrap();
+  let storage = open_metadata_provider(factory.as_ref()).await.unwrap();
   let old = storage.snapshot().await.unwrap();
   assert!(!old.revision().as_bytes().is_empty());
   let old_revision = old.revision().clone();
@@ -245,7 +248,7 @@ async fn storage_contract_snapshot_lookup_and_ordering(factory: Arc<dyn StorageF
 // ---- lane 2: conflicts, atomicity, idempotence -----------------------
 
 async fn storage_contract_conflicts_atomicity_and_idempotence(factory: Arc<dyn StorageFactory>) {
-  let storage = factory.open(StoreRequirements::metadata()).await.unwrap();
+  let storage = open_metadata_provider(factory.as_ref()).await.unwrap();
   let initial = storage.snapshot().await.unwrap();
   let first_namespace = namespace("first");
   let second_namespace = namespace("second");
@@ -566,7 +569,7 @@ async fn storage_contract_conflicts_atomicity_and_idempotence(factory: Arc<dyn S
 /// plain-scan order and filters, `None` equals a plain scan, and
 /// out-of-bounds positions are empty scans, never errors.
 async fn storage_contract_positioned_scans(factory: Arc<dyn StorageFactory>) {
-  let storage = factory.open(StoreRequirements::metadata()).await.unwrap();
+  let storage = open_metadata_provider(factory.as_ref()).await.unwrap();
   let initial = storage.snapshot().await.unwrap();
   let target_namespace = namespace("one");
   let other_namespace = namespace("two");
@@ -758,7 +761,7 @@ fn put(namespace: &StoreNamespace, key: &[u8], contents: &[u8]) -> StoreOperatio
 /// Every family round-trips puts, exact lookup, ordered scans, conditional
 /// updates, and conditional deletes through one shared contract body.
 async fn storage_contract_all_family_roundtrip(factory: Arc<dyn StorageFactory>) {
-  let storage = factory.open(StoreRequirements::metadata()).await.unwrap();
+  let storage = open_metadata_provider(factory.as_ref()).await.unwrap();
   let families = family_namespaces();
 
   let initial = storage.snapshot().await.unwrap();
@@ -911,7 +914,7 @@ async fn storage_contract_all_family_roundtrip(factory: Arc<dyn StorageFactory>)
 /// One transaction spanning every metadata family commits or aborts
 /// atomically, and its single receipt reconciles per family.
 async fn storage_contract_cross_family_atomicity(factory: Arc<dyn StorageFactory>) {
-  let storage = factory.open(StoreRequirements::metadata()).await.unwrap();
+  let storage = open_metadata_provider(factory.as_ref()).await.unwrap();
   let families = family_namespaces();
 
   let initial = storage.snapshot().await.unwrap();

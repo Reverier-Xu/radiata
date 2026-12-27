@@ -11,7 +11,7 @@ use self::receipt::{
 use crate::time::HostWallClock;
 use crate::{
   CommitOutcome, CommitReceipt, CryptoRegistry, Digest, Error, ErrorKind, ProviderErrorContext,
-  ProviderErrorKind, ReconcileOutcome, Result, StoreRequirements, StoreValue,
+  ProviderErrorKind, ReconcileOutcome, Result, StoreValue,
   identity::id::{Id, IdFamily, IdGenerator, Sealed},
   provider::{Storage, StorageFactory, StoreSnapshot},
   time::WallClock,
@@ -154,6 +154,20 @@ impl Drop for ProviderCall<'_> {
   }
 }
 
+/// Check the opened provider against the same requirements passed to the
+/// factory, before either schema discovery or the contract suite reads it.
+async fn open_metadata_provider(factory: &dyn StorageFactory) -> Result<Box<dyn Storage>> {
+  let requirements = factory.metadata_requirements();
+  let provider = factory.open(requirements).await?;
+  if !provider.capabilities().satisfies(&requirements) {
+    return Err(Error::provider(
+      ProviderErrorKind::UnsupportedCapability,
+      ProviderErrorContext::StorageOpen,
+    ));
+  }
+  Ok(provider)
+}
+
 impl MetadataStore {
   /// Opens a fresh (or existing, plain-ready) metadata store. Test-only:
   /// production opens go through the journal-backed recovered and
@@ -214,14 +228,7 @@ impl MetadataStore {
     factory: &Arc<dyn StorageFactory>, receipt_retention: Duration, clock: Arc<dyn WallClock>,
     state: CommitState,
   ) -> Result<Self> {
-    let requirements = StoreRequirements::metadata();
-    let provider: Arc<dyn Storage> = factory.open(requirements).await?.into();
-    if !provider.capabilities().satisfies(&requirements) {
-      return Err(Error::provider(
-        ProviderErrorKind::UnsupportedCapability,
-        ProviderErrorContext::StorageOpen,
-      ));
-    }
+    let provider: Arc<dyn Storage> = open_metadata_provider(factory.as_ref()).await?.into();
     // The opened store must sit inside the production schema chain
     // before anything reads or recovers it: a version outside the chain
     // fails closed without mutating anything, and a store behind the

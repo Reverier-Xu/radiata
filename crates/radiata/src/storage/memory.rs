@@ -4,8 +4,8 @@
 //!
 //! Two roles, one implementation. As the memory store (see
 //! [`crate::adapters::memory_store`]) it is the demo/reference backend a
-//! caller can run without a filesystem: fully durable within the process
-//! lifetime, no persistence beyond it. As the storage contract's oracle
+//! caller can run without a filesystem: state lives only as long as the
+//! factory or an opened store. As the storage contract's oracle
 //! it deliberately keeps its own derivation of the commit and reconcile
 //! verdicts (see the oracle comment below), so the contract suite's
 //! cross-checks against the production adapters cannot drift in
@@ -98,21 +98,22 @@ fn lock_state(state: &Mutex<ReferenceState>) -> Result<MutexGuard<'_, ReferenceS
 }
 
 impl StorageFactory for ReferenceFactory {
+  fn metadata_requirements(&self) -> StoreRequirements {
+    StoreRequirements::ephemeral_metadata()
+  }
+
   fn open<'a>(
     &'a self, requirements: StoreRequirements,
   ) -> BoxFuture<'a, Result<Box<dyn Storage>>> {
-    let capabilities = self.capabilities;
-    let state = Arc::clone(&self.state);
-    let commit_calls = Arc::clone(&self.commit_calls);
     Box::pin(async move {
-      if !capabilities.satisfies(&requirements) {
+      if !self.capabilities.satisfies(&requirements) {
         return Err(Error::provider(
           ProviderErrorKind::UnsupportedCapability,
           ProviderErrorContext::StorageOpen,
         ));
       }
       {
-        let mut state = lock_state(&state)?;
+        let mut state = lock_state(&self.state)?;
         if state.open {
           return Err(Error::provider(
             ProviderErrorKind::StorageLocked,
@@ -122,9 +123,9 @@ impl StorageFactory for ReferenceFactory {
         state.open = true;
       }
       Ok(Box::new(ReferenceStorage {
-        capabilities,
-        state,
-        commit_calls,
+        capabilities: self.capabilities,
+        state: Arc::clone(&self.state),
+        commit_calls: Arc::clone(&self.commit_calls),
       }) as Box<dyn Storage>)
     })
   }
