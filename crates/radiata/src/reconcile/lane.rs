@@ -36,22 +36,16 @@ use crate::{
 /// One lane's canonical rows: `(key, content)` pairs in scan order.
 pub(crate) type LaneRows = Vec<(Vec<u8>, Vec<u8>)>;
 
-/// The resources lane's swept-predicate basis: one host-clock instant per
-/// pass plus the configured removal-retention window, the sweep's own
-/// contract and the one basis on which a gone store key reads as
-/// reclaimed knowledge. One value per pass keeps every row the pass
-/// judges (the scan boundary, the receive filter, the prune, and the
-/// repair set) pinned to one instant, so the sweep's mirrors cannot
-/// disagree with the sweep.
+/// The resources lane's receive filter judges every inbound row against
+/// one host-clock instant and the sweep's configured retention window.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SweptBasis {
   pub(crate) swept_at: SystemTime,
   pub(crate) removal_retention: Duration,
 }
 
-/// One lane apply's outcome: the rows the store **refused**, decided
-/// evidence it will refuse on every re-delivery, so they never enter an
-/// engine.
+/// Rows to exclude from engine admission, including deterministic
+/// refusals and redundant writes to a store-authoritative lane.
 pub(crate) struct LaneOutcome {
   pub(crate) refused: LaneRows,
 }
@@ -86,19 +80,21 @@ pub(crate) trait Lane: Debug + Send + Sync + 'static {
   /// is skipped at the scan boundary: it never primes a peer either.
   fn scan<'a>(&self, snapshot: &'a dyn StoreSnapshot) -> BoxFuture<'a, Result<LaneRows>>;
 
-  /// Whether one engine row is reclaimed evidence the store will never
-  /// hold again (a collected tombstone, a retention-swept removal): the
-  /// prune and the derived-view repair both read it. `key_present` is
-  /// whether the store scan listed the row's key at all. The two bases a
-  /// reclaim predicate can judge against ride the call (the swept basis
-  /// and the cleanup-checkpoint watermark), and each lane reads
-  /// only its own ([`SweptBasis`] is no union of per-lane inputs; the
-  /// defaults ignore both).
+  /// A store-authoritative lane never defers writes to its engines.
+  /// Failed deliveries must retry over the wire; missing local rows are
+  /// pruned, never written back through derived-view repair.
+  fn store_authoritative(&self) -> bool {
+    false
+  }
+
+  /// Whether an engine row is no longer eligible for local repair.
+  /// The prune and repair passes both read this policy. Other lanes can
+  /// reclaim specific rows, e.g. by a tombstone checkpoint.
   fn reclaimed(
-    &self, _key_present: bool, _key: &[u8], _content: &[u8], _basis: &SweptBasis,
+    &self, key_present: bool, _key: &[u8], _content: &[u8], _basis: &SweptBasis,
     _checkpoint: Option<i64>,
   ) -> bool {
-    false
+    !key_present && self.store_authoritative()
   }
 
   /// Whether the lane's reclaim predicate judges rows against the
@@ -346,10 +342,8 @@ mod tests {
     assert_eq!(LaneId::Tombstones.namespaces(), expected.as_slice());
   }
 
-  /// The reclaim predicates are the owning modules' exports: the
-  /// resources lane reads the retention contract, the
-  /// tombstones lane reads the collected-row watermark, and the two
-  /// append-only lanes never reclaim a row.
+  /// The local resource register is authoritative, the tombstones lane
+  /// reads the checkpoint, and the two other lanes never reclaim a row.
   #[test]
   fn each_lane_reports_its_owning_modules_reclaim_predicate() {
     let now = SystemTime::now();
@@ -359,12 +353,12 @@ mod tests {
       removal_retention: retention,
     };
     let name = crate::ResourceName::parse("radiata.woooo.tech/resources/lane").unwrap();
-    let expired = crate::resource::ResourceRecord::new(
+    let fresh = crate::resource::ResourceRecord::new(
       name,
       crate::LabelValue::parse("document").unwrap(),
       crate::ResourceUri::parse("u://lane").unwrap(),
       crate::LabelSet::new(),
-      1_000,
+      crate::time::now_millis(),
       crate::NodeId::parse("node-000000000000000000007").unwrap(),
       1,
       true,
@@ -372,22 +366,20 @@ mod tests {
     .unwrap()
     .encode()
     .unwrap();
-    assert_eq!(
-      LaneId::Resources
-        .policy()
-        .reclaimed(false, b"key", &expired, &basis, None),
-      crate::resource::retention::reclaimed(false, &expired, now, retention)
+    assert!(
+      !crate::resource::retention::reclaimed(false, &fresh, now, retention),
+      "a fresh inbound deletion may be unseen"
     );
     assert!(
       LaneId::Resources
         .policy()
-        .reclaimed(false, b"key", &expired, &basis, None),
-      "an expired removal with the key gone is reclaimed evidence"
+        .reclaimed(false, b"key", &fresh, &basis, None),
+      "the same deletion in a local engine may have been evicted by capacity"
     );
     assert!(
       !LaneId::Resources
         .policy()
-        .reclaimed(true, b"key", &expired, &basis, None)
+        .reclaimed(true, b"key", &fresh, &basis, None)
     );
 
     // A collected leave row: the checkpoint watermark sits past the
@@ -411,11 +403,7 @@ mod tests {
 
     // The append-only lanes never reclaim a row.
     for lane in [LaneId::Descriptors, LaneId::Trust] {
-      assert!(
-        !lane
-          .policy()
-          .reclaimed(false, b"key", &expired, &basis, None)
-      );
+      assert!(!lane.policy().reclaimed(false, b"key", &fresh, &basis, None));
     }
   }
 }

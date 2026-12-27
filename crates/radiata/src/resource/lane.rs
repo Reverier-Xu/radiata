@@ -5,10 +5,10 @@
 //! The lane carries one row per resource record, keyed by the resource
 //! name. A row is trusted through the authenticated session that delivered
 //! it (the register's own stance), so no writer descriptor is resolved and
-//! no row is deferred behind one. The retention deadline is the reclaim
-//! basis the sweep itself enforces: an expired removal whose key the store
-//! does not hold is reclaimed knowledge, while a fresh deletion stays
-//! legitimate evidence on a node that never held the resource.
+//! no row is deferred behind one. The register decides before engine
+//! admission: its scan reflects both age and capacity evictions. On the
+//! wire, only expired deletions for absent keys are filtered, so a fresh
+//! deletion stays legitimate evidence on a node that never held the key.
 
 use std::sync::Arc;
 
@@ -62,36 +62,18 @@ impl Lane for ResourcesLane {
     })
   }
 
-  fn reclaimed(
-    &self, key_present: bool, _key: &[u8], content: &[u8], basis: &SweptBasis,
-    _checkpoint: Option<i64>,
-  ) -> bool {
-    reclaimed(
-      key_present,
-      content,
-      basis.swept_at,
-      basis.removal_retention,
-    )
+  fn store_authoritative(&self) -> bool {
+    // A successful page commit decides every key. Even a live row can
+    // be obsolete if a newer removal won and was then swept between scans.
+    true
   }
 
   fn receive<'a>(
     &self, lane: &'a LaneContext<'a>, basis: &'a SweptBasis, rows: &'a mut LaneRows,
   ) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
-      // The retention-reclaimed receive filter, the tombstone mirror: a
-      // removal row past its retention deadline whose subject the local
-      // store does not hold never enters an engine. The predicate is
-      // the scan side's own (`retention::reclaimed`) judged against the
-      // context's one instant, so the prune and this filter cannot
-      // disagree on what reclaimed evidence is. The deadline is the
-      // sweep's own contract: the real basis a gone key needs before it
-      // reads as reclaimed knowledge. A fresh deletion is legitimate
-      // evidence even on a node that never held the resource (an older
-      // live value may still arrive later and must lose to it), so key
-      // absence alone never drops it: its subject is absent here either
-      // way, and admitting the row installs the tombstone that beats the
-      // late live value, while the local sweep reclaims the record at its
-      // own deadline.
+      // Unlike the local derived view, a peer may know a deletion we
+      // have never seen. Key absence alone cannot reject it.
       let store = lane.identity.store();
       let namespace = store::namespace()?;
       let snapshot = store.snapshot().await?;
@@ -125,14 +107,21 @@ impl Lane for ResourcesLane {
       // The same row-level policy as the descriptors lane: a corrupt or
       // misattributed record row skips, and the page apply's store
       // faults propagate.
-      let (decoded, refused) =
+      let (decoded, mut refused) =
         decode_identified(rows, "resource", ResourceRecord::decode, |record| {
           record.name().as_str().as_bytes()
         });
-      let staged: Vec<ResourceRecord> = decoded.into_iter().map(|(_, record)| record).collect();
-      for chunk in staged.chunks(PAGE_MAX_ITEMS) {
-        let page = page::ResourcePage::new(chunk.to_vec(), None)?;
+      for chunk in decoded.chunks(PAGE_MAX_ITEMS) {
+        let records = chunk.iter().map(|(_, record)| record.clone()).collect();
+        let page = page::ResourcePage::new(records, None)?;
         let outcome = page::sync::apply_page(store, lane.entropy.as_ref(), &page).await?;
+        // Only installed winners are news. The store scan already owns
+        // duplicates, and a losing tuple must not propagate as a winner.
+        for (index, record) in chunk {
+          if !outcome.installed.contains(record) {
+            refused.push(rows[*index].clone());
+          }
+        }
         tracing::debug!(
           applied = outcome.installed.len(),
           "reconcile resource rows applied"

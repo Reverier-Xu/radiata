@@ -707,28 +707,30 @@ async fn namespace_write_epochs_drive_the_incremental_scan() {
   let bindings = families::namespace(IDENTITY_BINDING_NAMESPACE).unwrap();
   store.note_local_write_in(&descriptors);
   store.note_local_write_in(&bindings);
-  let epoch = store.register_epoch();
-  let (dirty, untracked) = store.dirty_namespaces_since(0);
-  assert_eq!(untracked, None, "no untracked note landed");
-  assert!(dirty.contains(&descriptors) && dirty.contains(&bindings));
+  let first = store.dirty_namespaces_since(0);
+  assert!(!first.untracked, "no untracked note landed");
+  assert!(first.namespaces.contains(&descriptors) && first.namespaces.contains(&bindings));
   // Consumed at the observed epoch: the steady state is zero dirty.
-  let (steady, untracked) = store.dirty_namespaces_since(epoch);
-  assert!(steady.is_empty() && untracked.is_none());
-  // A further namespaced write re-dirties exactly its namespace.
+  let steady = store.dirty_namespaces_since(first.epoch);
+  assert_eq!(steady.epoch, first.epoch);
+  assert!(steady.namespaces.is_empty() && !steady.untracked);
+  // A write after sampling must survive acknowledgement of that sample.
   store.note_local_write_in(&descriptors);
-  let (dirty, untracked) = store.dirty_namespaces_since(epoch);
-  assert_eq!(untracked, None);
-  assert_eq!(dirty.len(), 1, "only the written family is dirty");
-  assert!(dirty.contains(&descriptors));
-  // The untracked note degrades to the full-rescan fallback.
-  let epoch = store.register_epoch();
-  store.note_local_write();
-  let (dirty, untracked) = store.dirty_namespaces_since(epoch);
-  assert!(dirty.is_empty());
-  assert!(
-    untracked.is_some(),
-    "the untracked note forces the fallback"
+  let second = store.dirty_namespaces_since(first.epoch);
+  assert!(second.epoch > first.epoch);
+  assert!(!second.untracked);
+  assert_eq!(
+    second.namespaces.len(),
+    1,
+    "only the written family is dirty"
   );
+  assert!(second.namespaces.contains(&descriptors));
+  // The untracked note degrades to the full-rescan fallback.
+  store.note_local_write();
+  let third = store.dirty_namespaces_since(second.epoch);
+  assert!(third.epoch > second.epoch);
+  assert!(third.namespaces.is_empty());
+  assert!(third.untracked, "the untracked note forces the fallback");
 }
 
 /// The writer exclusion is a plain async mutex, with no task-identity

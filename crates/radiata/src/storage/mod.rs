@@ -1,5 +1,6 @@
 use std::{
-  sync::{Arc, Mutex},
+  collections::{BTreeMap, BTreeSet},
+  sync::{Arc, Mutex, MutexGuard, PoisonError},
   time::Duration,
 };
 
@@ -65,6 +66,22 @@ enum CommitState {
   },
 }
 
+/// Publish a write and its namespace together. A scan must never claim
+/// an epoch while the corresponding dirty mark is still in flight.
+#[derive(Debug, Default)]
+struct RegisterEpochs {
+  current: u64,
+  namespaces: BTreeMap<crate::StoreNamespace, u64>,
+  untracked: u64,
+}
+
+/// One incremental scan's watermark and the changes it covers.
+pub(crate) struct NamespaceChanges {
+  pub(crate) epoch: u64,
+  pub(crate) namespaces: BTreeSet<crate::StoreNamespace>,
+  pub(crate) untracked: bool,
+}
+
 #[derive(Debug)]
 pub(crate) struct MetadataStore {
   provider: Arc<dyn Storage>,
@@ -97,24 +114,7 @@ pub(crate) struct MetadataStore {
   /// domain-neutral: the store knows nothing about which domain's watcher
   /// parks on it.
   metadata_notify: tokio::sync::Notify,
-  /// The register-install epoch: one monotonic bump per installed
-  /// resource record commit (see [`Self::note_local_write`]), so
-  /// the sync driver observes local catalog changes with one atomic
-  /// load per tick.
-  register_epoch: std::sync::atomic::AtomicU64,
-  /// The per-namespace write epochs: one map from namespace to the
-  /// register epoch of its latest noted write. The reconciliation plane
-  /// reads the namespaces advanced past its per-lane watermark and
-  /// rescans only those lanes, so a tick's work follows the lanes that
-  /// moved. Un-namespaced notes (see [`Self::note_local_write`]) are
-  /// recorded separately so the plane can fall back to a full rescan and
-  /// never miss a change.
-  namespace_epochs: std::sync::Mutex<std::collections::BTreeMap<crate::StoreNamespace, u64>>,
-  /// The latest register epoch carrying an un-namespaced note: a
-  /// change whose namespace is unknown degrades the plane's
-  /// incremental scan to the full rescan, so no write can hide behind
-  /// an untracked bump.
-  untracked_epoch: std::sync::atomic::AtomicU64,
+  register_epochs: Mutex<RegisterEpochs>,
 }
 
 struct ProviderCall<'a> {
@@ -245,24 +245,23 @@ impl MetadataStore {
       receipt_retention,
       retention_scan_cursor: receipt::RetentionScanCursor::default(),
       metadata_notify: tokio::sync::Notify::new(),
-      register_epoch: std::sync::atomic::AtomicU64::new(0),
-      namespace_epochs: std::sync::Mutex::new(std::collections::BTreeMap::new()),
-      untracked_epoch: std::sync::atomic::AtomicU64::new(0),
+      register_epochs: Mutex::new(RegisterEpochs::default()),
     })
   }
 
-  /// Records one local metadata write (an installed register entry, an
-  /// adopted descriptor or binding, a persisted snapshot or tombstone):
-  /// the sync drivers read the epoch once per tick
-  /// ([`Self::register_epoch`]) and treat any advance as "some peer's
-  /// diff may have changed", turning local writes into next-tick
-  /// pushes. The note
-  /// carries no namespace, so the reconciliation plane's incremental
-  /// scan treats it as untracked and rescans every lane.
+  fn register_epochs(&self) -> MutexGuard<'_, RegisterEpochs> {
+    self
+      .register_epochs
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+  }
+
+  /// A write with no namespace forces the reconciliation plane to
+  /// rescan every lane.
   pub(crate) fn note_local_write(&self) {
-    use std::sync::atomic::Ordering;
-    let epoch = self.register_epoch.fetch_add(1, Ordering::Relaxed) + 1;
-    self.untracked_epoch.fetch_max(epoch, Ordering::Relaxed);
+    let mut epochs = self.register_epochs();
+    epochs.current += 1;
+    epochs.untracked = epochs.current;
   }
 
   /// The namespaced variant of [`Self::note_local_write`]: the note
@@ -270,45 +269,26 @@ impl MetadataStore {
   /// reconciliation plane can rescan exactly the lane whose key space
   /// changed.
   pub(crate) fn note_local_write_in(&self, namespace: &crate::StoreNamespace) {
-    use std::sync::atomic::Ordering;
-    let epoch = self.register_epoch.fetch_add(1, Ordering::Relaxed) + 1;
-    if let Ok(mut epochs) = self.namespace_epochs.lock() {
-      epochs.insert(namespace.clone(), epoch);
-    } else {
-      // A poisoned map degrades to the tracked-but-lost case; the
-      // untracked fallback below keeps the plane from missing the
-      // write entirely.
-      self.untracked_epoch.fetch_max(epoch, Ordering::Relaxed);
-    }
+    let mut epochs = self.register_epochs();
+    let epoch = epochs.current + 1;
+    epochs.namespaces.insert(namespace.clone(), epoch);
+    epochs.current = epoch;
   }
 
-  /// The namespaces whose latest noted write carries an epoch past
-  /// `since`, plus whether any untracked write landed past it. `None`
-  /// for the second element means "nothing untracked advanced"; `Some`
-  /// means the caller must treat every namespace as dirty: the
-  /// full-rescan fallback that keeps the incremental path from ever
-  /// missing a change.
-  pub(crate) fn dirty_namespaces_since(
-    &self, since: u64,
-  ) -> (
-    std::collections::BTreeSet<crate::StoreNamespace>,
-    Option<u64>,
-  ) {
-    use std::sync::atomic::Ordering;
-    let untracked = self.untracked_epoch.load(Ordering::Relaxed);
-    let untracked = (untracked > since).then_some(untracked);
-    let namespaces = self
-      .namespace_epochs
-      .lock()
-      .map(|epochs| {
-        epochs
-          .iter()
-          .filter(|(_, epoch)| **epoch > since)
-          .map(|(namespace, _)| namespace.clone())
-          .collect()
-      })
-      .unwrap_or_default();
-    (namespaces, untracked)
+  /// The latest namespace writes after `since`, and the exact watermark
+  /// the driver may acknowledge once it has scanned them.
+  pub(crate) fn dirty_namespaces_since(&self, since: u64) -> NamespaceChanges {
+    let epochs = self.register_epochs();
+    NamespaceChanges {
+      epoch: epochs.current,
+      namespaces: epochs
+        .namespaces
+        .iter()
+        .filter(|(_, epoch)| **epoch > since)
+        .map(|(namespace, _)| namespace.clone())
+        .collect(),
+      untracked: epochs.untracked > since,
+    }
   }
 
   /// The tag-level variant of [`Self::note_local_write_in`]: resolves
@@ -324,11 +304,9 @@ impl MetadataStore {
     }
   }
 
-  /// The current register-install epoch. `Relaxed` suffices: the value
-  /// is a change detector across ticks, never a synchronization point.
+  #[cfg(test)]
   pub(crate) fn register_epoch(&self) -> u64 {
-    use std::sync::atomic::Ordering;
-    self.register_epoch.load(Ordering::Relaxed)
+    self.register_epochs().current
   }
 
   /// Wakes every parked metadata watcher after one committed change.

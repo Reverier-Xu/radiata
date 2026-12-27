@@ -74,17 +74,10 @@ pub(crate) fn removal_expired(content: &[u8], now: SystemTime, retention: Durati
     .is_some_and(|record| record.removed() && removal_retention_elapsed(&record, now, retention))
 }
 
-/// Whether one resources-lane row is retention-reclaimed evidence: a
-/// `removed()` record whose retention window has already elapsed while the
-/// local store does not hold its key. The tombstone lane's collected-mode
-/// mirror, with the retention deadline as the reclaim basis: key absence
-/// alone is not a verdict (a node that never held the resource knows
-/// nothing either way), so a fresh deletion stays legitimate evidence
-/// (dropping it is what let a later, older live value resurrect), while a
-/// record past its retention deadline is reclaimed knowledge on any node.
-/// Swept rows leave the engines (the prune) and never re-enter them (the
-/// receive filter), and a newly primed peer does not receive the expired
-/// removed records back.
+/// Reject expired removals for absent keys on receipt. A peer's fresh
+/// deletion can be new evidence, unlike a locally cached row: the latter
+/// already passed through the register, so the scan can discard it after
+/// either kind of eviction without keeping a history of evicted keys.
 pub(crate) fn reclaimed(
   key_present: bool, content: &[u8], now: SystemTime, retention: Duration,
 ) -> bool {
@@ -243,11 +236,8 @@ pub(crate) async fn sweep_removed(
   let transaction = store.prepare_transaction(transaction, snapshot.revision().clone(), due)?;
   match store.commit(transaction).await? {
     CommitOutcome::Committed(_) => {
-      // The sweep's deletions are resources-lane writes the plane must
-      // observe: without the note the engines keep holding the swept
-      // removal rows, and the derived-view repair re-applies them,
-      // the retention resurrection (the sweep and the repair loop
-      // forever over the same rows).
+      // The next resources-lane scan prunes evicted keys from every
+      // engine, whether the window or the capacity bound removed them.
       store.note_local_write_tag(super::store::RESOURCE_RECORD_NAMESPACE);
       Ok(removed)
     }
@@ -536,11 +526,11 @@ mod tests {
       .await
       .unwrap();
     assert_eq!(removed, 1, "the removal swept");
-    let (dirty, untracked) = store.dirty_namespaces_since(epoch);
-    assert_eq!(untracked, None, "the note is namespaced");
+    let changes = store.dirty_namespaces_since(epoch);
+    assert!(!changes.untracked, "the note is namespaced");
     let namespace = crate::resource::store::namespace().unwrap();
     assert!(
-      dirty.contains(&namespace),
+      changes.namespaces.contains(&namespace),
       "the sweep's deletions arm the resources lane rescan"
     );
   }

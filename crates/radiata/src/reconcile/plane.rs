@@ -71,13 +71,10 @@
 //! engine row set grows monotonically: superseded identities never leave
 //! (lifetime memory growth), the repair set never empties (the store can
 //! never take the old row back), and every newly primed peer re-receives
-//! the whole historical row set. The resources lane's swept filter carries
-//! the same reclaim discipline on the retention contract the sweep itself
-//! enforces: only a `removed()` record past its retention deadline whose key
-//! the store no longer holds is reclaimed knowledge (never re-admitted),
-//! while a fresh deletion is legitimate evidence even on a node that
-//! never held the resource, so it outranks an older live value on the
-//! nodes that never saw the original record.
+//! the whole historical row set. Store-authoritative lanes never repair
+//! from their engines: a resource removal evicted by age or capacity must
+//! not be reinstalled. Fresh inbound deletions remain legitimate evidence
+//! even on a node that never held the resource.
 //! The same receive-boundary discipline gates the rows the lane's
 //! apply *refuses*: a stale descriptor revision, a binding for a revoked
 //! subject, and an unhealable first install never enter an engine,
@@ -360,6 +357,26 @@ struct PlaneState {
   tick_count: u64,
 }
 
+/// The single tick driver's in-flight work. New deliveries mark the
+/// shared set independently, even for a lane already being scanned. On
+/// error or cancellation, merge unfinished work back without overwriting
+/// those marks. No state lock is held across a store await.
+struct ScanPlan<'a> {
+  shared: &'a PlaneShared,
+  epoch: u64,
+  lanes: BTreeSet<LaneId>,
+}
+
+impl Drop for ScanPlan<'_> {
+  fn drop(&mut self) {
+    if !self.lanes.is_empty()
+      && let Ok(mut plane) = self.shared.lock()
+    {
+      plane.force_rescan.append(&mut self.lanes);
+    }
+  }
+}
+
 /// The per-lane hold on held hints: one round's worth of concurrent
 /// notices, the same discipline as the engine's pending set. The
 /// sync-budget harness reads it, so the modeled hold is the deployed
@@ -480,13 +497,8 @@ pub(crate) struct PlaneShared {
   /// applies serializes against a finishing handshake's publication
   /// exactly like the local revoke effect does.
   authorization: AuthorizationBoundary,
-  /// The configured resource removal-evidence retention window: the
-  /// plane's "reclaimed knowledge" basis for a resources-lane row whose
-  /// subject the store no longer holds. It must be the *same* window the
-  /// periodic sweep deletes on (both read
-  /// [`crate::NodeConfig::resource_removal_retention`]); a drifted copy
-  /// would either resurrect swept rows through the derived-view repair
-  /// or drop live evidence at the receive filter.
+  /// The receive filter uses the same resource removal-evidence window
+  /// as the periodic sweep.
   resource_removal_retention: Duration,
   state: Mutex<PlaneState>,
 }
@@ -573,28 +585,26 @@ impl ReconcilePlane {
     let Some(peers) = self.live_peers(store).await? else {
       return Ok(());
     };
-    let epoch = store.register_epoch();
-    let plan = self.scan_plan(store, epoch, &peers)?;
-    // The per-pass reclaim bases: the resources lane's swept predicate
-    // reads one host-clock instant plus the configured retention window
-    // (the sweep's own contract), and the tombstones lane's
-    // collected-row predicate reads the cleanup checkpoint watermark,
-    // fetched once per pass, and only when a planned lane reads it (the
-    // same predicate the apply boundary fails open on). One read per
-    // pass keeps every row judged against one instant.
+    let mut plan = self.scan_plan(store, &peers)?;
+    // Pass one consistent basis to prune and repair. Fetch the cleanup
+    // checkpoint only when a planned lane needs the watermark.
     let basis = SweptBasis {
       swept_at: now(),
       removal_retention: self.shared.resource_removal_retention,
     };
-    let checkpoint = if plan.iter().any(|lane| lane.policy().reads_checkpoint()) {
+    let checkpoint = if plan
+      .lanes
+      .iter()
+      .any(|lane| lane.policy().reads_checkpoint())
+    {
       latest_checkpoint_millis(store).await?
     } else {
       None
     };
-    let rows: LaneScan = if plan.is_empty() {
+    let rows: LaneScan = if plan.lanes.is_empty() {
       Vec::new()
     } else {
-      scan_lanes(store, &plan).await?
+      scan_lanes(store, &plan.lanes).await?
     };
     let mut outbound: Outbound = Vec::new();
     let mut repair: LaneScan = Vec::new();
@@ -604,20 +614,27 @@ impl ReconcilePlane {
       // between the phases below, so no inbound frame observes a
       // half-applied tick.
       let plane = &mut *guard;
-      let listed = scan_view(&mut plane.install_epoch, &plan, epoch, &rows);
-      let (driven, prime_holds) =
-        drive_peers(plane, &peers, &rows, &plan, &listed, &basis, checkpoint);
+      let listed = scan_view(&mut plane.install_epoch, &plan.lanes, plan.epoch, &rows);
+      let (driven, prime_holds) = drive_peers(
+        plane,
+        &peers,
+        &rows,
+        &plan.lanes,
+        &listed,
+        &basis,
+        checkpoint,
+      );
       outbound.extend(driven);
       // The prime's held root exchanges land now that the state
       // borrows are spent.
       for (lane, peer) in prime_holds {
         plane.hold_root_exchange(lane, peer);
       }
-      if !plan.is_empty() {
+      if !plan.lanes.is_empty() {
         repair = repair_index(
           &plane.peers,
           &mut plane.repair_pending,
-          &plan,
+          &plan.lanes,
           &listed,
           &basis,
           checkpoint,
@@ -631,7 +648,10 @@ impl ReconcilePlane {
       let tick_now = plane.tick_count;
       outbound.extend(retry_hints(&mut plane.peers, tick_now));
     }
-    self.apply_repair(runtime, &repair).await;
+    // Only the asynchronous repairs remain unconfirmed. Keep them armed
+    // until each succeeds, even if the tick is cancelled during apply.
+    plan.lanes = repair.iter().map(|(lane, _)| *lane).collect();
+    self.apply_repair(runtime, &repair, &mut plan).await;
     for (peer, message) in outbound {
       send_message(&self.shared, runtime, &peer, message);
     }
@@ -669,9 +689,7 @@ impl ReconcilePlane {
   /// the namespaces do not cover can never hide a change). The same pass
   /// retires the peers no
   /// live session carries any more and advances the tick clock.
-  fn scan_plan(
-    &self, store: &MetadataStore, epoch: u64, peers: &[NodeId],
-  ) -> Result<BTreeSet<LaneId>> {
+  fn scan_plan(&self, store: &MetadataStore, peers: &[NodeId]) -> Result<ScanPlan<'_>> {
     let mut guard = self.shared.lock()?;
     // One set-membership test per live peer keeps the retain linear at
     // connection-degree scale.
@@ -681,33 +699,22 @@ impl ReconcilePlane {
     let has_unprimed = peers
       .iter()
       .any(|peer| guard.peers.get(peer).is_none_or(|state| !state.primed));
-    let forced = mem::take(&mut guard.force_rescan);
-    // The cross-lane repair retry: an epoch advance with any lane
-    // still carrying a repair set rescans those lanes (a refused
-    // tombstone heals on the binding lane's write, never its own).
-    let epoch_advanced = epoch != guard.install_epoch;
-    let repair_lanes = if epoch_advanced {
-      mem::take(&mut guard.repair_pending)
+    let changes = store.dirty_namespaces_since(guard.install_epoch);
+    let mut lanes = mem::take(&mut guard.force_rescan);
+    if has_unprimed || changes.untracked {
+      lanes.extend(active_lanes());
     } else {
-      BTreeSet::new()
-    };
-    if has_unprimed {
-      Ok(active_lanes().collect())
-    } else {
-      let (dirty, untracked) = store.dirty_namespaces_since(guard.install_epoch);
-      if untracked.is_some() {
-        Ok(active_lanes().collect())
-      } else {
-        let mut lanes = forced;
-        lanes.extend(repair_lanes);
-        for namespace in dirty {
-          if let Some(lane) = lane_of_namespace(&namespace) {
-            lanes.insert(lane);
-          }
-        }
-        Ok(lanes)
+      lanes.extend(changes.namespaces.iter().filter_map(lane_of_namespace));
+      // Only a successful scan recomputes these marks in repair_index.
+      if changes.epoch != guard.install_epoch {
+        lanes.extend(&guard.repair_pending);
       }
     }
+    Ok(ScanPlan {
+      shared: &self.shared,
+      epoch: changes.epoch,
+      lanes,
+    })
   }
 
   /// The derived-view repair pass, run outside the peers lock because it
@@ -717,11 +724,10 @@ impl ReconcilePlane {
   /// batch-level store fault, which leaves the rows pending and forces
   /// the lane's next rescan: the retry must not wait for the lane to
   /// see another write.
-  async fn apply_repair(&self, runtime: &RuntimeClient, repair: &LaneScan) {
+  async fn apply_repair(
+    &self, runtime: &RuntimeClient, repair: &LaneScan, plan: &mut ScanPlan<'_>,
+  ) {
     for (lane, lane_rows) in repair {
-      if lane_rows.is_empty() {
-        continue;
-      }
       tracing::debug!(lane = ?lane, rows = lane_rows.len(), "reconcile derived-view repair");
       if let Err(error) = apply_rows(&self.shared, lane, lane_rows, None, Some(runtime)).await {
         tracing::warn!(
@@ -729,9 +735,8 @@ impl ReconcilePlane {
           kind = ?error.kind(),
           "reconcile derived-view repair aborted by a store fault; retrying next epoch pass"
         );
-        if let Ok(mut guard) = self.shared.lock() {
-          guard.force_rescan.insert(*lane);
-        }
+      } else {
+        plan.lanes.remove(lane);
       }
     }
   }
@@ -757,7 +762,9 @@ impl ReconcilePlane {
     let mut rows = carried_rows(&message);
     let carried = rows.len();
     self.receive_filter(&lane, &mut rows).await?;
-    self.apply_received(&lane, source, runtime, &mut rows).await;
+    self
+      .apply_received(&lane, source, runtime, &mut rows)
+      .await?;
     if rows.len() != carried {
       message = retain_rows(message, &rows);
     }
@@ -807,14 +814,12 @@ impl ReconcilePlane {
   /// change, and the peers that still list the row re-deliver it: an
   /// unbounded re-negotiation loop between the refusing node and every
   /// fingerprint it exchanges (the leave/restart livelock: one starved
-  /// core never drains it and the data plane starves). A batch-level
-  /// store fault keeps every row in the message: the engines hold them
-  /// and the derived-view repair retries them.
+  /// core never drains it and the data plane starves).
   async fn apply_received(
     &self, lane: &LaneId, source: &NodeId, runtime: &RuntimeClient, rows: &mut LaneRows,
-  ) {
+  ) -> Result<()> {
     if rows.is_empty() {
-      return;
+      return Ok(());
     }
     match apply_rows(&self.shared, lane, rows, Some(source), Some(runtime)).await {
       Ok(outcome) => {
@@ -834,6 +839,10 @@ impl ReconcilePlane {
           );
         }
       }
+      // Never acknowledge a failed batch in an authoritative lane's
+      // fingerprints. Committed pages have their own write notices; the
+      // next root exchange can still request the missing rows.
+      Err(error) if lane.policy().store_authoritative() => return Err(error),
       Err(error) => {
         // Row-level refusals are skipped in-line by the arms; an error
         // here is a batch-level store fault: the rows stay in the
@@ -845,20 +854,7 @@ impl ReconcilePlane {
         );
       }
     }
-    if rows.is_empty() {
-      // A fully-refused batch needs no scan: nothing entered the
-      // store or the engines.
-      return;
-    }
-    // The lane schedules one confirmation scan: the apply may have
-    // left rows the store cannot take yet (a tombstone whose
-    // subject binding has not converged), and those rows' retry
-    // lives in the next repair pass: without the scan the pass
-    // never recomputes (a revocation arriving before its binding
-    // would never retry).
-    if let Ok(mut guard) = self.shared.lock() {
-      guard.force_rescan.insert(*lane);
-    }
+    Ok(())
   }
 
   /// The negotiation-drive phase, under one state borrow: the inbound
@@ -961,6 +957,10 @@ impl ReconcilePlane {
       return Ok(outbound);
     }
     let mut guard = self.shared.lock()?;
+    // Arm confirmation under the last engine mutation's lock. A tick
+    // between store apply and fan-out cannot spend this delivery's mark
+    // before the rows are visible, even if the lane was already forced.
+    guard.force_rescan.insert(*lane);
     for (peer, state) in guard.peers.iter_mut() {
       if peer == source || !state.primed {
         continue;
@@ -1138,8 +1138,8 @@ fn drive_peers(
     // longer lists leave the index: superseded identities (the key
     // survived under new content: a revision bump, a tuple loser) and
     // the lane's reclaimed evidence (a collected tombstone, a
-    // retention-swept removal). Rows whose key the store does not hold at
-    // all stay: they are the derived-view repair set.
+    // retention-swept removal). Only lanes that defer work to their
+    // engines may keep absent keys as derived-view repair candidates.
     for lane in active_lanes() {
       if !plan.contains(&lane) {
         continue;
@@ -1515,17 +1515,9 @@ async fn scan_lanes(store: &MetadataStore, plan: &BTreeSet<LaneId>) -> Result<La
 /// Applies one message batch of rows through the lane's merge semantics.
 /// `source` is the sending peer when the rows arrived on the wire (the
 /// leave receipt addresses it); the derived-view repair path passes
-/// `None`. Returns the rows the lane **refused**: the deterministic
-/// policy skips (a stale descriptor revision, an unhealable first
-/// install, a revoked or substituted binding, a corrupt or misattributed
-/// row) whose outcome no retry can change. The receive boundary gates
-/// engine admission on this list: a refused row must never enter the
-/// derived view, because the row would then diverge every fingerprint
-/// exchange against the peers whose stores do list it, and the
-/// prune/hint/re-push cycle would re-deliver the refusal forever (the
-/// leave/restart livelock). Transient classes (the contention skips and
-/// not-yet-converged-binding skips) do NOT appear in the refused list:
-/// their retry lives in the engine (the cross-lane repair).
+/// `None`. The outcome excludes policy refusals and redundant resource
+/// writes from engine admission. Transient deferrals (contention or a
+/// missing subject binding) remain eligible for cross-lane repair.
 async fn apply_rows(
   shared: &PlaneShared, lane: &LaneId, rows: &LaneRows, source: Option<&NodeId>,
   runtime: Option<&RuntimeClient>,
@@ -2346,6 +2338,230 @@ mod tests {
     }
   }
 
+  #[tokio::test]
+  async fn checkpoint_failure_preserves_forced_and_cross_lane_scan_work() {
+    use crate::identity::cleanup::{CHECKPOINT_NAMESPACE, CleanupCheckpoint, checkpoint_key};
+
+    let (reference, factory) = fresh_reference();
+    let keys = ScriptedKeys::full_at(9_100);
+    let entropy = Arc::new(SequenceEntropy::default());
+    let context = Arc::new(open_context(&factory, &keys, &entropy).await.unwrap());
+    let store = context.store();
+    for value in [101, 102] {
+      adopt_binding(store, entropy.as_ref(), &node(value), &key(value))
+        .await
+        .unwrap();
+    }
+    let shared = plane_shared(&context).await;
+    let (_, runtime) = live_peer(&shared);
+    let plane = super::ReconcilePlane { shared };
+    plane.tick(&runtime).await.unwrap();
+    {
+      let mut state = plane.shared.lock().unwrap();
+      state.force_rescan.insert(LaneId::Tombstones);
+      state.repair_pending.insert(LaneId::Trust);
+    }
+    // Only the outstanding repair makes this unrelated write relevant.
+    store.note_local_write_tag(TRACE_NAMESPACE);
+    let namespace = namespace(CHECKPOINT_NAMESPACE).unwrap();
+    inject_enveloped_entry(&reference, &namespace, &checkpoint_key(), vec![0xFF]);
+    assert!(plane.tick(&runtime).await.is_err());
+    {
+      let state = plane.shared.lock().unwrap();
+      assert!(state.force_rescan.contains(&LaneId::Tombstones));
+      assert!(state.repair_pending.contains(&LaneId::Trust));
+    }
+    // No new epoch, and no new delivery to schedule a retry.
+    let checkpoint = CleanupCheckpoint::new(1, node(101));
+    inject_enveloped_entry(
+      &reference,
+      &namespace,
+      &checkpoint_key(),
+      checkpoint.encode().unwrap(),
+    );
+    plane.tick(&runtime).await.unwrap();
+    let state = plane.shared.lock().unwrap();
+    assert!(state.force_rescan.is_empty());
+    assert!(state.repair_pending.is_empty());
+    assert_eq!(state.install_epoch, store.register_epoch());
+  }
+
+  #[tokio::test]
+  async fn cancelled_repair_retries_and_success_keeps_new_scan_requests() {
+    let context = context_with_bindings(&[101, 102]).await;
+    let shared = plane_shared(&context).await;
+    let (peer, runtime) = live_peer(&shared);
+    let plane = super::ReconcilePlane { shared };
+    plane.tick(&runtime).await.unwrap();
+    let store = context.store();
+    let binding = IdentityBinding::new(node(103), key(103));
+    {
+      let mut state = plane.shared.lock().unwrap();
+      state
+        .peers
+        .get_mut(&peer)
+        .unwrap()
+        .engine(LaneId::Trust)
+        .insert_row_quiet(node(103).as_str().as_bytes(), &binding.encode().unwrap())
+        .unwrap();
+      state.force_rescan.insert(LaneId::Trust);
+    }
+    // Force both passes to suspend after scanning, while adoption waits
+    // for the store writer. Cancel the first and finish the second.
+    let permit = store.write_permit().await;
+    tokio::select! {
+      biased;
+      _ = plane.tick(&runtime) => panic!("repair did not wait for the permit"),
+      _ = std::future::ready(()) => {}
+    }
+    {
+      let state = plane.shared.lock().unwrap();
+      assert!(state.repair_pending.contains(&LaneId::Trust));
+      assert!(state.force_rescan.contains(&LaneId::Trust));
+    }
+    let retry = plane.tick(&runtime);
+    tokio::pin!(retry);
+    tokio::select! {
+      biased;
+      _ = &mut retry => panic!("repair was not retried"),
+      _ = std::future::ready(()) => {}
+    }
+    let new_work = BTreeSet::from([LaneId::Trust, LaneId::Resources]);
+    plane.shared.lock().unwrap().force_rescan.extend(&new_work);
+    drop(permit);
+    retry.await.unwrap();
+    assert_eq!(
+      trusted_bindings(store).await.unwrap().get(&node(103)),
+      Some(&key(103))
+    );
+    assert_eq!(plane.shared.lock().unwrap().force_rescan, new_work);
+    plane.tick(&runtime).await.unwrap();
+    assert!(plane.shared.lock().unwrap().force_rescan.is_empty());
+  }
+
+  #[tokio::test]
+  async fn capacity_eviction_prunes_fresh_removals_and_stale_live_rows_without_reappending_feed() {
+    use crate::resource::feed::read_head;
+
+    let context = context_with_bindings(&[101, 102]).await;
+    let store = context.store();
+    let shared = plane_shared(&context).await;
+    let (peer, runtime) = live_peer(&shared);
+    let plane = super::ReconcilePlane { shared };
+    let old = ResourceName::parse("example.org/resources/old").unwrap();
+    let replaced = ResourceName::parse("example.org/resources/replaced").unwrap();
+    let kept = ResourceName::parse("example.org/resources/kept").unwrap();
+    let stamp = now_millis();
+    let rows = [
+      (&old, stamp - 3, true),
+      (&replaced, stamp - 2, false),
+      (&kept, stamp, true),
+    ]
+    .map(|(name, stamp, removed)| {
+      let (key, content) = resource_row(name, 701, stamp, removed);
+      wire::Row { key, content }
+    });
+    plane
+      .deliver(
+        &runtime,
+        &peer,
+        Message::Rows {
+          lane: LaneId::Resources,
+          rows: rows.into(),
+        },
+      )
+      .await
+      .unwrap();
+    plane.tick(&runtime).await.unwrap();
+    assert_eq!(
+      engine_rows(&plane.shared, &peer, LaneId::Resources).len(),
+      3
+    );
+    // Replace the live row and sweep before the next scan. Its stale
+    // engine identity must not be reinstalled either.
+    let (_, removal) = resource_row(&replaced, 701, stamp - 1, true);
+    let removal = ResourceRecord::decode(&removal).unwrap();
+    commit_expected_record(store, &SystemEntropy, &removal, None)
+      .await
+      .unwrap();
+    let head = read_head(store.snapshot().await.unwrap().as_ref())
+      .await
+      .unwrap();
+    // At cap one, each bounded sweep evicts one oldest candidate.
+    for _ in 0..2 {
+      assert_eq!(
+        sweep_removed(store, &HostWallClock, RESOURCE_REMOVAL_RETENTION, 1)
+          .await
+          .unwrap(),
+        1
+      );
+    }
+    plane.tick(&runtime).await.unwrap();
+    plane.tick(&runtime).await.unwrap();
+    assert_eq!(
+      engine_rows(&plane.shared, &peer, LaneId::Resources),
+      vec![resource_row(&kept, 701, stamp, true)]
+    );
+    for name in [&old, &replaced] {
+      assert!(read_record(store, name).await.unwrap().is_none());
+    }
+    assert_eq!(
+      read_head(store.snapshot().await.unwrap().as_ref())
+        .await
+        .unwrap(),
+      head
+    );
+  }
+
+  #[tokio::test]
+  async fn failed_resource_apply_leaves_rows_missing_for_the_next_root_exchange() {
+    let context = context_with_bindings(&[101, 102]).await;
+    let mut shared = plane_shared(&context).await;
+    let (peer, runtime) = live_peer(&shared);
+    let entropy = shared.entropy.clone();
+    Arc::get_mut(&mut shared).unwrap().entropy = Arc::new(SequenceEntropy::starting_at(u128::MAX));
+    let mut plane = super::ReconcilePlane { shared };
+    let lane = LaneId::Resources;
+    let name = ResourceName::parse("example.org/resources/retry").unwrap();
+    let (key, content) = resource_row(&name, 701, now_millis(), true);
+    let xor = crate::reconcile::digest::item_digest(&key, &content).unwrap();
+    let message = Message::Rows {
+      lane,
+      rows: vec![wire::Row { key, content }],
+    };
+    assert!(
+      plane
+        .deliver(&runtime, &peer, message.clone())
+        .await
+        .is_err()
+    );
+    assert!(engine_rows(&plane.shared, &peer, lane).is_empty());
+    assert!(read_record(context.store(), &name).await.unwrap().is_none());
+    Arc::get_mut(&mut plane.shared).unwrap().entropy = entropy;
+    let root = Message::Root {
+      lane,
+      count: 1,
+      xor,
+    };
+    let outbound = plane
+      .negotiate(&lane, &peer, root, &vec![])
+      .unwrap()
+      .unwrap();
+    assert!(
+      outbound
+        .iter()
+        .any(|(_, message)| matches!(message, Message::Need { .. }))
+    );
+    plane.deliver(&runtime, &peer, message).await.unwrap();
+    assert!(
+      read_record(context.store(), &name)
+        .await
+        .unwrap()
+        .unwrap()
+        .removed()
+    );
+  }
+
   /// The retention resurrection contract: a swept removal row leaves
   /// the engines on the sweep-noted epoch pass, a re-primed peer never
   /// receives the historical removal set back, and a peer re-delivering
@@ -2720,8 +2936,11 @@ mod tests {
       stored.removed(),
       "the older live value lost the contest to the earlier deletion"
     );
-    // The epoch pass prunes the superseded live identity out of the
-    // engine; the deletion row keeps its seat.
+    assert_eq!(
+      engine_rows(&shared, &peer, LaneId::Resources).len(),
+      1,
+      "the losing live row never enters the engine"
+    );
     plane.tick(&runtime).await.unwrap();
     let rows = engine_rows(&shared, &peer, LaneId::Resources);
     assert_eq!(rows.len(), 1, "only the deletion identity remains");
