@@ -39,7 +39,7 @@ use crate::{
   identity::id::{Id, IdFamily, IdGenerator, Sealed},
   packet::RouteState,
   protocol::{CONTROL_CBOR_LIMITS, decode_canonical_strict, encode_canonical},
-  provider::{commit_verdict, snapshot_expectation},
+  provider::commit_verdict,
   storage::{MetadataStore, families},
   time::{WallClock, from_millis, to_millis},
 };
@@ -307,17 +307,30 @@ fn key(trace_id: &TraceId) -> StoreKey {
 }
 
 /// Persists one route-trace record through one conditional transaction.
-/// The write reconciles by canonical `TransactionId` and digest; a lost
-/// compare-and-swap surfaces as a typed conflict.
+/// The failure check and CAS expectation share a snapshot: a delayed
+/// pump write either sees the committed failure and returns `false`, or
+/// loses the conditional race. A revision preserves the row's identity.
 pub(crate) async fn put_trace(
   store: &MetadataStore, entropy: &dyn Entropy, clock: &dyn WallClock, mut record: TraceRecord,
-) -> Result<()> {
-  record.updated_at = clock.now();
-  let encoded = record.encode()?;
+) -> Result<bool> {
   let space = namespace()?;
   let key = key(&record.trace_id);
   let snapshot = store.snapshot().await?;
-  let expected = snapshot_expectation(snapshot.as_ref(), &space, &key).await?;
+  let expected = match snapshot.get(&space, &key).await? {
+    Some(entry) => {
+      let current = decode_trace_record(entry.as_bytes())?;
+      if matches!(current.phase, RouteState::Failed(_)) {
+        return Ok(false);
+      }
+      if let RouteState::Failed(kind) = record.phase {
+        record = current.failed(kind);
+      }
+      StoreExpectation::Exact(entry.digest().clone())
+    }
+    None => StoreExpectation::Absent,
+  };
+  record.updated_at = clock.now();
+  let encoded = record.encode()?;
   let transaction = store.prepare_core_verb_transaction(
     TransactionId::generate(entropy)?,
     snapshot.revision().clone(),
@@ -329,37 +342,7 @@ pub(crate) async fn put_trace(
     }],
   )?;
   commit_verdict(store.commit(transaction).await?, "route trace")?;
-  Ok(())
-}
-
-/// Revises one durable terminal record to the explicit failure kind: an
-/// existing row keeps its bound identity (source, destination, attempt
-/// count) while only the phase moves; an absent row is written fresh from
-/// the given origin-side identity, because the revision races the origin
-/// pump's still-in-flight terminal write and must be able to win that
-/// ordering too (the durable twin's mirror of the route table's monotonic
-/// terminal machine). One conditional
-/// write per call: the caller retries a lost store race against the
-/// winner's committed value.
-async fn revise_terminal_once(
-  store: &MetadataStore, entropy: &dyn Entropy, clock: &dyn WallClock, trace_id: &TraceId,
-  source: &NodeId, destination: &NodeId, kind: ErrorKind,
-) -> Result<()> {
-  let space = namespace()?;
-  let key = key(trace_id);
-  let record = {
-    let snapshot = store.snapshot().await?;
-    match snapshot.get(&space, &key).await? {
-      Some(entry) => decode_trace_record(entry.as_bytes())?,
-      None => TraceRecord::new(
-        trace_id.clone(),
-        source.clone(),
-        destination.clone(),
-        clock.now(),
-      ),
-    }
-  };
-  put_trace(store, entropy, clock, record.failed(kind)).await
+  Ok(true)
 }
 
 /// Terminates every non-terminal record left by a previous incarnation:
@@ -1674,14 +1657,17 @@ mod tests {
   /// The revision also writes a fresh terminal row when the durable twin
   /// is still absent: the origin pump's terminal write may be in flight
   /// when the late failure lands, and the revision must win that ordering
-  /// too (last-writer-wins over one trace id, bounded retries).
+  /// too, even if the accepted pump write runs last.
   #[tokio::test]
-  async fn revision_writes_a_fresh_row_when_the_twin_is_absent() {
+  async fn revision_wins_before_the_delayed_delivered_write() {
     let sink = TraceSink::test_sink().await;
-
+    let delivered = TraceRecord::new(trace(12), node(1), node(9), sink.clock_now())
+      .with_transition(RouteState::Delivered, sink.clock_now());
     sink.revise_terminal_failure(trace(12), node(1), node(9), ErrorKind::StreamInterrupted);
+    drained_records(&sink).await;
+    sink.record(delivered).await;
 
-    let records = drained_records(&sink).await;
+    let records = sink.persisted_records().await;
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].trace_id(), &trace(12));
     assert_eq!(records[0].source(), &node(1));
@@ -1707,7 +1693,7 @@ mod tests {
       )
       .await;
 
-    sink.revise_terminal_failure(trace(13), node(1), node(9), ErrorKind::StreamInterrupted);
+    sink.revise_terminal_failure(trace(13), node(1), node(9), ErrorKind::InvalidInput);
     let records = drained_records(&sink).await;
     assert_eq!(records.len(), 1);
     assert_eq!(
@@ -1909,19 +1895,19 @@ impl TraceSink {
       self.drop_after_teardown();
       return;
     };
+    let failure =
+      TraceRecord::new(trace_id.clone(), source, destination, self.clock_now()).failed(kind);
     for attempt in 1..=MAX_TERMINAL_REVISION_ATTEMPTS {
-      match revise_terminal_once(
+      match put_trace(
         context.store(),
         self.entropy.as_ref(),
         self.clock.as_ref(),
-        &trace_id,
-        &source,
-        &destination,
-        kind,
+        failure.clone(),
       )
       .await
       {
-        Ok(()) => {
+        Ok(false) => return,
+        Ok(true) => {
           self
             .live_records
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1990,7 +1976,8 @@ impl TraceSink {
     )
     .await
     {
-      Ok(()) => {
+      Ok(false) => {}
+      Ok(true) => {
         self
           .live_records
           .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
