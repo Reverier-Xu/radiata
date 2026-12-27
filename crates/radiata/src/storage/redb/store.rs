@@ -379,8 +379,7 @@ impl StorageFactory for RedbStoreFactory {
       .map_err(|_| internal(ProviderErrorContext::StorageOpen))??;
       Ok(Box::new(RedbStorage {
         database,
-        detached: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
-        settled: Arc::new(tokio::sync::Notify::new()),
+        detached: Arc::new(DetachedCommits::default()),
         readers: Arc::new(SnapshotReaders::default()),
       }) as Box<dyn Storage>)
     })
@@ -389,20 +388,9 @@ impl StorageFactory for RedbStoreFactory {
 
 struct RedbStorage {
   database: Arc<Database>,
-  /// The commit executions detached from a cancelled caller, keyed by
-  /// transaction id: redb's `spawn_blocking` commit keeps running and
-  /// lands durably even after the awaiting future is dropped. A
-  /// reconciler of the same transaction waits on the entry's landing
-  /// signal before reading receipts, so a cancelled commit is judged by
-  /// its final receipt and never by a not-yet-landed absence. An empty
-  /// map is half of the completion barrier [`Storage::flush`] awaits
-  /// (the snapshot readers are the other half), so no in-flight execution
-  /// still holds the database or is about to commit.
-  detached:
-    Arc<std::sync::Mutex<std::collections::BTreeMap<TransactionId, Arc<tokio::sync::Notify>>>>,
-  /// Fires whenever any detached execution ends (commit, failure, or
-  /// panic): the wakeup edge behind [`Storage::flush`]'s drain wait.
-  settled: Arc<tokio::sync::Notify>,
+  /// Blocking commits can outlive their callers. Reconciliation waits for
+  /// all executions of its id; flush waits for the entire registry.
+  detached: Arc<DetachedCommits>,
   /// The in-flight snapshot executions: a
   /// snapshot's `spawn_blocking` read clones the database and the
   /// returned handle keeps the read transaction open, so a live slot
@@ -467,33 +455,104 @@ impl Drop for SnapshotReadGuard {
   }
 }
 
-/// Fires one detached commit's landing signal and removes its registry
-/// entry on every exit path of the execution (completion, error, or
-/// panic), so a reconciler never waits on a finished execution. The
-/// signal fires strictly after the blocking commit returned, so a woken
-/// reconciler reads final durable evidence. The guard is constructed
-/// INSIDE the blocking closure that performs the durable work: its
-/// drop is the commit's own end, so no outer
-/// async task's teardown can fire the signal or drop the registry entry
-/// while the durable write is still in flight. The shared `settled`
-/// notify wakes the flush barrier the same way.
-struct DetachedLandingGuard {
-  registry:
-    Arc<std::sync::Mutex<std::collections::BTreeMap<TransactionId, Arc<tokio::sync::Notify>>>>,
-  id: TransactionId,
+#[derive(Default)]
+struct DetachedCommits {
+  live: std::sync::Mutex<std::collections::BTreeMap<TransactionId, Landing>>,
+  drained: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct Landing {
+  executions: usize,
   landed: Arc<tokio::sync::Notify>,
-  settled: Arc<tokio::sync::Notify>,
+}
+
+impl DetachedCommits {
+  fn acquire(self: &Arc<Self>, id: TransactionId) -> DetachedLandingGuard {
+    self
+      .live
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .entry(id.clone())
+      .or_default()
+      .executions += 1;
+    DetachedLandingGuard {
+      registry: Arc::clone(self),
+      id,
+    }
+  }
+
+  async fn wait_for_landing(&self, id: &TransactionId) {
+    loop {
+      // Subscribe under the lock: notify_waiters covers even unpolled
+      // futures. On wake, check again in case the id was readmitted.
+      let notified = self
+        .live
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(id)
+        .map(|landing| Arc::clone(&landing.landed).notified_owned());
+      let Some(notified) = notified else { return };
+      notified.await;
+    }
+  }
+
+  async fn drain(&self) {
+    loop {
+      let notified = self.drained.notified();
+      if self
+        .live
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_empty()
+      {
+        return;
+      }
+      notified.await;
+    }
+  }
+}
+
+struct DetachedLandingGuard {
+  registry: Arc<DetachedCommits>,
+  id: TransactionId,
 }
 
 impl Drop for DetachedLandingGuard {
   fn drop(&mut self) {
-    self
+    let mut live = self
       .registry
+      .live
       .lock()
-      .unwrap_or_else(|poisoned| poisoned.into_inner())
-      .remove(&self.id);
-    self.landed.notify_waiters();
-    self.settled.notify_waiters();
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(landing) = live.get_mut(&self.id) else {
+      return;
+    };
+    landing.executions -= 1;
+    if landing.executions != 0 {
+      return;
+    }
+    let landed = Arc::clone(&landing.landed);
+    live.remove(&self.id);
+    let drained = live.is_empty();
+    drop(live);
+    landed.notify_waiters();
+    if drained {
+      self.registry.drained.notify_waiters();
+    }
+  }
+}
+
+/// Field order releases the database before signaling completion, even
+/// on panic or when a queued blocking task is dropped without running.
+struct DetachedCommit {
+  database: Arc<Database>,
+  _landing: DetachedLandingGuard,
+}
+
+impl DetachedCommit {
+  fn run(self, transaction: StoreTransaction) -> Result<CommitOutcome> {
+    commit_blocking(&self.database, transaction)
   }
 }
 
@@ -542,33 +601,13 @@ impl Storage for RedbStorage {
   }
 
   fn commit<'a>(&'a self, transaction: StoreTransaction) -> BoxFuture<'a, Result<CommitOutcome>> {
-    let registry = Arc::clone(&self.detached);
-    let settled = Arc::clone(&self.settled);
-    let database = Arc::clone(&self.database);
-    // The execution is registered and spawned eagerly, before the
-    // returned future is ever polled: the commit still lands durably
-    // when the caller is cancelled (or never polls), and a reconcile of
-    // the same transaction observes the in-flight landing from the
-    // moment commit is called; no drop window can hide it. The
-    // completion guard rides the blocking
-    // commit itself: it lives and drops inside
-    // the `spawn_blocking` closure, so the registry entry and the
-    // landing signal track the true durable operation.
-    let id = transaction.id().clone();
-    let landed = Arc::new(tokio::sync::Notify::new());
-    registry
-      .lock()
-      .unwrap_or_else(|poisoned| poisoned.into_inner())
-      .insert(id.clone(), Arc::clone(&landed));
-    let execution = tokio::task::spawn_blocking(move || {
-      let _landing = DetachedLandingGuard {
-        registry,
-        id,
-        landed,
-        settled,
-      };
-      commit_blocking(&database, transaction)
-    });
+    // Admit before spawning: dropping the caller's unpolled future
+    // detaches the task but cannot release its registration.
+    let commit = DetachedCommit {
+      _landing: self.detached.acquire(transaction.id().clone()),
+      database: Arc::clone(&self.database),
+    };
+    let execution = tokio::task::spawn_blocking(move || commit.run(transaction));
     Box::pin(async move {
       execution
         .await
@@ -579,36 +618,8 @@ impl Storage for RedbStorage {
   fn reconcile<'a>(
     &'a self, transaction: &'a TransactionId, digest: &'a Digest,
   ) -> BoxFuture<'a, Result<ReconcileOutcome>> {
-    let registry = Arc::clone(&self.detached);
-    let transaction = transaction.clone();
-    let digest = digest.clone();
     Box::pin(async move {
-      // A detached execution of THIS transaction may still land: wait
-      // for it before reading durable evidence, so a commit whose caller
-      // was cancelled is judged by its final receipt, never by a
-      // not-yet-landed absence.
-      loop {
-        let landed = registry
-          .lock()
-          .unwrap_or_else(|poisoned| poisoned.into_inner())
-          .get(&transaction)
-          .cloned();
-        let Some(landed) = landed else { break };
-        let notified = landed.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        // Re-check under the registration the enable observed: a landing
-        // that fired between the lookup and the enable removed the
-        // entry, and its receipt is already durable to read.
-        if !registry
-          .lock()
-          .unwrap_or_else(|poisoned| poisoned.into_inner())
-          .contains_key(&transaction)
-        {
-          break;
-        }
-        notified.await;
-      }
+      self.detached.wait_for_landing(transaction).await;
       let read = self
         .database
         .begin_read()
@@ -616,8 +627,8 @@ impl Storage for RedbStorage {
       let receipts = read
         .open_table(RECEIPTS_TABLE)
         .map_err(|error| map_table_error(error, ProviderErrorContext::StorageReconcile))?;
-      let receipt = read_receipt(&receipts, &transaction)?;
-      Ok(crate::provider::classify_receipt(receipt, &digest))
+      let receipt = read_receipt(&receipts, transaction)?;
+      Ok(crate::provider::classify_receipt(receipt, digest))
     })
   }
 
@@ -637,33 +648,9 @@ impl Storage for RedbStorage {
     // outlive the shutdown reply. Sequencing is sound because the
     // barrier runs only after every runtime plane is torn down, so no
     // new execution of either kind can be admitted behind it.
-    let registry = Arc::clone(&self.detached);
-    let settled = Arc::clone(&self.settled);
     let readers = Arc::clone(&self.readers);
     Box::pin(async move {
-      loop {
-        if registry
-          .lock()
-          .unwrap_or_else(|poisoned| poisoned.into_inner())
-          .is_empty()
-        {
-          break;
-        }
-        let notified = settled.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        // Re-check under the registration the enable observed: an
-        // execution that landed between the empty check and the enable
-        // already removed its entry, and the drain is already complete.
-        if registry
-          .lock()
-          .unwrap_or_else(|poisoned| poisoned.into_inner())
-          .is_empty()
-        {
-          break;
-        }
-        notified.await;
-      }
+      self.detached.drain().await;
       loop {
         if readers.is_idle() {
           return Ok(());
@@ -1607,6 +1594,72 @@ mod followup_tests {
       }],
     )
     .unwrap()
+  }
+
+  #[test]
+  fn reconcile_and_flush_wait_for_every_execution_of_a_duplicate_id() {
+    use futures_util::FutureExt;
+    use tokio::{runtime::Builder, sync::oneshot};
+
+    let queued = Builder::new_current_thread()
+      .max_blocking_threads(1)
+      .build()
+      .unwrap();
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+      let directory = TempDir::new().unwrap();
+      let factory = RedbStoreFactory::new(directory.path().join("store.redb"));
+      let storage: Arc<dyn Storage> = factory
+        .open(StoreRequirements::metadata())
+        .await
+        .unwrap()
+        .into();
+      let transaction = put(&storage, 64, b"duplicate", b"lands").await;
+      let id = transaction.id().clone();
+      let digest = transaction.operation_digest().clone();
+
+      // Occupy the separate pool's only worker. The abandoned commit is
+      // registered but cannot run until we explicitly release the worker.
+      let (started, ready) = oneshot::channel();
+      let (release, held) = oneshot::channel();
+      let blocker = queued.spawn_blocking(move || {
+        started.send(()).unwrap();
+        let _ = held.blocking_recv();
+      });
+      ready.await.unwrap();
+      {
+        let _entered = queued.enter();
+        drop(storage.commit(transaction.clone()));
+      }
+      let mut reconcile = storage.reconcile(&id, &digest);
+      let mut flush = storage.flush();
+      assert!(reconcile.as_mut().now_or_never().is_none());
+      assert!(flush.as_mut().now_or_never().is_none());
+
+      // The second execution can finish on this runtime, but its receipt
+      // must not let either waiter bypass the first execution.
+      let CommitOutcome::Committed(receipt) = storage.commit(transaction).await.unwrap() else {
+        panic!("the duplicate must commit");
+      };
+      assert!(reconcile.as_mut().now_or_never().is_none());
+      assert!(flush.as_mut().now_or_never().is_none());
+      assert!(storage.reconcile(&id, &digest).now_or_never().is_none());
+      assert_eq!(
+        storage
+          .reconcile(&test_util::transaction_id(65), &digest)
+          .now_or_never()
+          .expect("an unrelated id does not wait")
+          .unwrap(),
+        ReconcileOutcome::Aborted
+      );
+
+      release.send(()).unwrap();
+      let (outcome, ()) = tokio::try_join!(reconcile, flush).unwrap();
+      assert_eq!(outcome, ReconcileOutcome::Committed(receipt));
+      drop(storage);
+      factory.open(StoreRequirements::metadata()).await.unwrap();
+      blocker.await.unwrap();
+    });
   }
 
   /// `flush` is the execution completion barrier: while a commit is
