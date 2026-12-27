@@ -21,7 +21,7 @@ use crate::{
 /// fully received control payload mid persist-and-emit) finishes its
 /// apply, while a task that never settles can hold the shutdown reply
 /// no longer than this bound. Handles already aborted upstream (the
-/// anti-entropy driver, the tick workers, the accept loops) resolve
+/// anti-entropy driver and the tick workers) resolve
 /// immediately, so a quiet node's shutdown stays prompt.
 pub(super) const CONNECTION_TASK_SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
@@ -32,7 +32,7 @@ pub(super) const CONNECTION_TASK_SHUTDOWN_GRACE: Duration = Duration::from_secs(
 /// reason.
 pub(super) async fn finish_shutdown(
   mut control: mpsc::Receiver<Control>, mut tasks: JoinSet<()>,
-  mut dependencies: RuntimeDependencies, drained: Vec<tokio::task::JoinHandle<()>>,
+  mut dependencies: RuntimeDependencies, mut drained: Vec<tokio::task::JoinHandle<()>>,
   lifecycle: &mut LifecyclePublisher, first_reply: Option<oneshot::Sender<ShutdownOutcome>>,
   reason: ShutdownReason,
 ) {
@@ -49,15 +49,30 @@ pub(super) async fn finish_shutdown(
     manager.drain().await;
   }
 
+  // A journaled leave may need a pending accept to acknowledge close.
+  // Only after drain can we abort remaining loops without racing leave
+  // or missing a listener published by an in-flight effect.
+  super::listeners::shutdown_listeners(&dependencies.listeners).await;
+
   let mut queued_replies = Vec::with_capacity(CONTROL_CAPACITY);
   while let Ok(Control::Shutdown { reply }) = control.try_recv() {
     queued_replies.push(reply);
   }
   tasks.shutdown().await;
+  // An accept already in progress could have handed off a connection
+  // after the supervisor drained the tracked tasks. All loops have now
+  // joined, so include those final handoffs in the same grace window.
+  drained.extend(
+    dependencies
+      .connection_tasks
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .drain(..),
+  );
   // Drain the returned task teardown so every storage capture is dropped
   // before the shutdown reply returns (a restarted node on the same
   // factory must not race the release). The handles aborted upstream (the
-  // anti-entropy driver, the tick workers, the accept loops) resolve
+  // anti-entropy driver and the tick workers) resolve
   // immediately; the live connection tasks get one shared, bounded
   // cooperative window (the graceful signal was already broadcast) so
   // an in-flight consumer drain finishes its apply, and only a task still

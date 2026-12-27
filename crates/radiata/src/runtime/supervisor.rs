@@ -9,11 +9,12 @@ use std::{
 use tokio::{
   runtime::Handle,
   sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
-  task::{AbortHandle, JoinSet},
+  task::JoinSet,
 };
 
 use super::{
   anti_entropy::spawn_sync_driver,
+  listeners::ListenerTask,
   packets::{PacketAdmission, PumpHandoff},
   shutdown::finish_shutdown,
   task_manager::{TaskClient, TaskManagerHandle, spawn_task_manager},
@@ -54,7 +55,6 @@ use crate::{
     },
   },
   time::HostWallClock,
-  transport::registry::TransportListener,
   trigger::{TRIGGER_FIRE_QUEUE, TriggerState},
 };
 
@@ -144,9 +144,8 @@ const _: () = assert!(
   "both command planes into the control loop share one depth policy"
 );
 
-/// One bound listener's supervisor-side entry: the published endpoint,
-/// the listener handle, and the abort handle of its accept loop.
-pub(crate) type ListenerEntry = (Endpoint, Arc<dyn TransportListener>, AbortHandle);
+/// The advertised endpoint and the owner of the bound accept loop.
+pub(crate) type ListenerEntry = (Endpoint, Arc<ListenerTask>);
 
 /// The node's bound listeners, shared by the supervisor's pages, the
 /// leave teardown, and the task manager's listen/stop effects: one
@@ -1317,17 +1316,6 @@ impl Supervisor {
       worker.abort();
       drained.push(worker);
     }
-    // The accept loops park on `accept()` and cannot observe the graceful
-    // signal, so they are aborted here through the same registry abort
-    // handles the explicit stop and the leave teardown use (a second abort
-    // of an already-stopped loop is a no-op): a loop left for the
-    // cooperative window below could never finish it, and every listening
-    // node would sit out the whole grace at shutdown.
-    if let Ok(listeners) = self.dependencies.listeners.lock() {
-      for (_, _, abort) in listeners.values() {
-        abort.abort();
-      }
-    }
     // The tracked connection tasks (kept session pumps, in-flight dials,
     // and the graceful consumer drains) are returned LIVE, not aborted:
     // the signal above is their cooperative exit cue, and the shutdown
@@ -1621,6 +1609,81 @@ mod shutdown_drain_tests {
     },
     storage::contract::ReferenceFactory,
   };
+
+  #[derive(Debug, Default)]
+  struct AcknowledgingListener {
+    accepting: tokio::sync::Notify,
+    close: tokio::sync::Notify,
+    acknowledged: tokio::sync::Notify,
+    closed: tokio::sync::Notify,
+  }
+
+  impl crate::transport::registry::TransportListener for AcknowledgingListener {
+    fn local_endpoint(&self) -> crate::Endpoint {
+      crate::Endpoint::parse("tcp://127.0.0.1:9").unwrap()
+    }
+
+    fn accept<'a>(
+      &'a self, _: &'a (dyn Fn() -> Option<crate::transport::framing::MergeHint> + Send + Sync),
+    ) -> BoxFuture<'a, crate::Result<crate::transport::connection::Connection>> {
+      Box::pin(async move {
+        self.accepting.notify_one();
+        self.close.notified().await;
+        self.acknowledged.notify_one();
+        Err(crate::Error::shutting_down("accept"))
+      })
+    }
+
+    fn close(&self) -> BoxFuture<'_, crate::Result<()>> {
+      Box::pin(async move {
+        self.close.notify_one();
+        self.acknowledged.notified().await;
+        self.closed.notify_one();
+        Ok(())
+      })
+    }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn shutdown_preserves_accept_for_close_and_leave_can_resume_the_join() {
+    use crate::{
+      runtime::listeners::{ListenerTask, stop_listener},
+      transport::registry::TransportListener,
+    };
+
+    let (factory, config) = test_support::reference_and_config();
+    let (supervisor, entropy, _) = test_support::supervisor_over(factory, config).await;
+    let listener = Arc::new(AcknowledgingListener::default());
+    let accepting = Arc::clone(&listener);
+    let task = ListenerTask::spawn(listener.clone(), async move {
+      let _ = accepting.accept(&|| None).await;
+      std::future::pending::<()>().await;
+    });
+    let id = crate::ListenerId::generate(entropy.as_ref()).unwrap();
+    supervisor
+      .dependencies
+      .listeners
+      .lock()
+      .unwrap()
+      .insert(id.clone(), (listener.local_endpoint(), Arc::new(task)));
+    listener.accepting.notified().await;
+    let (dependencies, _) = supervisor.into_dependencies();
+    let endpoints = Arc::new(std::sync::Mutex::new(vec![listener.local_endpoint()]));
+    let stop = || stop_listener(&dependencies.listeners, &endpoints, &id);
+    tokio::time::timeout(Duration::from_secs(1), async {
+      // Cancel explicit stop after the provider acknowledged close, while
+      // the join is pending. A draining leave uses the same teardown.
+      tokio::select! {
+        biased;
+        _ = stop() => panic!("stop did not wait for the accept task"),
+        () = listener.closed.notified() => {}
+      }
+      stop().await.unwrap();
+    })
+    .await
+    .expect("close needs a live accept and must not be repeated after abort");
+    assert!(endpoints.lock().unwrap().is_empty());
+  }
 
   /// A storage whose `flush` (the execution completion barrier) parks on
   /// a gate until the test releases it, so the shutdown path's wait

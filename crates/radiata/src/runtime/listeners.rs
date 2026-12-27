@@ -16,6 +16,7 @@ use crate::{
   Endpoint, Error, PageCursor, Result, TaskOutput,
   identity::id::{Id, IdFamily, IdGenerator, Sealed},
   task::output::{decode, decode_field, encode},
+  transport::registry::TransportListener,
   view::page_view,
 };
 
@@ -99,29 +100,93 @@ pub(super) fn accept_backoff(failures: u32) -> Duration {
   ACCEPT_BACKOFF_STEP.saturating_mul(steps)
 }
 
-/// Tears one bound listener down: removes the registry entry, wakes and
-/// aborts the accept loop, and unpublishes the advertised endpoint.
-/// Shared by the stop-listener effect and the leave effect's network
-/// teardown, so both mutate the one registry.
+struct BoundListener {
+  listener: Option<Arc<dyn TransportListener>>,
+  accept: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for BoundListener {
+  fn drop(&mut self) {
+    self.accept.abort();
+  }
+}
+
+/// Stop borrows the join handle in place. If its effect is cancelled at
+/// either await, the registry still owns the remaining teardown.
+pub(crate) struct ListenerTask {
+  bound: tokio::sync::Mutex<Option<BoundListener>>,
+}
+
+impl ListenerTask {
+  pub(super) fn spawn(
+    listener: Arc<dyn TransportListener>, accept: impl Future<Output = ()> + Send + 'static,
+  ) -> Self {
+    let accept = tokio::spawn(accept);
+    Self {
+      bound: tokio::sync::Mutex::new(Some(BoundListener {
+        listener: Some(listener),
+        accept,
+      })),
+    }
+  }
+
+  async fn release(&self, signal_close: bool) -> bool {
+    let mut bound = self.bound.lock().await;
+    let Some(binding) = bound.as_mut() else {
+      return false;
+    };
+    if signal_close && let Some(listener) = &binding.listener {
+      // The provider may wait for the pending accept to acknowledge close.
+      let _ = listener.close().await;
+    }
+    // If stop is cancelled during join, leave must resume the join, not
+    // request another acknowledgement from an already aborted accept.
+    binding.listener = None;
+    binding.accept.abort();
+    let _ = (&mut binding.accept).await;
+    *bound = None;
+    true
+  }
+}
+
+/// After the manager drains no new listener can publish. Shutdown must
+/// not wait on a provider's close future; abort and join the loop itself.
+pub(super) async fn shutdown_listeners(listeners: &ListenerRegistry) {
+  let tasks = std::mem::take(
+    &mut *listeners
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner),
+  );
+  for (_, task) in tasks.into_values() {
+    task.release(false).await;
+  }
+}
+
+/// Explicit stop and leave unpublish only after the binding is released.
 pub(super) async fn stop_listener(
   listeners: &ListenerRegistry, published_endpoints: &Arc<Mutex<Vec<Endpoint>>>,
   listener: &ListenerId,
 ) -> Result<()> {
-  let removed = listeners
+  let task = listeners
     .lock()
     .map_err(|_| Error::poisoned("listener registry"))?
-    .remove(listener);
-  let Some((endpoint, listener_handle, abort)) = removed else {
+    .get(listener)
+    .map(|(_, task)| Arc::clone(task))
+    .ok_or_else(|| Error::not_found("listener"))?;
+  if !task.release(true).await {
     return Err(Error::not_found("listener"));
-  };
-  // Close only wakes the pending accept so it observes the shutdown;
-  // the address is released by dropping the listener: the removal
-  // above and the aborted accept task drop the last owners, so a
-  // later rebind on the same port works.
-  let _ = listener_handle.close().await;
-  abort.abort();
-  if let Ok(mut endpoints) = published_endpoints.lock() {
-    endpoints.retain(|candidate| candidate != &endpoint);
+  }
+  let mut listeners = listeners
+    .lock()
+    .map_err(|_| Error::poisoned("listener registry"))?;
+  let (endpoint, _) = listeners
+    .remove(listener)
+    .ok_or_else(|| Error::not_found("listener"))?;
+  if !listeners.values().any(|(other, _)| other == &endpoint) {
+    published_endpoints
+      .lock()
+      .map_err(|_| Error::poisoned("published endpoints"))?
+      .retain(|candidate| candidate != &endpoint);
   }
   Ok(())
 }

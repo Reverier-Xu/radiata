@@ -2,11 +2,11 @@ use std::sync::Arc;
 
 use super::{
   super::{
-    listeners::encode_listen,
+    listeners::{ListenerTask, encode_listen},
     recovery::encode_recovery,
     task_manager::{EffectOutcome, TaskClient, TaskEffect, TaskPayload, TaskSpec},
   },
-  OperationDeps, ensure_self_descriptor,
+  OperationDeps, ensure_self_descriptor, track_connection_task,
 };
 use crate::{
   Endpoint, Error, ListenerId, ListenerView, RecoveryChanged, RecoveryView, Result, Task, TaskKind,
@@ -43,10 +43,8 @@ pub(crate) async fn listen(
   ))
 }
 
-/// The listen effect: bind the advertised
-/// endpoint, spawn the bounded-backoff accept loop into the node's
-/// tracked connection tasks, register the listener, and publish the
-/// advertised endpoint. Peers dial the advertised name (never the bound
+/// Bind, prepare the result, and publish the registry-owned accept loop.
+/// Peers dial the advertised name (never the bound
 /// wildcard socket); custom transports publish the endpoint their
 /// listener reports.
 async fn reconcile_listen(
@@ -62,14 +60,9 @@ async fn reconcile_listen(
   let shutdown = planes.shutdown.subscribe();
   let connection_tasks = Arc::clone(&planes.connection_tasks);
   let accept_listener = Arc::clone(&listener);
-  let insert_listener = Arc::clone(&listener);
   let attachment = bound.clone();
-  // The accept loop is a tracked connection task: shutdown aborts it
-  // through the registry's abort handle (it parks on `accept()` and
-  // cannot exit cooperatively with the graceful signal), and the registry
-  // keeps that handle for the explicit stop and the leave teardown too (a
-  // second abort of an already-aborted task is a no-op).
-  let accept = tokio::spawn(async move {
+  // Keep this future inert until every fallible publication step succeeds.
+  let accept = async move {
     tracing::debug!("accept loop started");
     // The hint provider is evaluated per accepted connection (after the
     // kernel accept, before the upgrade response): a credential rotation
@@ -107,7 +100,7 @@ async fn reconcile_listen(
       let sessions = sessions.clone();
       let shutdown = shutdown.clone();
       let attachment = attachment.clone();
-      let task = tokio::spawn(async move {
+      let task = async move {
         match driver.respond(&mut connection).await {
           Ok(session) => {
             // Keep the authenticated session open: it serves packet
@@ -134,16 +127,10 @@ async fn reconcile_listen(
             tracing::warn!(kind = ?error.kind(), context = %error, "session establishment failed");
           }
         }
-      });
-      if let Ok(mut tasks) = connection_tasks.lock() {
-        tasks.push(task);
-      }
+      };
+      track_connection_task(&connection_tasks, Box::pin(task));
     }
-  });
-  let abort = accept.abort_handle();
-  if let Ok(mut tasks) = planes.connection_tasks.lock() {
-    tasks.push(accept);
-  }
+  };
   let id = ListenerId::generate(planes.entropy.as_ref())?;
   // Publish the caller's advertised endpoint, not the bound socket
   // address: peers dial the advertised name, which re-resolves across
@@ -172,18 +159,23 @@ async fn reconcile_listen(
     // reported form is its dialable contract.
     bound
   };
-  planes
-    .listeners
-    .lock()
-    .map_err(|_| Error::poisoned("listener registry"))?
-    .insert(id.clone(), (published.clone(), insert_listener, abort));
-  // Publish the advertised endpoint so the next anti-entropy tick pages
-  // it in the local descriptor (recovery dials peers through published
-  // endpoints).
-  if let Ok(mut endpoints) = planes.published_endpoints.lock()
-    && !endpoints.contains(&published)
+  let output = encode_listen(&ListenerView::new(id.clone(), published.clone()))?;
   {
-    endpoints.push(published.clone());
+    let mut listeners = planes
+      .listeners
+      .lock()
+      .map_err(|_| Error::poisoned("listener registry"))?;
+    let std::collections::btree_map::Entry::Vacant(slot) = listeners.entry(id) else {
+      return Err(Error::conflict("listener id"));
+    };
+    let mut endpoints = planes
+      .published_endpoints
+      .lock()
+      .map_err(|_| Error::poisoned("published endpoints"))?;
+    if !endpoints.contains(&published) {
+      endpoints.push(published.clone());
+    }
+    slot.insert((published, Arc::new(ListenerTask::spawn(listener, accept))));
   }
   // Eager publication at the listener transition: the member read views
   // never await the lazy ensure inline, so the listener effect publishes
@@ -199,9 +191,7 @@ async fn reconcile_listen(
       "eager descriptor publication at listen deferred to the lazy paths"
     );
   }
-  Ok(EffectOutcome::new(encode_listen(&ListenerView::new(
-    id, published,
-  ))?))
+  Ok(EffectOutcome::new(output))
 }
 
 /// Admits one listener teardown by id. The effect unbinds the listener
@@ -228,9 +218,7 @@ pub(crate) async fn stop_listener(tasks: &TaskClient, listener: ListenerId) -> R
   ))
 }
 
-/// The stop-listener effect: the shared teardown, which removes the
-/// registry entry, wakes and aborts the accept loop, and unpublishes the
-/// advertised endpoint.
+/// Join the accept loop and release its binding before reporting success.
 async fn reconcile_stop_listener(
   deps: Arc<OperationDeps>, listener: ListenerId,
 ) -> Result<EffectOutcome> {
@@ -280,4 +268,116 @@ async fn reconcile_start_recovery(deps: Arc<OperationDeps>) -> Result<EffectOutc
     deps.events().emit(RecoveryChanged::new(after.clone()));
   }
   Ok(EffectOutcome::new(encode_recovery(&after)?))
+}
+
+#[cfg(test)]
+mod listener_lifecycle_tests {
+  use std::sync::Arc;
+
+  use super::{OperationDeps, reconcile_listen, reconcile_stop_listener};
+  use crate::{
+    Endpoint, ErrorKind, ListenerId, ShutdownReason,
+    runtime::{
+      LifecycleSnapshot,
+      shutdown::finish_shutdown,
+      supervisor::{LifecyclePublisher, RuntimeDependencies, test_support},
+    },
+    transport::{registry::Transport, tcp::TcpTransport},
+  };
+
+  async fn dependencies() -> RuntimeDependencies {
+    let (factory, config) = test_support::reference_and_config();
+    test_support::runtime_fixture_over(factory, config, |_| {})
+      .await
+      .dependencies
+  }
+
+  async fn listen(deps: &Arc<OperationDeps>) -> (ListenerId, Endpoint) {
+    reconcile_listen(
+      Arc::clone(deps),
+      Arc::new(TcpTransport::new()),
+      Endpoint::parse("tcp://127.0.0.1:0").unwrap(),
+    )
+    .await
+    .unwrap();
+    let registry = deps.planes().listeners.lock().unwrap();
+    let (id, (endpoint, _)) = registry.first_key_value().unwrap();
+    (id.clone(), endpoint.clone())
+  }
+
+  #[tokio::test]
+  async fn failed_listener_publication_drops_the_binding_without_starting_accept() {
+    let deps = dependencies().await.operations.unwrap();
+    let listeners = Arc::clone(&deps.planes().listeners);
+    let _ = std::thread::spawn(move || {
+      let _guard = listeners.lock().unwrap();
+      panic!("poison the listener registry");
+    })
+    .join();
+    let tcp = Arc::new(TcpTransport::new());
+    let endpoint = tcp
+      .bind(Endpoint::parse("tcp://127.0.0.1:0").unwrap())
+      .await
+      .unwrap()
+      .local_endpoint();
+    let Err(error) = reconcile_listen(Arc::clone(&deps), tcp.clone(), endpoint.clone()).await
+    else {
+      panic!("a poisoned registry cannot publish a listener");
+    };
+    assert_eq!(error.kind(), ErrorKind::Internal);
+    assert!(deps.planes().connection_tasks.lock().unwrap().is_empty());
+    assert!(deps.planes().published_endpoints.lock().unwrap().is_empty());
+    tcp
+      .bind(endpoint)
+      .await
+      .expect("the failed bind must be released immediately");
+  }
+
+  #[tokio::test]
+  async fn explicit_stop_releases_the_port_before_returning() {
+    let deps = dependencies().await.operations.unwrap();
+    let (id, endpoint) = listen(&deps).await;
+    reconcile_stop_listener(Arc::clone(&deps), id)
+      .await
+      .unwrap();
+    assert!(deps.planes().listeners.lock().unwrap().is_empty());
+    assert!(deps.planes().published_endpoints.lock().unwrap().is_empty());
+    TcpTransport::new()
+      .bind(endpoint)
+      .await
+      .expect("immediate rebind after stop");
+  }
+
+  #[tokio::test]
+  async fn cancelled_listener_stop_leaves_the_join_owned_by_shutdown() {
+    let dependencies = dependencies().await;
+    let deps = dependencies.operations.clone().unwrap();
+    let (id, endpoint) = listen(&deps).await;
+    // On the current-thread runtime the accept task cannot finish its
+    // cancellation until we yield. Drop stop while it awaits the join.
+    tokio::select! {
+      biased;
+      _ = reconcile_stop_listener(Arc::clone(&deps), id.clone()) => panic!("stop did not await accept"),
+      () = std::future::ready(()) => {}
+    }
+    let listeners = &deps.planes().listeners;
+    assert!(listeners.lock().unwrap().contains_key(&id));
+    let (_tx, control) = tokio::sync::mpsc::channel(1);
+    let (state, _rx) = tokio::sync::watch::channel(LifecycleSnapshot::starting());
+    finish_shutdown(
+      control,
+      tokio::task::JoinSet::new(),
+      dependencies,
+      Vec::new(),
+      &mut LifecyclePublisher::new(state),
+      None,
+      ShutdownReason::Explicit,
+    )
+    .await;
+    assert!(listeners.lock().unwrap().is_empty());
+    TcpTransport::new()
+      .bind(endpoint)
+      .await
+      .expect("shutdown must join even a partially stopped loop");
+  }
 }
