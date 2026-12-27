@@ -70,6 +70,9 @@ use crate::{
 /// never a change.
 const FEED_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Maximum entries examined per snapshot, including predicate misses.
+const FEED_SCAN_BATCH: u64 = 64;
+
 pub(crate) const FEED_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/resource-change";
 const FEED_ENTRY_VERSION: u16 = 1;
 /// One entry is a version, a name, and one whole record: the record's own
@@ -382,7 +385,7 @@ pub struct ResourceWatch {
   /// It advances only when an entry is popped, so it always names the
   /// exact resume point a consumer re-listing after an error needs.
   cursor: u64,
-  /// The last version a scan has read into the buffer. It advances during
+  /// The last version scanned, including filtered entries. It advances during
   /// [`ResourceWatch::fill`], independently of `cursor`, so a scan that
   /// fails partway loses nothing: the next scan resumes at this position,
   /// never past an entry the consumer has not seen.
@@ -430,10 +433,15 @@ impl ResourceWatch {
       let notified = store.metadata_changed();
       tokio::pin!(notified);
       notified.as_mut().enable();
-      self.fill().await?;
-      if let Some(change) = self.buffered.pop_front() {
-        self.cursor = change.version();
-        return Ok(change);
+      let more = self.fill().await?;
+      if !self.buffered.is_empty() {
+        continue;
+      }
+      if more {
+        // A whole batch was filtered out. Release the snapshot and let
+        // other tasks run, but never park while replay is outstanding.
+        tokio::task::yield_now().await;
+        continue;
       }
       // The wake-up is the fast path, not the source of truth: a commit
       // whose notification was lost (an indeterminate commit that resolves
@@ -446,38 +454,41 @@ impl ResourceWatch {
     }
   }
 
-  /// Reads every entry past the scan position into the buffer.
+  /// Buffers one batch and returns whether the snapshot has more entries.
   ///
   /// Only the scan position advances here: the delivered cursor moves when
   /// [`ResourceWatch::next`] pops an entry. A scan that fails partway (a
   /// damaged entry, a store fault) leaves the entries it already read
   /// buffered and the scan position behind the failure, so the next scan
   /// resumes exactly there and no change is lost.
-  async fn fill(&mut self) -> std::result::Result<(), ResourceFeedError> {
+  async fn fill(&mut self) -> std::result::Result<bool, ResourceFeedError> {
     let snapshot = self.store.snapshot().await?;
     let namespace = namespace()?;
     let head = read_head(snapshot.as_ref()).await?;
-    if self.cursor > head {
+    if self.scan_cursor > head {
       // The head moved behind the cursor: the feed was wiped or reset, so
       // the cursor names a version this feed never assigned (any more).
       // Parking here would stall the watch forever on a change that cannot
       // arrive; the typed signal lets the consumer re-list and resume.
       return Err(ResourceFeedError::Reset { head });
     }
-    if self.scan_cursor >= head {
-      return Ok(());
+    if self.scan_cursor == head {
+      return Ok(false);
     }
+    let end = head.min(self.scan_cursor.saturating_add(FEED_SCAN_BATCH));
     let from = entry_key(self.scan_cursor);
     let mut scan = snapshot
       .scan_from(&namespace, &[ENTRY_KEY_PREFIX], Some(from.as_bytes()))
       .await?;
-    while let Some(entry) = scan.next().await? {
+    for version in self.scan_cursor + 1..=end {
+      let entry = scan
+        .next()
+        .await?
+        .ok_or_else(|| storage::storage_corrupt(ProviderErrorContext::StorageScan))?;
       let change = ResourceFeedEntry::decode(entry.value().as_bytes())?;
-      // The key is the entry's own version key: a row stored under any
-      // other key would break the version order the scan promises.
-      if entry.key().as_bytes() != entry_key(change.version()).as_bytes()
-        || change.version() <= self.scan_cursor
-      {
+      // Both key and payload must identify the next contiguous version,
+      // even if the predicate would skip this entry.
+      if entry.key().as_bytes() != entry_key(version).as_bytes() || change.version() != version {
         return Err(ResourceFeedError::Storage(storage::storage_corrupt(
           ProviderErrorContext::StorageScan,
         )));
@@ -495,15 +506,7 @@ impl ResourceWatch {
         self.buffered.push_back(change.into_view());
       }
     }
-    // Every version between the cursor and the head is in the feed by
-    // construction, so a scan that stops short means the feed itself is
-    // damaged: fail loudly.
-    if self.scan_cursor < head {
-      return Err(ResourceFeedError::Storage(storage::storage_corrupt(
-        ProviderErrorContext::StorageScan,
-      )));
-    }
-    Ok(())
+    Ok(end < head)
   }
 }
 
@@ -512,8 +515,8 @@ mod tests {
   use std::{sync::Arc, time::Duration};
 
   use super::{
-    ResourceChangeKind, ResourceFeedEntry, ResourceFeedError, ResourceWatch, ResourceWatchOptions,
-    append_operations, entry_key, namespace, read_head,
+    FEED_SCAN_BATCH, ResourceChangeKind, ResourceFeedEntry, ResourceFeedError, ResourceWatch,
+    ResourceWatchOptions, append_operations, entry_key, namespace, read_head,
   };
   use crate::{
     LabelKey, LabelSet, LabelValue, NodeId,
@@ -802,22 +805,13 @@ mod tests {
     assert_eq!(change.name(), &name(1));
   }
 
-  /// A feed wiped under a live watch (a leave wipe, a store restored to an
-  /// older state) is the typed reset signal, not a silent park: the head
-  /// moved behind the cursor, so no entry can ever arrive.
-  #[tokio::test]
-  async fn a_wiped_feed_reports_the_reset_instead_of_parking() {
-    let factory = factory();
-    let store = open(&factory).await;
-    install(&store, &record(&name(1), 1_000, false)).await;
-    let mut watch = subscribe(&store, Some(1)).await;
-
-    // Wipe the feed the way a leave does: the head counter and its entries
-    // leave together, so the head reads 0 under a cursor of 1.
+  async fn delete_feed_keys(
+    store: &MetadataStore, keys: impl IntoIterator<Item = crate::StoreKey>,
+  ) {
     let namespace = namespace().unwrap();
     let snapshot = store.snapshot().await.unwrap();
     let mut operations = Vec::new();
-    for key in [super::head_key(), entry_key(1)] {
+    for key in keys {
       if let Some(value) = snapshot.get(&namespace, &key).await.unwrap() {
         operations.push(crate::StoreOperation::Delete {
           namespace: namespace.clone(),
@@ -838,7 +832,83 @@ mod tests {
       store.commit(transaction).await.unwrap(),
       crate::CommitOutcome::Committed(_)
     ));
+  }
 
+  #[tokio::test]
+  async fn replay_buffers_only_one_batch_and_resumes_after_filtered_batches() {
+    let store = open(&factory()).await;
+    let skipped = FEED_SCAN_BATCH * 2;
+    for version in 1..=skipped {
+      install(&store, &record(&name(1), version as i64, false)).await;
+    }
+    install(&store, &record(&other_name(1), 1_000, false)).await;
+
+    let mut all = subscribe(&store, Some(0)).await;
+    assert_eq!(next(&mut all).await.unwrap().version(), 1);
+    assert_eq!(all.scan_cursor, FEED_SCAN_BATCH);
+    for version in 2..=skipped + 1 {
+      assert_eq!(next(&mut all).await.unwrap().version(), version);
+    }
+
+    let predicate = crate::SubscriptionPredicate::new()
+      .domain("example.net")
+      .unwrap();
+    let mut filtered = subscribe_filtered(&store, Some(0), predicate).await;
+    // The reference provider reads synchronously. Cancel on the first
+    // cooperative yield, before any matching entry has been reached.
+    tokio::select! {
+      biased;
+      result = filtered.next() => panic!("scanned beyond the batch: {result:?}"),
+      () = std::future::ready(()) => {}
+    }
+    assert_eq!(filtered.scan_cursor, FEED_SCAN_BATCH);
+    assert_eq!(filtered.cursor, 0);
+    // The remaining all-skipped batch must not park awaiting a commit.
+    let change = tokio::time::timeout(Duration::from_secs(1), filtered.next())
+      .await
+      .unwrap()
+      .unwrap();
+    assert_eq!(change.version(), skipped + 1);
+    assert_eq!(filtered.cursor, change.version());
+  }
+
+  #[tokio::test]
+  async fn replay_rejects_interior_and_trailing_gaps_before_filtering() {
+    for missing in [2, 3] {
+      let store = open(&factory()).await;
+      for timestamp in 1..=3 {
+        install(&store, &record(&name(1), timestamp, false)).await;
+      }
+      delete_feed_keys(&store, [entry_key(missing)]).await;
+      let predicate = crate::SubscriptionPredicate::new()
+        .domain("example.net")
+        .unwrap();
+      let mut watch = subscribe_filtered(&store, Some(0), predicate).await;
+      for _ in 0..2 {
+        assert!(matches!(
+          next(&mut watch).await,
+          Err(ResourceFeedError::Storage(error)) if error.kind() == crate::ErrorKind::StorageCorrupt
+        ));
+        assert_eq!(watch.scan_cursor, missing - 1);
+      }
+    }
+  }
+
+  #[tokio::test]
+  async fn a_wiped_feed_reports_the_reset_instead_of_parking() {
+    let store = open(&factory()).await;
+    install(&store, &record(&name(1), 1_000, false)).await;
+    let mut watch = subscribe(&store, Some(1)).await;
+    let predicate = crate::SubscriptionPredicate::new()
+      .domain("example.net")
+      .unwrap();
+    let mut filtered = subscribe_filtered(&store, Some(0), predicate).await;
+    filtered.fill().await.unwrap();
+    delete_feed_keys(&store, [super::head_key(), entry_key(1)]).await;
+    assert!(matches!(
+      next(&mut filtered).await,
+      Err(ResourceFeedError::Reset { head: 0 })
+    ));
     match watch.next().await {
       Err(ResourceFeedError::Reset { head }) => assert_eq!(head, 0),
       other => panic!("expected the typed reset signal, got {other:?}"),
