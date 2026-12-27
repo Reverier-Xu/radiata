@@ -5,10 +5,12 @@
 //! one shared listener registry.
 
 use std::{
+  panic::AssertUnwindSafe,
   sync::{Arc, Mutex},
   time::Duration,
 };
 
+use futures_util::FutureExt;
 use minicbor::{Decode, Encode};
 
 use super::supervisor::ListenerRegistry;
@@ -101,8 +103,14 @@ pub(super) fn accept_backoff(failures: u32) -> Duration {
   ACCEPT_BACKOFF_STEP.saturating_mul(steps)
 }
 
+enum ListenerClose {
+  Pending(BoxFuture<'static, Result<()>>),
+  Retired,
+  Panicked,
+}
+
 struct BoundListener {
-  close: Option<BoxFuture<'static, Result<()>>>,
+  close: ListenerClose,
   accept: tokio::task::JoinHandle<()>,
 }
 
@@ -126,28 +134,33 @@ impl ListenerTask {
     let accept = tokio::spawn(accept);
     Self {
       bound: tokio::sync::Mutex::new(Some(BoundListener {
-        close: Some(Box::pin(async move { listener.close().await })),
+        close: ListenerClose::Pending(Box::pin(async move { listener.close().await })),
         accept,
       })),
     }
   }
 
-  async fn release(&self, signal_close: bool) -> bool {
+  async fn release(&self, signal_close: bool) -> Option<Result<()>> {
     let mut bound = self.bound.lock().await;
-    let Some(binding) = bound.as_mut() else {
-      return false;
-    };
-    if signal_close && let Some(close) = &mut binding.close {
-      // The provider may wait for the pending accept to acknowledge close.
-      let _ = close.await;
+    let binding = bound.as_mut()?;
+    if let ListenerClose::Pending(close) = &mut binding.close {
+      // The provider may need accept to acknowledge close. Retire the
+      // future even on unwind, preserving any panic across a cancelled
+      // join. Shutdown skips polling altogether.
+      binding.close = if signal_close && AssertUnwindSafe(close).catch_unwind().await.is_err() {
+        ListenerClose::Panicked
+      } else {
+        ListenerClose::Retired
+      };
     }
-    // Retire the completed future before the cancellable join. Shutdown
-    // instead drops it unpolled or suspended, releasing its listener.
-    binding.close = None;
     binding.accept.abort();
     let _ = (&mut binding.accept).await;
+    let outcome = match binding.close {
+      ListenerClose::Panicked => Err(Error::internal("listener close panicked")),
+      _ => Ok(()),
+    };
     *bound = None;
-    true
+    Some(outcome)
   }
 }
 
@@ -160,7 +173,7 @@ pub(super) async fn shutdown_listeners(listeners: &ListenerRegistry) {
       .unwrap_or_else(std::sync::PoisonError::into_inner),
   );
   for (_, task) in tasks.into_values() {
-    task.release(false).await;
+    let _ = task.release(false).await;
   }
 }
 
@@ -175,9 +188,11 @@ pub(super) async fn stop_listener(
     .get(listener)
     .map(|(_, task)| Arc::clone(task))
     .ok_or_else(|| Error::not_found("listener"))?;
-  if !task.release(true).await {
-    return Err(Error::not_found("listener"));
-  }
+  // Even a panicking provider has released its binding at this point.
+  let outcome = task
+    .release(true)
+    .await
+    .ok_or_else(|| Error::not_found("listener"))?;
   let mut listeners = listeners
     .lock()
     .map_err(|_| Error::poisoned("listener registry"))?;
@@ -190,7 +205,7 @@ pub(super) async fn stop_listener(
       .map_err(|_| Error::poisoned("published endpoints"))?
       .retain(|candidate| candidate != &endpoint);
   }
-  Ok(())
+  outcome
 }
 
 #[cfg(test)]
@@ -216,6 +231,7 @@ mod stop_listener_tests {
 
   #[derive(Debug, Default)]
   struct ConfirmingListener {
+    panic_on_close: bool,
     requested: Notify,
     confirmed: Notify,
     consumed: Notify,
@@ -241,6 +257,7 @@ mod stop_listener_tests {
 
     fn close(&self) -> BoxFuture<'_, Result<()>> {
       Box::pin(async move {
+        assert!(!self.panic_on_close, "provider close panic");
         self.requested.notify_one();
         self.confirmed.notified().await;
         self.consumed.notify_one();
@@ -267,12 +284,52 @@ mod stop_listener_tests {
         _ = task.release(true) => panic!("close is still pending"),
         () = provider.consumed.notified() => {}
       }
-      assert!(task.release(false).await);
+      task.release(false).await.unwrap().unwrap();
     })
     .await
     .expect("shutdown must not wait for provider close");
     assert!(!provider.completed.load(Ordering::Relaxed));
     assert_eq!(Arc::strong_count(&provider), 1);
+  }
+
+  #[tokio::test]
+  async fn panicking_close_unpublishes_and_reports_failure_even_after_a_cancelled_join() {
+    for cancel_join in [false, true] {
+      let provider = Arc::new(ConfirmingListener {
+        panic_on_close: true,
+        ..Default::default()
+      });
+      let task = confirming_listener(&provider);
+      let id = ListenerId::parse("listener-000000000000000000001").unwrap();
+      let endpoint = provider.local_endpoint();
+      let published = Arc::new(Mutex::new(vec![endpoint.clone()]));
+      let listeners = Arc::new(Mutex::new(BTreeMap::from([(
+        id.clone(),
+        (endpoint, Arc::new(task)),
+      )])));
+
+      if cancel_join {
+        // The first poll catches the panic but accept cannot join until
+        // this current-thread runtime yields. Leave must resume the join.
+        tokio::select! {
+          biased;
+          _ = stop_listener(&listeners, &published, &id) => panic!("accept has not joined"),
+          () = std::future::ready(()) => {}
+        }
+      }
+      let error = stop_listener(&listeners, &published, &id)
+        .await
+        .unwrap_err();
+      assert_eq!(error.kind(), ErrorKind::Internal);
+      assert_eq!(error.context(), "listener close panicked");
+      assert_eq!(Arc::strong_count(&provider), 1);
+      assert!(listeners.lock().unwrap().is_empty());
+      assert!(published.lock().unwrap().is_empty());
+      let retry = stop_listener(&listeners, &published, &id)
+        .await
+        .unwrap_err();
+      assert_eq!(retry.kind(), ErrorKind::NotFound);
+    }
   }
 
   #[tokio::test]
