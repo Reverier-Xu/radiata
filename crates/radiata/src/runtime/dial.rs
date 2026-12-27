@@ -13,7 +13,9 @@ use crate::{
   audit::{DialInitiator, dial_settled, dial_started},
   session::{
     EstablishedSession, SessionDriver,
-    stream::{DialClass, DialDirection, SessionPacketContext, SessionTable, run_session},
+    stream::{
+      DialClass, DialDirection, SessionPacketContext, SessionPublication, SessionTable, run_session,
+    },
   },
   transport::{connection::Connection, registry::Transport},
 };
@@ -76,7 +78,7 @@ pub(super) async fn dial_member(
     let authenticated = session.peer().clone();
     // The member-mode dial returns only after the session table settles, so
     // the caller's first packet cannot race registration (including the
-    // crossed-dial loser outcome, which reports no usable session).
+    // crossed-dial outcome, which keeps the live deterministic winner).
     let tracked_tasks = Arc::clone(&connection_tasks);
     keep_outbound_session(
       connection,
@@ -98,14 +100,13 @@ pub(super) async fn dial_member(
 
 /// The keep-open tail shared by join and member dials: spawns the
 /// outbound session pump through the caller's spawner and returns only
-/// after the session table registers the entry, so the caller's first
-/// packet cannot race registration.
+/// after publication selects a live session or reports its actual error.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn keep_outbound_session(
   connection: Connection, session: EstablishedSession, packet: Arc<SessionPacketContext>,
   sessions: SessionTable, shutdown: watch::Receiver<()>, attachment: Endpoint, class: DialClass,
   spawn: impl FnOnce(Pin<Box<dyn Future<Output = ()> + Send>>),
-) -> Result<()> {
+) -> Result<SessionPublication> {
   let (registered_tx, registered_rx) = tokio::sync::oneshot::channel();
   spawn(Box::pin(run_session(
     connection,
@@ -118,10 +119,76 @@ pub(super) async fn keep_outbound_session(
     Some(registered_tx),
     class,
   )));
-  if registered_rx.await.is_err() {
-    return Err(Error::internal("session registration"));
+  registered_rx
+    .await
+    .map_err(|_| Error::internal("session registration"))?
+}
+
+#[cfg(test)]
+mod publication_tests {
+  use std::sync::Arc;
+
+  use super::{DialClass, EstablishedSession, Transport, keep_outbound_session};
+  use crate::{
+    Endpoint, ErrorKind, runtime::supervisor::test_support, transport::tcp::TcpTransport,
+  };
+
+  #[tokio::test]
+  async fn outbound_dial_reports_final_publication_failures() {
+    let (factory, config) = test_support::reference_and_config();
+    let (supervisor, _, sessions) = test_support::supervisor_over(factory, config).await;
+    let packet = &supervisor.packet;
+    let peer = test_support::member_id(42);
+    let transport = TcpTransport::new();
+    let listener = transport
+      .bind(Endpoint::parse("tcp://127.0.0.1:0").unwrap())
+      .await
+      .unwrap();
+    let endpoint = listener.local_endpoint();
+    let dial = async || {
+      let (connection, accepted) = tokio::join!(
+        transport.connect(endpoint.clone()),
+        listener.accept(&|| None)
+      );
+      let _accepted = accepted.unwrap();
+      let (_shutdown, shutdown) = tokio::sync::watch::channel(());
+      let mut tasks = tokio::task::JoinSet::new();
+      let result = keep_outbound_session(
+        connection.unwrap(),
+        EstablishedSession::test_session(peer.clone()),
+        Arc::clone(packet),
+        Arc::clone(&sessions),
+        shutdown,
+        endpoint.clone(),
+        DialClass::Caller,
+        |task| {
+          tasks.spawn(task);
+        },
+      )
+      .await;
+      tasks.shutdown().await;
+      result
+    };
+    packet
+      .authorization_boundary()
+      .section()
+      .await
+      .record(&peer);
+    assert_eq!(dial().await.unwrap_err().kind(), ErrorKind::Revoked);
+    assert!(sessions.lock().unwrap().is_empty());
+    packet
+      .authorization_boundary()
+      .section()
+      .await
+      .forget(&peer);
+    let poisoned = Arc::clone(&sessions);
+    let _ = std::thread::spawn(move || {
+      let _guard = poisoned.lock().unwrap();
+      panic!("poison the session table");
+    })
+    .join();
+    assert_eq!(dial().await.unwrap_err().kind(), ErrorKind::Internal);
   }
-  Ok(())
 }
 
 #[cfg(test)]

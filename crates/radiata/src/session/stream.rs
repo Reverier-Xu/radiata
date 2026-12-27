@@ -38,7 +38,7 @@ use super::{
   liveness::liveness_observer,
 };
 use crate::{
-  ErrorKind, NodeId, QualifiedTag, Result, TraceId,
+  Error, ErrorKind, NodeId, QualifiedTag, Result, TraceId,
   extension_registry::ExtensionRegistry,
   routing::{
     forward::{self, PendingAck},
@@ -467,35 +467,43 @@ pub(crate) fn keep_connection(local: &NodeId, peer: &NodeId, direction: DialDire
   }
 }
 
-/// The replacement decision one new session resolves against the entry
-/// already registered for the same peer, under the session-table lock:
-/// no entry or a dead one is always replaced, and two live entries
-/// compete under the crossed-dial ownership rule (see
-/// [`keep_connection`]).
-fn resolves_replacement(
-  previous: Option<&SessionEntry>, local: &NodeId, peer: &NodeId, direction: DialDirection,
-) -> bool {
-  match previous {
-    None => true,
-    Some(previous) => {
-      // A dead entry must never block reconnection: only a live previous
-      // session competes under the crossed-dial ownership rule.
-      if !previous.alive() {
-        return true;
-      }
-      let keep_existing = keep_connection(local, peer, previous.direction);
-      let keep_new = keep_connection(local, peer, direction);
-      // Crossed dial: the deterministic rule prefers exactly one of the
-      // two directions; keep that one and drop the other. Same
-      // direction (reconnect, restart) always replaces with the newest
-      // entry.
-      if keep_existing != keep_new {
-        keep_new
-      } else {
-        true
-      }
-    }
+/// Both outcomes leave a usable session in the table. Only the newly
+/// published connection should start a pump.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum SessionPublication {
+  Published,
+  KeptExisting,
+}
+
+fn publish_session(
+  table: &SessionTable, revoked: &RevokedSubjects, local: &NodeId, peer: &NodeId,
+  mut entry: SessionEntry, events: &crate::node::EventHub,
+) -> Result<SessionPublication> {
+  if revoked.contains(peer) {
+    return Err(Error::revoked("session publication"));
   }
+  let mut sessions = table.lock().map_err(|_| Error::poisoned("session table"))?;
+  let previous = sessions.get(peer);
+  // A dead entry never blocks reconnection. Same-direction reconnects
+  // always replace; only the live winner of a crossed dial can stay.
+  if let Some(previous) = previous
+    && previous.alive()
+    && keep_connection(local, peer, previous.direction)
+    && !keep_connection(local, peer, entry.direction)
+  {
+    return Ok(SessionPublication::KeptExisting);
+  }
+  Arc::make_mut(&mut entry.meta).generation = previous
+    .map(|previous| previous.meta.generation.saturating_add(1))
+    .unwrap_or(1);
+  let previous = sessions.insert(peer.clone(), entry);
+  drop(sessions);
+  events.emit(crate::SessionChanged::new(peer.clone()));
+  if let Some(previous) = previous {
+    debug!("session replaced; draining the previous connection");
+    retire(&previous);
+  }
+  Ok(SessionPublication::Published)
 }
 
 /// The public session metadata allocated at registration: the
@@ -608,7 +616,8 @@ impl SessionEntry {
 pub(crate) async fn run_session(
   connection: Connection, session: EstablishedSession, context: Arc<SessionPacketContext>,
   table: SessionTable, shutdown: watch::Receiver<()>, direction: DialDirection,
-  attachment: crate::Endpoint, registered: Option<oneshot::Sender<()>>, class: DialClass,
+  attachment: crate::Endpoint, registered: Option<oneshot::Sender<Result<SessionPublication>>>,
+  class: DialClass,
 ) {
   let peer = session.peer().clone();
   let (writer, mut reader) = connection.into_split();
@@ -623,10 +632,10 @@ pub(crate) async fn run_session(
   let (ping_tx, ping_rx) = watch::channel(());
   let session_id = match crate::SessionId::generate(context.entropy.as_ref()) {
     Ok(id) => id,
-    Err(_) => {
-      alive.store(false, Ordering::SeqCst);
+    Err(error) => {
+      warn!(kind = ?error.kind(), "session id generation failed");
       if let Some(registered) = registered {
-        let _ = registered.send(());
+        let _ = registered.send(Err(error));
       }
       return;
     }
@@ -662,65 +671,32 @@ pub(crate) async fn run_session(
   // retirement ran and is removed with it. The section ends with the
   // insertion: it never spans the connection service below.
   let revoked = context.authorization_boundary().section().await;
-  if revoked.contains(&peer) {
-    drop(revoked);
-    warn!("session publication refused: the peer was revoked while the handshake completed");
-    alive.store(false, Ordering::SeqCst);
-    if let Some(registered) = registered {
-      let _ = registered.send(());
-    }
-    return;
-  }
-  {
-    let local = context.local().clone();
-    let mut guard = match table.lock() {
-      Ok(guard) => guard,
-      Err(_) => {
-        alive.store(false, Ordering::SeqCst);
-        if let Some(registered) = registered {
-          let _ = registered.send(());
-        }
-        return;
-      }
-    };
-    let replace = resolves_replacement(guard.get(&peer), &local, &peer, direction);
-    if replace {
-      let generation = guard
-        .get(&peer)
-        .map(|previous| previous.meta.generation.saturating_add(1))
-        .unwrap_or(1);
-      let entry = SessionEntry {
-        meta: Arc::new(SessionMeta {
-          generation,
-          ..(*entry.meta).clone()
-        }),
-        ..entry
-      };
-      let previous = guard.insert(peer.clone(), entry);
-      drop(guard);
-      // The dialing caller waits on this signal, so its first packet
-      // cannot race the session-table registration.
-      if let Some(registered) = registered {
-        let _ = registered.send(());
-      }
-      context
-        .events
-        .emit(crate::SessionChanged::new(peer.clone()));
-      if let Some(previous) = previous {
-        debug!("session replaced; draining the previous connection");
-        retire(&previous);
-      }
-    } else {
-      drop(guard);
+  let publication = publish_session(
+    &table,
+    &revoked,
+    context.local(),
+    &peer,
+    entry,
+    &context.events,
+  );
+  let serve = match &publication {
+    Ok(SessionPublication::Published) => true,
+    Ok(SessionPublication::KeptExisting) => {
       debug!("crossed dial: keeping the deterministic owner, closing this connection");
-      alive.store(false, Ordering::SeqCst);
-      if let Some(registered) = registered {
-        let _ = registered.send(());
-      }
-      return;
+      false
     }
+    Err(error) => {
+      warn!(kind = ?error.kind(), "session publication refused");
+      false
+    }
+  };
+  if let Some(registered) = registered {
+    let _ = registered.send(publication);
   }
   drop(revoked);
+  if !serve {
+    return;
+  }
 
   debug!("session established; serving packet streams");
   let mut writer_task = tokio::spawn(run_writer(writer, frames_rx, ping_rx));
@@ -970,11 +946,44 @@ pub(crate) fn test_entry(entropy: &dyn crate::api::Entropy) -> (SessionEntry, Bo
 
 #[cfg(test)]
 mod replacement_tests {
-  use super::{DialDirection, keep_connection};
-  use crate::NodeId;
+  use super::{
+    DialDirection, RevokedSubjects, SessionPublication, SessionTable, keep_connection,
+    publish_session, test_entry,
+  };
+  use crate::{NodeId, api::SystemEntropy, node::EventHub};
 
   fn node(value: u8) -> NodeId {
     NodeId::parse(&format!("node-{value:021}")).unwrap()
+  }
+
+  #[test]
+  fn crossed_publication_identifies_the_live_winner_but_replaces_a_dead_one() {
+    let table = SessionTable::default();
+    let events = EventHub::new();
+    let revoked = RevokedSubjects::default();
+    let (local, peer) = (node(2), node(1));
+    let (mut inbound, _rx) = test_entry(&SystemEntropy);
+    inbound.direction = DialDirection::Incoming;
+    let winner = inbound.session_id().clone();
+    let publish = |entry| publish_session(&table, &revoked, &local, &peer, entry, &events).unwrap();
+    assert_eq!(publish(inbound), SessionPublication::Published);
+    assert_eq!(
+      publish(test_entry(&SystemEntropy).0),
+      SessionPublication::KeptExisting
+    );
+    {
+      let sessions = table.lock().unwrap();
+      let current = &sessions[&peer];
+      assert_eq!(current.session_id(), &winner);
+      assert!(current.alive());
+      current
+        .alive
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+    let (outbound, _rx) = test_entry(&SystemEntropy);
+    let replacement = outbound.session_id().clone();
+    assert_eq!(publish(outbound), SessionPublication::Published);
+    assert_eq!(table.lock().unwrap()[&peer].session_id(), &replacement);
   }
 
   /// Every completion ordering picks the same single session owner from
