@@ -76,7 +76,7 @@ let tag = FeatureTag::SESSION_CORE;
 - 新增 `StoreRequirements::ephemeral_metadata()`：在保留全部 metadata 能力要求的同时将持久性要求设为 `Ephemeral`。
 - `radiata::extension::StorageFactory` 新增默认方法 `metadata_requirements(&self) -> StoreRequirements`，默认要求持久 metadata。`StoreCapabilities::satisfies` 现为公开方法。节点和存储契约套件在打开 metadata store 时先读取 factory 声明的要求，打开后验证 `capabilities().satisfies(...)`。能力不足时，`NodeBuilder::start` 返回 `ErrorKind::UnsupportedCapability`；测试工具 `run_storage_contract` 则以该错误触发 panic，不返回 `Result`。
 - 声明易失能力的自定义 factory 必须重写 `metadata_requirements` 返回 `StoreRequirements::ephemeral_metadata()`。包装其他 factory 时，如需沿用其持久性要求，请同时转发 `metadata_requirements` 和 `open`。
-- `adapters::memory_store()` 现在显式声明为易失存储：其状态只与 factory 或已打开的 store 同寿命，不再声称 `OsCrashDurable`。`open<'a>(&'a self, requirements)` 的 future 借用 factory，factory 与打开的 store 共享底层状态。
+- `adapters::memory_store()` 现在显式声明为易失存储：其状态只与 factory 或已打开的 store 同寿命，不再声称 `OsCrashDurable`。`open<'a>(&'a self, requirements)` 的 future 借用 factory，factory 与打开的 store 共享底层状态。该内置内存存储仅用于测试和本地调试，不适用于生产；生产节点应使用默认 `redb` 特性提供的持久后端 `adapters::redb_store`。
 
 ## 8. `KemKeyPair` 构造
 

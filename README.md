@@ -30,8 +30,8 @@ application owns the semantics that ride on top — the crate never interprets p
   direct delivery when connected, relay through a replaceable next-hop policy otherwise; constant
   memory, bounded queues, no persistence, no replay.
 - **Crash-safe storage** — journaled conditional transactions over a pluggable provider SPI with a
-  production [redb](https://github.com/cberner/redb) adapter, a test-only JSON adapter, and a
-  backend-neutral contract suite both adapters must satisfy byte-for-byte.
+  production [redb](https://github.com/cberner/redb) adapter, a debug/test-only in-memory adapter,
+  and a backend-neutral contract suite for storage providers.
 - **Post-quantum public-key cryptography** — ML-DSA-65 signatures for identity records and
   session authentication (FIPS 204), ML-KEM-768 key encapsulation (FIPS 203), TLS 1.3 with
   the hybrid `X25519MLKEM768` key exchange, and caller-registerable signature/KEM schemes.
@@ -49,7 +49,8 @@ radiata = { git = "https://github.com/Reverier-Xu/radiata" }
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros"] }
 ```
 
-The default feature set enables the production `redb` storage adapter. `audit` (structured
+The default feature set enables the production `redb` storage adapter; `adapters::memory_store()`
+is an ephemeral in-process store for tests and debugging only, not production. `audit` (structured
 semantic-path events used by the scenario fuzz harness) is opt-in. Rust 1.100 or newer is required.
 
 ## Quick start
@@ -163,7 +164,8 @@ admitted. The peer-trust model asks the deployment for three guarantees:
 ## Examples
 
 Two end-to-end examples live under [`examples/`](examples/), written from an external consumer's
-perspective and exercised by container-level suites (podman; not part of the CI gates):
+perspective and exercised by container-level suites. Both use the production `redb` store
+(`adapters::redb_store`):
 
 - **[chat](examples/chat/)** — a decentralized chat room: roster, groups, announcements, and DMs
   over one cluster, including offline queueing and a model-driven scenario fuzz harness.

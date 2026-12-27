@@ -1049,9 +1049,10 @@
 //!
 //! # Storage
 //!
-//! Storage selection is explicit: `adapters::redb_store` (production,
-//! built with the `redb` feature), `adapters::memory_store` (ephemeral,
-//! in-process), or your own
-//! [`StorageFactory`](crate::extension::StorageFactory) for other
+//! Storage selection is explicit: `adapters::redb_store` is the
+//! production backend (enabled by default through the `redb` feature);
+//! `adapters::memory_store` is an ephemeral in-process store for tests and
+//! debugging only, not production; or bring your own
+//! [`StorageFactory`](crate::extension::StorageFactory) for other durable
 //! backends. Custom adapters that scan the store directly bridge
 //! through [`store_scan_stream`](crate::store_scan_stream).

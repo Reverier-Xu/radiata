@@ -3,9 +3,10 @@
 //! and the contract suite's oracle.
 //!
 //! Two roles, one implementation. As the memory store (see
-//! [`crate::adapters::memory_store`]) it is the demo/reference backend a
-//! caller can run without a filesystem: state lives only as long as the
-//! factory or an opened store. As the storage contract's oracle
+//! [`crate::adapters::memory_store`]) it is the in-process debug/test
+//! backend, not for production (the durable `adapters::redb_store` is
+//! the production choice): state lives only as long as the factory or an
+//! opened store. As the storage contract's oracle
 //! it deliberately keeps its own derivation of the commit and reconcile
 //! verdicts (see the oracle comment below), so the contract suite's
 //! cross-checks against the production adapters cannot drift in

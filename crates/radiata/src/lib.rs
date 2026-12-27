@@ -162,9 +162,13 @@ pub mod adapters {
   //! Explicit storage and key-custody adapter constructors.
   //!
   //! Storage backend selection is always an explicit caller choice; no
-  //! feature selects a backend implicitly. Key custody has a documented
-  //! default (the node's metadata store) and these constructors exist
-  //! for custody that must live elsewhere, or for tests.
+  //! feature selects a backend implicitly. [`memory_store`] is a
+  //! debug/test-only in-memory backend; a production node uses the
+  //! durable `redb_store` (enabled by default through the `redb`
+  //! feature) or another durable
+  //! [`StorageFactory`]. Key custody has a documented default (the
+  //! node's metadata store) and these constructors exist for custody
+  //! that must live elsewhere, or for tests.
 
   use std::{path::PathBuf, sync::Arc};
 
@@ -184,17 +188,19 @@ pub mod adapters {
   /// Creates a fully in-memory metadata store factory: the crate's
   /// reference [`Storage`](crate::extension::Storage) implementation.
   ///
-  /// This factory requests [`crate::StoreRequirements::ephemeral_metadata`].
-  /// Commits are atomic and receipt-tracked, but **metadata is lost when
-  /// both the factory and its opened store are dropped or the process exits**.
-  /// An opened store can outlive its factory. As with file backends, a
-  /// second concurrent open fails with a typed error.
+  /// This factory is for tests, debugging, and local experiments only; it
+  /// is not a production backend. It requests
+  /// [`crate::StoreRequirements::ephemeral_metadata`]. Commits are atomic
+  /// and receipt-tracked, but **metadata is lost when both the factory
+  /// and its opened store are dropped or the process exits**. An opened
+  /// store can outlive its factory. As with file backends, a second
+  /// concurrent open fails with a typed error.
   ///
-  /// This constructor exists for tests, examples, and nodes whose
-  /// metadata is deliberately ephemeral; a production node needs a
-  /// durable backend ([`redb_store`]). The same
-  /// implementation is the storage contract suite's oracle, so a backend
-  /// author can compare their own adapter against it by running
+  /// A production node needs a durable backend such as `redb_store`
+  /// (enabled by default through the `redb` feature) or another durable
+  /// [`StorageFactory`]. The same implementation is the storage contract
+  /// suite's oracle, so a backend author can compare their own adapter
+  /// against it by running
   /// [`crate::contract::run_storage_contract`] over both.
   pub fn memory_store() -> Arc<dyn StorageFactory> {
     Arc::new(crate::storage::memory::ReferenceFactory::new(
