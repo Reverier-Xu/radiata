@@ -63,11 +63,9 @@ async fn start(seed: u64) -> Node {
   let storage = radiata::adapters::redb_store(dir.path().join("store.redb"));
   // The shipped defaults, unpinned: the benchmark samples the
   // deployment shape, not an experiment.
-  let config = NodeConfig::new()
-    .with_recovery_policy(
-      RecoveryConfig::new(64, Duration::from_secs(2), Duration::from_secs(60)).unwrap(),
-    )
-    .unwrap();
+  let config = NodeConfig::new().with_recovery_policy(
+    RecoveryConfig::new(64, Duration::from_secs(2), Duration::from_secs(60)).unwrap(),
+  );
   let handle = NodeBuilder::new(storage)
     .keys(keys)
     .config(config)

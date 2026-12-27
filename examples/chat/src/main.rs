@@ -73,8 +73,7 @@ async fn main() {
     .register_protocol(
       ProtocolDefinition::new(
         ProtocolTag::parse(chat::CHAT_PROTOCOL).expect("static protocol tag"),
-        radiata::FeatureTag::parse("radiata.woooo.tech/features/session-core")
-          .expect("static feature tag"),
+        radiata::FeatureTag::SESSION_CORE,
       ),
       Arc::new(ChatConsumer::new(Arc::clone(&store))),
     )
@@ -111,8 +110,7 @@ async fn main() {
       .with_recovery_policy(
         radiata::RecoveryConfig::new(64, Duration::from_secs(1), Duration::from_secs(300))
           .expect("valid recovery"),
-      )
-      .expect("valid config");
+      );
   }
 
   let node = NodeBuilder::new(storage)

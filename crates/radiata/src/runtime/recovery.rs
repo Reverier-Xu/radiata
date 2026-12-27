@@ -1231,8 +1231,7 @@ mod tests {
           std::time::Duration::from_secs(2),
         )
         .unwrap(),
-      )
-      .unwrap();
+      );
     let (port, accepted, closed, holder) = closing_silent_peer().await;
     install_dialable_member(
       &reference,
@@ -1317,8 +1316,7 @@ mod tests {
           std::time::Duration::from_secs(2),
         )
         .unwrap(),
-      )
-      .unwrap();
+      );
     let (supervisor, _entropy, _sessions) = supervisor_over(
       reference.clone() as Arc<dyn crate::provider::StorageFactory>,
       config,
@@ -1480,8 +1478,7 @@ mod tests {
           std::time::Duration::from_secs(2),
         )
         .unwrap(),
-      )
-      .unwrap();
+      );
     install_dialable_member(
       &reference,
       101,
@@ -1543,8 +1540,7 @@ mod tests {
           std::time::Duration::from_secs(2),
         )
         .unwrap(),
-      )
-      .unwrap();
+      );
     // The member's published order: the refusing wss endpoint first, the
     // never-observed panicwire endpoint second.
     let (refused_port, refused_holder) = refusing_peer().await;

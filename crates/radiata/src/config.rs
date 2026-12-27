@@ -58,6 +58,15 @@ impl ZeroCheck for Duration {
   }
 }
 
+/// Validates a Tokio permit count: nonzero and at most `MAX_PERMITS`.
+fn permits_checked(value: usize, name: &'static str) -> Result<()> {
+  value.zero_checked(name)?;
+  if value > tokio::sync::Semaphore::MAX_PERMITS {
+    return Err(Error::invalid_input(name));
+  }
+  Ok(())
+}
+
 /// The node configuration: every knob is a plain value, clonable so one
 /// construction site can share a calibrated config across nodes or retry
 /// a start without rebuilding it.
@@ -193,9 +202,9 @@ impl NodeConfig {
   /// Sets the recovery policy: fan-out, initial backoff, and maximum
   /// backoff for the any-one-route healing plane. A purely self-side
   /// cadence: peers observe dials, never the policy.
-  pub fn with_recovery_policy(mut self, value: RecoveryConfig) -> Result<Self> {
+  pub fn with_recovery_policy(mut self, value: RecoveryConfig) -> Self {
     self.recovery = value;
-    Ok(self)
+    self
   }
 
   /// Sets the session queue limits: the outbound frame queue's message
@@ -203,7 +212,7 @@ impl NodeConfig {
   /// budget. Local memory and backpressure only: it never crosses the
   /// wire, so per-device scaling is safe (both nonzero).
   pub fn with_session_queue_limits(mut self, messages: usize, bytes: usize) -> Result<Self> {
-    messages.zero_checked("session queue messages")?;
+    permits_checked(messages, "session queue messages")?;
     bytes.zero_checked("session queue bytes")?;
     self.session_queue_messages = messages;
     self.session_queue_bytes = bytes;
@@ -278,9 +287,9 @@ impl NodeConfig {
   /// route traces, terminal records, and their retention. Purely local
   /// diagnostics: it never crosses the wire, so shrinking it per
   /// device is safe (the cost is only diagnostic depth).
-  pub fn with_trace_metadata_limits(mut self, value: TraceMetadataLimits) -> Result<Self> {
+  pub fn with_trace_metadata_limits(mut self, value: TraceMetadataLimits) -> Self {
     self.trace_metadata_limits = value;
-    Ok(self)
+    self
   }
 
   /// Selects the node's next-hop routing policy tag: when a routed
@@ -374,8 +383,8 @@ impl NodeConfig {
   /// The extension channel's budget is configured separately with
   /// [`NodeConfig::with_task_reconcile_extension_slots`].
   pub fn with_task_reconcile_slots(mut self, local: usize, network: usize) -> Result<Self> {
-    local.zero_checked("local task reconcile slots")?;
-    network.zero_checked("network task reconcile slots")?;
+    permits_checked(local, "local task reconcile slots")?;
+    permits_checked(network, "network task reconcile slots")?;
     self.task_reconcile_local_slots = local;
     self.task_reconcile_network_slots = network;
     Ok(self)
@@ -387,7 +396,7 @@ impl NodeConfig {
   /// local capacity its own child operations need. Purely local
   /// admission, never peer-visible; the value must be nonzero.
   pub fn with_task_reconcile_extension_slots(mut self, extension: usize) -> Result<Self> {
-    extension.zero_checked("extension task reconcile slots")?;
+    permits_checked(extension, "extension task reconcile slots")?;
     self.task_reconcile_extension_slots = extension;
     Ok(self)
   }
@@ -401,7 +410,7 @@ impl NodeConfig {
   /// nonzero. Completed controller passes stay observable through the
   /// task surface's bounded terminal history.
   pub fn with_task_reconcile_controller_slots(mut self, controller: usize) -> Result<Self> {
-    controller.zero_checked("controller task reconcile slots")?;
+    permits_checked(controller, "controller task reconcile slots")?;
     self.task_reconcile_controller_slots = controller;
     Ok(self)
   }
@@ -1176,6 +1185,50 @@ mod tests {
         .unwrap_err();
       assert_eq!(error.kind(), ErrorKind::InvalidInput);
     }
+  }
+
+  /// Permit counts reject zero and values above `MAX_PERMITS`; bytes do not.
+  #[test]
+  fn permit_counts_refuse_zero_and_above_tokio_ceiling_but_bytes_do_not() {
+    let ceiling = tokio::sync::Semaphore::MAX_PERMITS;
+    for error in [
+      NodeConfig::new()
+        .with_session_queue_limits(0, 1)
+        .unwrap_err(),
+      NodeConfig::new()
+        .with_session_queue_limits(1, 0)
+        .unwrap_err(),
+      NodeConfig::new()
+        .with_session_queue_limits(ceiling + 1, 1)
+        .unwrap_err(),
+      NodeConfig::new()
+        .with_task_reconcile_slots(ceiling + 1, 1)
+        .unwrap_err(),
+      NodeConfig::new()
+        .with_task_reconcile_slots(1, ceiling + 1)
+        .unwrap_err(),
+      NodeConfig::new()
+        .with_task_reconcile_extension_slots(ceiling + 1)
+        .unwrap_err(),
+      NodeConfig::new()
+        .with_task_reconcile_controller_slots(0)
+        .unwrap_err(),
+      NodeConfig::new()
+        .with_task_reconcile_controller_slots(ceiling + 1)
+        .unwrap_err(),
+    ] {
+      assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+    assert!(
+      NodeConfig::new()
+        .with_session_queue_limits(ceiling, 1)
+        .is_ok()
+    );
+    assert!(
+      NodeConfig::new()
+        .with_session_queue_limits(1, ceiling + 1)
+        .is_ok()
+    );
   }
 
   /// The recovery backoff pair is second-granular: the controller's

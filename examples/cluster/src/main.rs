@@ -102,7 +102,7 @@ async fn main() {
     .register_protocol(
       ProtocolDefinition::new(
         ProtocolTag::parse("radiata.woooo.tech/protocols/probe").unwrap(),
-        radiata::FeatureTag::parse("radiata.woooo.tech/features/session-core").unwrap(),
+        radiata::FeatureTag::SESSION_CORE,
       ),
       Arc::new(probe),
     )

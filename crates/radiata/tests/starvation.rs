@@ -584,9 +584,7 @@ async fn reads_and_packets_flow_while_a_retention_sweep_wedges_on_slow_storage()
   ))));
   let trace_limits =
     radiata::TraceMetadataLimits::new(1_024, 1_024, Duration::from_secs(1)).unwrap();
-  let slow_config = NodeConfig::new()
-    .with_trace_metadata_limits(trace_limits)
-    .unwrap();
+  let slow_config = NodeConfig::new().with_trace_metadata_limits(trace_limits);
   let probe = start_over(
     21,
     Arc::clone(&slow) as Arc<dyn StorageFactory>,
