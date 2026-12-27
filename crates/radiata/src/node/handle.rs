@@ -93,13 +93,12 @@ impl NodeHandle {
     ))
   }
 
-  /// Subscribes to this node's member-set revision. The revision is
-  /// value-based state: a watcher created before an action observes every
-  /// later change, and a watcher created after it reads the current
-  /// revision immediately. Await `MemberRevision::changed` after driving
-  /// an operation.
+  /// Subscribes at this node's current member-set revision. Subscribe
+  /// before driving an operation, then await [`MemberRevision::changed`]
+  /// for the latest revision since subscription. Earlier changes are
+  /// reflected in [`MemberRevision::current`] but do not wake the wait.
   pub fn member_revision(&self) -> MemberRevision {
-    self.member_revision.clone()
+    self.member_revision.subscribe()
   }
 }
 

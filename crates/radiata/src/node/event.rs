@@ -2,6 +2,7 @@ use std::{
   any::{Any, TypeId},
   collections::{BTreeMap, HashMap},
   mem,
+  panic::{AssertUnwindSafe, catch_unwind},
   pin::Pin,
   sync::{Arc, Mutex, MutexGuard},
   task::{Context, Poll},
@@ -94,15 +95,17 @@ pub struct EventSubscription<E: Event> {
   state: SubscriptionState<E>,
 }
 
-/// The subscription's receive state: the channel receiver either sits
-/// idle, or is checked out into one in-flight receive future while a
-/// `Stream` poll is pending. Checking the receiver out keeps the
-/// `Stream` impl free of any additional dependency while `recv`,
-/// `try_recv`, and `poll_next` share one channel position.
 enum SubscriptionState<E: Event> {
   Idle(broadcast::Receiver<E>),
-  InFlight(PendingReceive<E>),
+  InFlight(PendingReceive<E>, ReceiveOwner),
   Terminated,
+}
+
+/// Only the last poll registered a waker. A `recv` still pending when
+/// `try_recv` gains exclusive access was cancelled; a stream poll was not.
+enum ReceiveOwner {
+  Recv,
+  Stream,
 }
 
 type RawReceive<E> = Result<E, broadcast::error::RecvError>;
@@ -122,46 +125,48 @@ fn map_receive<E: Event>(raw: RawReceive<E>) -> (EventReceive<E>, bool) {
 }
 
 impl<E: Event> EventSubscription<E> {
-  /// Parks the receive future on the subscription and hands it out: an
-  /// idle receiver is checked out into a fresh receive future, and an
-  /// already-parked one stays where it is, so a cancelled caller leaves
-  /// the receiver owned by the subscription. `None` once the
-  /// subscription is terminal.
-  fn park(&mut self) -> Option<&mut PendingReceive<E>> {
-    let state = mem::replace(&mut self.state, SubscriptionState::Terminated);
-    self.state = match state {
-      SubscriptionState::Terminated => return None,
-      SubscriptionState::Idle(mut receiver) => {
-        SubscriptionState::InFlight(Box::pin(async move { (receiver.recv().await, receiver) }))
+  fn poll_receive(
+    &mut self, cx: &mut Context<'_>, owner: ReceiveOwner,
+  ) -> Poll<Option<EventReceive<E>>> {
+    let mut pending: PendingReceive<E> =
+      match mem::replace(&mut self.state, SubscriptionState::Terminated) {
+        SubscriptionState::Terminated => return Poll::Ready(None),
+        SubscriptionState::Idle(mut receiver) => {
+          Box::pin(async move { (receiver.recv().await, receiver) })
+        }
+        SubscriptionState::InFlight(pending, _) => pending,
+      };
+    match pending.as_mut().poll(cx) {
+      Poll::Pending => {
+        self.state = SubscriptionState::InFlight(pending, owner);
+        Poll::Pending
       }
-      SubscriptionState::InFlight(pending) => SubscriptionState::InFlight(pending),
-    };
-    match &mut self.state {
-      SubscriptionState::InFlight(pending) => Some(pending),
-      // The state was just parked as `InFlight`; a terminal subscription
-      // has no future to hand out.
-      _ => None,
+      Poll::Ready((raw, receiver)) => {
+        let (item, terminated) = map_receive(raw);
+        if !terminated {
+          self.state = SubscriptionState::Idle(receiver);
+        }
+        Poll::Ready(Some(item))
+      }
     }
   }
 
   pub async fn recv(&mut self) -> Result<EventReceive<E>> {
-    // The receive future is parked on `self` before awaiting, so a
-    // cancelled `recv` leaves the receiver owned by the subscription;
-    // dropping it with this future's frame would silently terminate
-    // every later receive.
-    let (raw, receiver) = {
-      let Some(pending) = self.park() else {
-        return Ok(EventReceive::Closed);
-      };
-      pending.as_mut().await
-    };
-    let (item, terminated) = map_receive(raw);
-    self.state = if terminated {
-      SubscriptionState::Terminated
-    } else {
-      SubscriptionState::Idle(receiver)
-    };
-    Ok(item)
+    // Borrow an idle receiver directly: cancelling the wait unregisters
+    // its waker and leaves the channel position available to `try_recv`.
+    if let SubscriptionState::Idle(receiver) = &mut self.state {
+      let (item, terminated) = map_receive(receiver.recv().await);
+      if terminated {
+        self.state = SubscriptionState::Terminated;
+      }
+      return Ok(item);
+    }
+    // Resume a receive already parked by the stream view.
+    Ok(
+      std::future::poll_fn(|cx| self.poll_receive(cx, ReceiveOwner::Recv))
+        .await
+        .unwrap_or(EventReceive::Closed),
+    )
   }
 
   /// The non-blocking receive. `Empty` is poll-level pending: while a
@@ -169,33 +174,25 @@ impl<E: Event> EventSubscription<E> {
   /// leaves the parked receive (and the waker it registered) untouched,
   /// so the stream's owner still wakes on the next event.
   pub fn try_recv(&mut self) -> Result<EventReceive<E>> {
-    let state = mem::replace(&mut self.state, SubscriptionState::Terminated);
-    match state {
+    match &mut self.state {
       SubscriptionState::Terminated => Ok(EventReceive::Closed),
-      SubscriptionState::Idle(mut receiver) => {
-        let (item, terminated) = match receiver.try_recv() {
-          Ok(event) => (EventReceive::Item(event), false),
-          Err(broadcast::error::TryRecvError::Empty) => (EventReceive::Empty, false),
-          Err(broadcast::error::TryRecvError::Lagged(missed)) => {
-            (EventReceive::Lagged { missed }, false)
-          }
-          Err(broadcast::error::TryRecvError::Closed) => (EventReceive::Closed, true),
-        };
-        self.state = if terminated {
-          SubscriptionState::Terminated
-        } else {
-          SubscriptionState::Idle(receiver)
-        };
-        Ok(item)
-      }
-      SubscriptionState::InFlight(pending) => {
-        // A pending stream poll owns the channel position AND the waker
-        // it registered: polling the parked future here would re-register
-        // this call's waker and the stream's owner would never be woken.
-        // Report the poll-level empty and leave the parked future alone;
-        // the next `poll_next` (or `recv`) delivers whatever arrived.
-        self.state = SubscriptionState::InFlight(pending);
-        Ok(EventReceive::Empty)
+      SubscriptionState::Idle(receiver) => match receiver.try_recv() {
+        Ok(event) => Ok(EventReceive::Item(event)),
+        Err(broadcast::error::TryRecvError::Empty) => Ok(EventReceive::Empty),
+        Err(broadcast::error::TryRecvError::Lagged(missed)) => Ok(EventReceive::Lagged { missed }),
+        Err(broadcast::error::TryRecvError::Closed) => {
+          self.state = SubscriptionState::Terminated;
+          Ok(EventReceive::Closed)
+        }
+      },
+      SubscriptionState::InFlight(_, ReceiveOwner::Stream) => Ok(EventReceive::Empty),
+      SubscriptionState::InFlight(_, ReceiveOwner::Recv) => {
+        use futures_util::FutureExt;
+
+        self
+          .recv()
+          .now_or_never()
+          .unwrap_or(Ok(EventReceive::Empty))
       }
     }
   }
@@ -218,21 +215,7 @@ impl<E: Event> futures_core::Stream for EventSubscription<E> {
   type Item = EventReceive<E>;
 
   fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-    let Some(pending) = self.park() else {
-      return Poll::Ready(None);
-    };
-    match pending.as_mut().poll(cx) {
-      Poll::Pending => Poll::Pending,
-      Poll::Ready((raw, receiver)) => {
-        let (item, terminated) = map_receive(raw);
-        self.state = if terminated {
-          SubscriptionState::Terminated
-        } else {
-          SubscriptionState::Idle(receiver)
-        };
-        Poll::Ready(Some(item))
-      }
-    }
+    self.poll_receive(cx, ReceiveOwner::Stream)
   }
 }
 
@@ -305,19 +288,39 @@ impl EventHub {
     let Some(entries) = subscribers.get_mut(&TypeId::of::<E>()) else {
       return;
     };
-    for entry in entries.iter() {
-      if let Some(subscriber) = entry.downcast_ref::<Arc<TypedSender<E>>>()
-        && subscriber
-          .predicate
-          .as_ref()
-          .is_none_or(|predicate| predicate.admits_event(&event))
+    let recipients = Self::recipients::<E>(entries);
+    drop(subscribers);
+    Self::deliver(recipients, event);
+  }
+
+  fn recipients<E: Event>(
+    entries: &mut Vec<Box<dyn Any + Send + Sync>>,
+  ) -> Vec<Arc<TypedSender<E>>> {
+    Self::prune::<E>(entries);
+    entries
+      .iter()
+      .filter_map(|entry| entry.downcast_ref::<Arc<TypedSender<E>>>().cloned())
+      .collect()
+  }
+
+  /// Sending wakes user futures synchronously. Never hold the subscriber
+  /// map across that boundary or let one waker unwind the publishing task.
+  fn deliver<E: Event>(recipients: Vec<Arc<TypedSender<E>>>, event: E) {
+    for subscriber in recipients {
+      if subscriber
+        .predicate
+        .as_ref()
+        .is_none_or(|predicate| predicate.admits_event(&event))
       {
-        // A send error means this channel has no active receivers; the
-        // transient event is gone and the next retain prunes the sender.
-        let _ = subscriber.sender.send(event.clone());
+        let item = event.clone();
+        if catch_unwind(AssertUnwindSafe(|| subscriber.sender.send(item))).is_err() {
+          tracing::warn!(
+            event = std::any::type_name::<E>(),
+            "event subscriber panicked on wake"
+          );
+        }
       }
     }
-    Self::prune::<E>(entries);
   }
 
   /// Drops senders whose subscribers have all gone away.
@@ -340,14 +343,9 @@ impl EventHub {
     let Some(entries) = subscribers.get_mut(tag) else {
       return;
     };
-    for entry in entries.iter() {
-      if let Some(subscriber) = entry.downcast_ref::<Arc<TypedSender<TaggedEvent>>>() {
-        // A send error means this channel has no active receivers; the
-        // transient event is gone and the next retain prunes the sender.
-        let _ = subscriber.sender.send(event.clone());
-      }
-    }
-    Self::prune::<TaggedEvent>(entries);
+    let recipients = Self::recipients::<TaggedEvent>(entries);
+    drop(subscribers);
+    Self::deliver(recipients, event);
   }
 
   /// Subscribes to one tag's channel with an independent bounded channel
@@ -467,43 +465,58 @@ mod tests {
     ));
   }
 
-  /// Cancelling a pending `recv` must not destroy the subscription: the
-  /// receiver stays parked on the subscription, a later `recv` observes events
-  /// sent after the cancellation, and the terminal close is still delivered
-  /// exactly once.
   #[tokio::test]
   async fn event_subscription_recv_survives_cancellation() {
-    let options = EventOptions::new().capacity(2).unwrap();
-    let (sender, mut subscription) = event_channel::<TestEvent>(options);
+    use futures_util::FutureExt;
 
-    // No event yet: the receive parks, and the timeout cancels it.
-    let cancelled =
-      tokio::time::timeout(std::time::Duration::from_millis(20), subscription.recv()).await;
-    assert!(cancelled.is_err(), "recv completed without any event");
-
-    // The cancelled receive must not have consumed or dropped the
-    // receiver: events sent afterwards are still observed.
+    let (sender, mut subscription) = event_channel::<TestEvent>(EventOptions::new());
+    assert!(subscription.recv().now_or_never().is_none());
+    assert!(matches!(
+      subscription.try_recv().unwrap(),
+      EventReceive::Empty
+    ));
     sender.send(TestEvent(7)).unwrap();
     assert!(matches!(
-      subscription.recv().await.unwrap(),
+      subscription.try_recv().unwrap(),
       EventReceive::Item(TestEvent(7))
     ));
 
-    // A second cancelled receive parks again; the stream view then keeps
-    // working from the same channel position.
-    let cancelled =
-      tokio::time::timeout(std::time::Duration::from_millis(20), subscription.recv()).await;
-    assert!(cancelled.is_err(), "recv completed without any event");
+    assert!(subscription.recv().now_or_never().is_none());
     sender.send(TestEvent(9)).unwrap();
     assert!(matches!(
       subscription.recv().await.unwrap(),
       EventReceive::Item(TestEvent(9))
     ));
 
+    assert!(subscription.recv().now_or_never().is_none());
     drop(sender);
     assert!(matches!(
-      subscription.recv().await.unwrap(),
+      subscription.try_recv().unwrap(),
       EventReceive::Closed
+    ));
+  }
+
+  #[tokio::test]
+  async fn try_recv_after_cancelling_a_recv_that_resumed_a_stream_poll() {
+    use futures_util::{FutureExt, StreamExt};
+
+    let options = EventOptions::new().capacity(1).unwrap();
+    let (sender, mut subscription) = event_channel::<TestEvent>(options);
+    assert!(subscription.next().now_or_never().is_none());
+    assert!(subscription.recv().now_or_never().is_none());
+    assert!(matches!(
+      subscription.try_recv().unwrap(),
+      EventReceive::Empty
+    ));
+    sender.send(TestEvent(1)).unwrap();
+    sender.send(TestEvent(2)).unwrap();
+    assert!(matches!(
+      subscription.try_recv().unwrap(),
+      EventReceive::Lagged { missed: 1 }
+    ));
+    assert!(matches!(
+      subscription.next().await,
+      Some(EventReceive::Item(TestEvent(2)))
     ));
   }
 
@@ -585,6 +598,10 @@ mod tests {
       recorder.0.load(Ordering::SeqCst),
       "try_recv replaced the waker the pending stream poll registered"
     );
+    assert!(matches!(
+      subscription.try_recv().unwrap(),
+      EventReceive::Empty
+    ));
     assert!(matches!(
       futures_core::Stream::poll_next(subscription.as_mut(), &mut context),
       std::task::Poll::Ready(Some(EventReceive::Item(TestEvent(1))))

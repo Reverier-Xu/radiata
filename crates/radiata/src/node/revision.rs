@@ -51,22 +51,55 @@ impl MemberRevision {
     Self { revision }
   }
 
+  /// Start at the current revision, not the handle's last seen revision.
+  pub(super) fn subscribe(&self) -> Self {
+    let mut revision = self.revision.clone();
+    revision.mark_unchanged();
+    Self::new(revision)
+  }
+
   /// The current member-set revision. Compare before and after an action
   /// to detect that this node observed a change at all.
   pub fn current(&self) -> u64 {
     *self.revision.borrow()
   }
 
-  /// Waits for the next member-set change and returns the new revision.
+  /// Returns the latest revision after a change since subscription or
+  /// the previous successful wait. Multiple changes can coalesce.
   /// Fails with `ShuttingDown` once the node (and every sender) is gone.
-  /// The wait is value-based: bumps that fire between the action and
-  /// this call are captured, never lost.
   pub async fn changed(&mut self) -> Result<u64> {
     self
       .revision
       .changed()
       .await
-      .map(|()| *self.revision.borrow())
+      .map(|()| *self.revision.borrow_and_update())
       .map_err(|_| Error::shutting_down("member revision"))
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use futures_util::FutureExt;
+  use tokio::sync::watch;
+
+  use super::{MemberRevision, MemberRevisionSignal};
+
+  #[tokio::test]
+  async fn member_revision_subscription_starts_at_the_current_revision() {
+    let (sender, receiver) = watch::channel(0);
+    let signal = MemberRevisionSignal::new(sender);
+    let handle_revision = MemberRevision::new(receiver);
+    let mut early = handle_revision.subscribe();
+    signal.bump();
+    let mut late = handle_revision.subscribe();
+
+    assert_eq!(late.current(), 1);
+    assert!(late.changed().now_or_never().is_none());
+    assert_eq!(early.changed().await.unwrap(), 1);
+
+    signal.bump();
+    signal.bump();
+    assert_eq!(late.changed().await.unwrap(), 3);
+    assert!(late.changed().now_or_never().is_none());
   }
 }
