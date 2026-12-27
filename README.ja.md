@@ -1,0 +1,54 @@
+# radiata
+
+[English](README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · **日本語**
+
+radiata は、ピアツーピアのアプリケーションを開発するための Rust ライブラリです。ノード同士が相互に認証し、メンバー情報や共有リソースを同期します。バイトストリームは相手に直接送ることも、ほかのメンバーを経由して送ることもできます。
+
+データの扱いはアプリケーションが決めます。たとえばチャットアプリなら、連絡先を共有リソースとして同期し、メッセージは 1 件ずつストリームで送信できます。相手がストリームの受け入れを承認しても、メッセージを保存したとは限りません。受信確認や再送はアプリケーション側で行います。
+
+## クイックスタート
+
+Rust 1.100 以降が必要です。radiata はまだ crates.io で公開していないため、Git から直接追加してください。
+
+```sh
+cargo new radiata-demo
+cd radiata-demo
+cargo add radiata --git https://github.com/Reverier-Xu/radiata
+cargo add tokio --features macros,rt-multi-thread
+```
+
+`src/main.rs` を次のコードに置き換えます。この例では、手元のマシンで 2 つのノードを起動します。最初のノードはループバックアドレスの空きポートで接続を待ち受け、参加用の認証情報を発行します。もう一方のノードは、その認証情報を使って TLS 経由でクラスタに参加します。
+
+```rust
+use radiata::{Endpoint, NodeBuilder, Result, adapters::redb_store};
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let alice = NodeBuilder::new(redb_store("alice.redb".into())).start().await?;
+    let bob = NodeBuilder::new(redb_store("bob.redb".into())).start().await?;
+
+    let listen = alice.listeners().create(Endpoint::parse("tls://127.0.0.1:0")?).await?;
+    let endpoint = listen.wait().await?.endpoint().clone();
+    let invite = alice.credentials().issue().await?.wait().await?;
+
+    let join = bob.join(endpoint, invite.into_credential()).await?;
+    let joined = join.wait().await?;
+    assert_eq!(joined.peer(), alice.local_node().await?.node_id());
+
+    bob.shutdown().await?;
+    alice.shutdown().await?;
+    Ok(())
+}
+```
+
+`cargo run` を実行してください。プログラムは接続先のノード ID を確認し、成功すると何も出力せずに終了します。各ノードは自身の識別情報とメタデータを別々の `.redb` ファイルに保存します。ファイルは安全に保管し、参加用の認証情報は信頼できる相手だけに渡してください。本番環境では redb を使用してください。`memory_store()` はデバッグとテスト専用です。
+
+- [チャットの例](examples/chat/) — グループ、ダイレクトメッセージ、オフラインキュー、既読通知。
+- [クラスタの例](examples/cluster/) — ノードの参加、離脱、障害からの復旧。
+- このリポジトリをクローンし、ルートディレクトリで `cargo doc -p radiata --no-deps --open` を実行すると、API リファレンスと統合ガイド `radiata::guide` を参照できます。
+
+## 謝辞
+
+作者は [Reverier-Xu](https://github.com/Reverier-Xu) です。[Tokio](https://tokio.rs/)、[rustls](https://github.com/rustls/rustls)、[redb](https://github.com/cberner/redb)、[sched](https://crates.io/crates/sched) をはじめ、[依存ライブラリ](crates/radiata/Cargo.toml)を保守してくださる皆さまに感謝します。
+
+ライセンスは [GPL-2.0-only](LICENSE) です。

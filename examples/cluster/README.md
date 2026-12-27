@@ -1,55 +1,28 @@
-# radiata cluster example
+# A radiata cluster
 
-A governance-flavored cluster built on the radiata library: nodes merge
-through join credentials, page their member descriptors and trust
-bindings to every peer, and expose the cluster's health over HTTP. The
-example is written from an external consumer's perspective — it touches
-only the public facade — and its container-level e2e suites
-(`test_cluster.py`, `test_governance.py`, `test_lifecycle.py`) are the
-delivery evidence the library relies on.
+This example starts nine nodes and exposes cluster operations over HTTP. The test harness joins nodes through a bootstrap member, builds a ring with extra links, and exercises routing and recovery.
 
-## What it demonstrates
+## Run locally
 
-- **Join**: one HTTP call merges through any live member
-  (`IssueMergeCredential` at the operator side; credential-authorized
-  admission at the receiving side).
-- **Send**: routed packets over the data channel; direct delivery to a
-  connected destination, relayed through a registered next-hop policy
-  otherwise.
-- **Leave**: `LeaveCluster` with identity replacement and core-metadata
-  deletion; the leave record propagates as terminal evidence.
+Run these commands from `examples/cluster/` with Bash, Podman, curl, and Python 3.10 or newer. Keep the example HTTP ports on a trusted test network: the API can issue credentials and change cluster membership.
 
-## How to integrate with the library
-
-The task-oriented integration guide lives in the crate root docs:
-`radiata::guide` (run `cargo doc --open` on the library crate). It
-covers the resource-version round trip, the any-one-route connectivity
-contract, and the `RouteNextHop` / `PacketConsumer` / `KeyProvider`
-extension points — the same ones wired in `src/http.rs` and
-`src/keys.rs` here.
-
-## Run
-
-```bash
-./up.sh && python3 test_cluster.py       # baseline cluster scenarios
-./up.sh && python3 test_governance.py    # credential governance matrix
-./up.sh && python3 test_lifecycle.py     # leave / revoke / cleanup
+```sh
+./up.sh
+curl http://127.0.0.1:18081/status
+python3 test_cluster.py
 ./down.sh
 ```
 
-## SLO evaluation
+The nodes expose HTTP ports `18081`–`18089`. `up.sh` starts the processes; the Python tests drive the joins. See [node setup](src/main.rs) and [the HTTP handlers](src/http.rs) for the radiata calls behind each operation.
 
-`test_slo.py` measures the library's service deadlines through this
-example's public HTTP facade: five strata (admission, direct-packet,
-routed-packet, node-metadata, resource-metadata) x five runs x five
-samples, every sample bounded by the 10-second decision deadline, raw
-wall-clock windows recorded with no post-start exclusions. With
-`SLO=1 ./up.sh` the image builds with the library's `audit` feature and
-each container is tailed into `.run/logs/n<i>.log`; the harness then
-asserts the semantic path events (descriptor installed, resource pass
-settled, journal resolved) appear in the node logs — state and path
-evidence together. The report lands in `slo-report.json`.
+## Other scenarios
 
-```bash
-SLO=1 ./up.sh && python3 test_slo.py && ./down.sh
-```
+Start a fresh cluster for each suite and run `./down.sh` afterwards.
+
+| Start | Run | What it covers |
+| --- | --- | --- |
+| `./up.sh` | `python3 test_governance.py` | Resource queries, conditional removal, revocation, and cleanup |
+| `./up.sh` | `python3 test_lifecycle.py` | Joining two clusters, leaving, rejoining, and recovering from partitions |
+| `SLO=1 ./up.sh` | `python3 test_slo.py` | Admission, packet delivery, and metadata convergence times |
+
+`SLO=1` enables the `audit` feature and captures node logs under `.run/logs/`. The timing suite checks those logs alongside elapsed times and writes `slo-report.json`.

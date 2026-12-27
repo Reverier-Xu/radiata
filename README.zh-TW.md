@@ -1,0 +1,54 @@
+# radiata
+
+[English](README.md) · [简体中文](README.zh-CN.md) · **繁體中文** · [日本語](README.ja.md)
+
+radiata 是一套用來開發點對點應用程式的 Rust 函式庫。節點之間可以互相驗證身分、同步成員資訊和共享資源，也能直接傳輸位元組串流，或透過其他成員轉送。
+
+資料的意義由應用程式決定。舉例來說，聊天程式可以把通訊錄當作共享資源來同步，並透過串流傳送每一則訊息。接收端同意接收資料，不代表訊息已經儲存，因此回條和重試機制由應用程式處理。
+
+## 快速入門
+
+需要 Rust 1.100 或更新版本。radiata 尚未發佈至 crates.io，請直接從 Git 加入相依套件：
+
+```sh
+cargo new radiata-demo
+cd radiata-demo
+cargo add radiata --git https://github.com/Reverier-Xu/radiata
+cargo add tokio --features macros,rt-multi-thread
+```
+
+將 `src/main.rs` 的內容替換為以下程式碼。範例會在本機啟動兩個節點：第一個節點在回送位址上監聽一個可用的連接埠，並核發加入憑證；第二個節點使用這份憑證，透過 TLS 加入叢集。
+
+```rust
+use radiata::{Endpoint, NodeBuilder, Result, adapters::redb_store};
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let alice = NodeBuilder::new(redb_store("alice.redb".into())).start().await?;
+    let bob = NodeBuilder::new(redb_store("bob.redb".into())).start().await?;
+
+    let listen = alice.listeners().create(Endpoint::parse("tls://127.0.0.1:0")?).await?;
+    let endpoint = listen.wait().await?.endpoint().clone();
+    let invite = alice.credentials().issue().await?.wait().await?;
+
+    let join = bob.join(endpoint, invite.into_credential()).await?;
+    let joined = join.wait().await?;
+    assert_eq!(joined.peer(), alice.local_node().await?.node_id());
+
+    bob.shutdown().await?;
+    alice.shutdown().await?;
+    Ok(())
+}
+```
+
+執行 `cargo run`。程式會核對對方的身分，成功後正常結束，不會輸出訊息。每個節點都將身分和中繼資料儲存在各自的 `.redb` 檔案中。請妥善保管這些檔案，並只將加入憑證交給可信任的節點。正式環境請使用 redb，`memory_store()` 僅供除錯和測試。
+
+- [聊天範例](examples/chat/)：群組、私訊、離線佇列和已讀回條。
+- [叢集範例](examples/cluster/)：節點加入、離開和故障復原。
+- 在本機的專案根目錄執行 `cargo doc -p radiata --no-deps --open`，即可查看 API 參考文件和 `radiata::guide` 整合指南。
+
+## 致謝
+
+由 [Reverier-Xu](https://github.com/Reverier-Xu) 建立。感謝 [Tokio](https://tokio.rs/)、[rustls](https://github.com/rustls/rustls)、[redb](https://github.com/cberner/redb)、[sched](https://crates.io/crates/sched) 以及[其他相依套件](crates/radiata/Cargo.toml)的維護者。
+
+本專案採用 [GPL-2.0-only](LICENSE) 授權條款。
