@@ -464,38 +464,29 @@ async fn resume_identity_creation(
   store: Arc<MetadataStore>, keys: &Arc<dyn KeyProvider>, entropy: &dyn Entropy,
   stored: StoreValue, intent: KeyCreationIntent, signature_algorithm: SignatureAlgorithmId,
 ) -> Result<LocalIdentityContext> {
-  let created = match keys.reconcile_create(intent.operation()).await? {
-    KeyCreateState::Present(created) => {
-      verify_provider_key(keys, created.handle(), created.public_key()).await?;
-      if created.public_key().algorithm() != &signature_algorithm {
-        return Err(Error::provider(
-          ProviderErrorKind::Internal,
-          ProviderErrorContext::KeyPublicKey,
-        ));
-      }
-      created
-    }
-    KeyCreateState::Absent => {
-      create_key_exact(keys, intent.operation(), &signature_algorithm).await?
-    }
-    KeyCreateState::Unknown => {
-      return Err(Error::provider(
-        ProviderErrorKind::CommitUnknown,
-        ProviderErrorContext::KeyReconcile,
-      ));
-    }
-  };
+  let created = resume_key_creation(keys, intent.operation(), &signature_algorithm).await?;
   finalize_identity(store, keys.clone(), entropy, intent, stored, created).await
+}
+
+/// Recovery and leave may mint only after proving the operation absent.
+pub(super) async fn resume_key_creation(
+  keys: &Arc<dyn KeyProvider>, operation: &KeyOperationId, algorithm: &SignatureAlgorithmId,
+) -> Result<CreatedKey> {
+  match keys.reconcile_create(operation).await? {
+    KeyCreateState::Present(created) => accept_created_key(keys, algorithm, created).await,
+    KeyCreateState::Absent => create_key_exact(keys, operation, algorithm).await,
+    KeyCreateState::Unknown => Err(Error::provider(
+      ProviderErrorKind::CommitUnknown,
+      ProviderErrorContext::KeyReconcile,
+    )),
+  }
 }
 
 async fn create_key_exact(
   keys: &Arc<dyn KeyProvider>, operation: &KeyOperationId, algorithm: &SignatureAlgorithmId,
 ) -> Result<CreatedKey> {
   match keys.create(operation, algorithm.clone()).await? {
-    KeyCreateState::Present(created) => {
-      verify_provider_key(keys, created.handle(), created.public_key()).await?;
-      Ok(created)
-    }
+    KeyCreateState::Present(created) => accept_created_key(keys, algorithm, created).await,
     KeyCreateState::Absent => Err(Error::not_ready("local identity key create")),
     KeyCreateState::Unknown => Err(Error::provider(
       ProviderErrorKind::CommitUnknown,
@@ -504,11 +495,22 @@ async fn create_key_exact(
   }
 }
 
-/// Verifies that the provider returns exactly `expected` for `handle`.
-/// Shared by the lifecycle create paths and the leave replacement-key
-/// resume (both reconciliation arms must catch a provider that hands
-/// back a different key for the same handle).
-pub(crate) async fn verify_provider_key(
+/// A provider may consistently report a key for the wrong algorithm.
+/// Check both the requested scheme and the binding before installation.
+async fn accept_created_key(
+  keys: &Arc<dyn KeyProvider>, algorithm: &SignatureAlgorithmId, created: CreatedKey,
+) -> Result<CreatedKey> {
+  if created.public_key().algorithm() != algorithm {
+    return Err(Error::provider(
+      ProviderErrorKind::Internal,
+      ProviderErrorContext::KeyPublicKey,
+    ));
+  }
+  verify_provider_key(keys, created.handle(), created.public_key()).await?;
+  Ok(created)
+}
+
+async fn verify_provider_key(
   keys: &Arc<dyn KeyProvider>, handle: &KeyHandle, expected: &PublicKey,
 ) -> Result<()> {
   let provided = keys.public_key(handle).await?;
@@ -1116,6 +1118,40 @@ mod tests {
       assert_final_state(&reference, context.identity());
       assert_eq!(commit_calls(&reference), 3);
       assert_never_signed_or_deleted(&capable);
+    }
+  }
+
+  #[tokio::test]
+  async fn wrong_algorithm_is_rejected_on_both_create_and_recovery() {
+    let (reference, factory) = fresh_reference();
+    let requested = SignatureAlgorithmId::parse("testing.example/crypto/test").unwrap();
+    // This provider advertises the requested algorithm but consistently
+    // returns its built-in ML-DSA key, including for public_key(handle).
+    let keys = Arc::new(ScriptedKeys::with_capabilities(
+      KeyCapabilities::new()
+        .signature_algorithm(requested.clone())
+        .reconciliation(true)
+        .deletion(true),
+    ));
+    let entropy = SequenceEntropy::default();
+    for expected in [
+      KeyCall::Create(operation(2)),
+      KeyCall::ReconcileCreate(operation(2)),
+    ] {
+      let error = open_local_identity_with_crypto(
+        &factory,
+        Some(&keys.as_provider()),
+        &entropy,
+        RETENTION,
+        CryptoRegistry::builtin(),
+        requested.clone(),
+      )
+      .await
+      .unwrap_err();
+      assert_eq!(error.kind(), ErrorKind::Internal);
+      assert_eq!(keys.take_calls().first(), Some(&expected));
+      assert!(stored_local(&reference).is_none());
+      assert_eq!(stored_intents(&reference).len(), 1);
     }
   }
 

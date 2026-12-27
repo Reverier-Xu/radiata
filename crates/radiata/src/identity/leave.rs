@@ -32,14 +32,14 @@ use super::{
   deletion::delete_unreferenced_key,
   lifecycle::{
     CommitWithReconcile, LocalIdentityContext, commit_with_reconcile, discover_local_identity,
-    reconcile_unknown, verify_provider_key,
+    resume_key_creation,
   },
   records,
   records::{FLAT_RECORD_LIMITS, LocalIdentity, local_identity_key},
   signature::verify_strict,
 };
 use crate::{
-  CreatedKey, CryptoRegistry, Error, KeyCreateState, KeyHandle, KeyOperationId, LabelSet, NodeId,
+  CreatedKey, CryptoRegistry, Error, KeyHandle, KeyOperationId, LabelSet, NodeId,
   ProviderErrorContext, ProviderErrorKind, PublicKey, Result, Signature, StoreExpectation,
   StoreKey, StoreNamespace, StoreOperation, StoreValue, TaskOutput, TransactionId,
   api::Entropy,
@@ -217,6 +217,16 @@ canonical_record! {
 }
 
 impl LeaveIntent {
+  fn distinct_coordinates(&self) -> bool {
+    self.replacement_node != self.former_node && self.replacement_operation != self.former_operation
+  }
+
+  /// A new handle for the old public key is not a rotation, and a new
+  /// public key under the old handle cannot survive former-key deletion.
+  fn independent_key(&self, handle: &KeyHandle, key: &PublicKey) -> bool {
+    handle != &self.former_handle && key != &self.former_key
+  }
+
   fn former_handle(&self) -> &KeyHandle {
     &self.former_handle
   }
@@ -525,10 +535,11 @@ pub(crate) async fn discover_leave_intent(
   let Some(value) = snapshot.get(&namespace, &leave_key()).await? else {
     return Ok(None);
   };
-  Ok(Some((
-    value.clone(),
-    LeaveIntent::decode(&RowEnvelope::open(value.as_bytes())?)?,
-  )))
+  let intent = LeaveIntent::decode(&RowEnvelope::open(value.as_bytes())?)?;
+  if !intent.distinct_coordinates() {
+    return Err(super::lifecycle::discovery_corrupt());
+  }
+  Ok(Some((value, intent)))
 }
 
 /// The metadata namespaces wiped by a leave: every family declared with
@@ -609,34 +620,18 @@ async fn wipe_old_metadata(
 /// id; an indeterminate provider outcome blocks pending reconciliation and
 /// never duplicates the key.
 async fn replacement_key(keys: &Arc<dyn KeyProvider>, intent: &LeaveIntent) -> Result<CreatedKey> {
-  let algorithm = intent.former_key.algorithm().clone();
-  let created = match keys.reconcile_create(&intent.replacement_operation).await? {
-    KeyCreateState::Present(created) => created,
-    KeyCreateState::Absent => {
-      match keys
-        .create(&intent.replacement_operation, algorithm.clone())
-        .await?
-      {
-        KeyCreateState::Present(created) => created,
-        KeyCreateState::Absent => {
-          return Err(Error::not_ready("leave replacement key create"));
-        }
-        KeyCreateState::Unknown => {
-          return Err(reconcile_unknown());
-        }
-      }
-    }
-    KeyCreateState::Unknown => {
-      return Err(reconcile_unknown());
-    }
-  };
-  if created.public_key().algorithm() != &algorithm {
+  let created = resume_key_creation(
+    keys,
+    &intent.replacement_operation,
+    intent.former_key.algorithm(),
+  )
+  .await?;
+  if !intent.independent_key(created.handle(), created.public_key()) {
     return Err(Error::provider(
       ProviderErrorKind::Internal,
       ProviderErrorContext::KeyPublicKey,
     ));
   }
-  verify_provider_key(keys, created.handle(), created.public_key()).await?;
   Ok(created)
 }
 
@@ -663,7 +658,11 @@ async fn swap_identity(
       .map_err(|_| Error::invalid_input("local identity"))?,
   )
   .map_err(|_| Error::invalid_input("local identity"))?;
-  if former.node() != &intent.former_node {
+  if former.node() != &intent.former_node
+    || former.operation() != &intent.former_operation
+    || former.handle() != &intent.former_handle
+    || former.public_key() != &intent.former_key
+  {
     return Err(Error::conflict("leave identity swap"));
   }
   // The replacement handle must be provably fresh: a deletion intent or
@@ -740,9 +739,12 @@ pub(crate) async fn run_leave(
     // The swap has not committed yet: create the replacement key and swap.
     let created = replacement_key(keys, intent).await?;
     swap_identity(&permit, store, entropy, intent, &created).await?;
-  } else if identity.node() != &intent.replacement_node {
-    // The identity is neither the former nor the replacement: the store
-    // is inconsistent with the intent and fails closed as corrupt.
+  } else if identity.node() != &intent.replacement_node
+    || identity.operation() != &intent.replacement_operation
+    || !intent.independent_key(identity.handle(), identity.public_key())
+    || identity.public_key().algorithm() != intent.former_key.algorithm()
+  {
+    // On restart, prove the stored replacement is safe before the wipe.
     return Err(super::lifecycle::discovery_corrupt());
   }
   wipe_old_metadata(&permit, store, entropy).await?;
@@ -802,6 +804,9 @@ async fn begin_intent(
     replacement_node: NodeId::generate(entropy)?,
     replacement_operation: KeyOperationId::generate(entropy)?,
   };
+  if !intent.distinct_coordinates() {
+    return Err(Error::conflict("leave replacement coordinates"));
+  }
   let payload: Arc<[u8]> = Arc::from(intent.encode()?);
   // Losing the Absent expectation to an external writer is transient:
   // the bounded retries re-snapshot and re-prepare the same intent (the
@@ -1369,6 +1374,56 @@ mod tests {
     );
     assert!(!keys.has_handle(&former_handle));
     assert!(keys.has_handle(identity.handle()));
+  }
+
+  #[tokio::test]
+  async fn replacement_must_rotate_both_handle_and_key_before_swap_or_wipe() {
+    for reuse_handle in [true, false] {
+      let (keys, entropy, context) = open_store(&reference_factory()).await.unwrap();
+      let store = context.store();
+      seed_old_metadata(store, entropy.as_ref()).await.unwrap();
+      let former = context.identity();
+      let journal = super::journal_leave(&context, &keys.as_provider(), entropy.as_ref())
+        .await
+        .unwrap();
+      let (handle, signing) = if reuse_handle {
+        (
+          former.handle().clone(),
+          crate::identity::testing::scripted_signing(999),
+        )
+      } else {
+        (
+          crate::KeyHandle::from_provider_bytes(Arc::from(b"alias".as_slice())).unwrap(),
+          keys.signing_key(former.handle()),
+        )
+      };
+      keys.register_operation(&journal.intent.replacement_operation, &handle, signing);
+      let error = resume_if_pending(&context, &keys.as_provider(), entropy.as_ref())
+        .await
+        .unwrap_err();
+      assert_eq!(error.kind(), ErrorKind::Internal);
+      let snapshot = store.snapshot().await.unwrap();
+      let (_, identity) = lifecycle::discover_local_identity(snapshot.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+      assert_eq!(&identity, former);
+      for tag in wipe_namespaces() {
+        let namespace = crate::storage::families::namespace(tag).unwrap();
+        assert!(
+          snapshot
+            .get(
+              &namespace,
+              &crate::StoreKey::new(Arc::from(b"noise".as_slice()))
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+      }
+      assert!(discover_leave_intent(store).await.unwrap().is_some());
+      crate::identity::testing::assert_never_deleted(&keys);
+    }
   }
 
   /// An indeterminate provider create blocks the leave with

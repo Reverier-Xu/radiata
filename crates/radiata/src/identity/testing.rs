@@ -257,6 +257,21 @@ impl ScriptedKeys {
     *self.inner.reconcile_unknowns.lock().unwrap() = count;
   }
 
+  /// Installs an arbitrary operation binding for reconciliation tests,
+  /// including providers that alias handles or reuse signing material.
+  pub(crate) fn register_operation(
+    &self, operation: &KeyOperationId, handle: &KeyHandle, signing: ScriptedSigningKey,
+  ) {
+    let bytes = handle.expose_provider_handle().to_vec();
+    self
+      .inner
+      .operations
+      .lock()
+      .unwrap()
+      .insert(operation.clone(), bytes.clone());
+    self.inner.records.lock().unwrap().insert(bytes, signing);
+  }
+
   pub(crate) fn create_detached(&self, operation: &KeyOperationId) -> CreatedKey {
     self.inner.apply_create(operation)
   }

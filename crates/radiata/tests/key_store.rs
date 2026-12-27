@@ -151,16 +151,24 @@ async fn concurrent_creates_of_one_operation_yield_one_key() {
   let first_store = file_key_store(dir.path().to_path_buf());
   let second_store = file_key_store(dir.path().to_path_buf());
 
-  let (first, second) = tokio::join!(
-    first_store.create_key(&operation),
-    second_store.create_key(&operation),
-  );
-  let (first_key, second_key) = (
-    assert_present(first.unwrap()),
-    assert_present(second.unwrap()),
-  );
+  let runtime = tokio::runtime::Handle::current();
+  let start = std::sync::Barrier::new(2);
+  let [first_key, second_key] = std::thread::scope(|scope| {
+    let creators = [first_store, second_store].map(|store| {
+      let (runtime, start, operation) = (&runtime, &start, &operation);
+      scope.spawn(move || {
+        start.wait();
+        assert_present(runtime.block_on(store.create_key(operation)).unwrap())
+      })
+    });
+    creators.map(|creator| creator.join().unwrap())
+  });
   assert_eq!(&first_key.0, &second_key.0);
   assert_eq!(&first_key.1, &second_key.1);
+  assert_eq!(
+    first_key.1,
+    public_key_of(&read_seed(dir.path(), &first_key.0))
+  );
 
   let mut key_files = 0;
   let mut markers = 0;

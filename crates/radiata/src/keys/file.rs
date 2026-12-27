@@ -1,6 +1,11 @@
 //! The durable file-backed ML-DSA-65 key store behind
 //! [`crate::adapters::file_key_store`].
 //!
+//! All access is serialized by an advisory lock on a permanent file in
+//! the custody directory. All processes sharing the path must follow the
+//! same `.custody.lock` protocol on a filesystem supporting file locks;
+//! never remove or replace that file while a store is in use.
+//!
 //! One directory holds two artifact kinds per operation id: the key
 //! file `<handle-hex>.key` (the raw 32-byte ML-DSA-65 seed) and the intent
 //! marker `<handle-hex>.intent` (a content-fixed journal entry naming
@@ -17,9 +22,8 @@
 //! - create: the `mint` intent marker (fsync + directory barrier) before the
 //!   key file; the key file is created exclusive with its final permissions and
 //!   fsynced; the marker is removed only after the key file's own barrier. The
-//!   exclusive create is the idempotency primitive: across retries and
-//!   concurrent creators of one operation id, the first seed to reach the name
-//!   wins.
+//!   lock covers inspection, recovery, exclusive create and cleanup, so an
+//!   empty file can never be mistaken for a live writer's seed.
 //! - delete: the `delete` intent marker before removal, key file removal,
 //!   marker removal, each step separated by fsync + directory barrier, so
 //!   `reconcile_delete` classifies from evidence alone.
@@ -28,11 +32,11 @@
 
 use std::{
   fmt,
-  fs::{self, File},
+  fs::{self, File, TryLockError},
   io,
   io::Read as _,
   path::{Path, PathBuf},
-  time::{Duration, Instant},
+  time::Duration,
 };
 
 use tokio::time::sleep;
@@ -57,20 +61,10 @@ const INTENT_SUFFIX: &str = ".intent";
 const INTENT_MINT: &str = "radiata/key-intent/v1 mint\n";
 /// The delete marker, written durably before the key file is removed.
 const INTENT_DELETE: &str = "radiata/key-intent/v1 delete\n";
-/// How long a creator waits for an empty key artifact to grow before
-/// concluding its writer is dead and taking the operation over. Within
-/// one process the mint writes create and fill in one unawaited block,
-/// so only a dead foreign writer can hold this wait out.
-const EMPTY_ARTIFACT_WAIT: Duration = Duration::from_millis(50);
-/// Poll granularity while waiting out an empty key artifact.
-const EMPTY_ARTIFACT_TICK: Duration = Duration::from_millis(2);
-/// How many times one create call may take a dead operation over
-/// (remove the empty artifact and restart) before failing closed.
-const CREATE_RESTART_LIMIT: usize = 4;
 
 /// The durable key store rooted at one caller-chosen directory. The
-/// directory is created lazily on the first mutating operation; every
-/// artifact inside is named by the hex encoding of its handle bytes.
+/// directory is created lazily on the first mutating operation; each
+/// key and intent is named by the hex encoding of its handle bytes.
 #[derive(Debug)]
 pub(crate) struct FileKeyStore {
   root: PathBuf,
@@ -97,8 +91,42 @@ impl FileKeyStore {
     self.root.join(name + suffix)
   }
 
-  fn ensure_dir(&self, context: ProviderErrorContext) -> Result<()> {
-    fs::create_dir_all(&self.root).map_err(|error| io_error(&error, context))
+  /// Never unlink this file: waiters must always contend on the same inode,
+  /// even while the key and intent are removed and recreated. Only the OS
+  /// grants ownership. A cancelled waiter leaves no blocking work behind.
+  async fn lock(&self, context: ProviderErrorContext) -> Result<File> {
+    let lock = File::options()
+      .read(true)
+      .write(true)
+      .create(true)
+      .truncate(false)
+      .open(self.root.join(".custody.lock"))
+      .map_err(|error| io_error(&error, context))?;
+    loop {
+      match lock.try_lock() {
+        Ok(()) => return Ok(lock),
+        Err(TryLockError::WouldBlock) => sleep(Duration::from_millis(2)).await,
+        Err(TryLockError::Error(error)) => return Err(io_error(&error, context)),
+      }
+    }
+  }
+
+  async fn writer_lock(&self, context: ProviderErrorContext) -> Result<File> {
+    fs::create_dir_all(&self.root).map_err(|error| io_error(&error, context))?;
+    self.lock(context).await
+  }
+
+  /// A missing directory proves absence without creating it on a read.
+  /// Failure to open the lock itself is never evidence about a seed.
+  async fn reader_lock(&self, context: ProviderErrorContext) -> Result<Option<File>> {
+    if !self
+      .root
+      .try_exists()
+      .map_err(|error| io_error(&error, context))?
+    {
+      return Ok(None);
+    }
+    self.lock(context).await.map(Some)
   }
 
   /// The directory-entry barrier: after a create or removal the
@@ -136,7 +164,7 @@ impl FileKeyStore {
     self.barrier(context)
   }
 
-  /// Reads one key artifact. `Missing` and `Torn(0)` prove nothing was
+  /// Reads one key artifact. `Missing` and `Empty` prove nothing was
   /// ever stored under the handle; any other non-full length is a torn
   /// artifact (fail closed). A pre-existing file whose permissions are
   /// wider than 0600 is tightened before its bytes are read (unix): a
@@ -171,20 +199,6 @@ impl FileKeyStore {
       .read_exact(secret.as_mut())
       .map_err(|error| io_error(&error, context))?;
     Ok(LoadedArtifact::Complete(secret))
-  }
-
-  /// Waits out an empty key artifact: a live creator fills it within
-  /// the wait; a dead one leaves it empty, and the caller takes the
-  /// operation over. The final state classifies the artifact exactly
-  /// like [`Self::load_artifact`].
-  async fn await_fill(&self, path: &Path, context: ProviderErrorContext) -> Result<LoadedArtifact> {
-    let deadline = Instant::now() + EMPTY_ARTIFACT_WAIT;
-    loop {
-      match self.load_artifact(path, context)? {
-        LoadedArtifact::Empty if Instant::now() < deadline => sleep(EMPTY_ARTIFACT_TICK).await,
-        settled => return Ok(settled),
-      }
-    }
   }
 
   fn artifact_exists(&self, path: &Path, context: ProviderErrorContext) -> Result<bool> {
@@ -227,8 +241,7 @@ impl FileKeyStore {
     self.barrier(context)
   }
 
-  /// Removes one artifact, tolerating a concurrent remover (NotFound is
-  /// the racer's success). Returns whether this call removed something.
+  /// Removes an optional artifact, returning whether it existed.
   fn discard_artifact(&self, path: &Path, context: ProviderErrorContext) -> Result<bool> {
     match fs::remove_file(path) {
       Ok(()) => Ok(true),
@@ -237,33 +250,10 @@ impl FileKeyStore {
     }
   }
 
-  /// Mints the key file: created exclusive so the first seed to reach
-  /// the name wins, opened with its final 0600 permissions from the
-  /// first byte on unix (a umask default tightened afterwards would
-  /// leave a crash window with a world-readable seed), fsynced before
-  /// the caller may treat the key as landed.
-  fn mint(&self, path: &Path, secret: &[u8; SECRET_LEN]) -> Result<Mint> {
-    use std::io::Write as _;
-    let outcome = open_exclusive(path).and_then(|mut file| {
-      file.write_all(secret)?;
-      file.sync_all()
-    });
-    match outcome {
-      Ok(()) => Ok(Mint::Won),
-      Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(Mint::Lost),
-      Err(error) => {
-        // Best effort: this seed never landed, so leave the operation
-        // restartable.
-        let _ = self.discard_artifact(path, ProviderErrorContext::KeyCreate);
-        Err(io_error(&error, ProviderErrorContext::KeyCreate))
-      }
-    }
-  }
-
   /// Resolves one observed complete seed into the reported state: seals
   /// its durability, performs the marker hygiene a finished create owes
   /// (a surviving `mint` marker named this create; a `delete` marker
-  /// belongs to a racing delete and is never touched), and builds the
+  /// belongs to an interrupted delete and is never touched), and builds the
   /// created key.
   fn seal_and_create(
     &self, handle: &KeyHandle, key_path: &Path, secret: &[u8; SECRET_LEN],
@@ -288,10 +278,14 @@ impl FileKeyStore {
   /// well-formed operation id) are ever looked up; anything else cannot
   /// be in this custody and fails as an input error. A missing or torn
   /// artifact fails closed; no key state is ever fabricated.
-  fn load_secret(
+  async fn load_secret(
     &self, handle: &KeyHandle, context: ProviderErrorContext,
   ) -> Result<Zeroizing<[u8; SECRET_LEN]>> {
     operation_from_handle(handle)?;
+    let _lock = self
+      .reader_lock(context)
+      .await?
+      .ok_or_else(|| custody_corrupt(context))?;
     match self.load_artifact(&self.key_path(handle), context)? {
       LoadedArtifact::Complete(secret) => Ok(secret),
       LoadedArtifact::Missing | LoadedArtifact::Empty | LoadedArtifact::Torn => {
@@ -325,14 +319,6 @@ impl fmt::Debug for LoadedArtifact {
     };
     formatter.write_str(name)
   }
-}
-
-/// The exclusive-create outcome for one key artifact.
-enum Mint {
-  /// This caller's secret landed and is fsynced.
-  Won,
-  /// A concurrent creator owns the name; its secret is the committed one.
-  Lost,
 }
 
 /// The operation named by one intent marker. Any content that is not an
@@ -388,88 +374,41 @@ impl KeyProvider for FileKeyStore {
   ) -> BoxFuture<'a, Result<KeyCreateState>> {
     Box::pin(async move {
       signature_scheme(&algorithm)?;
-      self.ensure_dir(ProviderErrorContext::KeyCreate)?;
+      let context = ProviderErrorContext::KeyCreate;
       let handle = handle_for(operation)?;
+      let _lock = self.writer_lock(context).await?;
       let key_path = self.key_path(&handle);
-      let intent_path = self.intent_path(&handle);
-      let mut restarts = 0;
-      loop {
-        match self.load_artifact(&key_path, ProviderErrorContext::KeyCreate)? {
-          LoadedArtifact::Complete(secret) => {
-            return self.seal_and_create(
-              &handle,
-              &key_path,
-              &secret,
-              &algorithm,
-              ProviderErrorContext::KeyCreate,
-            );
+      match self.load_artifact(&key_path, context)? {
+        LoadedArtifact::Complete(secret) => {
+          self.seal_and_create(&handle, &key_path, &secret, &algorithm, context)
+        }
+        LoadedArtifact::Torn => Ok(KeyCreateState::Unknown),
+        state @ (LoadedArtifact::Missing | LoadedArtifact::Empty) => {
+          use std::io::Write as _;
+          if matches!(state, LoadedArtifact::Empty) {
+            self.discard_artifact(&key_path, context)?;
+            self.barrier(context)?;
           }
-          LoadedArtifact::Missing => {
-            // No key file: durable evidence proves no secret ever
-            // reached custody, so the create (re)starts under a fresh
-            // `mint` marker written before any key material.
-            restarts += 1;
-            if restarts > CREATE_RESTART_LIMIT {
-              // A pathological takeover loop is not decidable: fail
-              // closed.
-              return Ok(KeyCreateState::Unknown);
-            }
-            self.discard_artifact(&intent_path, ProviderErrorContext::KeyCreate)?;
-            self.write_intent(&intent_path, INTENT_MINT, ProviderErrorContext::KeyCreate)?;
-            let secret = fresh_secret()?;
-            match self.mint(&key_path, &secret)? {
-              Mint::Won => {
-                self.barrier(ProviderErrorContext::KeyCreate)?;
-                if self.discard_artifact(&intent_path, ProviderErrorContext::KeyCreate)? {
-                  self.barrier(ProviderErrorContext::KeyCreate)?;
-                }
-                return Ok(KeyCreateState::Present(created_key(
-                  &handle,
-                  &algorithm,
-                  &secret[..],
-                )?));
-              }
-              // Lost a concurrent mint of the same operation: the
-              // winner's seed is the committed one; resolve from the
-              // key file on the next pass.
-              Mint::Lost => {}
-            }
-          }
-          LoadedArtifact::Empty => {
-            // A zero-length artifact proves no secret landed, but a
-            // live writer may be mid-fill: wait out the fill; a dead
-            // writer's artifact is removed so the next pass restarts
-            // the create.
-            restarts += 1;
-            if restarts > CREATE_RESTART_LIMIT {
-              return Ok(KeyCreateState::Unknown);
-            }
-            match self
-              .await_fill(&key_path, ProviderErrorContext::KeyCreate)
-              .await?
-            {
-              LoadedArtifact::Complete(secret) => {
-                return self.seal_and_create(
-                  &handle,
-                  &key_path,
-                  &secret,
-                  &algorithm,
-                  ProviderErrorContext::KeyCreate,
-                );
-              }
-              LoadedArtifact::Missing | LoadedArtifact::Empty => {
-                self.discard_artifact(&key_path, ProviderErrorContext::KeyCreate)?;
-                self.barrier(ProviderErrorContext::KeyCreate)?;
-              }
-              LoadedArtifact::Torn => return Ok(KeyCreateState::Unknown),
-            }
-          }
-          LoadedArtifact::Torn => {
-            // An artifact that cannot prove its key is never
-            // overwritten: custody fails closed until an operator (or a
-            // delete) removes the artifact.
-            return Ok(KeyCreateState::Unknown);
-          }
+          let intent_path = self.intent_path(&handle);
+          self.discard_artifact(&intent_path, context)?;
+          self.write_intent(&intent_path, INTENT_MINT, context)?;
+          let secret = fresh_secret()?;
+          // Preserve the evidence on every failure: a full seed wins even
+          // after a failed fsync, and a partial seed must fail closed.
+          open_exclusive(&key_path)
+            .and_then(|mut file| {
+              file.write_all(&secret[..])?;
+              file.sync_all()
+            })
+            .map_err(|error| io_error(&error, context))?;
+          self.barrier(context)?;
+          self.discard_artifact(&intent_path, context)?;
+          self.barrier(context)?;
+          Ok(KeyCreateState::Present(created_key(
+            &handle,
+            &algorithm,
+            &secret[..],
+          )?))
         }
       }
     })
@@ -487,6 +426,9 @@ impl KeyProvider for FileKeyStore {
   ) -> BoxFuture<'a, Result<KeyCreateState>> {
     Box::pin(async move {
       let handle = handle_for(operation)?;
+      let Some(_lock) = self.reader_lock(ProviderErrorContext::KeyReconcile).await? else {
+        return Ok(KeyCreateState::Absent);
+      };
       let key_path = self.key_path(&handle);
       match self.load_artifact(&key_path, ProviderErrorContext::KeyReconcile)? {
         LoadedArtifact::Complete(secret) => self.seal_and_create(
@@ -504,7 +446,9 @@ impl KeyProvider for FileKeyStore {
 
   fn public_key<'a>(&'a self, handle: &'a KeyHandle) -> BoxFuture<'a, Result<PublicKey>> {
     Box::pin(async move {
-      let secret = self.load_secret(handle, ProviderErrorContext::KeyPublicKey)?;
+      let secret = self
+        .load_secret(handle, ProviderErrorContext::KeyPublicKey)
+        .await?;
       public_key(&SignatureAlgorithmId::ml_dsa_65(), &secret[..])
     })
   }
@@ -513,7 +457,9 @@ impl KeyProvider for FileKeyStore {
     &'a self, handle: &'a KeyHandle, message: &'a [u8],
   ) -> BoxFuture<'a, Result<Signature>> {
     Box::pin(async move {
-      let secret = self.load_secret(handle, ProviderErrorContext::KeySign)?;
+      let secret = self
+        .load_secret(handle, ProviderErrorContext::KeySign)
+        .await?;
       sign(&SignatureAlgorithmId::ml_dsa_65(), &secret[..], message)
     })
   }
@@ -527,33 +473,23 @@ impl KeyProvider for FileKeyStore {
   ) -> BoxFuture<'a, Result<KeyDeleteState>> {
     Box::pin(async move {
       validate_delete_pair(operation, handle)?;
-      self.ensure_dir(ProviderErrorContext::KeyDelete)?;
+      let context = ProviderErrorContext::KeyDelete;
+      let _lock = self.writer_lock(context).await?;
       let key_path = self.key_path(handle);
       let intent_path = self.intent_path(handle);
-      if !self.artifact_exists(&key_path, ProviderErrorContext::KeyDelete)? {
-        // Absent is provable without touching the journal; a leftover
-        // marker from any interrupted operation is stale hygiene.
-        if self.discard_artifact(&intent_path, ProviderErrorContext::KeyDelete)? {
-          self.barrier(ProviderErrorContext::KeyDelete)?;
-        }
-        return Ok(KeyDeleteState::Absent);
+      let outcome = if self.artifact_exists(&key_path, context)? {
+        self.write_intent(&intent_path, INTENT_DELETE, context)?;
+        fs::remove_file(&key_path).map_err(|error| io_error(&error, context))?;
+        KeyDeleteState::Present
+      } else {
+        KeyDeleteState::Absent
+      };
+      // Also seal a removal interrupted before its directory barrier.
+      self.barrier(context)?;
+      if self.discard_artifact(&intent_path, context)? {
+        self.barrier(context)?;
       }
-      self.write_intent(&intent_path, INTENT_DELETE, ProviderErrorContext::KeyDelete)?;
-      match fs::remove_file(&key_path) {
-        Ok(()) => {}
-        // A concurrent deleter removed it first: the post-state is the
-        // same, and the post-state is what the tri-state reports.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-          self.discard_artifact(&intent_path, ProviderErrorContext::KeyDelete)?;
-          return Ok(KeyDeleteState::Absent);
-        }
-        Err(error) => return Err(io_error(&error, ProviderErrorContext::KeyDelete)),
-      }
-      self.barrier(ProviderErrorContext::KeyDelete)?;
-      if self.discard_artifact(&intent_path, ProviderErrorContext::KeyDelete)? {
-        self.barrier(ProviderErrorContext::KeyDelete)?;
-      }
-      Ok(KeyDeleteState::Present)
+      Ok(outcome)
     })
   }
 
@@ -565,9 +501,14 @@ impl KeyProvider for FileKeyStore {
   ) -> BoxFuture<'a, Result<KeyDeleteState>> {
     Box::pin(async move {
       validate_delete_pair(operation, handle)?;
-      if self.artifact_exists(&self.key_path(handle), ProviderErrorContext::KeyReconcile)? {
+      let context = ProviderErrorContext::KeyReconcile;
+      let Some(_lock) = self.reader_lock(context).await? else {
+        return Ok(KeyDeleteState::Absent);
+      };
+      if self.artifact_exists(&self.key_path(handle), context)? {
         Ok(KeyDeleteState::Present)
       } else {
+        self.barrier(context)?;
         Ok(KeyDeleteState::Absent)
       }
     })
@@ -669,10 +610,7 @@ mod tests {
     store
       .write_intent(&intent_path, INTENT_MINT, ProviderErrorContext::KeyCreate)
       .unwrap();
-    assert!(matches!(
-      store.mint(&key_path, &first).unwrap(),
-      super::Mint::Won
-    ));
+    fs::write(&key_path, first).unwrap();
     // No marker cleanup: simulate the crash here.
 
     let reconciled = store.reconcile_create(&operation).await.unwrap();
@@ -684,6 +622,61 @@ mod tests {
     let replayed = assert_present(store.create_key(&operation).await.unwrap());
     assert_eq!(replayed.public_key(), &public_key_of(&first));
     assert!(!intent_path.exists(), "replay finishes the epilogue");
+  }
+
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn missing_lock_target_does_not_prove_a_key_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path());
+    let op = operation(9);
+    let handle = handle_of(&op);
+    fs::write(store.key_path(&handle), [7; SECRET_LEN]).unwrap();
+    std::os::unix::fs::symlink("missing/lock", dir.path().join(".custody.lock")).unwrap();
+    assert_eq!(
+      store.reconcile_create(&op).await.unwrap_err().kind(),
+      ErrorKind::Io
+    );
+    assert_eq!(
+      store
+        .reconcile_delete(&op, &handle)
+        .await
+        .unwrap_err()
+        .kind(),
+      ErrorKind::Io
+    );
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn live_writer_owns_empty_artifact_until_release() {
+    use std::io::Write as _;
+    let dir = tempfile::tempdir().unwrap();
+    let writer = store(dir.path());
+    let other = store(dir.path());
+    let op = operation(8);
+    let handle = handle_of(&op);
+    let lock = writer
+      .writer_lock(ProviderErrorContext::KeyCreate)
+      .await
+      .unwrap();
+    let mut file = super::open_exclusive(&writer.key_path(&handle)).unwrap();
+    let mut create = other.create_key(&op);
+    let mut reconcile = other.reconcile_create(&op);
+    let mut delete = other.delete(&op, &handle);
+    for _ in 0..2 {
+      assert!(futures_util::poll!(&mut create).is_pending());
+      assert!(futures_util::poll!(&mut reconcile).is_pending());
+      assert!(futures_util::poll!(&mut delete).is_pending());
+      tokio::time::advance(std::time::Duration::from_secs(60)).await;
+    }
+    drop(delete);
+    let secret = [9; SECRET_LEN];
+    file.write_all(&secret).unwrap();
+    drop(file);
+    drop(lock);
+    let created = assert_present(create.await.unwrap());
+    assert_eq!(created.public_key(), &public_key_of(&secret));
+    assert_eq!(reconcile.await.unwrap(), KeyCreateState::Present(created));
   }
 
   /// A zero-length key artifact proves no secret landed; reconcile

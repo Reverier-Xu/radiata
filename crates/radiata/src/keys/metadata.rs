@@ -8,9 +8,8 @@
 //!
 //! - **The row is the evidence.** A seed row exists if and only if the
 //!   conditional `Put` that carried it committed; the store's atomic
-//!   transactions leave no torn state, so existence is always provable and the
-//!   tri-state contract collapses to a snapshot read (`reconcile_create` and
-//!   `reconcile_delete` never report `Unknown` from key-level doubt).
+//!   transactions leave no torn state. A snapshot proves existence once any
+//!   in-flight write for the handle has settled.
 //! - **First seed wins.** Create commits one `Put { expected: Absent }`; the
 //!   conditional expectation is the idempotency primitive, so across retries
 //!   and concurrent creators of one operation id exactly one seed ever reaches
@@ -20,19 +19,16 @@
 //!   content digest, so a concurrent change surfaces as a typed conflict that
 //!   re-reads and re-decides, never as a stale overwrite.
 //!
-//! Signing never touches the store: a seed is loaded once per handle
-//! into an in-memory zeroized seed, and every
+//! Signing with a cached seed never touches the store: a seed is loaded
+//! once per handle into zeroizing memory, and every
 //! completed removal evicts the cached key. The durable seed bytes sit
 //! next to the metadata they anchor, so custody and metadata share one
 //! exclusive lifetime lock, one backup, and one restart story: the
 //! provider that can read the identity record can always sign it.
 
-use std::{
-  collections::BTreeMap,
-  fmt,
-  sync::{Arc, Mutex, PoisonError},
-};
+use std::{collections::BTreeMap, fmt, sync::Arc};
 
+use tokio::sync::{Mutex, MutexGuard};
 use zeroize::Zeroizing;
 
 use super::{
@@ -40,9 +36,10 @@ use super::{
   public_key, sign, signature_scheme, validate_delete_pair,
 };
 use crate::{
-  BoxFuture, Error, KeyCapabilities, KeyCreateState, KeyDeleteState, KeyHandle, KeyOperationId,
-  ProviderErrorContext, PublicKey, Result, Signature, SignatureAlgorithmId, StoreExpectation,
-  StoreKey, StoreNamespace, StoreOperation, StoreTransaction, StoreValue, TransactionId,
+  BoxFuture, Digest, Error, KeyCapabilities, KeyCreateState, KeyDeleteState, KeyHandle,
+  KeyOperationId, ProviderErrorContext, PublicKey, Result, Signature, SignatureAlgorithmId,
+  StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreTransaction, StoreValue,
+  TransactionId,
   api::SystemEntropy,
   provider::{CommitOutcome, KeyProvider, ReconcileOutcome, Storage},
   storage::{self, families},
@@ -68,15 +65,26 @@ pub(crate) const FAMILIES: &[families::MetadataFamily] = &[families::MetadataFam
 /// Each attempt re-snapshots and re-decides from the row itself.
 const COMMIT_ATTEMPTS: usize = 8;
 
+type SeedCache = BTreeMap<Vec<u8>, CachedSeed>;
+
+enum CachedSeed {
+  Loaded(Zeroizing<[u8; SECRET_LEN]>),
+  /// A cancelled or indeterminate commit can still land. Keep the receipt
+  /// coordinates instead of the seed until storage proves the outcome.
+  Pending {
+    transaction: TransactionId,
+    digest: Digest,
+  },
+}
+
 /// The durable key store over the node's own metadata storage. The
 /// `storage` handle is the same one the metadata store commits through,
 /// so custody and metadata share one lifetime lock and one crash domain.
 pub(crate) struct MetadataKeyStore {
   storage: Arc<dyn Storage>,
-  /// Loaded signing keys by handle bytes. Populated on first use, so
-  /// signing never touches the store; evicted on every completed removal
-  /// so a deleted key's last in-memory copy zeroizes with the entry.
-  loaded: Mutex<BTreeMap<Vec<u8>, Zeroizing<[u8; SECRET_LEN]>>>,
+  /// Hold the same async guard from snapshot through publication or
+  /// removal. No older read or create can refill a deleted seed.
+  loaded: Mutex<SeedCache>,
 }
 
 impl MetadataKeyStore {
@@ -138,58 +146,81 @@ impl MetadataKeyStore {
     &self, handle: &KeyHandle, context: ProviderErrorContext,
   ) -> Result<Zeroizing<[u8; SECRET_LEN]>> {
     operation_from_handle(handle)?;
-    if let Some(secret) = self
-      .loaded
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .get(handle.expose_provider_handle())
-    {
+    let Some(mut cache) = self.settled_cache(handle).await? else {
+      return Err(Error::provider(
+        crate::ProviderErrorKind::CommitUnknown,
+        context,
+      ));
+    };
+    if let Some(CachedSeed::Loaded(secret)) = cache.get(handle.expose_provider_handle()) {
       return Ok(secret.clone());
     }
     let Some(secret) = self.load_seed(handle, context).await? else {
       return Err(custody_corrupt(context));
     };
-    self
-      .loaded
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .insert(handle.expose_provider_handle().to_vec(), secret.clone());
+    cache.insert(
+      handle.expose_provider_handle().to_vec(),
+      CachedSeed::Loaded(secret.clone()),
+    );
     Ok(secret)
   }
 
-  /// Evicts one handle's cached signing key, zeroizing the last
-  /// in-memory copy of a removed or reloaded seed.
-  fn evict(&self, handle: &KeyHandle) {
-    self
-      .loaded
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .remove(handle.expose_provider_handle());
+  /// A snapshot alone cannot order a read after a detached store write.
+  /// Resolve it first, leaving the handle pending only while undecided.
+  async fn settled_cache(&self, handle: &KeyHandle) -> Result<Option<MutexGuard<'_, SeedCache>>> {
+    let mut cache = self.loaded.lock().await;
+    let key = handle.expose_provider_handle();
+    if let Some(CachedSeed::Pending {
+      transaction,
+      digest,
+    }) = cache.get(key)
+    {
+      if matches!(
+        self.reconcile(transaction, digest).await?,
+        CommitOutcome::Unknown { .. }
+      ) {
+        return Ok(None);
+      }
+      cache.remove(key);
+    }
+    Ok(Some(cache))
   }
 
-  /// Commits one conditional transaction and classifies an indeterminate
-  /// outcome through the storage contract's own reconciliation, so the
-  /// key-level verdicts (Committed / Aborted / corrupt / Unknown) cannot
-  /// drift from the store's receipt evidence.
-  async fn commit_with_reconcile(&self, transaction: StoreTransaction) -> Result<CommitOutcome> {
-    let transaction_id = transaction.id().clone();
-    let operation_digest = transaction.operation_digest().clone();
-    match self.storage.commit(transaction).await? {
-      CommitOutcome::Unknown { .. } => {
-        match self
-          .storage
-          .reconcile(&transaction_id, &operation_digest)
-          .await?
-        {
-          ReconcileOutcome::Committed(receipt) => Ok(CommitOutcome::Committed(receipt)),
-          ReconcileOutcome::Aborted => Ok(CommitOutcome::Aborted),
-          ReconcileOutcome::DigestConflict | ReconcileOutcome::Unknown => Err(
-            storage::storage_corrupt(ProviderErrorContext::StorageReconcile),
-          ),
-        }
-      }
-      settled => Ok(settled),
+  async fn reconcile(&self, transaction: &TransactionId, digest: &Digest) -> Result<CommitOutcome> {
+    match self.storage.reconcile(transaction, digest).await? {
+      ReconcileOutcome::Committed(receipt) => Ok(CommitOutcome::Committed(receipt)),
+      ReconcileOutcome::Aborted => Ok(CommitOutcome::Aborted),
+      ReconcileOutcome::Unknown => Ok(CommitOutcome::Unknown {
+        transaction: transaction.clone(),
+        operation_digest: digest.clone(),
+      }),
+      ReconcileOutcome::DigestConflict => Err(storage::storage_corrupt(
+        ProviderErrorContext::StorageReconcile,
+      )),
     }
+  }
+
+  async fn commit_with_reconcile(
+    &self, cache: &mut SeedCache, handle: &KeyHandle, transaction: StoreTransaction,
+  ) -> Result<CommitOutcome> {
+    let id = transaction.id().clone();
+    let digest = transaction.operation_digest().clone();
+    let key = handle.expose_provider_handle();
+    cache.insert(
+      key.to_vec(),
+      CachedSeed::Pending {
+        transaction: id.clone(),
+        digest: digest.clone(),
+      },
+    );
+    let outcome = match self.storage.commit(transaction).await? {
+      CommitOutcome::Unknown { .. } => self.reconcile(&id, &digest).await?,
+      settled => settled,
+    };
+    if !matches!(outcome, CommitOutcome::Unknown { .. }) {
+      cache.remove(key);
+    }
+    Ok(outcome)
   }
 
   /// The create core: prove the row from the snapshot, or mint one seed
@@ -199,6 +230,9 @@ impl MetadataKeyStore {
   async fn create_attempt(
     &self, handle: &KeyHandle, algorithm: &SignatureAlgorithmId,
   ) -> Result<Option<KeyCreateState>> {
+    let Some(mut cache) = self.settled_cache(handle).await? else {
+      return Ok(Some(KeyCreateState::Unknown));
+    };
     let namespace = Self::namespace()?;
     let snapshot = self.storage.snapshot().await?;
     if let Some(value) = snapshot.get(&namespace, &Self::row_key(handle)).await? {
@@ -226,14 +260,16 @@ impl MetadataKeyStore {
       }],
     )?;
     drop(snapshot);
-    match self.commit_with_reconcile(transaction).await? {
+    match self
+      .commit_with_reconcile(&mut cache, handle, transaction)
+      .await?
+    {
       // This call's seed is durable: warm the cache and report it.
       CommitOutcome::Committed(_) => {
-        self
-          .loaded
-          .lock()
-          .unwrap_or_else(PoisonError::into_inner)
-          .insert(handle.expose_provider_handle().to_vec(), secret);
+        cache.insert(
+          handle.expose_provider_handle().to_vec(),
+          CachedSeed::Loaded(secret),
+        );
         Ok(Some(KeyCreateState::Present(created)))
       }
       // A proven non-apply leaves nothing durable under the operation:
@@ -282,6 +318,9 @@ impl KeyProvider for MetadataKeyStore {
   ) -> BoxFuture<'a, Result<KeyCreateState>> {
     Box::pin(async move {
       let handle = handle_for(operation)?;
+      let Some(_cache) = self.settled_cache(&handle).await? else {
+        return Ok(KeyCreateState::Unknown);
+      };
       let namespace = Self::namespace()?;
       let snapshot = self.storage.snapshot().await?;
       let row = snapshot.get(&namespace, &Self::row_key(&handle)).await?;
@@ -328,11 +367,14 @@ impl KeyProvider for MetadataKeyStore {
   ) -> BoxFuture<'a, Result<KeyDeleteState>> {
     Box::pin(async move {
       validate_delete_pair(operation, handle)?;
+      let Some(mut cache) = self.settled_cache(handle).await? else {
+        return Ok(KeyDeleteState::Unknown);
+      };
       for _ in 0..COMMIT_ATTEMPTS {
         let namespace = Self::namespace()?;
         let snapshot = self.storage.snapshot().await?;
         let Some(value) = snapshot.get(&namespace, &Self::row_key(handle)).await? else {
-          self.evict(handle);
+          cache.remove(handle.expose_provider_handle());
           return Ok(KeyDeleteState::Absent);
         };
         let expected = value.digest().clone();
@@ -347,11 +389,11 @@ impl KeyProvider for MetadataKeyStore {
             expected,
           }],
         )?;
-        match self.commit_with_reconcile(transaction).await? {
-          CommitOutcome::Committed(_) => {
-            self.evict(handle);
-            return Ok(KeyDeleteState::Present);
-          }
+        match self
+          .commit_with_reconcile(&mut cache, handle, transaction)
+          .await?
+        {
+          CommitOutcome::Committed(_) => return Ok(KeyDeleteState::Present),
           CommitOutcome::Aborted | CommitOutcome::Conflict => {}
           // delete's contract maps an undecided removal to Unknown.
           CommitOutcome::Unknown { .. } => return Ok(KeyDeleteState::Unknown),
@@ -366,6 +408,9 @@ impl KeyProvider for MetadataKeyStore {
   ) -> BoxFuture<'a, Result<KeyDeleteState>> {
     Box::pin(async move {
       validate_delete_pair(operation, handle)?;
+      let Some(mut cache) = self.settled_cache(handle).await? else {
+        return Ok(KeyDeleteState::Unknown);
+      };
       let namespace = Self::namespace()?;
       let snapshot = self.storage.snapshot().await?;
       match snapshot.get(&namespace, &Self::row_key(handle)).await? {
@@ -373,7 +418,7 @@ impl KeyProvider for MetadataKeyStore {
         // re-issue it.
         Some(_) => Ok(KeyDeleteState::Present),
         None => {
-          self.evict(handle);
+          cache.remove(handle.expose_provider_handle());
           Ok(KeyDeleteState::Absent)
         }
       }
@@ -389,7 +434,8 @@ mod tests {
   use crate::{
     KeyCreateState, KeyDeleteState, StoreExpectation, StoreOperation, StoreRequirements,
     StoreValue,
-    provider::StorageFactory,
+    identity::testing::{CommitFault, FaultingFactory},
+    provider::{StorageFactory, StoreSnapshot},
     storage::contract::{ReferenceFactory, required_capabilities},
   };
 
@@ -423,6 +469,203 @@ mod tests {
     ) -> crate::BoxFuture<'a, crate::Result<KeyCreateState>> {
       self.create(operation, SignatureAlgorithmId::ml_dsa_65())
     }
+  }
+
+  /// Pause the first cold read after it selected a snapshot. Subsequent
+  /// snapshots (including deletion) are immediately ready.
+  #[derive(Debug)]
+  struct SlowFirstSnapshot {
+    storage: Arc<dyn Storage>,
+    first: std::sync::atomic::AtomicBool,
+  }
+
+  impl Storage for SlowFirstSnapshot {
+    fn capabilities(&self) -> crate::StoreCapabilities {
+      self.storage.capabilities()
+    }
+
+    fn snapshot(&self) -> BoxFuture<'_, Result<Box<dyn StoreSnapshot>>> {
+      Box::pin(async move {
+        let snapshot = self.storage.snapshot().await?;
+        if self.first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+          tokio::task::yield_now().await;
+        }
+        Ok(snapshot)
+      })
+    }
+
+    fn commit(&self, transaction: StoreTransaction) -> BoxFuture<'_, Result<CommitOutcome>> {
+      self.storage.commit(transaction)
+    }
+
+    fn reconcile<'a>(
+      &'a self, transaction: &'a TransactionId, digest: &'a Digest,
+    ) -> BoxFuture<'a, Result<ReconcileOutcome>> {
+      self.storage.reconcile(transaction, digest)
+    }
+
+    fn flush(&self) -> BoxFuture<'_, Result<()>> {
+      self.storage.flush()
+    }
+  }
+
+  #[tokio::test]
+  async fn cold_public_key_read_cannot_publish_after_delete() {
+    let storage = fresh_storage().await;
+    let op = operation(9);
+    let KeyCreateState::Present(created) = MetadataKeyStore::new(storage.clone())
+      .create_key(&op)
+      .await
+      .unwrap()
+    else {
+      panic!("missing key")
+    };
+    let keys = MetadataKeyStore::new(Arc::new(SlowFirstSnapshot {
+      storage,
+      first: true.into(),
+    }));
+    let handle = created.handle();
+    let mut read = keys.public_key(handle);
+    assert!(futures_util::poll!(&mut read).is_pending());
+    let mut deletion = keys.delete(&op, handle);
+    assert!(futures_util::poll!(&mut deletion).is_pending());
+    assert_eq!(read.await.unwrap(), *created.public_key());
+    assert_eq!(deletion.await.unwrap(), KeyDeleteState::Present);
+    assert!(keys.sign(handle, b"after deletion").await.is_err());
+    assert!(keys.public_key(handle).await.is_err());
+  }
+
+  async fn faulting_store(
+    script: Vec<CommitFault>, outcomes: Vec<ReconcileOutcome>,
+  ) -> MetadataKeyStore {
+    let reference = Arc::new(ReferenceFactory::new(required_capabilities()));
+    let factory = FaultingFactory::new(&reference, script);
+    for outcome in outcomes {
+      factory.push_reconcile_fault(outcome);
+    }
+    MetadataKeyStore::new(
+      factory
+        .open(StoreRequirements::metadata())
+        .await
+        .unwrap()
+        .into(),
+    )
+  }
+
+  #[tokio::test]
+  async fn undecided_commits_remain_unknown_until_storage_proves_the_outcome() {
+    let keys = faulting_store(
+      vec![CommitFault::UnknownApplied],
+      vec![ReconcileOutcome::Unknown],
+    )
+    .await;
+    let op = operation(10);
+    assert_eq!(keys.create_key(&op).await.unwrap(), KeyCreateState::Unknown);
+    assert!(matches!(
+      keys.reconcile_create(&op).await.unwrap(),
+      KeyCreateState::Present(_)
+    ));
+
+    let keys = faulting_store(
+      vec![CommitFault::Pass, CommitFault::UnknownApplied],
+      vec![ReconcileOutcome::Unknown; 2],
+    )
+    .await;
+    let KeyCreateState::Present(created) = keys.create_key(&op).await.unwrap() else {
+      panic!("missing key")
+    };
+    let handle = created.handle();
+    assert_eq!(
+      keys.delete(&op, handle).await.unwrap(),
+      KeyDeleteState::Unknown
+    );
+    assert_eq!(
+      keys.public_key(handle).await.unwrap_err().kind(),
+      crate::ErrorKind::CommitUnknown
+    );
+    assert_eq!(
+      keys.reconcile_delete(&op, handle).await.unwrap(),
+      KeyDeleteState::Absent
+    );
+    assert!(keys.sign(handle, b"deleted").await.is_err());
+
+    let keys = faulting_store(
+      vec![CommitFault::Pass, CommitFault::UnknownNotApplied],
+      vec![ReconcileOutcome::Unknown; 2],
+    )
+    .await;
+    let KeyCreateState::Present(created) = keys.create_key(&op).await.unwrap() else {
+      panic!("missing key")
+    };
+    let handle = created.handle();
+    assert_eq!(
+      keys.delete(&op, handle).await.unwrap(),
+      KeyDeleteState::Unknown
+    );
+    assert_eq!(
+      keys.reconcile_delete(&op, handle).await.unwrap(),
+      KeyDeleteState::Unknown
+    );
+    assert_eq!(
+      keys.public_key(handle).await.unwrap(),
+      *created.public_key()
+    );
+  }
+
+  #[tokio::test]
+  async fn contradictory_receipt_is_corruption_not_unknown() {
+    let op = operation(13);
+    let keys = faulting_store(
+      vec![CommitFault::UnknownNotApplied],
+      vec![ReconcileOutcome::DigestConflict],
+    )
+    .await;
+    assert_eq!(
+      keys.create_key(&op).await.unwrap_err().kind(),
+      crate::ErrorKind::StorageCorrupt
+    );
+  }
+
+  #[tokio::test]
+  async fn cancelled_delete_cannot_retain_a_cached_seed() {
+    let keys = faulting_store(vec![CommitFault::Pass, CommitFault::HangApplied], vec![]).await;
+    let op = operation(11);
+    let KeyCreateState::Present(created) = keys.create_key(&op).await.unwrap() else {
+      panic!("missing key")
+    };
+    let handle = created.handle();
+    let mut deletion = keys.delete(&op, handle);
+    assert!(futures_util::poll!(&mut deletion).is_pending());
+    drop(deletion);
+    assert!(keys.public_key(handle).await.is_err());
+    assert_eq!(
+      keys.reconcile_delete(&op, handle).await.unwrap(),
+      KeyDeleteState::Absent
+    );
+  }
+
+  #[tokio::test]
+  async fn rejected_deletes_leave_a_live_key_available() {
+    let mut script = vec![CommitFault::Pass];
+    script.extend(
+      [CommitFault::PureConflict, CommitFault::PureAborted]
+        .into_iter()
+        .cycle()
+        .take(COMMIT_ATTEMPTS),
+    );
+    let keys = faulting_store(script, vec![]).await;
+    let op = operation(12);
+    let KeyCreateState::Present(created) = keys.create_key(&op).await.unwrap() else {
+      panic!("missing key")
+    };
+    assert_eq!(
+      keys.delete(&op, created.handle()).await.unwrap_err().kind(),
+      crate::ErrorKind::Conflict
+    );
+    assert_eq!(
+      keys.public_key(created.handle()).await.unwrap(),
+      *created.public_key()
+    );
   }
 
   /// Creates the same operation twice and through the reconcile path:

@@ -221,6 +221,11 @@ pub mod adapters {
   /// that exists but does not parse is never overwritten; delete it
   /// (through [`KeyProvider::delete`]) to re-issue.
   ///
+  /// Every process sharing this directory must use the same advisory
+  /// locking protocol. Even readers need write access to `.custody.lock`.
+  /// Do not remove or replace this file or run older, non-locking adapters
+  /// against the same directory during an upgrade.
+  ///
   /// Platform notes: on unix, directory barriers use std's directory
   /// open + fsync and key files carry mode 0600 from creation. On other
   /// platforms the directory barrier degrades to a no-op (the last
