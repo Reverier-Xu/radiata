@@ -276,30 +276,21 @@ def b_rapid_disconnect_loop():
     for round_index in range(3):
         http("POST", 2, "/disconnect", {"node_id": hub_id})
         marker = f"gap round {round_index}"
-        arrived = False
-        for attempt in range(3):
-            if attempt == 0:
-                result = http("POST", 1, "/dm", {"to": "u2", "body": marker})
-                if result["state"] == "pending":
-                    http("POST", 1, "/flush")
-            else:
-                # /flush resends the pending entry under its original
-                # msg_id, so a late first landing and a retry landing
-                # dedupe to exactly one inbox copy.
+        msg_id = http("POST", 1, "/dm", {"to": "u2", "body": marker})["msg_id"]
+
+        def redrive_pending():
+            if any(m["msg_id"] == msg_id for m in inbox(2)["messages"]):
+                return True
+            # Recovery is scheduled independently of the send. A fixed
+            # attempt count can expire before even the first recovery tick.
+            if outbox_state(1, msg_id) == "pending":
                 http("POST", 1, "/flush")
-            deadline = time.monotonic() + 3
-            while time.monotonic() < deadline:
-                view = inbox(2)
-                if any(m["body"] == marker for m in view["messages"]):
-                    arrived = True
-                    break
-                time.sleep(0.25)
-            if arrived:
-                break
-        assert arrived, f"round {round_index}: the message never converged across retries"
-        view = inbox(2)
-        copies = [m for m in view["messages"] if m["body"] == marker]
+            return False
+
+        wait(redrive_pending, f"round {round_index}: {msg_id} arrived across disconnect")
+        copies = [m for m in inbox(2)["messages"] if m["body"] == marker]
         assert len(copies) == 1, f"round {round_index}: {len(copies)} copies of one retry"
+        assert copies[0]["msg_id"] == msg_id
         wait(lambda: sessions_via(2) >= 1, f"round {round_index}: edge re-formed", deadline_s=60)
     print("[b11] 3x disconnect+immediate-send rounds converged via the retry pattern")
 
