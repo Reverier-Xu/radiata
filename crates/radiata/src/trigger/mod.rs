@@ -632,7 +632,11 @@ pub(crate) async fn list_trigger_rows(store: &MetadataStore) -> Result<Vec<Trigg
       break;
     }
     match TriggerRow::decode(entry.value().as_bytes()) {
-      Ok(row) => rows.push(row),
+      Ok(row) if entry.key().as_bytes() == row.name().as_bytes() => rows.push(row),
+      Ok(row) => tracing::warn!(
+        trigger = row.name(),
+        "trigger row skipped: store key mismatch"
+      ),
       Err(error) => {
         tracing::warn!(kind = ?error.kind(), "trigger row skipped: undecodable declaration");
       }
@@ -681,14 +685,7 @@ impl TriggerState {
   async fn sync_time_rows(&self, rows: Vec<TriggerRow>) {
     // The plan: which registered names left, and which rows are new or
     // changed. Unchanged rows keep their task (and its pending window).
-    let (stale, changed) = {
-      let scheduler = match self.scheduler.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => {
-          tracing::warn!("the trigger scheduler lock was poisoned; recovering");
-          poisoned.into_inner()
-        }
-      };
+    let (stale, changed) = self.with_scheduler(|scheduler| {
       let names: BTreeSet<String> = rows.iter().map(|row| row.name().to_owned()).collect();
       let stale: Vec<String> = scheduler
         .registered
@@ -709,7 +706,7 @@ impl TriggerState {
         })
         .collect();
       (stale, changed)
-    };
+    });
     // Validate the changed schedules off the async worker: the first
     // IANA lookup may read the timezone database.
     let (valid, invalid) = if changed.is_empty() {
@@ -749,14 +746,7 @@ impl TriggerState {
     // rows, then replace the changed ones. `register` binds the schedule
     // again; the validation above warmed the timezone database cache, so
     // the bind is a cache hit.
-    {
-      let mut scheduler = match self.scheduler.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => {
-          tracing::warn!("the trigger scheduler lock was poisoned; recovering");
-          poisoned.into_inner()
-        }
-      };
+    self.with_scheduler(|scheduler| {
       for name in stale.into_iter().chain(invalid) {
         if let Some(entry) = scheduler.registered.remove(&name) {
           scheduler.trigger.deregister(entry.task);
@@ -813,7 +803,7 @@ impl TriggerState {
           }
         }
       }
-    }
+    });
     // The table may have gained or lost a task: wake the dispatch engine
     // so it recomputes its next instant and never sleeps on a stale
     // one.
@@ -889,7 +879,13 @@ mod tests {
   }
 
   async fn store() -> MetadataStore {
-    let factory = ReferenceFactory::new(crate::storage::contract::required_capabilities());
+    open_store(ReferenceFactory::new(
+      crate::storage::contract::required_capabilities(),
+    ))
+    .await
+  }
+
+  async fn open_store(factory: ReferenceFactory) -> MetadataStore {
     MetadataStore::open(
       &(Arc::new(factory) as Arc<dyn crate::provider::StorageFactory>),
       Duration::from_secs(30),
@@ -1067,6 +1063,23 @@ mod tests {
       prepare_time_trigger("framed", pattern, target())
         .unwrap_or_else(|error| panic!("pattern {pattern:?} must bind: {error}"));
     }
+  }
+
+  #[tokio::test]
+  async fn list_trigger_rows_skips_miskeyed_declarations_and_keeps_later_rows() {
+    let factory = ReferenceFactory::new(crate::storage::contract::required_capabilities());
+    let misplaced =
+      prepare_event_trigger("other", SubscriptionPredicate::new(), target()).expect("event row");
+    factory.state.lock().expect("store state").entries.insert(
+      (namespace().expect("namespace"), trigger_key("alpha")),
+      StoreValue::new(Arc::from(misplaced.encode().expect("encode"))),
+    );
+    let store = open_store(factory).await;
+    let valid = prepare_time_trigger("beta", EVERY_TEST_SECOND, target()).expect("time row");
+    put_trigger_row(&store, &entropy(), &valid)
+      .await
+      .expect("put");
+    assert_eq!(list_trigger_rows(&store).await.expect("rows"), vec![valid]);
   }
 
   /// A registered time trigger persists durably, the rows list in key

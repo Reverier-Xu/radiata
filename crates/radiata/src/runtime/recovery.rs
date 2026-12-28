@@ -70,10 +70,8 @@ impl RecoveryView {
     self.unreachable_members
   }
 
-  /// The wall-clock instant of the next scheduled recovery dial, if the
-  /// controller is recovering (isolated). `None` when connected or idle.
-  /// Expected convergence after an isolation event is bounded by the
-  /// sync tick cadence plus the current backoff step.
+  /// The next scheduled recovery dial, not a convergence deadline.
+  /// `None` when connected, idle, or outside the platform's clock range.
   pub const fn next_attempt_at(&self) -> Option<SystemTime> {
     self.next_attempt_at
   }
@@ -699,7 +697,7 @@ pub(super) fn recovery_view(controller: &RecoveryController) -> RecoveryView {
   RecoveryView::new(
     controller.state() == RecoveryState::Connected,
     controller.pending_count(),
-    controller.next_attempt_seconds(now).map(from_seconds),
+    controller.next_attempt_seconds(now).and_then(from_seconds),
   )
 }
 
@@ -758,6 +756,18 @@ mod tests {
 
   fn node(value: u8) -> crate::NodeId {
     crate::NodeId::parse(&format!("node-{value:021}")).unwrap()
+  }
+
+  #[test]
+  fn a_deadline_outside_the_host_clock_does_not_break_recovery_observation() {
+    let mut controller = RecoveryController::new(RecoveryPolicy::new(1, u64::MAX, u64::MAX));
+    controller.observe(&BTreeSet::from([node(1)]), &BTreeSet::new());
+    let view = super::recovery_view(&controller);
+    assert_eq!(view.unreachable_members(), 1);
+    assert_eq!(
+      view.next_attempt_at(),
+      std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(u64::MAX))
+    );
   }
 
   /// The failover liveness contract, exhaustively: for every

@@ -1226,7 +1226,8 @@ pub(crate) async fn notify_action_hooks(
   hooks: &[Arc<dyn ActionHook>], transition: &TaskTransition,
 ) {
   for hook in hooks {
-    match AssertUnwindSafe(hook.on_transition(transition))
+    // A hook can panic while constructing its future, before the first poll.
+    match AssertUnwindSafe(async { hook.on_transition(transition).await })
       .catch_unwind()
       .await
     {
@@ -1442,7 +1443,10 @@ pub(crate) async fn notify_resource_observers(
     "resource hook observation",
     Box::pin(async move {
       for hook in hooks {
-        match AssertUnwindSafe(hook.observed(&view)).catch_unwind().await {
+        match AssertUnwindSafe(async { hook.observed(&view).await })
+          .catch_unwind()
+          .await
+        {
           Ok(Ok(())) => {}
           Ok(Err(error)) => tracing::warn!(kind = ?error.kind(), "resource hook failed"),
           Err(_panic) => tracing::warn!(
@@ -1604,9 +1608,9 @@ mod tests {
   };
 
   use super::{
-    ObservationLanes, ResourceHook, RetryClass, SlotClass, TASK_OBSERVATION_INBOX, TaskKind,
-    TaskOrdinal, TaskPhase, TaskReconcilePolicy, TaskTable, builtin_task_policies, lane_of,
-    notify_resource_observers,
+    ActionHook, ObservationLanes, ResourceHook, RetryClass, SlotClass, TASK_OBSERVATION_INBOX,
+    TaskKind, TaskOrdinal, TaskPhase, TaskReconcilePolicy, TaskTable, TaskTransition,
+    builtin_task_policies, lane_of, notify_action_hooks, notify_resource_observers,
   };
   use crate::{ErrorKind, NodeId, PageSpec, Result, TaskId};
 
@@ -1768,13 +1772,53 @@ mod tests {
     assert!(!overflow_ran.load(Ordering::SeqCst));
   }
 
+  #[derive(Debug)]
+  struct PanickingHook;
+
+  impl ActionHook for PanickingHook {
+    fn on_transition<'a>(&'a self, _: &'a TaskTransition) -> crate::BoxFuture<'a, Result<()>> {
+      panic!("before returning the transition future")
+    }
+  }
+
+  impl ResourceHook for PanickingHook {
+    fn observed<'a>(&'a self, _: &'a crate::ResourceView) -> crate::BoxFuture<'a, Result<()>> {
+      panic!("before returning the observation future")
+    }
+  }
+
+  #[tokio::test]
+  async fn notify_action_hooks_continues_after_a_synchronous_panic() {
+    #[derive(Debug, Default)]
+    struct RecordingHook(AtomicBool);
+
+    impl ActionHook for RecordingHook {
+      fn on_transition<'a>(&'a self, _: &'a TaskTransition) -> crate::BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+          self.0.store(true, Ordering::SeqCst);
+          Ok(())
+        })
+      }
+    }
+
+    let recorder = Arc::new(RecordingHook::default());
+    let transition = TaskTransition::new(
+      TaskId::from_value(1).expect("id"),
+      TaskKind::SYNC_ROUND,
+      TaskPhase::Pending,
+      TaskPhase::Running,
+    );
+    notify_action_hooks(&[Arc::new(PanickingHook), recorder.clone()], &transition).await;
+    assert!(recorder.0.load(Ordering::SeqCst));
+  }
+
   /// The resource-observer half: awaiting
   /// [`notify_resource_observers`] only schedules onto the lanes (the
   /// write task never waits on observer code), and one resource's
   /// observations keep their commit order on the resource's pinned
-  /// lane.
+  /// lane even when an earlier observer panics synchronously.
   #[tokio::test]
-  async fn notify_resource_observers_schedules_one_resources_hooks_in_commit_order() {
+  async fn notify_resource_observers_preserves_commit_order_after_a_synchronous_panic() {
     #[derive(Debug)]
     struct RecordingHook {
       calls: Arc<std::sync::Mutex<Vec<String>>>,
@@ -1812,13 +1856,16 @@ mod tests {
     let first = commit("file:///commit-one");
     let second = commit("file:///commit-two");
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let hook: Arc<dyn ResourceHook> = Arc::new(RecordingHook {
-      calls: Arc::clone(&calls),
-    });
+    let hooks: [Arc<dyn ResourceHook>; 2] = [
+      Arc::new(PanickingHook),
+      Arc::new(RecordingHook {
+        calls: Arc::clone(&calls),
+      }),
+    ];
 
     let lanes = ObservationLanes::new();
-    notify_resource_observers(&lanes.scheduler(), &[Arc::clone(&hook)], &first).await;
-    notify_resource_observers(&lanes.scheduler(), &[Arc::clone(&hook)], &second).await;
+    notify_resource_observers(&lanes.scheduler(), &hooks, &first).await;
+    notify_resource_observers(&lanes.scheduler(), &hooks, &second).await;
     // Awaiting the call performed only the scheduling: on this test's
     // single-threaded runtime the lane runners have not been polled,
     // so neither observation has run: the write task moved on.

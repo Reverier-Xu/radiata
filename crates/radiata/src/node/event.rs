@@ -4,7 +4,7 @@ use std::{
   mem,
   panic::{AssertUnwindSafe, catch_unwind},
   pin::Pin,
-  sync::{Arc, Mutex, MutexGuard},
+  sync::{Arc, Mutex, MutexGuard, Weak},
   task::{Context, Poll},
 };
 
@@ -93,6 +93,7 @@ impl Default for EventOptions {
 
 pub struct EventSubscription<E: Event> {
   state: SubscriptionState<E>,
+  _tagged: Option<Box<TaggedRegistration>>,
 }
 
 enum SubscriptionState<E: Event> {
@@ -223,9 +224,36 @@ impl<E: Event> futures_core::Stream for EventSubscription<E> {
 /// the optional subscription predicate the emit path evaluates per
 /// subscriber, so filtering never costs the emitter an extra pass and a
 /// non-matching event is never delivered to this subscriber.
+#[derive(Debug)]
 struct TypedSender<E: Event> {
   sender: broadcast::Sender<E>,
   predicate: Option<SubscriptionPredicate>,
+}
+
+type TaggedSubscribers = Mutex<BTreeMap<EventTag, Vec<Arc<TypedSender<TaggedEvent>>>>>;
+
+/// A tag may never be visited again. Unregister on drop, without keeping
+/// the hub or its senders alive after shutdown.
+struct TaggedRegistration {
+  subscribers: Weak<TaggedSubscribers>,
+  tag: EventTag,
+  sender: Weak<TypedSender<TaggedEvent>>,
+}
+
+impl Drop for TaggedRegistration {
+  fn drop(&mut self) {
+    let (Some(subscribers), Some(sender)) = (self.subscribers.upgrade(), self.sender.upgrade())
+    else {
+      return;
+    };
+    let mut subscribers = EventHub::lock(&subscribers);
+    if let Some(entries) = subscribers.get_mut(&self.tag) {
+      entries.retain(|entry| !Arc::ptr_eq(entry, &sender));
+      if entries.is_empty() {
+        subscribers.remove(&self.tag);
+      }
+    }
+  }
 }
 
 /// The runtime event hub: one typed subscriber set per event type, plus
@@ -236,14 +264,12 @@ struct TypedSender<E: Event> {
 /// restart.
 ///
 /// The hub holds each subscription's sender strongly so the channel stays
-/// open for the subscriber's receiver; a sender whose receiver count
-/// drops to zero is pruned on the next emission or subscription.
+/// open for the subscriber's receiver. Typed senders are pruned on the
+/// next emission or subscription; tagged subscriptions unregister on drop.
 #[derive(Debug, Default)]
 pub(crate) struct EventHub {
   subscribers: Mutex<HashMap<TypeId, Vec<Box<dyn Any + Send + Sync>>>>,
-  /// The tag-keyed subscriber sets: one bounded broadcast sender per
-  /// live subscription, exactly like the typed sets.
-  tagged: Mutex<BTreeMap<EventTag, Vec<Box<dyn Any + Send + Sync>>>>,
+  tagged: Arc<TaggedSubscribers>,
 }
 
 impl EventHub {
@@ -275,6 +301,7 @@ impl EventHub {
     })));
     EventSubscription {
       state: SubscriptionState::Idle(receiver),
+      _tagged: None,
     }
   }
 
@@ -338,14 +365,10 @@ impl EventHub {
   /// with no live subscriber is dropped; a subscriber whose channel is
   /// full lags, so the publisher never blocks.
   pub(crate) fn publish(&self, tag: &EventTag, payload: Arc<[u8]>) {
-    let event = TaggedEvent::new(tag.clone(), payload);
-    let mut subscribers = Self::lock(&self.tagged);
-    let Some(entries) = subscribers.get_mut(tag) else {
+    let Some(recipients) = Self::lock(&self.tagged).get(tag).cloned() else {
       return;
     };
-    let recipients = Self::recipients::<TaggedEvent>(entries);
-    drop(subscribers);
-    Self::deliver(recipients, event);
+    Self::deliver(recipients, TaggedEvent::new(tag.clone(), payload));
   }
 
   /// Subscribes to one tag's channel with an independent bounded channel
@@ -355,17 +378,22 @@ impl EventHub {
     &self, tag: EventTag, options: EventOptions,
   ) -> EventSubscription<TaggedEvent> {
     let (sender, receiver) = broadcast::channel(options.capacity);
-    let mut subscribers = Self::lock(&self.tagged);
-    let entries = subscribers.entry(tag).or_default();
-    Self::prune::<TaggedEvent>(entries);
-    // The tagged channel carries no filterable label space: the handle
-    // refuses a predicate here, so the slot is always `None`.
-    entries.push(Box::new(Arc::new(TypedSender {
+    let sender = Arc::new(TypedSender {
       sender,
       predicate: None,
-    })));
+    });
+    let registration = TaggedRegistration {
+      subscribers: Arc::downgrade(&self.tagged),
+      tag: tag.clone(),
+      sender: Arc::downgrade(&sender),
+    };
+    Self::lock(&self.tagged)
+      .entry(tag)
+      .or_default()
+      .push(sender);
     EventSubscription {
       state: SubscriptionState::Idle(receiver),
+      _tagged: Some(Box::new(registration)),
     }
   }
 }
@@ -391,6 +419,7 @@ fn event_channel<E: Event>(options: EventOptions) -> (broadcast::Sender<E>, Even
     sender,
     EventSubscription {
       state: SubscriptionState::Idle(receiver),
+      _tagged: None,
     },
   )
 }
@@ -632,20 +661,40 @@ mod tests {
     assert!(subscription.next().await.is_none());
   }
 
-  /// Dropping the last subscription for a tag prunes its sender on the
-  /// next publish or subscription: the hub does not accumulate dead
-  /// channels.
+  #[test]
+  fn tagged_subscription_churn_reclaims_unpublished_tags_and_preserves_live_peers() {
+    let hub = EventHub::new();
+    let options = EventOptions::new().capacity(1).unwrap();
+    let live = EventTag::parse("example.com/events/live").unwrap();
+    let mut subscription = hub.subscribe_tagged(live.clone(), options.clone());
+    for index in 0..256 {
+      let tag = EventTag::parse(&format!("example.com/events/transient-{index}")).unwrap();
+      drop(hub.subscribe_tagged(tag, options.clone()));
+      drop(hub.subscribe_tagged(live.clone(), options.clone()));
+    }
+    {
+      let subscribers = EventHub::lock(&hub.tagged);
+      assert_eq!(subscribers.len(), 1);
+      assert_eq!(subscribers[&live].len(), 1);
+    }
+    hub.publish(&live, Arc::from([1_u8]));
+    assert!(matches!(
+      subscription.try_recv().unwrap(),
+      EventReceive::Item(_)
+    ));
+    drop(hub);
+    assert!(matches!(
+      subscription.try_recv().unwrap(),
+      EventReceive::Closed
+    ));
+  }
+
   #[tokio::test]
   async fn a_fully_dropped_tag_subscription_is_pruned() {
     let hub = EventHub::new();
     let alpha = EventTag::parse("example.com/events/alpha").unwrap();
     drop(hub.subscribe_tagged(alpha.clone(), EventOptions::new()));
-    hub.publish(&alpha, Arc::from([1_u8]));
-    assert!(
-      EventHub::lock(&hub.tagged)
-        .get(&alpha)
-        .is_none_or(Vec::is_empty)
-    );
+    assert!(EventHub::lock(&hub.tagged).is_empty());
     // The pruned map re-subscribes cleanly.
     let mut resubscribed = hub.subscribe_tagged(alpha.clone(), EventOptions::new());
     hub.publish(&alpha, Arc::from([2_u8]));

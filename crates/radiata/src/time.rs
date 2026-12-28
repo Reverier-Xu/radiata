@@ -109,9 +109,9 @@ pub(crate) fn from_millis(millis: i64) -> SystemTime {
   }
 }
 
-/// Rebuilds a [`SystemTime`] from stored UNIX seconds.
-pub(crate) fn from_seconds(seconds: u64) -> SystemTime {
-  UNIX_EPOCH + Duration::from_secs(seconds)
+/// A recovery deadline can exceed the platform's wall-clock range.
+pub(crate) fn from_seconds(seconds: u64) -> Option<SystemTime> {
+  UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
 }
 
 #[cfg(test)]
