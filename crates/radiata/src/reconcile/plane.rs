@@ -141,13 +141,6 @@ pub(crate) const RECONCILE_PROTOCOL: &str = "radiata.woooo.tech/protocols/v1/rec
 /// [`super::wire::Message`] per body.
 pub(crate) const RECONCILE_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/reconcile";
 
-/// The lanes this build carries on the engine: all four (descriptors,
-/// trust, resources, tombstones), derived from [`LaneId::all`], the single
-/// closed lane set the lane registry lists.
-fn active_lanes() -> impl Iterator<Item = LaneId> {
-  LaneId::all()
-}
-
 /// The peers one tick drives with a cadence ROOT exchange: the bounded
 /// fair window over the alive set, the only steady traffic the plane has.
 /// ROOT bodies are tens of bytes, so the bound is a per-tick dispatch
@@ -702,7 +695,7 @@ impl ReconcilePlane {
     let changes = store.dirty_namespaces_since(guard.install_epoch);
     let mut lanes = mem::take(&mut guard.force_rescan);
     if has_unprimed || changes.untracked {
-      lanes.extend(active_lanes());
+      lanes.extend(LaneId::all());
     } else {
       lanes.extend(changes.namespaces.iter().filter_map(lane_of_namespace));
       // Only a successful scan recomputes these marks in repair_index.
@@ -752,12 +745,6 @@ impl ReconcilePlane {
     &self, runtime: &RuntimeClient, source: &NodeId, message: Message,
   ) -> Result<()> {
     let lane = message.lane();
-    if !active_lanes().any(|active| active == lane) {
-      // Fail closed exactly like a lane mismatch at the engine: the
-      // registry carries one closed lane set, so an inactive lane on
-      // the wire is foreign input.
-      return Err(Error::invalid_input("reconcile lane"));
-    }
     let mut message = message;
     let mut rows = carried_rows(&message);
     let carried = rows.len();
@@ -1069,7 +1056,7 @@ fn drive_peers(
   for peer in peers {
     // The per-lane gating computed ahead of the state borrow: which
     // lanes' root exchanges hold out the rounds of other sessions.
-    let held_prime_lanes: Vec<LaneId> = active_lanes()
+    let held_prime_lanes: Vec<LaneId> = LaneId::all()
       .filter(|lane| plane.lane_in_round(*lane, Some(peer)) && plane.hold_room(*lane))
       .collect();
     let state = plane
@@ -1094,7 +1081,7 @@ fn drive_peers(
       // serialization like every initiation.
       state.primed = true;
       state.ticks_since_exchange = 0;
-      for lane in active_lanes() {
+      for lane in LaneId::all() {
         if held_prime_lanes.contains(&lane) {
           continue;
         }
@@ -1115,7 +1102,7 @@ fn drive_peers(
       // piggyback rides only on this path (the originator's push head)
       // and only while the session profile allows it.
       let eager = state.profile.eager_delta();
-      for lane in active_lanes() {
+      for lane in LaneId::all() {
         if !plan.contains(&lane) {
           continue;
         }
@@ -1140,7 +1127,7 @@ fn drive_peers(
     // the lane's reclaimed evidence (a collected tombstone, a
     // retention-swept removal). Only lanes that defer work to their
     // engines may keep absent keys as derived-view repair candidates.
-    for lane in active_lanes() {
+    for lane in LaneId::all() {
       if !plan.contains(&lane) {
         continue;
       }
@@ -1190,7 +1177,6 @@ fn repair_index(
   peers: &BTreeMap<NodeId, PeerState>, repair_pending: &mut BTreeSet<LaneId>,
   plan: &BTreeSet<LaneId>, listed: &LaneListed, basis: &SweptBasis, checkpoint: Option<i64>,
 ) -> LaneScan {
-  let mut seen: BTreeMap<LaneId, BTreeSet<Vec<u8>>> = BTreeMap::new();
   let mut pending: RepairIndex = BTreeMap::new();
   for state in peers.values() {
     for lane in plan {
@@ -1217,12 +1203,11 @@ fn repair_index(
         if key_present {
           continue;
         }
-        if seen.entry(*lane).or_default().insert(identity.clone()) {
-          pending
-            .entry(*lane)
-            .or_default()
-            .insert(identity, (key.to_vec(), content.to_vec()));
-        }
+        pending
+          .entry(*lane)
+          .or_default()
+          .entry(identity)
+          .or_insert_with(|| (key.to_vec(), content.to_vec()));
       }
     }
   }
@@ -1230,9 +1215,8 @@ fn repair_index(
     .into_iter()
     .map(|(lane, rows)| (lane, rows.into_values().collect()))
     .collect();
-  let recomputed: BTreeSet<LaneId> = repair.iter().map(|(lane, _)| *lane).collect();
   repair_pending.retain(|lane| !plan.contains(lane));
-  repair_pending.extend(recomputed);
+  repair_pending.extend(repair.iter().map(|(lane, _)| *lane));
   repair
 }
 
@@ -1262,12 +1246,12 @@ fn cadence_window(plane: &mut PlaneState) -> Outbound {
   plane.rotation = rotation.cloned();
   for peer in window.iter().copied() {
     // The cadence's per-lane gating, computed ahead of the state borrow.
-    let held_cadence_lanes: Vec<LaneId> = active_lanes()
+    let held_cadence_lanes: Vec<LaneId> = LaneId::all()
       .filter(|lane| plane.lane_in_round(*lane, Some(peer)) && plane.hold_room(*lane))
       .collect();
     if let Some(state) = plane.peers.get_mut(peer) {
       state.ticks_since_exchange = 0;
-      for lane in active_lanes() {
+      for lane in LaneId::all() {
         // The cadence initiation is gated like every other: a lane
         // still negotiating elsewhere re-drives at the release point
         // with a fresh claim.
@@ -1306,7 +1290,7 @@ fn drain_engines(peers: &mut BTreeMap<NodeId, PeerState>, alive: &[NodeId]) -> O
   let mut outbound: Outbound = Vec::new();
   for peer in alive {
     if let Some(state) = peers.get_mut(peer) {
-      for lane in active_lanes() {
+      for lane in LaneId::all() {
         if let Some(engine) = state.engines.get_mut(&lane) {
           match engine.drive(Drive::Drain) {
             Ok(messages) => {
@@ -1503,7 +1487,7 @@ fn lane_of_namespace(namespace: &StoreNamespace) -> Option<LaneId> {
 async fn scan_lanes(store: &MetadataStore, plan: &BTreeSet<LaneId>) -> Result<LaneScan> {
   let snapshot = store.snapshot().await?;
   let mut lanes = Vec::new();
-  for lane in active_lanes() {
+  for lane in LaneId::all() {
     if !plan.contains(&lane) {
       continue;
     }
@@ -1551,7 +1535,7 @@ mod tests {
     time::{Duration, SystemTime},
   };
 
-  use super::{super::wire::LaneId, active_lanes, lane_of_namespace, scan_lanes};
+  use super::{super::wire::LaneId, lane_of_namespace, scan_lanes};
   use crate::{
     Endpoint, EventOptions, EventReceive, LabelSet, LabelValue, NodeId, PublicKey, ResourceChanged,
     ResourceName, ResourceOrigin, ResourceUri, StoreKey,
@@ -1587,23 +1571,12 @@ mod tests {
     time::{HostWallClock, now_millis},
   };
 
-  /// The plane carries exactly the wire contract's lane set (the active
-  /// lanes derive from [`LaneId::all`]), and the namespace->lane dictionary
-  /// is that same map: every lane's namespaces map back to it and nothing
-  /// else claims a lane.
   #[test]
-  fn the_active_lanes_and_namespace_map_derive_from_the_wire_lane_set() {
-    let active: Vec<LaneId> = active_lanes().collect();
-    let every: Vec<LaneId> = LaneId::all().collect();
-    assert_eq!(active, every);
-    for lane in &every {
+  fn each_reconciled_namespace_maps_back_to_its_owning_lane() {
+    for lane in LaneId::all() {
       for tag in lane.namespaces() {
         let namespace = namespace(tag).unwrap();
-        assert_eq!(
-          lane_of_namespace(&namespace),
-          Some(*lane),
-          "namespace {tag}"
-        );
+        assert_eq!(lane_of_namespace(&namespace), Some(lane), "namespace {tag}");
       }
     }
     // A namespace outside every lane's key space arms no scan.

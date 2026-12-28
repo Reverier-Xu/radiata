@@ -29,7 +29,7 @@ use crate::{
   identity::signature::body_digest,
   protocol::{CONTROL_CBOR_LIMITS, encode_canonical},
   storage::families,
-  task::output::{decode, decode_field, encode},
+  task::output::{LabelWire, decode, decode_digest, decode_field, encode, label_entries},
   view::page_view,
 };
 
@@ -296,21 +296,12 @@ pub(crate) fn decode_member(bytes: &[u8]) -> Result<MemberView> {
     decode_field(NodeId::parse(&wire.node_id))?,
     decode_field(public_key(&wire.public_key))?,
     wire.owner_revision,
-    decode_field(digest(&wire.digest))?,
+    decode_digest(&wire.digest)?,
     connectivity(wire.connectivity)?,
     endpoints,
     labels(wire.labels)?,
   );
   Ok(view.with_status(member_status_from_code(wire.status)?))
-}
-
-#[derive(Decode, Encode)]
-#[cbor(array)]
-struct LabelWire {
-  #[n(0)]
-  key: String,
-  #[n(1)]
-  value: String,
 }
 
 #[derive(Decode, Encode)]
@@ -336,32 +327,13 @@ struct MemberViewWire {
   labels: Vec<LabelWire>,
 }
 
-fn label_entries(labels: &LabelSet) -> Vec<LabelWire> {
-  labels
-    .entries()
-    .map(|(key, value)| LabelWire {
-      key: key.as_str().to_owned(),
-      value: value.as_str().to_owned(),
-    })
-    .collect()
-}
-
 fn labels(entries: Vec<LabelWire>) -> Result<LabelSet> {
   let mut labels = LabelSet::new();
   for entry in entries {
-    labels = decode_field(labels.insert(
-      decode_field(LabelKey::parse(&entry.key))?,
-      decode_field(LabelValue::parse(&entry.value))?,
-    ))?;
+    let (key, value) = entry.decode_entry()?;
+    labels = decode_field(labels.insert(key, value))?;
   }
   Ok(labels)
-}
-
-fn digest(bytes: &[u8]) -> Result<Digest> {
-  let bytes: [u8; 32] = bytes
-    .try_into()
-    .map_err(|_| Error::internal(crate::task::output::DECODE_FAILURE))?;
-  Ok(Digest::from_bytes(bytes))
 }
 
 fn public_key(bytes: &[u8]) -> Result<PublicKey> {

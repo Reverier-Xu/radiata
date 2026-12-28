@@ -150,6 +150,12 @@ pub struct NodeConfig {
   task_reconcile_controller_slots: usize,
 }
 
+fn canonical_schedule(expression: &str, context: &'static str) -> Result<String> {
+  let schedule = sched::Schedule::parse(expression).map_err(|_| Error::invalid_input(context))?;
+  schedule.bind().map_err(|_| Error::invalid_input(context))?;
+  Ok(schedule.to_string())
+}
+
 impl NodeConfig {
   pub fn new() -> Self {
     Self::default()
@@ -162,12 +168,7 @@ impl NodeConfig {
   /// per round cluster-wide), so a cluster keeping one cadence keeps its
   /// load predictable.
   pub fn with_anti_entropy_schedule(mut self, expression: &str) -> Result<Self> {
-    let schedule = sched::Schedule::parse(expression)
-      .map_err(|_| Error::invalid_input("anti-entropy schedule"))?;
-    schedule
-      .bind()
-      .map_err(|_| Error::invalid_input("anti-entropy schedule"))?;
-    self.anti_entropy_schedule = schedule.to_string();
+    self.anti_entropy_schedule = canonical_schedule(expression, "anti-entropy schedule")?;
     Ok(self)
   }
 
@@ -176,12 +177,7 @@ impl NodeConfig {
   /// is stored. The recovery plane's dials and backoff ride this
   /// observation cadence.
   pub fn with_recovery_schedule(mut self, expression: &str) -> Result<Self> {
-    let schedule =
-      sched::Schedule::parse(expression).map_err(|_| Error::invalid_input("recovery schedule"))?;
-    schedule
-      .bind()
-      .map_err(|_| Error::invalid_input("recovery schedule"))?;
-    self.recovery_schedule = schedule.to_string();
+    self.recovery_schedule = canonical_schedule(expression, "recovery schedule")?;
     Ok(self)
   }
 
@@ -190,12 +186,7 @@ impl NodeConfig {
   /// is stored. The connection-degree plane dials its deficit batches on
   /// this cadence.
   pub fn with_degree_schedule(mut self, expression: &str) -> Result<Self> {
-    let schedule =
-      sched::Schedule::parse(expression).map_err(|_| Error::invalid_input("degree schedule"))?;
-    schedule
-      .bind()
-      .map_err(|_| Error::invalid_input("degree schedule"))?;
-    self.degree_schedule = schedule.to_string();
+    self.degree_schedule = canonical_schedule(expression, "degree schedule")?;
     Ok(self)
   }
 

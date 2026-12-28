@@ -332,21 +332,18 @@ async fn assert_identical_pair_scoped_selection(issuer: &Node, member: &Node) {
 /// Trust and member metadata converge across the mixed pair.
 async fn assert_metadata_interop(issuer: &Node, member: &Node) {
   for node in [issuer, member] {
-    let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
-    loop {
-      let Ok(page) = node.handle.trust().list(PageSpec::first(8).unwrap()).await else {
+    tokio::time::timeout(PROBE_TIMEOUT, async {
+      loop {
+        if let Ok(page) = node.handle.trust().list(PageSpec::first(8).unwrap()).await
+          && page.items().len() >= 2
+        {
+          break;
+        }
         tokio::time::sleep(POLL).await;
-        continue;
-      };
-      if page.items().len() >= 2 {
-        break;
       }
-      assert!(
-        std::time::Instant::now() < deadline,
-        "never converged trust on both sides of the mixed pair"
-      );
-      tokio::time::sleep(POLL).await;
-    }
+    })
+    .await
+    .expect("never converged trust on both sides of the mixed pair");
   }
   // The member's member view resolves the issuer's descriptor.
   let deadline = std::time::Instant::now() + PROBE_TIMEOUT;

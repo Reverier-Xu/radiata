@@ -18,7 +18,7 @@
 use minicbor::{Decode, Encode};
 
 use crate::{
-  Error, Result, TaskOutput,
+  Digest, Error, LabelKey, LabelSet, LabelValue, Result, TaskOutput,
   label::{LABEL_SET_MAX_ENTRIES, LABEL_VALUE_MAX_BYTES},
   protocol::{CborLimits, decode_canonical, encode_canonical, tag::MAX_TAG_LEN},
 };
@@ -69,6 +69,42 @@ pub(crate) fn decode<'bytes, T: Decode<'bytes, ()>>(bytes: &'bytes [u8]) -> Resu
 pub(crate) fn decode_field<T>(value: Result<T>) -> Result<T> {
   value.map_err(|_| Error::internal(DECODE_FAILURE))
 }
+
+#[derive(Decode, Encode)]
+#[cbor(array)]
+pub(crate) struct LabelWire {
+  #[n(0)]
+  key: String,
+  #[n(1)]
+  value: String,
+}
+
+impl LabelWire {
+  pub(crate) fn decode_entry(&self) -> Result<(LabelKey, LabelValue)> {
+    Ok((
+      decode_field(LabelKey::parse(&self.key))?,
+      decode_field(LabelValue::parse(&self.value))?,
+    ))
+  }
+}
+
+pub(crate) fn label_entries(labels: &LabelSet) -> Vec<LabelWire> {
+  labels
+    .entries()
+    .map(|(key, value)| LabelWire {
+      key: key.as_str().to_owned(),
+      value: value.as_str().to_owned(),
+    })
+    .collect()
+}
+
+pub(crate) fn decode_digest(bytes: &[u8]) -> Result<Digest> {
+  let bytes = bytes
+    .try_into()
+    .map_err(|_| Error::internal(DECODE_FAILURE))?;
+  Ok(Digest::from_bytes(bytes))
+}
+
 #[cfg(test)]
 mod tests {
   use std::time::{Duration, SystemTime};

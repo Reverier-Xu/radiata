@@ -154,25 +154,12 @@ use crate::{
     testing::{ScriptedKeys, SequenceEntropy, fresh_reference, node, open_context},
   },
   protocol::{
-    feature::{
-      AUTH_SIGNATURE_SESSION, DATA_MESSAGES, DIRECT_REQUEST, FeatureRegistry, ROUTED_DELIVERY,
-      SESSION_CORE,
-    },
+    feature::{BUILTIN_FEATURE_LABELS, FeatureRegistry},
     offer::FeatureOffer,
     selection::select,
   },
   routing::{RouteContext, RouteProgress},
 };
-
-/// The builtin feature labels in wire order; the bitmask derivations index
-/// into this frozen list.
-const STATE_FEATURES: [&str; 5] = [
-  AUTH_SIGNATURE_SESSION,
-  SESSION_CORE,
-  DATA_MESSAGES,
-  DIRECT_REQUEST,
-  ROUTED_DELIVERY,
-];
 
 /// Derives one offer's supported and required sets from two bitmask bytes.
 fn derive_offer(
@@ -180,7 +167,7 @@ fn derive_offer(
 ) -> Result<FeatureOffer> {
   let mut supported = Vec::new();
   let mut required = Vec::new();
-  for (index, name) in STATE_FEATURES.iter().enumerate() {
+  for (index, name) in BUILTIN_FEATURE_LABELS.iter().enumerate() {
     if support_bits & (1 << index) == 0 {
       continue;
     }

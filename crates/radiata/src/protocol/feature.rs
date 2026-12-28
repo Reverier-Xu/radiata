@@ -36,7 +36,7 @@ pub(crate) const ROUTED_DELIVERY: &str = "radiata.woooo.tech/features/routed-del
 /// The five built-in feature labels in declaration order. Fixtures and
 /// tests reuse this single list so adding a built-in feature cannot
 /// silently desynchronize the offer and selection fixtures.
-#[cfg(test)]
+#[cfg(any(test, fuzzing))]
 pub(crate) const BUILTIN_FEATURE_LABELS: [&str; 5] = [
   AUTH_SIGNATURE_SESSION,
   SESSION_CORE,

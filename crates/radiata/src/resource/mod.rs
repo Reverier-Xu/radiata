@@ -35,7 +35,7 @@ use crate::{
     CborLimits, decode_canonical_strict, encode_canonical,
     tag::{CATEGORY_RESOURCES, fold_tag_domain},
   },
-  task::output::{decode, decode_field, encode},
+  task::output::{LabelWire, decode, decode_digest, decode_field, encode, label_entries},
   time::{self, from_millis, to_millis},
   view::page_view,
 };
@@ -115,7 +115,7 @@ impl ResourceMutationView {
 /// register's current winner.
 pub(crate) fn encode_resource_mutation(view: &ResourceMutationView) -> Result<TaskOutput> {
   encode(&ResourceMutationViewWire {
-    accepted: resource_view_wire(view.accepted())?,
+    accepted: resource_view_wire(view.accepted()),
     current_winner: view.is_current_winner(),
   })
 }
@@ -126,15 +126,6 @@ pub(crate) fn decode_resource_mutation(bytes: &[u8]) -> Result<ResourceMutationV
     resource_view(&wire.accepted)?,
     wire.current_winner,
   ))
-}
-
-#[derive(Decode, Encode)]
-#[cbor(array)]
-struct LabelWire {
-  #[n(0)]
-  key: String,
-  #[n(1)]
-  value: String,
 }
 
 #[derive(Decode, Encode)]
@@ -168,8 +159,8 @@ struct ResourceMutationViewWire {
   current_winner: bool,
 }
 
-fn resource_view_wire(view: &ResourceView) -> Result<ResourceViewWire> {
-  Ok(ResourceViewWire {
+fn resource_view_wire(view: &ResourceView) -> ResourceViewWire {
+  ResourceViewWire {
     name: view.name().as_str().to_owned(),
     resource_type: view.labels().resource_type().as_str().to_owned(),
     uri: view.labels().uri().as_str().to_owned(),
@@ -178,7 +169,7 @@ fn resource_view_wire(view: &ResourceView) -> Result<ResourceViewWire> {
     writer: view.version().writer().as_str().to_owned(),
     removal: view.version().is_removal(),
     digest: view.version().digest().as_bytes().to_vec(),
-  })
+  }
 }
 
 fn resource_view(wire: &ResourceViewWire) -> Result<ResourceView> {
@@ -187,10 +178,8 @@ fn resource_view(wire: &ResourceViewWire) -> Result<ResourceView> {
     decode_field(ResourceUri::parse(&wire.uri))?,
   );
   for entry in &wire.custom {
-    labels = decode_field(labels.custom(
-      decode_field(LabelKey::parse(&entry.key))?,
-      decode_field(LabelValue::parse(&entry.value))?,
-    ))?;
+    let (key, value) = entry.decode_entry()?;
+    labels = decode_field(labels.custom(key, value))?;
   }
   Ok(ResourceView::new(
     decode_field(ResourceName::parse(&wire.name))?,
@@ -199,26 +188,9 @@ fn resource_view(wire: &ResourceViewWire) -> Result<ResourceView> {
       from_millis(wire.timestamp_millis),
       decode_field(NodeId::parse(&wire.writer))?,
       wire.removal,
-      decode_field(digest(&wire.digest))?,
+      decode_digest(&wire.digest)?,
     ),
   ))
-}
-
-fn label_entries(labels: &LabelSet) -> Vec<LabelWire> {
-  labels
-    .entries()
-    .map(|(key, value)| LabelWire {
-      key: key.as_str().to_owned(),
-      value: value.as_str().to_owned(),
-    })
-    .collect()
-}
-
-fn digest(bytes: &[u8]) -> Result<Digest> {
-  let bytes: [u8; 32] = bytes
-    .try_into()
-    .map_err(|_| Error::internal(crate::task::output::DECODE_FAILURE))?;
-  Ok(Digest::from_bytes(bytes))
 }
 
 /// The reserved label key carrying the resource type value. Core stores the
