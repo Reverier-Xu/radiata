@@ -32,8 +32,8 @@ pub type SharedState = Arc<AppState>;
 /// registers a first-match policy under this tag at build time.
 pub const FIRST_MATCH_BALANCER: &str = "example.org/balancers/first-match";
 
-/// The probe protocol tag both packet lanes ride.
-const PROBE_PROTOCOL: &str = "radiata.woooo.tech/protocols/probe";
+/// The application-owned protocol shared by registration and both probes.
+pub(crate) const PROBE_PROTOCOL: &str = "example.org/protocols/probe";
 
 fn status_tag(name: &str) -> QualifiedTag {
   QualifiedTag::parse(&format!("radiata.woooo.tech/status/{name}")).unwrap()
@@ -698,13 +698,8 @@ async fn cleanup_checkpoint(
   Ok(Json(json!({"watermark": watermark})))
 }
 
-/// Opens a one-chunk stream to the first other cluster member and waits
-/// for the consumer's delivery: an on-demand data-plane health probe.
-/// A relay data plane has no route to itself, so the probe always
-/// targets a peer.
+/// Measures admission latency for a one-chunk probe to a session peer.
 async fn stream_probe(state: State<SharedState>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-  // Direct routing reaches session neighbors only, so the probe picks
-  // its target from the live session table.
   let sessions = state
     .node
     .sessions()
@@ -727,7 +722,7 @@ async fn stream_probe(state: State<SharedState>) -> Result<Json<Value>, (StatusC
     .node
     .send(
       StreamTarget::Exact(peer),
-      ProtocolTag::parse("radiata.woooo.tech/protocols/probe").unwrap(),
+      ProtocolTag::parse(PROBE_PROTOCOL).map_err(bad_request)?,
       StreamPolicy::new(RoutingPolicy::DIRECT, 8).unwrap(),
       body,
     )

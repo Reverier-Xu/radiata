@@ -35,8 +35,7 @@ impl radiata::LoadBalancingPolicy for FirstMatch {
   }
 }
 
-/// The self-probe protocol: one chunk looped back through the local
-/// admission path, counted by this consumer.
+/// Counts probe streams after their bodies have been consumed.
 #[derive(Debug)]
 struct ProbeConsumer {
   delivered: Arc<std::sync::atomic::AtomicUsize>,
@@ -91,7 +90,7 @@ async fn main() {
 
   let storage = radiata::adapters::redb_store(config.data.join("store.redb"));
 
-  // The self-probe consumer must be registered before the node starts:
+  // The probe consumer must be registered before the node starts:
   // ExtensionRegistry is frozen at build time by design.
   let probe_delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
   let probe = ProbeConsumer {
@@ -101,7 +100,7 @@ async fn main() {
   extensions
     .register_protocol(
       ProtocolDefinition::new(
-        ProtocolTag::parse("radiata.woooo.tech/protocols/probe").unwrap(),
+        ProtocolTag::parse(http::PROBE_PROTOCOL).expect("static probe protocol tag"),
         radiata::FeatureTag::SESSION_CORE,
       ),
       Arc::new(probe),
