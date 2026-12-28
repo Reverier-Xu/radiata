@@ -574,13 +574,21 @@ pub(crate) fn run_fault_matrix_seed(seed: u64) -> SimResult<MatrixRun> {
   let reordered_second = simulator.send_frame(reorder, 8)?;
   simulator.run()?;
 
-  simulator.partition(partitioned, PartitionId::new(1))?;
+  let directed_partition = PartitionId::new(1);
+  simulator.partition(partitioned, directed_partition)?;
   let blocked_frame = simulator.send_frame(partitioned, 8)?;
-  simulator.heal(partitioned, PartitionId::new(1))?;
+  let reverse_frame = simulator.send_frame(reverse, 8)?;
+  simulator.run()?;
+  let directed = simulator
+    .topology
+    .link(partitioned)?
+    .is_partitioned(directed_partition)
+    && observed_drop(simulator.records(), blocked_frame, DropReason::Blocked)
+    && observed_delivery(simulator.records(), reverse_frame);
+  simulator.heal(partitioned, directed_partition)?;
   let stale_link_frame = simulator.send_frame(partitioned, 8)?;
   simulator.partition(partitioned, PartitionId::new(2))?;
   simulator.heal(partitioned, PartitionId::new(2))?;
-  let reverse_frame = simulator.send_frame(reverse, 8)?;
   simulator.send_frame(partitioned, 8)?;
   simulator.run()?;
 
@@ -727,9 +735,7 @@ pub(crate) fn run_fault_matrix_seed(seed: u64) -> SimResult<MatrixRun> {
   if observed_delivery(records, reverse_frame) {
     faults |= FAULT_DELIVERY;
   }
-  if observed_drop(records, blocked_frame, DropReason::Blocked)
-    && observed_delivery(records, reverse_frame)
-  {
+  if directed {
     faults |= FAULT_DIRECTED;
   }
   if observed_joint_fault(records, joint_frame, joint_deadlines) {
@@ -1221,6 +1227,10 @@ mod tests {
     simulator.partition(outbound, PartitionId::new(1)).unwrap();
     let blocked = simulator.send_frame(outbound, 1).unwrap();
     let reverse = simulator.send_frame(inbound, 1).unwrap();
+    simulator.run().unwrap();
+    assert!(has_drop(simulator.records(), blocked, DropReason::Blocked));
+    assert!(delivered_frames(simulator.records()).contains(&reverse));
+
     simulator.heal(outbound, PartitionId::new(1)).unwrap();
     let stale = simulator.send_frame(outbound, 1).unwrap();
     simulator.partition(outbound, PartitionId::new(2)).unwrap();
@@ -1228,8 +1238,6 @@ mod tests {
     let current = simulator.send_frame(outbound, 1).unwrap();
     simulator.run().unwrap();
 
-    assert!(has_drop(simulator.records(), blocked, DropReason::Blocked));
-    assert!(delivered_frames(simulator.records()).contains(&reverse));
     assert!(has_drop(simulator.records(), stale, DropReason::StaleLink));
     assert!(delivered_frames(simulator.records()).contains(&current));
   }
@@ -1343,15 +1351,17 @@ mod tests {
     assert_eq!(simulator.wall_time(node).unwrap(), 7);
   }
 
+  const GATE_SEED_COUNT: u64 = 1_000;
+
   #[test]
   fn simulation_network_fault_matrix() {
-    assert_fault_matrix(std::iter::once(0));
+    assert_fault_matrix(std::iter::once(0), BTreeSet::new());
   }
 
   #[test]
   #[ignore = "fixed 1000-seed gate, run by the CI simulator step"]
   fn simulation_network_fault_matrix_gate() {
-    assert_fault_matrix(0..1_000);
+    assert_fault_matrix(0..GATE_SEED_COUNT, BTreeSet::new());
   }
 
   #[test]
@@ -1361,11 +1371,32 @@ mod tests {
       Ok(seed) => seed,
       Err(_) => fail_matrix(0, MatrixFailure::Run, &[]),
     };
-    assert_fault_matrix(std::iter::once(seed));
+    assert_fault_matrix(std::iter::once(seed), prior_gate_fingerprints(seed));
   }
 
-  fn assert_fault_matrix(seeds: impl IntoIterator<Item = u64>) {
+  // The gate records the second seed of a collision. Rebuild its comparison
+  // set without running the gate's assertions for unrelated seeds.
+  fn prior_gate_fingerprints(seed: u64) -> BTreeSet<u64> {
     let mut fingerprints = BTreeSet::new();
+    if seed < GATE_SEED_COUNT {
+      for prior in 0..seed {
+        let run = run_fault_matrix_seed(prior)
+          .unwrap_or_else(|_| fail_matrix(prior, MatrixFailure::Run, &[]));
+        fingerprints.insert(run.decision_fingerprint);
+      }
+    }
+    fingerprints
+  }
+
+  #[test]
+  fn simulation_matrix_replay_detects_collisions_with_earlier_gate_seeds_only() {
+    let mut fingerprints = prior_gate_fingerprints(1);
+    assert!(!fingerprints.insert(run_fault_matrix_seed(0).unwrap().decision_fingerprint));
+    assert!(fingerprints.insert(run_fault_matrix_seed(1).unwrap().decision_fingerprint));
+    assert!(prior_gate_fingerprints(GATE_SEED_COUNT).is_empty());
+  }
+
+  fn assert_fault_matrix(seeds: impl IntoIterator<Item = u64>, mut fingerprints: BTreeSet<u64>) {
     for seed in seeds {
       let first = match run_fault_matrix_seed(seed) {
         Ok(run) => run,
