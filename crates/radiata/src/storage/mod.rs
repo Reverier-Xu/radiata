@@ -716,7 +716,7 @@ impl MetadataStore {
       Ok(ReconcileOutcome::Committed(receipt)) => {
         self.validate_receipt(&pending, &receipt, ProviderErrorContext::StorageReconcile)?;
         self.finish_journal_recovery(&pending)?;
-        crate::audit::journal_resolved(purpose, true);
+        crate::audit::journal_resolved(pending::purpose_category(purpose), true);
         Ok(true)
       }
       Ok(_) => {
@@ -728,7 +728,7 @@ impl MetadataStore {
         // the store stays frozen and fails closed.
         if self.recover_pending(purpose).await?.is_none() {
           self.finish_journal_recovery(&pending)?;
-          crate::audit::journal_resolved(purpose, false);
+          crate::audit::journal_resolved(pending::purpose_category(purpose), false);
           return Ok(false);
         }
         Err(storage_corrupt(ProviderErrorContext::StorageReconcile))
@@ -883,9 +883,10 @@ impl MetadataStore {
       .commit_frozen_journal_delete(&purpose, prepared)
       .await?;
     self.finish_journal_recovery(&pending)?;
-    crate::audit::journal_declared_uncommitted(&purpose);
+    let category = pending::purpose_category(&purpose);
+    crate::audit::journal_declared_uncommitted(category);
     tracing::info!(
-      purpose = %purpose,
+      purpose = category,
       transaction = %pending.transaction.as_str(),
       "frozen journal resolved as uncommitted"
     );

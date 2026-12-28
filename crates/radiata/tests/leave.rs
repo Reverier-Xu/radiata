@@ -31,7 +31,10 @@ struct LeaveKeys {
   records: Mutex<BTreeMap<Vec<u8>, common::ScriptedSigningKey>>,
   operations: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
   deleted: Mutex<Vec<Vec<u8>>>,
+  reconciled_deletes: Mutex<Vec<Vec<u8>>>,
   next: Mutex<u64>,
+  handle_len: Option<usize>,
+  unknown_after_delete: bool,
 }
 
 impl LeaveKeys {
@@ -61,7 +64,10 @@ impl LeaveKeys {
     let index = *next;
     *next += 1;
     let signing = Self::seed_for(index + 1);
-    let handle = format!("leave-handle-{index}").into_bytes();
+    let mut handle = format!("leave-handle-{index}").into_bytes();
+    if let Some(len) = self.handle_len {
+      handle.resize(len, 0xFF);
+    }
     let created = radiata::CreatedKey::new(
       KeyHandle::from_provider_bytes(Arc::from(handle.clone())).unwrap(),
       signing.public_key(),
@@ -159,12 +165,23 @@ impl KeyProvider for LeaveKeys {
         .unwrap()
         .push(handle.expose_provider_handle().to_vec());
     }
-    Box::pin(async move { Ok(KeyDeleteState::Absent) })
+    Box::pin(async move {
+      Ok(if self.unknown_after_delete {
+        KeyDeleteState::Unknown
+      } else {
+        KeyDeleteState::Absent
+      })
+    })
   }
 
   fn reconcile_delete<'a>(
     &'a self, _operation: &'a KeyOperationId, handle: &'a KeyHandle,
   ) -> BoxFuture<'a, Result<KeyDeleteState>> {
+    self
+      .reconciled_deletes
+      .lock()
+      .unwrap()
+      .push(handle.expose_provider_handle().to_vec());
     let present = self
       .records
       .lock()
@@ -571,6 +588,97 @@ async fn redb_leave_restart_shows_only_the_replacement() {
     directory.path().join("store.redb"),
   ))
   .await;
+}
+
+#[cfg(feature = "redb")]
+#[tokio::test]
+async fn redb_leave_with_58_byte_provider_handle() {
+  leave_with_provider_handle(58).await;
+}
+
+#[cfg(feature = "redb")]
+#[tokio::test]
+async fn redb_leave_with_long_provider_handles() {
+  for len in [59, 64] {
+    leave_with_provider_handle(len).await;
+  }
+}
+
+#[cfg(feature = "redb")]
+async fn leave_with_provider_handle(len: usize) {
+  for interrupted in [false, true] {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = radiata::adapters::redb_store(directory.path().join("store.redb"));
+    let keys = Arc::new(LeaveKeys {
+      handle_len: Some(len),
+      unknown_after_delete: interrupted,
+      ..LeaveKeys::default()
+    });
+    let start = || NodeBuilder::new(storage.clone()).keys(keys.clone()).start();
+    let node = start().await.unwrap();
+    let former = node.local_node().await.unwrap().node_id().clone();
+    let old_key = keys.records.lock().unwrap().keys().next().unwrap().clone();
+    assert_eq!(old_key.len(), len);
+    common::put_resource_with_retry(&node, || write(1)).await;
+    let result = node
+      .leave(ReplaceIdentityAndDeleteOldCoreMetadata::new())
+      .await
+      .unwrap()
+      .wait()
+      .await;
+    let reason = node.wait_for_shutdown().await.unwrap();
+    drop(node);
+
+    // When the provider reported Unknown after removing the key, only
+    // reconciliation on reopen can finish the interrupted leave.
+    let reopened = start()
+      .await
+      .unwrap_or_else(|error| panic!("leave: {result:?}, reopen: {error:?}"));
+    let replacement = reopened.local_node().await.unwrap().node_id().clone();
+    assert_ne!(replacement, former);
+    if interrupted {
+      assert!(result.is_err());
+      assert_eq!(
+        reason,
+        ShutdownReason::Fatal(radiata::ErrorKind::CommitUnknown)
+      );
+      assert_eq!(
+        keys.reconciled_deletes.lock().unwrap().as_slice(),
+        std::slice::from_ref(&old_key)
+      );
+    } else {
+      let outcome = result.unwrap();
+      assert_eq!(outcome.former_identity(), &former);
+      assert_eq!(outcome.replacement_identity(), &replacement);
+      assert_eq!(reason, ShutdownReason::ActiveLeave);
+    }
+    assert_eq!(*keys.deleted.lock().unwrap(), [old_key]);
+    assert!(
+      reopened
+        .resources()
+        .get(write(1).name().clone())
+        .await
+        .unwrap()
+        .is_none()
+    );
+    common::put_resource_with_retry(&reopened, || write(2)).await;
+    reopened.shutdown().await.unwrap();
+
+    // Another restart must not replay the wipe over replacement data.
+    let again = start().await.unwrap();
+    assert_eq!(again.local_node().await.unwrap().node_id(), &replacement);
+    assert!(
+      again
+        .resources()
+        .get(write(2).name().clone())
+        .await
+        .unwrap()
+        .is_some()
+    );
+    assert_eq!(keys.deleted_count(), 1);
+    assert_eq!(keys.records.lock().unwrap().len(), 1);
+    again.shutdown().await.unwrap();
+  }
 }
 
 /// A restarted node must passively rejoin connectivity: its persisted

@@ -351,11 +351,11 @@ impl ExpectationWire {
 /// bytes, printable ASCII. The purpose is a durable field of the journal
 /// record (and its singleton key), so its grammar is an invariant of this
 /// module.
-const MAX_PURPOSE_LEN: usize = 128;
+pub(crate) const MAX_PURPOSE_LEN: usize = 128;
 
 /// Validates one journal purpose against the record's own bound, with the
 /// caller's context in the typed error.
-fn validate_purpose(purpose: &str, context: &'static str) -> Result<()> {
+pub(crate) fn validate_purpose(purpose: &str, context: &'static str) -> Result<()> {
   if purpose.is_empty()
     || purpose.len() > MAX_PURPOSE_LEN
     || !purpose.bytes().all(|byte| (0x20..=0x7E).contains(&byte))
@@ -512,11 +512,23 @@ impl PendingTransaction {
   }
 }
 
+/// Only static categories are safe for diagnostics: legacy deletion
+/// journal keys contain the complete provider handle in hex.
+pub(super) fn purpose_category(purpose: &str) -> &'static str {
+  match purpose {
+    "local-identity" => "local-identity",
+    text if text.starts_with("key-delete-") => "key-delete",
+    text if text.starts_with("merge-adoption-") => "merge-adoption",
+    text if text.starts_with("merge-") => "merge",
+    _ => "other",
+  }
+}
+
 impl fmt::Debug for PendingTransaction {
   fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     formatter
       .debug_struct("PendingTransaction")
-      .field("purpose", &self.purpose)
+      .field("purpose", &purpose_category(&self.purpose))
       .field("transaction", &self.transaction)
       .field("base_revision", &self.base_revision)
       .field("planned_operations", &self.planned_operations.len())

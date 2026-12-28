@@ -15,10 +15,11 @@ use crate::{
   TransactionId,
   api::Entropy,
   hex,
-  protocol::CborLimits,
+  protocol::{CborLimits, signature::body_digest},
   provider::KeyProvider,
   storage::{
     MetadataStore, RowEnvelope, families,
+    pending::{MAX_PURPOSE_LEN, validate_purpose},
     receipt::{ReceiptIdentity, ReceiptReferenceToken, recover_self_referenced_transaction},
   },
 };
@@ -39,25 +40,32 @@ pub(crate) enum JournalPurpose {
   Merge(GenerationId),
   /// One merge adoption attempt, keyed by merge id.
   MergeAdoption(MergeId),
-  /// One key deletion intent, keyed by the hex-encoded provider handle.
+  /// One key deletion intent, keyed by a digest of the provider handle.
   KeyDeletion(KeyHandle),
 }
 
 impl JournalPurpose {
-  /// The durable purpose text; the family ids render their canonical
-  /// prefixed text while key deletion keeps the handle hex encoding.
+  /// The durable purpose text. The non-hex `v2-` marker keeps digest
+  /// keys disjoint from all legacy keys, including prefix scans.
   pub(crate) fn text(&self) -> String {
     match self {
       Self::Merge(generation) => format!("merge-{}", generation.as_str()),
       Self::MergeAdoption(merge) => format!("merge-adoption-{}", merge.as_str()),
       Self::KeyDeletion(handle) => {
-        format!(
-          "key-delete-{}",
-          hex::encode(handle.expose_provider_handle())
-        )
+        let digest = body_digest(handle.expose_provider_handle());
+        format!("key-delete-v2-{}", hex::encode(digest.as_bytes()))
       }
     }
   }
+}
+
+/// Recovery only: longer handles could never have produced a valid
+/// legacy intent or journal. Bound the input before hex encoding it.
+pub(crate) fn legacy_deletion_purpose(handle: &KeyHandle) -> Option<String> {
+  const PREFIX: &str = "key-delete-";
+  let bytes = handle.expose_provider_handle();
+  (bytes.len() <= (MAX_PURPOSE_LEN - PREFIX.len()) / 2)
+    .then(|| format!("{PREFIX}{}", hex::encode(bytes)))
 }
 
 pub(crate) const LOCAL_IDENTITY_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/local-identity";
@@ -613,23 +621,6 @@ impl LocalIdentity {
   }
 }
 
-/// The purpose bound of the key intent records: nonempty, at most this
-/// many bytes, printable ASCII. The purpose is a durable field of these
-/// records, so its grammar is an invariant of this module.
-const MAX_PURPOSE_LEN: usize = 128;
-
-/// Validates one intent purpose against the record's own bound, with the
-/// caller's context in the typed error.
-fn validate_purpose(purpose: &str, context: &'static str) -> Result<()> {
-  if purpose.is_empty()
-    || purpose.len() > MAX_PURPOSE_LEN
-    || !purpose.bytes().all(|byte| (0x20..=0x7E).contains(&byte))
-  {
-    return Err(Error::invalid_input(context));
-  }
-  Ok(())
-}
-
 canonical_record! {
   wire KeyCreationIntentWire for KeyCreationIntent vis [pub(crate)] {
     schema KEY_CREATION_INTENT_SCHEMA,
@@ -829,7 +820,7 @@ impl KeyDeletionIntent {
 
 impl std::fmt::Debug for KeyDeletionIntent {
   fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    // Omit both the provider handle and the purpose that embeds it in hex.
+    // Legacy purposes embed the provider handle in hex.
     formatter
       .debug_struct("KeyDeletionIntent")
       .field("operation", &self.operation)
@@ -1481,6 +1472,27 @@ mod tests {
       grant.verify(&wrong_issuer_key).unwrap_err().kind(),
       ErrorKind::AuthenticationFailed
     );
+  }
+
+  #[test]
+  fn key_deletion_purpose_is_bounded_and_binds_the_entire_handle() {
+    let purpose = |bytes: &[u8]| {
+      let handle = KeyHandle::from_provider_bytes(Arc::from(bytes)).unwrap();
+      JournalPurpose::KeyDeletion(handle).text()
+    };
+    assert_eq!(
+      purpose(b"abc"),
+      "key-delete-v2-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    for len in [16, 58, 59, 64, 4096] {
+      let mut bytes = vec![0xAB; len];
+      let text = purpose(&bytes);
+      assert!(!text.contains(&hex::encode(&bytes)));
+      validate_purpose(&text, "key deletion intent purpose").unwrap();
+      assert_eq!(text, purpose(&bytes));
+      bytes[len - 1] ^= 1;
+      assert_ne!(text, purpose(&bytes));
+    }
   }
 
   #[test]

@@ -18,6 +18,7 @@ use super::{
   },
   records::{
     JournalPurpose, KeyDeleted, KeyDeletionIntent, key_deleted_key, key_deletion_intent_key,
+    legacy_deletion_purpose,
   },
 };
 use crate::{
@@ -51,16 +52,19 @@ pub(crate) async fn delete_unreferenced_key(
   entropy: &dyn Entropy, operation: &KeyOperationId, handle: &KeyHandle,
 ) -> Result<()> {
   let purpose = deletion_purpose(handle);
-  // The deletion path reconciles a frozen store after journal recovery
-  // too (a cheap no-op on a non-frozen store).
-  recover_journal_prologue(
-    permit,
-    store,
-    entropy,
-    &purpose,
-    "key deletion pending cleanup",
-  )
-  .await?;
+  // A committed tombstone has already removed the intent. Recover the
+  // original journal key before accepting the tombstone on either format.
+  let legacy = legacy_deletion_purpose(handle);
+  for journal in std::iter::once(purpose.as_str()).chain(legacy.as_deref()) {
+    recover_journal_prologue(
+      permit,
+      store,
+      entropy,
+      journal,
+      "key deletion pending cleanup",
+    )
+    .await?;
+  }
   store.reconcile_if_frozen().await?;
 
   let mut attempts = 0_u8;
@@ -87,7 +91,9 @@ pub(crate) async fn delete_unreferenced_key(
       Some(stored) => {
         let intent = KeyDeletionIntent::decode(&RowEnvelope::open(stored.as_bytes())?)
           .map_err(|_| discovery_corrupt())?;
-        if intent.handle() != handle || intent.purpose() != purpose {
+        if intent.handle() != handle
+          || (intent.purpose() != purpose && Some(intent.purpose()) != legacy.as_deref())
+        {
           return Err(discovery_corrupt());
         }
         (stored, intent, true)
@@ -476,6 +482,81 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn key_intent_legacy_deletion_resumes_with_original_receipt() {
+    use crate::{
+      CommitOutcome, LabelSet, TransactionId,
+      storage::{
+        RowEnvelope,
+        receipt::{ReceiptReferenceChange, ReceiptReferenceToken},
+      },
+    };
+
+    let fixture = fixture().await;
+    let (operation, handle) = detached_pair(&fixture, 8);
+    let store = fixture.context.store();
+    let snapshot = store.snapshot().await.unwrap();
+    let (local_namespace, local_key) = local_identity_key().unwrap();
+    let local = snapshot
+      .get(&local_namespace, &local_key)
+      .await
+      .unwrap()
+      .unwrap();
+    let (namespace, key) = key_deletion_intent_key(&handle).unwrap();
+    let intent = KeyDeletionIntent::new(
+      operation.clone(),
+      handle.clone(),
+      format!(
+        "key-delete-{}",
+        crate::hex::encode(handle.expose_provider_handle())
+      ),
+      TransactionId::parse("txn-000000000000000000098").unwrap(),
+      snapshot.revision().clone(),
+    )
+    .unwrap();
+    let value = RowEnvelope::seal(
+      &namespace,
+      &key,
+      snapshot.revision(),
+      &LabelSet::new(),
+      Arc::from(intent.encode().unwrap()),
+    )
+    .unwrap();
+    let token = ReceiptReferenceToken::for_record(&namespace, &key);
+    let install = store
+      .prepare_transaction_with_receipt_changes(
+        snapshot.as_ref(),
+        intent.transaction().clone(),
+        intent
+          .install_caller_operations(Some(&local), &value)
+          .unwrap(),
+        vec![ReceiptReferenceChange::AddSelf(vec![token])],
+      )
+      .await
+      .unwrap();
+    drop(snapshot);
+    assert!(matches!(
+      store.commit(install).await.unwrap(),
+      CommitOutcome::Committed(_)
+    ));
+
+    delete_under_permit(
+      store,
+      &fixture.keys.as_provider(),
+      fixture.entropy.as_ref(),
+      &operation,
+      &handle,
+    )
+    .await
+    .unwrap();
+    assert!(!fixture.keys.has_handle(&handle));
+    assert!(fixture.keys.has_handle(fixture.context.identity().handle()));
+    assert!(!intent_present(&fixture.reference, &handle));
+    assert!(tombstone_present(&fixture.reference, &handle));
+    assert!(pending_keys(&fixture.reference).is_empty());
+    assert!(!receipt_ids(&fixture.reference).contains(intent.transaction()));
+  }
+
+  #[tokio::test]
   async fn key_intent_storage_faults_recover_exactly() {
     for (fault_at_intent, fault_at_tombstone) in [
       (CommitFault::UnknownApplied, CommitFault::Pass),
@@ -568,7 +649,10 @@ mod tests {
       }
       tokio::task::yield_now().await;
     }
-    assert_eq!(pending_keys(&reference).len(), 1);
+    assert_eq!(
+      pending_keys(&reference),
+      [super::deletion_purpose(&handle).into_bytes()]
+    );
     task.abort();
     let _ = task.await;
 

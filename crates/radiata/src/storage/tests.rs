@@ -689,6 +689,108 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
   }
 }
 
+#[tokio::test]
+async fn legacy_key_deletion_journal_recovers_without_exposing_the_handle() {
+  use crate::{
+    KeyOperationId, LabelSet,
+    identity::{
+      deletion::delete_unreferenced_key,
+      records::{KeyDeleted, key_deleted_key},
+      testing::{ScriptedKeys, SequenceEntropy, fresh_reference, open_context, pending_keys},
+    },
+    provider::KeyProvider,
+    storage::{
+      RowEnvelope,
+      pending::discover_pending,
+      receipt::{ReceiptReferenceChange, ReceiptReferenceToken},
+    },
+  };
+
+  let (reference, factory) = fresh_reference();
+  let keys = ScriptedKeys::full();
+  let entropy = Arc::new(SequenceEntropy::default());
+  let context = open_context(&factory, &keys, &entropy).await.unwrap();
+  let operation = KeyOperationId::parse("keyop-000000000000000000098").unwrap();
+  let handle = keys.create_detached(&operation).handle().clone();
+  keys.delete(&operation, &handle).await.unwrap();
+  let hex = crate::hex::encode(handle.expose_provider_handle());
+  let purpose = format!("key-delete-{hex}");
+  let (namespace, key) = key_deleted_key(&handle).unwrap();
+  let token = ReceiptReferenceToken::for_record(&namespace, &key);
+  let store = context.store();
+  let snapshot = store.snapshot().await.unwrap();
+  let tombstone = KeyDeleted::new(operation.clone(), handle.clone());
+  let value = RowEnvelope::seal(
+    &namespace,
+    &key,
+    snapshot.revision(),
+    &LabelSet::new(),
+    Arc::from(tombstone.encode().unwrap()),
+  )
+  .unwrap();
+  let transaction = store
+    .prepare_journaled_transaction(
+      snapshot.as_ref(),
+      transaction_id(99),
+      &purpose,
+      vec![StoreOperation::Put {
+        namespace,
+        key,
+        value,
+        expected: StoreExpectation::Absent,
+      }],
+      vec![ReceiptReferenceChange::AddSelf(vec![token])],
+    )
+    .await
+    .unwrap();
+  drop(snapshot);
+  assert!(matches!(
+    store.commit(transaction).await.unwrap(),
+    CommitOutcome::Committed(_)
+  ));
+  drop(context);
+
+  let context = open_context(&factory, &keys, &entropy).await.unwrap();
+  let store = context.store();
+  let snapshot = store.snapshot().await.unwrap();
+  let (_, record) = discover_pending(snapshot.as_ref(), &purpose)
+    .await
+    .unwrap()
+    .unwrap();
+  drop(snapshot);
+  let capture = LogCapture::default();
+  let _guard = tracing::subscriber::set_default(
+    tracing_subscriber::fmt()
+      .with_max_level(tracing::Level::DEBUG)
+      .with_ansi(false)
+      .with_writer(capture.clone())
+      .finish(),
+  );
+  let calls = keys.all_calls();
+  let permit = store.write_permit().await.unwrap();
+  delete_unreferenced_key(
+    &permit,
+    store,
+    &keys.as_provider(),
+    entropy.as_ref(),
+    &operation,
+    &handle,
+  )
+  .await
+  .unwrap();
+  assert!(pending_keys(&reference).is_empty());
+  assert_eq!(keys.all_calls(), calls);
+  let logs = String::from_utf8(capture.buffer.lock().unwrap().clone()).unwrap();
+  #[cfg(feature = "audit")]
+  assert!(logs.contains("journal resolved") && logs.contains("key-delete"));
+  let debug = format!("{record:?}");
+  assert!(debug.contains("key-delete"));
+  for diagnostic in [logs, debug] {
+    assert!(!diagnostic.contains(&hex));
+    assert!(!diagnostic.contains(std::str::from_utf8(handle.expose_provider_handle()).unwrap()));
+  }
+}
+
 /// A settled freeze (frozen with no provider call in flight) never clears
 /// on its own, so a commit against it parks the whole entry bound and then
 /// surfaces `NotReady`. The diagnostic names the pending transaction
