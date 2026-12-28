@@ -719,7 +719,7 @@ pub(crate) mod store {
   pub(crate) async fn store_descriptor(
     store: &MetadataStore, entropy: &dyn Entropy, descriptor: &NodeDescriptor,
   ) -> Result<()> {
-    let _permit = store.write_permit().await;
+    let _permit = store.write_permit().await?;
     let namespace = super::descriptor_namespace()?;
     let key = descriptor_key(descriptor.node());
     let snapshot = store.snapshot().await?;
@@ -946,7 +946,7 @@ pub(crate) mod store {
   pub(crate) async fn apply_descriptor_batch(
     store: &MetadataStore, entropy: &dyn Entropy, page: &super::page::MembershipPage,
   ) -> Result<(Vec<NodeId>, Vec<NodeId>)> {
-    let _permit = store.write_permit().await;
+    let _permit = store.write_permit().await?;
     let namespace = super::descriptor_namespace()?;
     let mut attempt = 0_u8;
     loop {

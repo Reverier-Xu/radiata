@@ -125,7 +125,7 @@ pub(crate) async fn ensure_self_binding(
   context: &LocalIdentityContext, entropy: &dyn Entropy,
 ) -> Result<()> {
   let store = context.store();
-  let _permit = store.write_permit().await;
+  let _permit = store.write_permit().await?;
   let identity = context.identity();
   let (namespace, key) = identity_binding_key(identity.node())?;
   let expected = IdentityBinding::new(identity.node().clone(), identity.public_key().clone());
@@ -215,7 +215,7 @@ pub(crate) async fn open_local_identity_with_crypto(
   let store = Arc::new(store);
   if recovered.is_some() {
     reconcile_recovered_journal(&store).await?;
-    let permit = store.write_permit().await;
+    let permit = store.write_permit().await?;
     cleanup_pending_exact(
       &permit,
       &store,
@@ -447,7 +447,7 @@ async fn create_identity(
     .await?;
   drop(snapshot);
   let committed = {
-    let permit = store.write_permit().await;
+    let permit = store.write_permit().await?;
     commit_with_reconcile(&permit, &store, prepared).await?
   };
   match committed {
@@ -544,7 +544,7 @@ async fn finalize_identity(
   let target = intent.recovery_identity(&stored_intent)?;
   // The whole finalize section (snapshot, journaled commit, proven-abort
   // classification, and the pending cleanup) runs under one permit.
-  let permit = store.write_permit().await;
+  let permit = store.write_permit().await?;
   let snapshot = store.snapshot().await?;
   // A handle with a deletion intent or tombstone must never be referenced by
   // a new record again; the same guard keys are re-checked transactionally

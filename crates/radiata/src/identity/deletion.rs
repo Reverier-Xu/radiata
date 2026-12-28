@@ -310,7 +310,7 @@ async fn delete_under_permit(
   store: &crate::storage::MetadataStore, keys: &Arc<dyn KeyProvider>, entropy: &dyn Entropy,
   operation: &KeyOperationId, handle: &KeyHandle,
 ) -> Result<()> {
-  let permit = store.write_permit().await;
+  let permit = store.write_permit().await?;
   delete_unreferenced_key(&permit, store, keys, entropy, operation, handle).await
 }
 

@@ -194,7 +194,7 @@ pub(crate) async fn commit_merge(
   // purpose-scoped pending slot, and an interleaved prologue that observes
   // another flow's live residue would misclassify it as a crash journal.
   // The section's helpers receive this permit.
-  let permit = store.write_permit().await;
+  let permit = store.write_permit().await?;
   let purpose = merge_purpose(&proposal.generation);
   if store.resolve_pending_journal(&purpose).await? {
     // The journal is generation-wide. Validate its own committed subject
@@ -403,7 +403,7 @@ pub(crate) async fn adopt_merge(
 ) -> Result<()> {
   let store = context.store();
   // Same-purpose serialization: see the note on `commit_merge`.
-  let permit = store.write_permit().await;
+  let permit = store.write_permit().await?;
   let purpose = merge_adoption_purpose(grant.merge());
   if recover_journal_prologue(
     &permit,

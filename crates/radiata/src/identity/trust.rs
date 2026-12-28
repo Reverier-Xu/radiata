@@ -313,7 +313,7 @@ pub(crate) mod store {
   pub(crate) async fn adopt_binding(
     store: &MetadataStore, entropy: &dyn Entropy, node: &NodeId, key: &PublicKey,
   ) -> Result<()> {
-    let _permit = store.write_permit().await;
+    let _permit = store.write_permit().await?;
     let (namespace, store_key) = crate::identity::records::identity_binding_key(node)?;
     let snapshot = store.snapshot().await?;
     if let Some(existing) = snapshot.get(&namespace, &store_key).await? {

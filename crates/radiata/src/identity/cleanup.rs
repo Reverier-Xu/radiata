@@ -264,7 +264,7 @@ pub(crate) async fn sign_cleanup_record(
 pub(crate) async fn persist_cleanup_record(
   store: &MetadataStore, entropy: &dyn Entropy, record: &CleanupRecord,
 ) -> Result<records::TerminalInstall> {
-  let _permit = store.write_permit().await;
+  let _permit = store.write_permit().await?;
   records::verify_retained_bindings(store, record, "cleanup issuer", "cleanup subject binding")
     .await?;
   records::persist_convergent_terminal_record(
@@ -386,7 +386,7 @@ pub(crate) async fn issue_checkpoint(
   context: &LocalIdentityContext, entropy: &dyn Entropy,
 ) -> Result<i64> {
   let store = context.store();
-  let _permit = store.write_permit().await;
+  let _permit = store.write_permit().await?;
   // Inside the writer exclusion no other committer can interleave, so
   // the snapshot read, the max-wins decision, and the conditional put
   // are one linear section: no retry is needed.
@@ -471,7 +471,7 @@ pub(crate) async fn latest_checkpoint_millis(store: &MetadataStore) -> Result<Op
 pub(crate) async fn persist_checkpoint(
   store: &MetadataStore, entropy: &dyn Entropy, checkpoint: &CleanupCheckpoint,
 ) -> Result<()> {
-  let _permit = store.write_permit().await;
+  let _permit = store.write_permit().await?;
   let namespace = checkpoint_namespace()?;
   let key = checkpoint_key();
   let snapshot = store.snapshot().await?;

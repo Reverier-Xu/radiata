@@ -44,7 +44,15 @@ const ENTRY_WAIT_BOUND: Duration = Duration::from_secs(5);
 /// explicit owner.
 #[derive(Debug)]
 pub(crate) struct WriterPermit<'a> {
-  _section: tokio::sync::MutexGuard<'a, ()>,
+  retired: tokio::sync::MutexGuard<'a, bool>,
+}
+
+impl WriterPermit<'_> {
+  /// Make this the final writer for this open store. Cancellation or
+  /// failure releases the guard but never reopens this incarnation.
+  pub(crate) fn retire(&mut self) {
+    *self.retired = true;
+  }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -89,7 +97,7 @@ pub(crate) struct MetadataStore {
   state: Mutex<CommitState>,
   /// The writer exclusion: serializes every read-decide-commit section
   /// behind one permit (see [`WriterPermit`]).
-  writer: tokio::sync::Mutex<()>,
+  writer_retired: tokio::sync::Mutex<bool>,
   /// Wakes commit-slot waiters when a provider call finishes or is
   /// cancelled, or journal recovery releases the slot.
   ready_notify: tokio::sync::Notify,
@@ -236,7 +244,7 @@ impl MetadataStore {
       provider,
       crypto: CryptoRegistry::builtin(),
       state: Mutex::new(state),
-      writer: tokio::sync::Mutex::new(()),
+      writer_retired: tokio::sync::Mutex::new(false),
       ready_notify: tokio::sync::Notify::new(),
       clock,
       receipt_retention,
@@ -344,10 +352,12 @@ impl MetadataStore {
   /// under the permit stays authoritative until the caller's commit
   /// lands. The permit is owned explicitly: helpers that must run inside
   /// the same section take `&WriterPermit<'_>`; see [`WriterPermit`].
-  pub(crate) async fn write_permit(&self) -> WriterPermit<'_> {
-    WriterPermit {
-      _section: self.writer.lock().await,
+  pub(crate) async fn write_permit(&self) -> Result<WriterPermit<'_>> {
+    let retired = self.writer_retired.lock().await;
+    if *retired {
+      return Err(Error::shutting_down("metadata writer"));
     }
+    Ok(WriterPermit { retired })
   }
 
   pub(crate) async fn snapshot(&self) -> Result<Box<dyn StoreSnapshot>> {

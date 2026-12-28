@@ -44,7 +44,7 @@ use crate::{
   StoreKey, StoreNamespace, StoreOperation, StoreValue, TaskOutput, TransactionId,
   api::Entropy,
   protocol::CborLimits,
-  provider::KeyProvider,
+  provider::{KeyProvider, StoreSnapshot},
   storage::{
     MetadataStore, RowEnvelope, WriterPermit,
     families::{FamilyCleanup, metadata_families},
@@ -378,7 +378,7 @@ pub(crate) fn leave_record_key(node: &NodeId) -> StoreKey {
 pub(crate) async fn persist_leave_record(
   store: &MetadataStore, entropy: &dyn Entropy, record: &LeaveRecord,
 ) -> Result<()> {
-  let _permit = store.write_permit().await;
+  let _permit = store.write_permit().await?;
   record.verify_with(store.crypto())?;
   let (binding_namespace, binding_key) = records::identity_binding_key(record.node())?;
   let snapshot = store.snapshot().await?;
@@ -530,8 +530,14 @@ impl LeaveIntent {
 pub(crate) async fn discover_leave_intent(
   store: &MetadataStore,
 ) -> Result<Option<(StoreValue, LeaveIntent)>> {
+  discover_leave_intent_in(store.snapshot().await?.as_ref()).await
+}
+
+/// Read the intent at the same revision as the caller's GC decision.
+pub(super) async fn discover_leave_intent_in(
+  snapshot: &dyn StoreSnapshot,
+) -> Result<Option<(StoreValue, LeaveIntent)>> {
   let namespace = leave_namespace()?;
-  let snapshot = store.snapshot().await?;
   let Some(value) = snapshot.get(&namespace, &leave_key()).await? else {
     return Ok(None);
   };
@@ -730,7 +736,17 @@ pub(crate) async fn run_leave(
   store: &MetadataStore, keys: &Arc<dyn KeyProvider>, entropy: &dyn Entropy, stored: &StoreValue,
   intent: &LeaveIntent,
 ) -> Result<()> {
-  let permit = store.write_permit().await;
+  let mut permit = store.write_permit().await?;
+  // Live leave is irreversible here. No work bound to the former
+  // identity may acquire a writer after the swap, even on failure.
+  permit.retire();
+  drive_leave(permit, store, keys, entropy, stored, intent).await
+}
+
+async fn drive_leave(
+  permit: WriterPermit<'_>, store: &MetadataStore, keys: &Arc<dyn KeyProvider>,
+  entropy: &dyn Entropy, stored: &StoreValue, intent: &LeaveIntent,
+) -> Result<()> {
   let identity = discover_local_identity(store.snapshot().await?.as_ref())
     .await?
     .ok_or_else(|| Error::internal("leave local identity"))?
@@ -794,7 +810,7 @@ async fn begin_intent(
   // neighbouring families), and only an external writer can still win the
   // race. The bounded retries remain as the fail-closed second line for
   // that residual window.
-  let permit = store.write_permit().await;
+  let permit = store.write_permit().await?;
   let former = context.identity().clone();
   let intent = LeaveIntent {
     former_node: former.node().clone(),
@@ -854,7 +870,17 @@ pub(crate) async fn resume_if_pending(
     return Ok(None);
   };
   ensure_journaled_record(context, keys, store, entropy, &intent).await?;
-  run_leave(store, keys, entropy, &stored, &intent).await?;
+  // Startup has not published any writers. This newly opened store
+  // will serve the replacement, so leave its writer admission open.
+  drive_leave(
+    store.write_permit().await?,
+    store,
+    keys,
+    entropy,
+    &stored,
+    &intent,
+  )
+  .await?;
   let identity =
     crate::identity::lifecycle::discover_local_identity(store.snapshot().await?.as_ref())
       .await?
@@ -1123,6 +1149,40 @@ mod tests {
     assert_eq!(collected, 1);
     assert!(!is_left(context.store(), &stale_subject).await.unwrap());
     assert!(is_left(context.store(), &head_subject).await.unwrap());
+  }
+
+  #[tokio::test]
+  async fn pending_leave_does_not_consume_the_checkpoint_batch() {
+    use crate::identity::sweep::{TOMBSTONE_GC_BATCH, collect_checkpoint_watermark};
+
+    let factory = reference_factory();
+    let (keys, entropy, context) = open_store(&factory).await.unwrap();
+    let entropy = entropy.as_ref();
+    lifecycle::ensure_self_binding(&context, entropy)
+      .await
+      .unwrap();
+    let journal = super::journal_leave(&context, &keys.as_provider(), entropy)
+      .await
+      .unwrap();
+    let store = context.store();
+    let watermark = journal.record.timestamp_millis();
+    let former = journal.intent.former_node();
+    assert!(former < &node(8_000));
+    for index in 0..TOMBSTONE_GC_BATCH as u128 {
+      let record = stamped_leave_record(&context, &keys, &node(8_000 + index), watermark).await;
+      persist_leave_record(store, entropy, &record).await.unwrap();
+    }
+    assert_eq!(
+      collect_checkpoint_watermark(store, entropy, watermark)
+        .await
+        .unwrap(),
+      TOMBSTONE_GC_BATCH
+    );
+    assert!(is_left(store, former).await.unwrap());
+    let bindings = crate::identity::trust::store::trusted_bindings(store)
+      .await
+      .unwrap();
+    assert_eq!(bindings.get(former), Some(context.identity().public_key()));
   }
 
   /// The leave-side GC contract on one subject, end to end at the store
@@ -1461,18 +1521,23 @@ mod tests {
         .is_some()
     );
 
-    // Re-driving the live command resumes the pending intent and completes:
-    // the operator is never stuck with a serving node that holds an
-    // unresolvable leave (the startup resume path is identical).
-    let (former, replacement) = execute(&context, &keys.as_provider(), entropy.as_ref())
-      .await
-      .unwrap();
-    assert_eq!(former, former_node);
-    assert_ne!(replacement, former_node);
-    let replacement_identity = resume_if_pending(&context, &keys.as_provider(), entropy.as_ref())
-      .await
-      .unwrap();
-    assert!(replacement_identity.is_none(), "the leave completed");
+    // The failing live drive is terminal for this store. Only startup
+    // can resume the intent and admit writers for the replacement.
+    assert_eq!(
+      context.store().write_permit().await.unwrap_err().kind(),
+      ErrorKind::ShuttingDown
+    );
+    drop(context);
+    let context = lifecycle::open_local_identity(
+      &factory,
+      Some(&keys.as_provider()),
+      entropy.as_ref(),
+      Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    assert_ne!(context.identity().node(), &former_node);
+    drop(context.store().write_permit().await.unwrap());
     assert_wiped(context.store()).await;
     assert!(
       discover_leave_intent(context.store())
@@ -1581,14 +1646,24 @@ mod tests {
       .await
       .unwrap();
 
-    // Interrupt after the swap: run the intent and the swap, then stop.
-    let (_stored, intent) = super::begin_intent(&context, entropy.as_ref())
+    // A checkpoint covers the signed record after journaling but before
+    // the swap. Interrupt immediately after the swap commits.
+    let journal = super::journal_leave(&context, &keys.as_provider(), entropy.as_ref())
       .await
       .unwrap();
+    let watermark = journal.record.timestamp_millis();
+    let collected = crate::identity::sweep::collect_checkpoint_watermark(
+      context.store(),
+      entropy.as_ref(),
+      watermark,
+    )
+    .await
+    .unwrap();
+    let intent = journal.intent;
     let created = super::replacement_key(&keys.as_provider(), &intent)
       .await
       .unwrap();
-    let permit = context.store().write_permit().await;
+    let permit = context.store().write_permit().await.unwrap();
     super::swap_identity(
       &permit,
       context.store(),
@@ -1601,11 +1676,19 @@ mod tests {
     drop(permit);
     let replacement_node = intent.replacement_node.clone();
 
-    // The startup resume completes the remaining phases.
-    let identity = resume_if_pending(&context, &keys.as_provider(), entropy.as_ref())
-      .await
-      .unwrap()
-      .unwrap();
+    // Reopen from the replacement side: the former key cannot repair a
+    // missing journaled record here.
+    drop(context);
+    let context = lifecycle::open_local_identity(
+      &factory,
+      Some(&keys.as_provider()),
+      entropy.as_ref(),
+      Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    assert_eq!(collected, 0);
+    let identity = context.identity();
     assert_eq!(identity.node(), &replacement_node);
     assert_ne!(identity.node(), &former_node);
     assert_wiped(context.store()).await;
@@ -1615,6 +1698,18 @@ mod tests {
         .unwrap()
         .is_none()
     );
+    // Completion releases the record to the very same checkpoint.
+    assert_eq!(
+      crate::identity::sweep::collect_checkpoint_watermark(
+        context.store(),
+        entropy.as_ref(),
+        watermark,
+      )
+      .await
+      .unwrap(),
+      1
+    );
+    assert!(!is_left(context.store(), &former_node).await.unwrap());
   }
 }
 

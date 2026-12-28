@@ -35,10 +35,16 @@
 //! (revocation's permanent exclusion). The local transaction deletes
 //! the tombstone and retires the matching binding atomically. It stores
 //! no marker preventing later readoption of the same key.
+//!
+//! A pending local leave temporarily pins its journaled leave record
+//! and the former node's binding, including against binding retirement
+//! by another family. The leave wipe itself still owns that binding.
 
 use super::{
   cleanup::{CLEANUP_NAMESPACE, CleanupRecord},
-  leave::{LEAVE_NAMESPACE, LeaveRecord, intent_key_skip, leave_record_key},
+  leave::{
+    LEAVE_NAMESPACE, LeaveRecord, discover_leave_intent_in, intent_key_skip, leave_record_key,
+  },
   records::{self, IDENTITY_BINDING_NAMESPACE},
   revocation::{REVOCATION_NAMESPACE, revocation_key},
 };
@@ -255,7 +261,7 @@ async fn collect_family(
 ) -> Result<usize> {
   let policy = families::family_policy(&family.namespace)?;
   let rows = collectible_rows(store, family, policy.cleanup(), watermark).await?;
-  let _permit = store.write_permit().await;
+  let _permit = store.write_permit().await?;
   let mut collected = 0_usize;
   for row in rows {
     if collect_row(store, entropy, family, policy.retirement(), probes, &row).await? {
@@ -276,10 +282,19 @@ async fn collectible_rows(
   store: &MetadataStore, family: &WatermarkFamily, declared: FamilyCleanup, watermark: i64,
 ) -> Result<Vec<CollectibleRow>> {
   let snapshot = store.snapshot().await?;
+  // Recovery evidence consumes no batch slot. This scan-time exclusion
+  // is only for budgeting; the delete checks its own snapshot below.
+  let journal_key = if family.namespace.as_str() == LEAVE_NAMESPACE {
+    discover_leave_intent_in(snapshot.as_ref())
+      .await?
+      .map(|(_, intent)| leave_record_key(intent.former_node()))
+  } else {
+    None
+  };
   let mut scan = snapshot.scan(&family.namespace, &[]).await?;
   let mut rows = Vec::new();
   while let Some(entry) = scan.next().await? {
-    if (family.adapter.skip)(entry.key()) {
+    if (family.adapter.skip)(entry.key()) || journal_key.as_ref() == Some(entry.key()) {
       continue;
     }
     let envelope = RowEnvelope::decode(entry.value().as_bytes())?;
@@ -320,14 +335,23 @@ async fn collect_row(
   retirement: families::FamilyRetirement, probes: &[PinProbe], row: &CollectibleRow,
 ) -> Result<bool> {
   let snapshot = store.snapshot().await?;
+  // The intent can appear after the scan without changing the scanned
+  // digest. Recheck under the writer permit at the delete's base revision.
+  let pending_leaver = discover_leave_intent_in(snapshot.as_ref())
+    .await?
+    .is_some_and(|(_, intent)| intent.former_node() == &row.subject);
+  if pending_leaver && family.namespace.as_str() == LEAVE_NAMESPACE {
+    return Ok(false);
+  }
   let mut operations = vec![StoreOperation::Delete {
     namespace: family.namespace.clone(),
     key: row.key.clone(),
     expected: row.digest.clone(),
   }];
   let mut retired_binding = false;
-  if let Some(retire) =
-    pinned_binding_retirement(retirement, store, snapshot.as_ref(), row, probes).await?
+  if !pending_leaver
+    && let Some(retire) =
+      pinned_binding_retirement(retirement, store, snapshot.as_ref(), row, probes).await?
   {
     retired_binding = true;
     operations.push(retire);
@@ -788,6 +812,57 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn pending_leave_after_scan_pins_the_binding_but_not_the_cleanup_record() {
+    let factory = reference_factory();
+    let keys = ScriptedKeys::full();
+    let entropy = Arc::new(SequenceEntropy::default());
+    let context = open_context(&factory, &keys, &entropy).await.unwrap();
+    let entropy = entropy.as_ref();
+    ensure_self_binding(&context, entropy).await.unwrap();
+    let store = context.store();
+    let subject = context.identity().node();
+    let key = context.identity().public_key();
+    let tombstone = stamped_tombstone(&context, &keys, subject, key, 1_000).await;
+    persist_cleanup_record(store, entropy, &tombstone)
+      .await
+      .unwrap();
+    let family = watermark_families()
+      .unwrap()
+      .into_iter()
+      .find(|family| family.namespace.as_str() == CLEANUP_NAMESPACE)
+      .unwrap();
+    let policy = families::family_policy(&family.namespace).unwrap();
+    let rows = collectible_rows(store, &family, policy.cleanup(), 1_000)
+      .await
+      .unwrap();
+    assert_eq!(rows.len(), 1);
+
+    // The intent arrives between the scan and the delete's writer permit.
+    crate::identity::leave::journal_leave(&context, &keys.as_provider(), entropy)
+      .await
+      .unwrap();
+    let probes = pin_probes().unwrap();
+    let _permit = store.write_permit().await.unwrap();
+    assert!(
+      collect_row(
+        store,
+        entropy,
+        &family,
+        policy.retirement(),
+        &probes,
+        &rows[0]
+      )
+      .await
+      .unwrap()
+    );
+    assert!(!is_cleaned(store, subject).await.unwrap());
+    let bindings = crate::identity::trust::store::trusted_bindings(store)
+      .await
+      .unwrap();
+    assert_eq!(bindings.get(subject), Some(key));
+  }
+
+  #[tokio::test]
   async fn relabel_after_scan_preserves_the_tombstone_and_its_binding() {
     let factory = reference_factory();
     let keys = ScriptedKeys::full();
@@ -817,7 +892,7 @@ mod tests {
     // Only the envelope changes between the scan and the writer permit.
     relabel_tombstone_row(store, entropy, &tombstone, "storage-internal").await;
     let probes = pin_probes().unwrap();
-    let _permit = store.write_permit().await;
+    let _permit = store.write_permit().await.unwrap();
     let collected = collect_row(
       store,
       entropy,

@@ -182,7 +182,7 @@ pub(crate) async fn commit_expected_record(
   store: &MetadataStore, entropy: &dyn Entropy, record: &ResourceRecord,
   expected: Option<&ResourceVersion>,
 ) -> Result<ResourceCommitOutcome> {
-  let _permit = store.write_permit().await;
+  let _permit = store.write_permit().await?;
   let namespace = namespace()?;
   let key = record_key(record.name());
   // One snapshot view for the caller's precondition, the tuple
@@ -226,7 +226,7 @@ pub(crate) async fn commit_expected_record(
 pub(crate) async fn commit_page_batch<'a>(
   store: &MetadataStore, entropy: &dyn Entropy, records: impl Iterator<Item = &'a ResourceRecord>,
 ) -> Result<Vec<ResourceRecord>> {
-  let _permit = store.write_permit().await;
+  let _permit = store.write_permit().await?;
   let namespace = namespace()?;
   // Same-key page-order contest: within one page, the last record that
   // wins over its incumbent sibling represents the key. A store scan
@@ -360,7 +360,7 @@ async fn commit_put(
 pub(crate) async fn commit_removal(
   store: &MetadataStore, entropy: &dyn Entropy, record: &ResourceRecord, expected: &ResourceRecord,
 ) -> Result<ResourceCommitOutcome> {
-  let _permit = store.write_permit().await;
+  let _permit = store.write_permit().await?;
   debug_assert!(record.removed(), "removal commits carry removal records");
   let namespace = namespace()?;
   let key = record_key(record.name());

@@ -837,7 +837,7 @@ async fn namespace_write_epochs_drive_the_incremental_scan() {
 #[tokio::test]
 async fn writer_permit_queues_sibling_futures_in_the_same_task() {
   let (store, _state) = scripted(vec![], vec![]).await;
-  let held = store.write_permit().await;
+  let held = store.write_permit().await.unwrap();
   let mut sibling = pin::pin!(store.write_permit());
   assert!(
     futures_util::poll!(sibling.as_mut()).is_pending(),
@@ -867,7 +867,7 @@ async fn writer_permit_transfers_into_an_inner_section_without_reacquiring() {
     vec![],
   )
   .await;
-  let permit = store.write_permit().await;
+  let permit = store.write_permit().await.unwrap();
   let mut sibling = pin::pin!(store.write_permit());
   assert!(futures_util::poll!(sibling.as_mut()).is_pending());
   assert!(matches!(

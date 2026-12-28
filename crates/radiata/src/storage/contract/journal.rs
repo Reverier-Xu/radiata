@@ -1299,7 +1299,7 @@ async fn concurrent_same_purpose_journal_flows_serialize_without_not_ready() {
   let results = futures_util::future::join_all((0..flows).map(|offset| {
     let store = Arc::clone(&store);
     async move {
-      let _permit = store.write_permit().await;
+      let _permit = store.write_permit().await.unwrap();
       store
         .resolve_pending_journal(JOURNAL_PURPOSE)
         .await

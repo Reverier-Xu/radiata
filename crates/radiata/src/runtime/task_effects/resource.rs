@@ -288,6 +288,55 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn a_put_queued_behind_active_leave_cannot_repopulate_the_store() {
+    use crate::identity::leave::{discover_leave_intent, journal_leave, run_leave};
+
+    let (factory, config) = test_support::reference_and_config();
+    let fixture = test_support::runtime_fixture_over(factory, config, |_| {}).await;
+    let deps = fixture.dependencies.operations.unwrap();
+    let planes = deps.planes();
+    let context = &planes.context;
+    let store = context.store();
+    let entropy = planes.entropy.as_ref();
+    super::ensure_self_descriptor(&deps).await.unwrap();
+    let name = ResourceName::parse("example.org/resources/queued").unwrap();
+    let write = Arc::new(ResourceWrite::new(
+      name.clone(),
+      ResourceLabels::new(
+        LabelValue::parse("document").unwrap(),
+        ResourceUri::parse("file:///queued").unwrap(),
+      ),
+    ));
+    let journal = journal_leave(context, context.keys(), entropy)
+      .await
+      .unwrap();
+    // Queue both operations under the former identity. Poll in order so
+    // the leave holds the writer until the replacement is durable.
+    let held = store.write_permit().await.unwrap();
+    let mut leave = std::pin::pin!(run_leave(
+      store,
+      context.keys(),
+      entropy,
+      &journal.stored,
+      &journal.intent
+    ));
+    let mut put = std::pin::pin!(reconcile_put_resource(deps.clone(), write, None));
+    assert!(futures_util::poll!(&mut leave).is_pending());
+    assert!(futures_util::poll!(&mut put).is_pending());
+    drop(held);
+    leave.await.unwrap();
+    assert!(discover_leave_intent(store).await.unwrap().is_none());
+    let result = put.await;
+    assert!(
+      super::resource_store::read_record(store, &name)
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert!(matches!(result, Err(error) if error.kind() == crate::ErrorKind::ShuttingDown));
+  }
+
+  #[tokio::test]
   async fn resource_hook_observes_only_fresh_local_installs() {
     let observed = Arc::new(Observed::default());
     let (factory, config) = test_support::reference_and_config();

@@ -559,7 +559,7 @@ pub(crate) async fn put_trigger_row(
 ) -> Result<()> {
   let namespace = namespace()?;
   let key = trigger_key(row.name());
-  let _permit = store.write_permit().await;
+  let _permit = store.write_permit().await?;
   for _ in 0..ROW_COMMIT_ATTEMPTS {
     let snapshot = store.snapshot().await?;
     let stored = snapshot.get(&namespace, &key).await?;
@@ -631,7 +631,7 @@ pub(crate) async fn remove_trigger_row(
   TriggerRow::validate_name(name)?;
   let namespace = namespace()?;
   let key = trigger_key(name);
-  let _permit = store.write_permit().await;
+  let _permit = store.write_permit().await?;
   for _ in 0..ROW_COMMIT_ATTEMPTS {
     let snapshot = store.snapshot().await?;
     let Some(existing) = snapshot.get(&namespace, &key).await? else {

@@ -134,7 +134,7 @@ impl Ord for RemovalCandidate {
 pub(crate) async fn sweep_removed(
   store: &MetadataStore, clock: &dyn WallClock, retention: Duration, cap: usize,
 ) -> Result<usize> {
-  let _permit = store.write_permit().await;
+  let _permit = store.write_permit().await?;
   let namespace = super::store::namespace()?;
   let now = clock.now();
   let snapshot = store.snapshot().await?;

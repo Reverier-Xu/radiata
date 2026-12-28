@@ -683,7 +683,7 @@ mod tests {
     let revision = MemberRevisionSignal::new(tx);
 
     // Both reads complete before either caller can take the writer permit.
-    let permit = context.store().write_permit().await;
+    let permit = context.store().write_permit().await.unwrap();
     let ensure = || ensure_local_descriptor(&context, &entropy, Vec::new(), &events, &revision);
     let mut join = std::pin::pin!(ensure());
     let mut write = std::pin::pin!(ensure());

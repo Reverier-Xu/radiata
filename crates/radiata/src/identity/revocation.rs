@@ -355,7 +355,7 @@ impl RevokeStoreOutcome {
 pub(crate) async fn revoke_trusted_binding(
   store: &MetadataStore, entropy: &dyn Entropy, record: &RevocationRecord,
 ) -> Result<RevokeStoreOutcome> {
-  let _permit = store.write_permit().await;
+  let _permit = store.write_permit().await?;
   let (binding_namespace, binding_key) = records::identity_binding_key(record.subject())?;
   let namespace = namespace()?;
   let store_key = revocation_key(record.subject());
@@ -459,7 +459,7 @@ pub(crate) async fn revoke_trusted_binding(
 pub(crate) async fn persist_revocation_record(
   store: &MetadataStore, entropy: &dyn Entropy, record: &RevocationRecord,
 ) -> Result<RevocationTransition> {
-  let _permit = store.write_permit().await;
+  let _permit = store.write_permit().await?;
   records::verify_retained_bindings(
     store,
     record,
@@ -523,7 +523,7 @@ pub(crate) async fn is_revoked(
 pub(crate) async fn purge_revocation_record(
   store: &MetadataStore, entropy: &dyn Entropy, subject: &NodeId,
 ) -> Result<()> {
-  let _permit = store.write_permit().await;
+  let _permit = store.write_permit().await?;
   // Inside the writer exclusion the read, the explicit-clear decision,
   // and the exact-digest delete are one linear section: no retry needed.
   let namespace = namespace()?;
