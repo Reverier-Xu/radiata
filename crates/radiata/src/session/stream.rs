@@ -569,6 +569,19 @@ impl SessionEntry {
     self.alive.load(Ordering::SeqCst)
   }
 
+  /// Explicit retirement can precede writer exit; a transport failure or
+  /// cancellation can drop the writer without an explicit retirement.
+  pub(super) async fn ended(&self) {
+    // Subscribe before checking liveness so retirement cannot race the wait.
+    let retirement = self.retire.subscribe();
+    if self.alive() {
+      tokio::select! {
+        () = retire_observer(retirement) => {}
+        () = self.frames.closed() => {}
+      }
+    }
+  }
+
   /// The session incarnation's server-allocated id.
   #[cfg(test)]
   pub(crate) fn session_id(&self) -> &crate::SessionId {
@@ -1049,6 +1062,33 @@ mod replacement_tests {
 
   fn node(value: u8) -> NodeId {
     NodeId::parse(&format!("node-{value:021}")).unwrap()
+  }
+
+  #[tokio::test]
+  async fn session_end_tracks_replacement_and_writer_exit_per_incarnation() {
+    let table = SessionTable::default();
+    let revoked = RevokedSubjects::default();
+    let (local, peer) = (node(1), node(2));
+    let (_tx, shutdown) = tokio::sync::watch::channel(());
+    let (old, _old_writer) = test_entry(&SystemEntropy);
+    table.lock().unwrap().insert(peer.clone(), old.clone());
+    let mut ended = std::pin::pin!(old.ended());
+    assert!(futures_util::poll!(&mut ended).is_pending());
+
+    let (new, writer) = test_entry(&SystemEntropy);
+    let (_, retired) =
+      publish_session(&table, &revoked, &local, &peer, new.clone(), &shutdown).unwrap();
+    retired.unwrap().report();
+    // The old writer is still held. Both parked and late waiters see
+    // retirement.
+    assert!(futures_util::poll!(&mut ended).is_ready());
+    assert!(futures_util::poll!(std::pin::pin!(old.ended())).is_ready());
+
+    let mut ended = std::pin::pin!(new.ended());
+    assert!(futures_util::poll!(&mut ended).is_pending());
+    drop(writer);
+    assert!(futures_util::poll!(&mut ended).is_ready());
+    assert!(futures_util::poll!(std::pin::pin!(new.ended())).is_ready());
   }
 
   #[test]

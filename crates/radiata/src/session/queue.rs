@@ -169,6 +169,11 @@ impl BoundedSender {
     )
   }
 
+  /// Resolves even if this queue's writer exited before the wait began.
+  pub(super) async fn closed(&self) {
+    self.inner.closed().await;
+  }
+
   /// The current queued frame count (runtime status view).
   pub(crate) fn queued_messages(&self) -> usize {
     self.state.count.load(Ordering::Relaxed)

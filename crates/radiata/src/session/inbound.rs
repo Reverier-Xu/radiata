@@ -996,6 +996,15 @@ impl DeliveryLeg {
     }
   }
 
+  /// Only the session that admitted this stream can carry its body. Local
+  /// delivery has no transport lifetime to observe.
+  pub(crate) async fn session_ended(&self) {
+    match self {
+      Self::Session(entry) => entry.ended().await,
+      Self::Local(_) => std::future::pending().await,
+    }
+  }
+
   /// How long the pump waits for the open's admission before failing the
   /// stream typed. The session leg carries the configured budget; the
   /// local leg resolves admission synchronously, so the value is never

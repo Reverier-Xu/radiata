@@ -20,8 +20,8 @@
 //! A downstream death, when its report reaches this node,
 //! deterministically ends the record `Failed(StreamInterrupted)` under
 //! either ordering. Only an applied transition publishes an event.
-//! A late failure also releases the streaming pump, even when its caller
-//! never produces another chunk.
+//! Either a late failure or the first session's own teardown releases the
+//! streaming pump, even when its caller never produces another chunk.
 
 use std::{future, sync::Arc};
 
@@ -223,6 +223,7 @@ pub(crate) async fn run_outbound(
           attempt = %next_hop, stage = "terminal", phase = $phase, result = "failed", error = ?$kind,
           bytes = queued, elapsed_ms = started.elapsed().as_millis() as u64, "outbound failed");
       }
+      applied
     }};
   }
   let outcome = {
@@ -376,7 +377,7 @@ pub(crate) async fn run_outbound(
     point.end(&trace_id, reason, if ended { "queued" } else { "failed" });
     (result, ended)
   };
-  let (result, ended) = match &tracking {
+  let stopped = match &tracking {
     Some(tracking) => {
       let Some(stopped) = update_route(&tracking.routes, &trace_id, RouteRecord::start_streaming)
       else {
@@ -387,13 +388,28 @@ pub(crate) async fn run_outbound(
         .emit(RouteChanged::new(RouteHandle::from_trace_id(
           trace_id.clone(),
         )));
-      tokio::select! {
-        biased;
-        _ = stopped => return,
-        result = stream => result,
-      }
+      Some(stopped)
     }
-    None => stream.await,
+    None => None,
+  };
+  let route_stopped = async {
+    match stopped {
+      Some(stopped) => stopped.await,
+      None => future::pending().await,
+    }
+  };
+  // A dead first hop cannot report a late failure. Watch it until the
+  // terminal frame is queued, never after a completed enqueue.
+  let (result, ended) = tokio::select! {
+    biased;
+    _ = route_stopped => return,
+    () = leg.session_ended() => {
+      if terminal!(ErrorKind::StreamInterrupted, "session") {
+        record_route_outcome(&route, &destination, RouteOutcome::Failed);
+      }
+      return;
+    }
+    result = stream => result,
   };
   if let Err(kind) = result {
     debug!(?kind, ended, "outbound body failed");

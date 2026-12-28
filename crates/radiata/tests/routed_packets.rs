@@ -1206,6 +1206,16 @@ async fn default_policy_relays_routed_packets_without_configuration() {
 /// even while the body is paused. A must release the parked body itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn relay_leg_death_interrupts_both_ends_and_releases_a_parked_body() {
+  assert_parked_body_interrupted(1, 2).await;
+}
+
+/// When A-B dies, no relay response can reach A to wake its parked pump.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn first_leg_death_interrupts_both_ends_and_releases_a_parked_body() {
+  assert_parked_body_interrupted(0, 1).await;
+}
+
+async fn assert_parked_body_interrupted(upstream: usize, downstream: usize) {
   init_tracing();
   let nodes = boot_pinned_chain().await;
 
@@ -1237,19 +1247,18 @@ async fn relay_leg_death_interrupts_both_ends_and_releases_a_parked_body() {
     .expect("the pump never polled its body")
     .unwrap();
 
-  // Break the middle leg B-C from both sides: the relay chain reports the
-  // mid-flight failure upstream while the origin pump stays parked here.
-  nodes[1]
+  // Break the selected leg from both sides while the origin stays parked.
+  nodes[upstream]
     .handle
-    .disconnect(nodes[2].id().clone())
+    .disconnect(nodes[downstream].id().clone())
     .await
     .unwrap()
     .wait()
     .await
     .unwrap();
-  nodes[2]
+  nodes[downstream]
     .handle
-    .disconnect(nodes[1].id().clone())
+    .disconnect(nodes[upstream].id().clone())
     .await
     .unwrap()
     .wait()
@@ -1274,8 +1283,8 @@ async fn relay_leg_death_interrupts_both_ends_and_releases_a_parked_body() {
     "an interrupted multi-hop stream must never deliver a body"
   );
 
-  // No chunk has left A. The failure must come from B's downstream
-  // teardown, not a subsequent attempt to forward a body frame.
+  // No chunk has left A. Session teardown must wake the pump without
+  // a subsequent attempt to forward a body frame.
   assert_eq!(
     wait_until_terminal(&nodes[0].handle, &route_handle).await,
     RouteState::Failed(ErrorKind::StreamInterrupted)
