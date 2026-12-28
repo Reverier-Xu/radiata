@@ -23,7 +23,9 @@ use crate::{
   identity::signature::body_digest,
   protocol::{CONTROL_CBOR_LIMITS, encode_canonical},
   storage::families,
-  task::output::{LabelWire, decode, decode_digest, decode_field, encode, label_entries},
+  task::output::{
+    LabelWire, decode_digest, decode_field, decode_with_limits, encode_with_limits, label_entries,
+  },
   view::page_view,
 };
 
@@ -266,9 +268,12 @@ page_view!(
   TopologyEdgeView
 );
 
-/// The node-metadata result: the owner-marked descriptor observation.
+/// Use the descriptor's CBOR budget in both directions. The variable
+/// fields, including endpoints and labels, have the same wire shape;
+/// the digest and two status codes cost less than the omitted schema
+/// string and version fields.
 pub(crate) fn encode_member(view: &MemberView) -> Result<TaskOutput> {
-  encode(&MemberViewWire {
+  let wire = MemberViewWire {
     node_id: view.node_id().as_str().to_owned(),
     public_key: crate::identity::value::encode_tagged_bytes(
       view.public_key().algorithm(),
@@ -284,11 +289,12 @@ pub(crate) fn encode_member(view: &MemberView) -> Result<TaskOutput> {
       .map(|endpoint| endpoint.as_str().to_owned())
       .collect(),
     labels: label_entries(view.labels()),
-  })
+  };
+  encode_with_limits(&wire, CONTROL_CBOR_LIMITS)
 }
 
 pub(crate) fn decode_member(bytes: &[u8]) -> Result<MemberView> {
-  let wire: MemberViewWire = decode(bytes)?;
+  let wire: MemberViewWire = decode_with_limits(bytes, CONTROL_CBOR_LIMITS)?;
   let endpoints = wire
     .endpoints
     .iter()

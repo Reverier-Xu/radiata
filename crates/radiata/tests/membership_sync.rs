@@ -1933,29 +1933,27 @@ async fn descriptor_labels_survive_listener_rewrites_locally_and_on_peers() {
   assert!(local.endpoints().contains(second_listener.endpoint()));
   assert_eq!(peer.endpoints(), local.endpoints());
 
-  // A patched endpoint without a bound listener is advisory: the next
-  // maintenance rewrite rolls it back (documented semantics), while the
-  // labels stay.
-  let revision = own_view(issuer.handle.clone(), issuer_id.clone())
-    .await
-    .owner_revision();
-  let advisory = Endpoint::parse("wss://advisory.example:9000").unwrap();
-  let patched = issuer
-    .handle
-    .patch_metadata(
-      revision,
-      radiata::NodeMetadataPatch::new()
-        .add_endpoint(advisory.clone())
-        .unwrap(),
-    )
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
-  assert!(patched.endpoints().contains(&advisory));
+  // A valid descriptor can exceed the default task codec's 256-item
+  // collection limit. The task must still return the full snapshot after
+  // maintenance rolls back advisory endpoints and keeps the labels.
+  let revision = local.owner_revision();
+  let mut expected = local.endpoints().to_vec();
+  let mut patch = radiata::NodeMetadataPatch::new();
+  for index in 0..257 {
+    let endpoint = Endpoint::parse(&format!("wss://x{index}.example:9000")).unwrap();
+    patch = patch.add_endpoint(endpoint.clone()).unwrap();
+    expected.push(endpoint);
+  }
+  let task = issuer.handle.patch_metadata(revision, patch).await.unwrap();
+  let patched = task.clone().wait().await.unwrap();
+  assert_eq!(patched.owner_revision(), revision + 1);
+  assert_eq!(patched.endpoints(), expected);
+  assert_eq!(patched.labels().get(&tier), Some(&gold));
   let (local, peer) = converge(2).await;
-  assert!(!local.endpoints().contains(&advisory));
+  assert_eq!(task.wait().await.unwrap(), patched);
+  assert!(local.owner_revision() > patched.owner_revision());
+  assert!(local.endpoints().contains(&first_endpoint));
+  assert!(local.endpoints().contains(second_listener.endpoint()));
   assert_eq!(peer.endpoints(), local.endpoints());
   assert_eq!(local.labels().get(&tier), Some(&gold));
 

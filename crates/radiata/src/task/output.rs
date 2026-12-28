@@ -28,11 +28,12 @@ use crate::{
 const LABEL_ENTRY_BUDGET: usize = MAX_TAG_LEN + LABEL_VALUE_MAX_BYTES;
 
 /// The framing headroom over the maximal label set: the non-label fields
-/// a core result may also carry (names, ids, digests, timestamps, and the
-/// node's own published endpoints) plus the CBOR framing itself.
+/// a core result may also carry (names, ids, digests, and timestamps)
+/// plus the CBOR framing itself. Member views use the descriptor's own
+/// limits instead, since they also carry the full endpoint list.
 const FRAMING_HEADROOM: usize = 4 * 1024;
 
-/// The payload bounds, derived from the label limits: the body budget is
+/// The default bounds, derived from the label limits: the body budget is
 /// the maximal label set a payload may carry
 /// ([`LABEL_SET_MAX_ENTRIES`] * ([`MAX_TAG_LEN`] + [`LABEL_VALUE_MAX_BYTES`]))
 /// plus the framing headroom, so a record that is legitimate under the
@@ -53,14 +54,25 @@ pub(crate) const DECODE_FAILURE: &str = "task output decode";
 
 /// Encodes one core result payload.
 pub(crate) fn encode<T: Encode<()>>(value: &T) -> Result<TaskOutput> {
-  let bytes =
-    encode_canonical(value, OUTPUT_LIMITS).map_err(|_| Error::internal("task output encode"))?;
+  encode_with_limits(value, OUTPUT_LIMITS)
+}
+
+pub(crate) fn encode_with_limits<T: Encode<()>>(
+  value: &T, limits: CborLimits,
+) -> Result<TaskOutput> {
+  let bytes = encode_canonical(value, limits).map_err(|_| Error::internal("task output encode"))?;
   Ok(TaskOutput::new(bytes.into()))
 }
 
 /// Decodes one core result's payload.
 pub(crate) fn decode<'bytes, T: Decode<'bytes, ()>>(bytes: &'bytes [u8]) -> Result<T> {
-  decode_canonical(bytes, OUTPUT_LIMITS).map_err(|_| Error::internal(DECODE_FAILURE))
+  decode_with_limits(bytes, OUTPUT_LIMITS)
+}
+
+pub(crate) fn decode_with_limits<'bytes, T: Decode<'bytes, ()>>(
+  bytes: &'bytes [u8], limits: CborLimits,
+) -> Result<T> {
+  decode_canonical(bytes, limits).map_err(|_| Error::internal(DECODE_FAILURE))
 }
 
 /// Maps one field's parse failure onto the typed internal error: the
@@ -122,7 +134,7 @@ mod tests {
       revocation::{decode_revoke, encode_revoke},
     },
     label::LABEL_SET_MAX_ENTRIES,
-    membership::{decode_member, encode_member},
+    membership::{NodeDescriptor, decode_member, encode_member, member_view},
     protocol::tag::MAX_TAG_LEN,
     resource::{decode_resource_mutation, encode_resource_mutation},
     runtime::{
@@ -363,6 +375,28 @@ mod tests {
       decode_resource_mutation(encoded.bytes()).expect("decode"),
       mutation
     );
+  }
+
+  #[test]
+  fn member_output_fits_the_descriptor_endpoint_and_body_budgets() {
+    // Fill the control-plane collection and leave room for the public key.
+    let host = "x".repeat(32);
+    let endpoints = (0..1_024)
+      .map(|index| Endpoint::parse(&format!("wss://n{index:04}.{host}.example:9000")).unwrap())
+      .collect();
+    let descriptor = NodeDescriptor::new(
+      node('b'),
+      crate::identity::testing::scripted_public_key_from_seed([5; 32]),
+      endpoints,
+      9,
+      1,
+    )
+    .with_labels(labels());
+    let view = member_view(&descriptor, ConnectivityStatus::Connected).unwrap();
+    let encoded = encode_member(&view).unwrap();
+    assert!(encoded.bytes().len() > super::OUTPUT_LIMITS.max_body_len());
+    assert!(encoded.bytes().len() <= descriptor.encode().unwrap().len());
+    assert_eq!(decode_member(encoded.bytes()).unwrap(), view);
   }
 
   /// A payload that is not the shape its kind owns is the typed internal

@@ -471,11 +471,13 @@ async fn reconcile_patch_metadata(
     return Err(Error::conflict("node metadata revision"));
   }
   let updated = apply_metadata_patch(&current, patch)?;
-  membership_store::store_descriptor(store, planes.entropy.as_ref(), &updated).await?;
-  deps.events().emit(MemberChanged::new(local.clone()));
-  planes.member_revision.bump();
+  // A result codec failure must not turn a committed patch into a failed task.
   let view = member_view(&updated, ConnectivityStatus::Connected)?;
-  Ok(EffectOutcome::new(encode_member(&view)?))
+  let output = encode_member(&view)?;
+  membership_store::store_descriptor(store, planes.entropy.as_ref(), &updated).await?;
+  deps.events().emit(MemberChanged::new(local));
+  planes.member_revision.bump();
+  Ok(EffectOutcome::new(output))
 }
 
 /// Admits one non-rotating issue of the live join credential
