@@ -165,7 +165,7 @@ impl Connection {
   /// generation ID as an upgrade response header inside the TLS channel.
   pub(crate) async fn accept_tls_ws(
     tcp: TcpStream, config: Arc<ServerConfig>, rules: FrameRules, admission: TransportAdmission,
-    hint: Option<&MergeHint>,
+    hint: impl FnOnce() -> Option<MergeHint> + Unpin,
   ) -> Result<Self> {
     let (tls, peer_addr, channel_binding) = accept_tls_raw(tcp, config).await?;
     let stream = ws_upgrade::accept(tls, hint).await?;

@@ -36,8 +36,6 @@ pub(crate) struct ObservabilityCounts {
   pub(crate) queued_session_messages: usize,
   pub(crate) queued_session_bytes: u64,
   pub(crate) open_routes: usize,
-  pub(crate) trace_records: usize,
-  pub(crate) trace_records_dropped: usize,
   pub(crate) pending_transactions: usize,
   pub(crate) storage_available: bool,
 }

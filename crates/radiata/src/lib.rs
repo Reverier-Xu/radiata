@@ -56,13 +56,13 @@ mod view;
 #[doc(hidden)]
 pub mod fuzz_adapters;
 
-/// Behavioral checks for unsupported versions and trace decoding. The
+/// Behavioral checks for unsupported versions. The
 /// production wire and record encoders own their formats.
 #[cfg(test)]
 mod compatibility;
 
 pub use api::BoxFuture;
-pub use config::{MergeAdmissionLimits, NodeConfig, RecoveryConfig, TraceMetadataLimits};
+pub use config::{MergeAdmissionLimits, NodeConfig, RecoveryConfig};
 pub use crypto::{
   CryptoRegistry, KemAlgorithmId, KemCiphertext, KemPublicKey, KemSecretKey, ML_DSA_65_ALGORITHM,
   ML_KEM_768_ALGORITHM, SharedSecret, SignatureAlgorithmId,
@@ -135,7 +135,7 @@ pub use transport::{
   AcceptedStream, Endpoint, ProviderListener, TransportAdmission, TransportName, TransportProvider,
   TransportScheme, TransportStream,
 };
-pub use trigger::{TriggerFired, TriggerSourceKind};
+pub use trigger::{TriggerFired, TriggerResource, TriggerSourceKind};
 pub use view::PageSpec;
 
 pub mod contract {

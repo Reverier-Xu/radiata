@@ -666,12 +666,12 @@ mod tests {
     for (seed, timestamp) in [(1_u8, 1_000_i64), (2, 2_000)] {
       assert!(matches!(
         install(&store, &record(&name(seed), timestamp, false)).await,
-        ResourceCommitOutcome::Installed(_)
+        ResourceCommitOutcome::Installed
       ));
     }
     assert!(matches!(
       install(&store, &record(&name(1), 3_000, true)).await,
-      ResourceCommitOutcome::Installed(_)
+      ResourceCommitOutcome::Installed
     ));
 
     let mut watch = subscribe(&store, Some(0)).await;
@@ -732,7 +732,7 @@ mod tests {
     let mut live = subscribe(&reopened, None).await;
     assert!(matches!(
       install(&reopened, &record(&name(3), 3_000, false)).await,
-      ResourceCommitOutcome::Installed(_)
+      ResourceCommitOutcome::Installed
     ));
     assert_eq!(next(&mut live).await.unwrap().version(), 3);
 
@@ -791,7 +791,7 @@ mod tests {
     .await
     .unwrap()
     {
-      ResourceCommitOutcome::Indeterminate { .. } => {}
+      ResourceCommitOutcome::Indeterminate => {}
       other => panic!("the faulted commit must be indeterminate, got {other:?}"),
     }
     store.reconcile_if_frozen().await.unwrap();
@@ -1003,11 +1003,11 @@ mod tests {
     let store = open(&factory).await;
     assert!(matches!(
       install(&store, &record(&name(1), 2_000, false)).await,
-      ResourceCommitOutcome::Installed(_)
+      ResourceCommitOutcome::Installed
     ));
     assert!(matches!(
       install(&store, &record(&name(1), 1_000, false)).await,
-      ResourceCommitOutcome::Superseded(_)
+      ResourceCommitOutcome::Superseded
     ));
     let snapshot = store.snapshot().await.unwrap();
     assert_eq!(read_head(snapshot.as_ref()).await.unwrap(), 1);

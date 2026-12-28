@@ -84,13 +84,10 @@ async fn start_node(seed: u64, full_surface: bool) -> Node {
   let mut extensions = radiata::ExtensionRegistry::new();
   if full_surface {
     extensions
-      .register_feature(
-        FeatureDefinition::new(
-          FeatureTag::parse(EXTENSION_FEATURE).unwrap(),
-          radiata::Digest::from_bytes([0xC1; 32]),
-        )
-        .unwrap(),
-      )
+      .register_feature(FeatureDefinition::new(
+        FeatureTag::parse(EXTENSION_FEATURE).unwrap(),
+        radiata::Digest::from_bytes([0xC1; 32]),
+      ))
       .unwrap();
   }
   extensions
@@ -129,9 +126,10 @@ async fn start_node_requiring(seed: u64, feature: &str) -> Node {
   let mut extensions = radiata::ExtensionRegistry::new();
   let feature = FeatureTag::parse(feature).unwrap();
   extensions
-    .register_feature(
-      FeatureDefinition::new(feature.clone(), radiata::Digest::from_bytes([0xC2; 32])).unwrap(),
-    )
+    .register_feature(FeatureDefinition::new(
+      feature.clone(),
+      radiata::Digest::from_bytes([0xC2; 32]),
+    ))
     .unwrap();
   let config = NodeConfig::new().require_feature(feature).unwrap();
   let handle = NodeBuilder::new(factory)
@@ -326,6 +324,12 @@ async fn assert_identical_pair_scoped_selection(issuer: &Node, member: &Node) {
     member_session.selected_features(),
     issuer_features,
     "both binaries must expose the identical pair-scoped selection"
+  );
+  assert_eq!(issuer_features.len(), 6, "only the shared built-ins");
+  assert!(
+    issuer_features
+      .iter()
+      .any(|view| view.feature().as_str() == "radiata.woooo.tech/features/link-state")
   );
 }
 

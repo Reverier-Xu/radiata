@@ -65,6 +65,7 @@ impl NodeBuilder {
     // Fill missing defaults without replacing preinstalled policies or
     // transports the caller bound to built-in schemes.
     extensions.register_default()?;
+    extensions.snapshot_crypto()?;
     // The configured identity signature algorithm must be registered by the
     // default pass or a caller registration before the node starts.
     extensions

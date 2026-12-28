@@ -2,7 +2,7 @@
 //!
 //! The status lane proves the public observation of the bounded runtime
 //! responsibilities: lifecycle, sessions, listeners, tasks, queues,
-//! routes, trace metadata, pending transactions, and metadata storage.
+//! pending transactions, and metadata storage.
 //! The log-capture lane drives a full workflow with a captured writer and
 //! proves the emitted log stream is real (non-empty) and that
 //! cryptographic secret material (the credential secret) never enters it.
@@ -139,10 +139,6 @@ async fn observability_snapshot_covers_bounded_responsibilities() {
       listeners
     );
     assert!(counter(&status, radiata::ObservabilitySnapshot::BACKGROUND_TASKS) >= 1);
-    assert_eq!(
-      counter(&status, radiata::ObservabilitySnapshot::TRACE_RECORDS),
-      0
-    );
     assert_eq!(
       counter(
         &status,

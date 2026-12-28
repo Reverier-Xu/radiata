@@ -11,7 +11,7 @@ use crate::{
   NodeId, Result,
   api::BoxFuture,
   audit::{descriptor_installed, membership_page_emitted},
-  membership::{NODE_DESCRIPTOR_NAMESPACE, NodeDescriptor, page, store, sync},
+  membership::{NODE_DESCRIPTOR_NAMESPACE, page, store, sync},
   paging::PAGE_MAX_ITEMS,
   provider::StoreSnapshot,
   reconcile::{
@@ -77,49 +77,33 @@ impl Lane for DescriptorsLane {
         decode_identified(rows, "descriptor", page::decode_descriptor, |descriptor| {
           descriptor.node().as_str().as_bytes()
         });
-      // The same-key page-order contest, single-sourced with the
-      // register's page batch (`contest_descriptors`): the decided
-      // contest losers (stale-or-equal by construction, the same
-      // refusal the store would make) join the refused list in their
-      // original wire shape, and the winners apply in first-seen order.
-      let records: Vec<&NodeDescriptor> =
-        decoded.iter().map(|(_, descriptor)| descriptor).collect();
-      let (winner_rows, loser_rows) = store::contest_descriptors(&records);
+      // Decide repeated nodes before chunking, retaining first-seen node
+      // order for the winners and original wire rows for refusals.
+      let (winner_rows, loser_rows) =
+        store::contest_descriptors(decoded.iter().map(|(_, descriptor)| descriptor));
       for index in loser_rows {
         refused.push(rows[decoded[index].0].clone());
       }
-      let mut skipped_ids = Vec::new();
       for chunk in winner_rows.chunks(PAGE_MAX_ITEMS) {
         let page = page::MembershipPage::new(
           chunk
             .iter()
             .map(|index| decoded[*index].1.clone())
             .collect(),
-          None,
         )?;
         let (installed, skipped) =
           store::apply_descriptor_batch(store, lane.entropy.as_ref(), &page).await?;
-        skipped_ids.extend(skipped);
         for index in chunk {
-          let descriptor = &decoded[*index].1;
-          if installed.contains(descriptor.node()) {
+          let (row, descriptor) = &decoded[*index];
+          if skipped.contains(descriptor.node()) {
+            refused.push(rows[*row].clone());
+          } else if installed.contains(descriptor.node()) {
             // The audit event is the propagation path proof: a
             // descriptor exists on this peer only because these rows
             // carried it.
             descriptor_installed(descriptor.node().as_str(), descriptor.revision());
             sync::member_changed(lane.events, lane.revision, descriptor.node().clone());
           }
-        }
-      }
-      // The batch's refused node ids map back onto exactly the rows
-      // that carried them (the dedup above left one row per node id).
-      for index in winner_rows {
-        let (row_key, content) = &rows[decoded[index].0];
-        if skipped_ids
-          .iter()
-          .any(|node| node.as_str().as_bytes() == row_key.as_slice())
-        {
-          refused.push((row_key.clone(), content.clone()));
         }
       }
       Ok(LaneOutcome { refused })

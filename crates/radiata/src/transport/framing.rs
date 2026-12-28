@@ -196,7 +196,7 @@ async fn read_data(
 /// fails closed: the first application frame is part of the transport
 /// contract, never optional.
 async fn read_hint(read: &mut (dyn AsyncRead + Unpin + Send)) -> Result<RawFrame> {
-  let payload_len = read.read_u16().await.map_err(hint_io)?;
+  let payload_len = read.read_u16().await.map_err(frame_read_error)?;
   // An empty payload is the listener's no-hint publication; anything
   // else must carry the present flag and the generation.
   if payload_len == 0 {
@@ -227,7 +227,7 @@ async fn read_exact(read: &mut (dyn AsyncRead + Unpin + Send), buffer: &mut [u8]
     .read_exact(buffer)
     .await
     .map(|_| ())
-    .map_err(|_| Error::invalid_input("wire frame"))
+    .map_err(frame_read_error)
 }
 
 async fn write_all<Write>(write: &mut Write, bytes: &[u8]) -> Result<()>
@@ -237,7 +237,10 @@ where
   write.flush().await.map_err(send_io)
 }
 
-fn hint_io(_: io::Error) -> Error {
+fn frame_read_error(error: io::Error) -> Error {
+  if error.kind() == io::ErrorKind::UnexpectedEof {
+    return Error::invalid_input("wire frame");
+  }
   Error::provider(
     ProviderErrorKind::Io,
     ProviderErrorContext::TransportReceive,
@@ -272,6 +275,50 @@ mod tests {
     Arc::new(tokio::sync::Mutex::new(
       Box::new(write) as Box<dyn tokio::io::AsyncWrite + Unpin + Send>
     ))
+  }
+
+  #[tokio::test]
+  async fn partial_frames_distinguish_truncation_from_transport_failure() {
+    use std::{
+      io,
+      pin::Pin,
+      task::{Context, Poll},
+    };
+
+    use tokio::io::{AsyncRead, ReadBuf};
+
+    struct Reset;
+    impl AsyncRead for Reset {
+      fn poll_read(
+        self: Pin<&mut Self>, _: &mut Context<'_>, _: &mut ReadBuf<'_>,
+      ) -> Poll<io::Result<()>> {
+        Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+      }
+    }
+
+    let write = super::shared_write(Box::new(tokio::io::sink()));
+    let mut data = Vec::new();
+    write_data(&mut data, rules(), 1, 7, 0, b"payload")
+      .await
+      .unwrap();
+    for partial in [
+      &data[..2],
+      &data[..data.len() - 1],
+      &[super::TAG_HINT, 0],
+      &[super::TAG_HINT, 0, 2, 1],
+    ] {
+      let mut truncated = partial;
+      let truncated = read_frame(&mut truncated, &write, rules())
+        .await
+        .err()
+        .unwrap();
+      assert_eq!(truncated.kind(), crate::ErrorKind::InvalidInput);
+      let reset = read_frame(&mut partial.chain(Reset), &write, rules())
+        .await
+        .err()
+        .unwrap();
+      assert_eq!(reset.kind(), crate::ErrorKind::Io);
+    }
   }
 
   /// A received keepalive ping is answered on the shared write half and

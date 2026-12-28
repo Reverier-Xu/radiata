@@ -1,5 +1,5 @@
-//! The tick-driven retention sweeps: durable route-trace records,
-//! resource removal evidence, anchored receipts, the collected identity
+//! The tick-driven retention sweeps: resource removal evidence,
+//! anchored receipts, the collected identity
 //! tombstones, and the trigger evaluation pass. Every pass is bounded by
 //! the host wall clock (or by its own record batch), tolerates failure as
 //! a warning (the next tick retries), and touches core metadata only.
@@ -14,13 +14,7 @@
 //! gate, so the swept and retained sets are identical. A fixture-built
 //! supervisor without a manager runs the same bodies inline.
 
-use std::{
-  sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-  },
-  time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use super::supervisor::TickState;
 use crate::{
@@ -28,7 +22,6 @@ use crate::{
   api::Entropy,
   identity::{cleanup, sweep},
   resource::retention as resource_retention,
-  routing::trace,
   storage::MetadataStore,
   task::TaskPhase,
   time::HostWallClock,
@@ -95,33 +88,9 @@ fn log_controller_error(kind: &TaskKind, message: &'static str, error: &Error) {
   }
 }
 
-/// One host-wall-clock retention pass over the durable route-trace
-/// records: terminal records expire at their configured deadline and the
-/// terminal population stays within the caller-selected cap; active
-/// records are never removed. Skipped while no durable record exists.
 impl TickState {
-  pub(super) async fn trace_retention_sweep(&self) {
-    if let Some(tasks) = self.tasks() {
-      run_controller_task(tasks, TaskKind::TRACE_RETENTION).await;
-      return;
-    }
-    let live = self.trace_records.clone();
-    let limits = self.config().trace_metadata_limits();
-    if let Err(error) = sweep_trace_records(
-      self.context().store(),
-      self.entropy().as_ref(),
-      &live,
-      limits.terminal(),
-      limits.retention(),
-    )
-    .await
-    {
-      tracing::warn!(kind = ?error.kind(), "trace retention sweep failed");
-    }
-  }
-
   /// One host-wall-clock retention pass over the resource removal
-  /// evidence: expired and excess signed removal records leave
+  /// evidence: expired and excess removal records leave
   /// by exact conditional deletes that never dereference a resource URI
   /// or touch caller data; live resource metadata is never evicted. The
   /// window and cap are the caller's configured policy, the same window
@@ -193,28 +162,6 @@ impl TickState {
     if let Err(error) = evaluate_pass(self.context().store(), self.operations.triggers()).await {
       tracing::warn!(kind = ?error.kind(), "trigger evaluation pass failed");
     }
-  }
-}
-
-/// The trace-retention engine, shared by the controller effect and the
-/// inline fixture path: one bounded sweep over the durable route-trace
-/// records, decrementing the sink's live-record counter by the removed
-/// population. Skipped while no durable record exists.
-pub(super) async fn sweep_trace_records(
-  store: &MetadataStore, entropy: &dyn Entropy, live: &AtomicUsize, terminal: usize,
-  retention: Duration,
-) -> Result<()> {
-  if live.load(Ordering::Relaxed) == 0 {
-    return Ok(());
-  }
-  match trace::sweep(store, entropy, &HostWallClock, terminal, retention).await {
-    Ok(removed) => {
-      let _ = live.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-        Some(count.saturating_sub(removed))
-      });
-      Ok(())
-    }
-    Err(error) => Err(error),
   }
 }
 

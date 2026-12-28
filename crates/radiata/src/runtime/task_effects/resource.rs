@@ -5,11 +5,11 @@ use super::{
   OperationDeps, ensure_self_descriptor,
 };
 use crate::{
-  Error, ErrorKind, ResourceMutationView, ResourceName, ResourceOrigin, ResourceVersion,
-  ResourceWrite, Result, Task, TaskKind,
+  Error, ErrorKind, ResourceMutationView, ResourceName, ResourceVersion, ResourceWrite, Result,
+  Task, TaskKind,
   extension_registry::ExtensionRegistry,
   resource::{self, ResourceRecord, encode_resource_mutation, store as resource_store},
-  task::{apply_resource_hooks, notify_resource_observers},
+  task::apply_resource_hooks,
 };
 
 /// Admits one resource write intent as a candidate record
@@ -52,9 +52,8 @@ pub(crate) async fn put_resource(
 /// the shared bounded commit-race retry. A committed winner emits exactly
 /// one [`crate::ResourceChanged`] after durability; an accepted but
 /// superseded candidate emits nothing, and an indeterminate commit
-/// reports `CommitUnknown` without an event. The resource hooks'
-/// `observed` fires on the accepted record after this node's own commit
-/// lands, before the task terminalizes.
+/// reports `CommitUnknown` without an event. Only the committed winner
+/// is scheduled for observation before the task terminalizes.
 async fn reconcile_put_resource(
   deps: Arc<OperationDeps>, write: Arc<ResourceWrite>, expected: Option<ResourceVersion>,
 ) -> Result<EffectOutcome> {
@@ -69,10 +68,10 @@ async fn reconcile_put_resource(
   let write = &write;
   let labels = &labels;
   let writer = &writer;
-  let expected = &expected;
-  let events = deps.events();
+  let expected = expected.as_ref();
+  let deps = deps.as_ref();
   let context = &context;
-  let committed = super::super::resources::with_commit_race_retry("resource put", || {
+  let view = super::super::resources::with_commit_race_retry("resource put", || {
     Box::pin(async move {
       // The caller's expected version is the only authority on which
       // register state the write may replace. This pre-check is the
@@ -105,12 +104,11 @@ async fn reconcile_put_resource(
         0,
         false,
       )?;
-      let accepted = resource::select::resource_view(&record);
       match resource_store::commit_expected_record(
         context.store(),
         planes.entropy.as_ref(),
         &record,
-        expected.as_ref(),
+        expected,
       )
       .await
       {
@@ -120,40 +118,18 @@ async fn reconcile_put_resource(
           Ok(super::super::resources::CommitRace::Raced(error))
         }
         Err(error) => Err(error),
-        Ok(outcome) => Ok(super::super::resources::CommitRace::Final(Ok((
-          accepted,
-          record.name().clone(),
-          record.removed(),
-          outcome,
-        )))),
+        Ok(outcome) => Ok(super::super::resources::CommitRace::Final(
+          super::super::resources::resource_mutation_outcome(
+            deps,
+            outcome,
+            resource::select::resource_view(&record),
+            expected,
+          ),
+        )),
       }
     })
   })
   .await?;
-  let (accepted, name, removal, outcome) = committed;
-  // A preconditioned write that lost the tuple can no longer be
-  // replacing the expected version: the register moved past it, so the
-  // precondition surfaces as an explicit conflict.
-  let superseded = if expected.is_some() {
-    None
-  } else {
-    Some(ResourceMutationView::new(accepted.clone(), false))
-  };
-  let view = super::super::resources::resource_mutation_outcome(
-    events,
-    &name,
-    ResourceOrigin::Local,
-    removal,
-    outcome,
-    ResourceMutationView::new(accepted.clone(), true),
-    superseded,
-  )?;
-  notify_resource_observers(
-    deps.observation_lanes()?,
-    &deps.extensions().resource_hooks(),
-    view.accepted(),
-  )
-  .await;
   Ok(EffectOutcome::new(encode_resource_mutation(&view)?))
 }
 
@@ -208,7 +184,7 @@ async fn reconcile_delete_resource(
   // per attempt and re-bound to the helper's result afterwards.
   let writer = &writer;
   let expected = &expected;
-  let events = deps.events();
+  let deps = deps.as_ref();
   let context = &context;
   let name = &name;
   let view = super::super::resources::with_commit_race_retry("resource removal", || {
@@ -225,8 +201,7 @@ async fn reconcile_delete_resource(
         )));
       }
       if stored.removed() {
-        // The exact removal already won: idempotent, no new transition
-        // (and no event: only a fresh install emits).
+        // Still the current winner, but no new install to publish or observe.
         return Ok(super::super::resources::CommitRace::Final(Ok(
           ResourceMutationView::new(resource::select::resource_view(&stored), true),
         )));
@@ -269,32 +244,106 @@ async fn reconcile_delete_resource(
           Ok(super::super::resources::CommitRace::Raced(error))
         }
         Err(error) => Err(error),
-        Ok(outcome) => {
-          // A committed removal emits exactly one event after
-          // durability; the raced/moved/indeterminate arms below never
-          // reach the emit as successes. A removal has no accepted-
-          // loser report: a register move conflicts.
-          Ok(super::super::resources::CommitRace::Final(
-            super::super::resources::resource_mutation_outcome(
-              events,
-              name,
-              ResourceOrigin::Local,
-              removal.removed(),
-              outcome,
-              ResourceMutationView::new(resource::select::resource_view(&removal), true),
-              None,
-            ),
-          ))
-        }
+        Ok(outcome) => Ok(super::super::resources::CommitRace::Final(
+          super::super::resources::resource_mutation_outcome(
+            deps,
+            outcome,
+            resource::select::resource_view(&removal),
+            Some(expected),
+          ),
+        )),
       }
     })
   })
   .await?;
-  notify_resource_observers(
-    deps.observation_lanes()?,
-    &deps.extensions().resource_hooks(),
-    view.accepted(),
-  )
-  .await;
   Ok(EffectOutcome::new(encode_resource_mutation(&view)?))
+}
+
+#[cfg(test)]
+mod tests {
+  use std::sync::{Arc, Mutex, atomic::Ordering};
+
+  use super::{EffectOutcome, reconcile_delete_resource, reconcile_put_resource};
+  use crate::{
+    BoxFuture, LabelValue, QualifiedTag, ResourceHook, ResourceLabels, ResourceMutationView,
+    ResourceName, ResourceUri, ResourceView, ResourceWrite, Result,
+    resource::decode_resource_mutation, runtime::supervisor::test_support, task::ObservationLanes,
+  };
+
+  #[derive(Debug, Default)]
+  struct Observed(Mutex<Vec<ResourceView>>);
+
+  impl ResourceHook for Observed {
+    fn observed<'a>(&'a self, view: &'a ResourceView) -> BoxFuture<'a, Result<()>> {
+      self.0.lock().unwrap().push(view.clone());
+      Box::pin(async { Ok(()) })
+    }
+  }
+
+  fn mutation(outcome: Result<EffectOutcome>) -> ResourceMutationView {
+    let EffectOutcome::Done { output, .. } = outcome.unwrap() else {
+      panic!("unexpected retry");
+    };
+    decode_resource_mutation(output.bytes()).unwrap()
+  }
+
+  #[tokio::test]
+  async fn resource_hook_observes_only_fresh_local_installs() {
+    let observed = Arc::new(Observed::default());
+    let (factory, config) = test_support::reference_and_config();
+    let fixture = test_support::runtime_fixture_over(factory, config, |extensions| {
+      extensions
+        .register_resource_hook(
+          QualifiedTag::parse("example.org/hooks/v1/observer").unwrap(),
+          observed.clone(),
+        )
+        .unwrap();
+    })
+    .await;
+    let deps = fixture.dependencies.operations.unwrap();
+    let lanes = ObservationLanes::new();
+    deps.install_observation_lanes(lanes.scheduler());
+    let name = ResourceName::parse("example.org/resources/demo").unwrap();
+    let write = Arc::new(ResourceWrite::new(
+      name.clone(),
+      ResourceLabels::new(
+        LabelValue::parse("document").unwrap(),
+        ResourceUri::parse("file:///demo").unwrap(),
+      ),
+    ));
+    let clock = &deps.planes().resource_write_clock;
+    clock.store(crate::time::now_millis() + 3_600_000, Ordering::Relaxed);
+    let put = mutation(reconcile_put_resource(deps.clone(), write.clone(), None).await);
+    let delete = |view: &ResourceMutationView| {
+      reconcile_delete_resource(
+        deps.clone(),
+        name.clone(),
+        view.accepted().version().clone(),
+      )
+    };
+    let removal = mutation(delete(&put).await);
+    assert!(removal.is_current_winner());
+    assert!(removal.accepted().version().is_removal());
+    assert_eq!(mutation(delete(&removal).await), removal);
+
+    // A fresh writer clock behind the stored winner offers a losing put.
+    clock.store(0, Ordering::Relaxed);
+    let loser = mutation(reconcile_put_resource(deps.clone(), write, None).await);
+    assert!(!loser.is_current_winner());
+
+    // Drain this name's ordered lane before asserting absence of extra calls.
+    let (done, drained) = tokio::sync::oneshot::channel();
+    lanes.schedule(
+      name.as_str(),
+      "barrier",
+      Box::pin(async move {
+        done.send(()).unwrap();
+      }),
+    );
+    drained.await.unwrap();
+    assert_eq!(
+      *observed.0.lock().unwrap(),
+      [put.accepted().clone(), removal.accepted().clone()]
+    );
+  }
 }

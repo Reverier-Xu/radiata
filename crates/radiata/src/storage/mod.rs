@@ -29,9 +29,6 @@ pub type TransactionId = Id<TransactionFamily>;
 /// short, so an entry wait queues a concurrent caller. Keep it well under
 /// any caller-facing deadline.
 const ENTRY_WAIT_BOUND: Duration = Duration::from_secs(5);
-/// The commit-slot wait backstop: finish paths notify parked waiters
-/// directly, so the backoff only bounds a lost-wakeup path.
-const ENTRY_WAIT_BACKOFF: Duration = Duration::from_millis(10);
 
 /// The held writer section for one [`MetadataStore`]: while a caller
 /// holds it, no other caller can enter a read-decide-commit section on
@@ -93,9 +90,8 @@ pub(crate) struct MetadataStore {
   /// The writer exclusion: serializes every read-decide-commit section
   /// behind one permit (see [`WriterPermit`]).
   writer: tokio::sync::Mutex<()>,
-  /// Wakes commit-slot waiters when the state returns to Ready (or an
-  /// awaitable frozen outcome lands), so entry waits park. The backoff
-  /// sleep stays as a lost-wakeup backstop.
+  /// Wakes commit-slot waiters when a provider call finishes or is
+  /// cancelled, or journal recovery releases the slot.
   ready_notify: tokio::sync::Notify,
   clock: Arc<dyn WallClock>,
   receipt_retention: Duration,
@@ -118,7 +114,7 @@ pub(crate) struct MetadataStore {
 }
 
 struct ProviderCall<'a> {
-  state: &'a Mutex<CommitState>,
+  store: &'a MetadataStore,
   active: bool,
   /// The in-doubt transaction this call froze the slot on, so a dropped
   /// call can name it: a cancelled commit is the one freeze transition
@@ -138,7 +134,7 @@ impl Drop for ProviderCall<'_> {
     if !self.active {
       return;
     }
-    if let Ok(mut state) = self.state.lock()
+    if let Ok(mut state) = self.store.state.lock()
       && let CommitState::Frozen {
         provider_call_active,
         ..
@@ -146,6 +142,7 @@ impl Drop for ProviderCall<'_> {
     {
       *provider_call_active = false;
     }
+    self.store.ready_notify.notify_waiters();
     tracing::warn!(
       transaction = %self.transaction,
       "metadata store commit future dropped mid-flight; the slot stays \
@@ -357,56 +354,40 @@ impl MetadataStore {
     self.provider.snapshot().await
   }
 
-  /// The bounded entry wait shared by commit and reconcile: a transient
-  /// `NotReady` refusal (a second in-flight state-machine entry) parks
-  /// until a finish path notifies, with the short backoff as a
-  /// lost-wakeup backstop; either way the entry is re-checked before
-  /// waiting again. Past the bound the refusal surfaces, and any
-  /// non-NotReady error is never retried.
+  /// Only `None` means busy. A semantic refusal (including `NotReady`
+  /// when the target has already settled) is final.
   async fn wait_for_entry<R>(
-    &self, deadline: std::time::Instant,
-    mut begin: impl FnMut() -> std::result::Result<R, crate::Error>,
-  ) -> std::result::Result<R, crate::Error> {
+    &self, context: &'static str, mut begin: impl FnMut() -> Result<Option<R>>,
+  ) -> Result<R> {
+    let deadline = tokio::time::Instant::now() + ENTRY_WAIT_BOUND;
     loop {
-      match begin() {
-        Ok(value) => return Ok(value),
-        Err(error) if error.kind() == crate::ErrorKind::NotReady => {
-          if std::time::Instant::now() >= deadline {
-            return Err(error);
-          }
-          let notified = self.ready_notify.notified();
-          tokio::pin!(notified);
-          notified.as_mut().enable();
-          tokio::select! {
-            _ = notified => {}
-            _ = tokio::time::sleep(ENTRY_WAIT_BACKOFF) => {}
-          }
-        }
-        Err(error) => return Err(error),
+      // Subscribe before checking the slot so a finish between the check
+      // and the await cannot be missed by this waiter.
+      let notified = self.ready_notify.notified();
+      if let Some(value) = begin()? {
+        return Ok(value);
+      }
+      tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(deadline) => return Err(Error::not_ready(context)),
+        _ = notified => {}
       }
     }
   }
 
   pub(crate) async fn commit(&self, transaction: PreparedTransaction) -> Result<CommitOutcome> {
-    // The single-commit state machine refuses a second in-flight commit
-    // with NotReady. Every internal committer (anti-entropy ticks,
-    // descriptor ensures, key intents) is short and always restores the
-    // Ready state, so a bounded entry wait turns the transient refusal
-    // into queueing for the caller.
-    // A caller that truly cannot wait still observes NotReady after the
-    // bound, and a user-visible Conflict/Aborted outcome is never masked:
-    // only the entry refusal is retried, never the commit itself.
+    // Queue for the single slot up to the bound. Only entry is retried,
+    // never the commit itself.
     let transaction = transaction.0;
     let pending = PendingCommit {
       transaction: transaction.id().clone(),
       digest: transaction.operation_digest().clone(),
       journal_proven: false,
     };
-    let deadline = std::time::Instant::now() + ENTRY_WAIT_BOUND;
     let mut settled_warned = false;
     let call = self
-      .wait_for_entry(deadline, || {
-        self.begin_commit(pending.clone(), &mut settled_warned)
+      .wait_for_entry("metadata storage commit", || {
+        self.begin_commit(&pending, &mut settled_warned)
       })
       .await?;
     let result = self.provider.commit(transaction).await;
@@ -469,17 +450,24 @@ impl MetadataStore {
   }
 
   pub(crate) async fn reconcile(&self) -> Result<ReconcileOutcome> {
-    // The same bounded entry wait as commit: a reconcile racing an
-    // in-flight commit waits for the frozen slot. A ready store, by
-    // contrast, has no in-doubt commit at all: the refusal is semantic
-    // and final (no state change can make this transaction reconcilable),
-    // so it surfaces immediately.
-    if matches!(*self.lock_state()?, CommitState::Ready) {
-      return Err(Error::not_ready("metadata storage reconcile"));
-    }
-    let deadline = std::time::Instant::now() + ENTRY_WAIT_BOUND;
+    let target = self
+      .reconcile_target()?
+      .ok_or_else(|| Error::not_ready("metadata storage reconcile"))?;
+    self.reconcile_pending(target).await
+  }
+
+  fn reconcile_target(&self) -> Result<Option<PendingCommit>> {
+    Ok(match &*self.lock_state()? {
+      CommitState::Ready => None,
+      CommitState::Frozen { pending, .. } => Some(pending.clone()),
+    })
+  }
+
+  async fn reconcile_pending(&self, target: PendingCommit) -> Result<ReconcileOutcome> {
     let (pending, call) = self
-      .wait_for_entry(deadline, || self.begin_reconcile())
+      .wait_for_entry("metadata storage reconcile", || {
+        self.begin_reconcile(&target)
+      })
       .await?;
     let outcome = self
       .provider
@@ -534,8 +522,7 @@ impl MetadataStore {
     }
   }
 
-  /// Enters the commit slot, or refuses with `NotReady` while the slot
-  /// is taken.
+  /// Enters the commit slot, or waits while the slot is taken.
   ///
   /// A settled freeze (`Frozen` with no provider call in flight) never
   /// clears on its own, so the entry wait would park the whole bound with
@@ -545,8 +532,8 @@ impl MetadataStore {
   /// internal commit the wait queues behind, and a line there would repeat
   /// on every entry retry.
   fn begin_commit(
-    &self, pending: PendingCommit, settled_warned: &mut bool,
-  ) -> Result<ProviderCall<'_>> {
+    &self, pending: &PendingCommit, settled_warned: &mut bool,
+  ) -> Result<Option<ProviderCall<'_>>> {
     let mut state = self.lock_state()?;
     if !matches!(*state, CommitState::Ready) {
       if let CommitState::Frozen {
@@ -562,21 +549,23 @@ impl MetadataStore {
            the commit entry waits the full bound"
         );
       }
-      return Err(Error::not_ready("metadata storage commit"));
+      return Ok(None);
     }
     *state = CommitState::Frozen {
       pending: pending.clone(),
       provider_call_active: true,
     };
     drop(state);
-    Ok(ProviderCall {
-      state: &self.state,
+    Ok(Some(ProviderCall {
+      store: self,
       active: true,
-      transaction: pending.transaction,
-    })
+      transaction: pending.transaction.clone(),
+    }))
   }
 
-  fn begin_reconcile(&self) -> Result<(PendingCommit, ProviderCall<'_>)> {
+  fn begin_reconcile(
+    &self, target: &PendingCommit,
+  ) -> Result<Option<(PendingCommit, ProviderCall<'_>)>> {
     let mut state = self.lock_state()?;
     let pending = match &mut *state {
       CommitState::Ready => return Err(Error::not_ready("metadata storage reconcile")),
@@ -584,8 +573,13 @@ impl MetadataStore {
         pending,
         provider_call_active,
       } => {
-        if *provider_call_active {
+        // The slot can be reused before a notified waiter runs. Bind to
+        // the original identity but take the latest journal proof.
+        if pending.transaction != target.transaction || pending.digest != target.digest {
           return Err(Error::not_ready("metadata storage reconcile"));
+        }
+        if *provider_call_active {
+          return Ok(None);
         }
         *provider_call_active = true;
         pending.clone()
@@ -593,11 +587,11 @@ impl MetadataStore {
     };
     drop(state);
     let call = ProviderCall {
-      state: &self.state,
+      store: self,
       active: true,
       transaction: pending.transaction.clone(),
     };
-    Ok((pending, call))
+    Ok(Some((pending, call)))
   }
 
   fn finish_ready(&self, call: ProviderCall<'_>) -> Result<()> {
@@ -966,13 +960,10 @@ impl MetadataStore {
   /// identity once; `Committed` or `Aborted` clears the freeze while an
   /// unresolved or conflicting outcome keeps it and fails.
   pub(crate) async fn reconcile_if_frozen(&self) -> Result<()> {
-    {
-      let state = self.lock_state()?;
-      if matches!(*state, CommitState::Ready) {
-        return Ok(());
-      }
-    }
-    match self.reconcile().await? {
+    let Some(target) = self.reconcile_target()? else {
+      return Ok(());
+    };
+    match self.reconcile_pending(target).await? {
       ReconcileOutcome::Committed(_) | ReconcileOutcome::Aborted => Ok(()),
       ReconcileOutcome::DigestConflict => {
         Err(storage_corrupt(ProviderErrorContext::StorageReconcile))
@@ -1029,7 +1020,6 @@ pub(crate) mod row;
 pub(crate) mod test_util;
 pub(crate) use row::{RegisterTuple, RowEnvelope, RowVersion};
 pub(crate) mod contract_suite;
-pub(crate) mod incumbent;
 pub(crate) mod memory;
 pub(crate) mod migration;
 

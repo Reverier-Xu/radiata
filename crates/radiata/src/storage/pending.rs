@@ -392,8 +392,7 @@ impl PendingTransaction {
     })
   }
 
-  /// Test-only accessors over the decoded record; production reads the
-  /// fields through `recover_identity` and `encode` instead.
+  /// Test-only accessors over the decoded record.
   #[cfg(test)]
   pub(super) fn purpose(&self) -> &str {
     &self.purpose
@@ -409,8 +408,9 @@ impl PendingTransaction {
     &self.base_revision
   }
 
-  #[cfg(test)]
-  pub(super) fn planned_operations(&self) -> &[StoreOperation] {
+  /// The original plan identifies the committed subject of a shared merge
+  /// journal.
+  pub(crate) fn planned_operations(&self) -> &[StoreOperation] {
     &self.planned_operations
   }
 

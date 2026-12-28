@@ -12,13 +12,15 @@ use std::sync::Arc;
 
 use crate::{
   CustomTaskSpec, Endpoint, Error, IssuedMergeCredential, ListenerId, ListenerPage, ListenerView,
-  MemberPage, MemberView, NodeHandle, NodeId, NodeStatus, PageSpec, QualifiedTag, ReconcileContext,
-  ReconcileDecision, ResourceMutationView, ResourceName, ResourcePage, ResourceVersion,
-  ResourceView, ResourceWrite, Result, RouteHandle, RouteStatusView, Selector, SessionPage,
-  SubscriptionPredicate, Task, TaskId, TaskKind, TaskOutput, TaskPage, TaskView, TopologyPage,
-  TrustPage,
+  MemberPage, MemberView, NodeHandle, NodeId, NodeStatus, PageCursor, PageSpec, QualifiedTag,
+  ReconcileContext, ReconcileDecision, ResourceMutationView, ResourceName, ResourcePage,
+  ResourceVersion, ResourceView, ResourceWrite, Result, RouteHandle, RouteStatusView, Selector,
+  SessionPage, SubscriptionPredicate, Task, TaskId, TaskKind, TaskOutput, TaskPage, TaskView,
+  TopologyEdgeView, TopologyPage, TrustPage,
   extension_registry::ExtensionRegistry,
+  paging::{finish_page, page_keys},
   protocol::tag::BUILTIN_DOMAIN,
+  routing::TopologyGraph,
   runtime::{
     self, Control, EffectOutcome, RuntimeClient, TaskClient, TaskEffect, TaskPayload, TaskSpec,
   },
@@ -109,10 +111,10 @@ impl Resources {
       .await
   }
 
-  /// Commits one resource write intent as a signed candidate record,
-  /// unconditionally (last-writer-wins). Acceptance never promises the
-  /// candidate becomes or stays the tuple winner; the outcome view
-  /// reports the accepted record and whether it is the current winner.
+  /// Submits a resource candidate without a version precondition.
+  /// The candidate replaces the local record only if it wins the tuple
+  /// comparison. The outcome reports the accepted candidate and whether
+  /// it won; acceptance does not guarantee that it becomes or stays current.
   /// For the conditional (compare-and-swap) form, see
   /// [`Resources::put_expected`](Resources::put_expected).
   ///
@@ -124,10 +126,10 @@ impl Resources {
     runtime::put_resource(&self.extensions, self.runtime.admit()?, write, None).await
   }
 
-  /// Commits one resource write intent as a signed candidate record
-  /// with a precondition (compare-and-swap): the candidate commits only
-  /// when the stored winner still equals `expected` exactly, so a raced
-  /// read-modify-write surfaces as an explicit
+  /// Submits a resource candidate with a local version precondition
+  /// (compare-and-swap). The candidate commits only if the stored winner
+  /// still matches `expected` exactly and the candidate wins the tuple
+  /// comparison. Otherwise an existing winner yields
   /// [`crate::ErrorKind::Conflict`].
   ///
   /// Admission-time failures are the pure shape checks (a stopped node,
@@ -148,7 +150,7 @@ impl Resources {
     .await
   }
 
-  /// Creates signed removal evidence for one resource: the removal
+  /// Creates removal evidence for one resource: the removal
   /// commits only when the locally stored winner still equals `expected`
   /// exactly and the removal strictly wins the tuple, so a stale request
   /// never removes newer metadata and never poses as a newer wall-clock
@@ -236,21 +238,51 @@ impl Sessions {
 /// The public topology edges.
 pub struct Topology {
   runtime: RuntimeClient,
+  graph: Arc<TopologyGraph>,
 }
 
 impl Topology {
-  pub(crate) fn new(runtime: &RuntimeClient) -> Self {
+  pub(crate) fn new(runtime: &RuntimeClient, graph: &Arc<TopologyGraph>) -> Self {
     Self {
       runtime: runtime.clone(),
+      graph: graph.clone(),
     }
   }
 
-  /// Pages the public topology edges.
+  /// Pages the local node's current session edges.
   pub async fn list(&self, page: PageSpec) -> Result<TopologyPage> {
     self
       .runtime
       .send_command(move |reply| Control::PageTopology { page, reply })
       .await
+  }
+
+  /// Pages all known directed adjacencies in source then destination order,
+  /// including the local node's last publication. These observations do not
+  /// guarantee reachability.
+  pub async fn learned(&self, page: PageSpec) -> Result<TopologyPage> {
+    if self.runtime.status() != NodeStatus::Running {
+      return Err(Error::shutting_down("node topology"));
+    }
+    let entries = self
+      .graph
+      .edges()?
+      .into_iter()
+      .map(|(source, destination, cost, observed_at)| {
+        // Fixed-width node ids preserve the graph's tuple order.
+        let key = [source.as_str(), destination.as_str()]
+          .concat()
+          .into_bytes();
+        let edge = TopologyEdgeView::new(source, destination, true, cost, observed_at);
+        (key, edge)
+      })
+      .collect();
+    let paged = page_keys(
+      entries,
+      page.cursor().map(PageCursor::as_bytes),
+      page.limit(),
+    );
+    finish_page(paged, TopologyPage::new)
   }
 }
 

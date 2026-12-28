@@ -15,6 +15,7 @@
 //! bytes, and never replays or resumes an interrupted stream: route or
 //! session interruption ends the stream with `StreamInterrupted`.
 
+pub(crate) mod observe;
 pub(crate) mod wire;
 
 use std::{
@@ -338,9 +339,10 @@ impl OutboundStream {
   /// Streams the body and waits only for the destination's current-process
   /// admission acknowledgement: the returned [`DeliveryAck`]
   /// proves authenticated admission to the destination's bounded incoming
-  /// stream, never durable retention, processing, or success. No timeout
-  /// is built in: callers compose `tokio::time::timeout` when they need
-  /// one.
+  /// stream, never durable retention, processing, or success. The pump
+  /// bounds first-hop exploration and admission, not time spent waiting
+  /// for submission or a caller's policy. A caller timeout stops waiting;
+  /// it does not revoke an already submitted stream.
   pub fn send_sync<S>(self, body: S) -> BoxFuture<'static, Result<DeliveryAck>>
   where
     S: Stream<Item = Result<Arc<[u8]>>> + Send + 'static, {
@@ -387,7 +389,6 @@ impl OutboundStream {
       protocol: self.protocol,
       metadata: self.metadata,
       body,
-      internal: false,
       ack_notify: notify,
     };
     (
@@ -541,13 +542,11 @@ impl IncomingStream {
   /// An exhausted budget ends the reply with a typed delivery failure at
   /// this node; core never continues a reply past the caller's budget.
   ///
-  /// Like every routed send the reply is best-effort, never
-  /// exactly-once or guaranteed: a forwarding hop heals a mid-route
-  /// dead end through its bounded branch search, but a first hop that
-  /// walks into a dead-end subtree fails the reply at this node, so a
-  /// reply that must arrive is retried by the caller: a fresh trace per
-  /// attempt walks a different relay path. The routing chapter of
-  /// the [`guide`](crate::guide) states the full delivery contract.
+  /// With the built-in policies, a confirmed dead end before admission
+  /// can trigger a bounded search for another first hop under the same
+  /// trace. The library never replays the body after admission or retries
+  /// an ambiguous outcome. As with any stream, use an application receipt
+  /// to confirm consumption. See the [`guide`](crate::guide).
   ///
   /// ```
   /// use radiata::{BoxFuture, IncomingStream, PacketConsumer, Result, StreamMetadata};
@@ -667,7 +666,6 @@ impl RouteHandle {
 #[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RouteState {
-  Selecting,
   Routing,
   Streaming,
   Delivered,
@@ -740,9 +738,6 @@ pub(crate) struct OutboundRequest {
   pub(crate) protocol: ProtocolTag,
   pub(crate) metadata: StreamMetadata,
   pub(crate) body: BodyStream,
-  /// Core-internal control traffic (membership sync): routed like any
-  /// packet but excluded from durable trace persistence.
-  pub(crate) internal: bool,
   pub(crate) ack_notify: oneshot::Sender<RoutedAckOutcome>,
 }
 
@@ -801,14 +796,12 @@ pub(crate) struct RouteRecord {
   pub(crate) state: RouteState,
   pub(crate) bytes_forwarded: u64,
   pub(crate) updated_at: SystemTime,
+  /// Only the first hop that admitted the open can report a later failure,
+  /// even after the origin has enqueued the end frame.
+  pub(crate) admitted_by: crate::session::pending::AdmissionSource,
   /// Held only while streaming. Closing the channel releases a pump
   /// blocked on the caller's body or the session queue.
   streaming: Option<oneshot::Sender<()>>,
-  /// Core-internal control traffic (membership sync): routed
-  /// identically, but kept out of durable trace persistence: the pump
-  /// receives no trace sink for it, and the read loop's late-failure
-  /// revision must not write one either.
-  pub(crate) internal: bool,
 }
 
 impl RouteRecord {
@@ -816,18 +809,12 @@ impl RouteRecord {
     Self {
       trace_id,
       selected_node: Some(selected_node),
+      admitted_by: Default::default(),
       streaming: None,
       state: RouteState::Routing,
       bytes_forwarded: 0,
       updated_at: now(),
-      internal: false,
     }
-  }
-
-  /// Marks the route as core-internal control traffic (see the field).
-  pub(crate) fn with_internal(mut self, internal: bool) -> Self {
-    self.internal = internal;
-    self
   }
 
   /// A route record for a delivery that failed before any destination was
@@ -836,11 +823,11 @@ impl RouteRecord {
     Self {
       trace_id,
       selected_node: None,
+      admitted_by: Default::default(),
       streaming: None,
       state: RouteState::Routing,
       bytes_forwarded: 0,
       updated_at: now(),
-      internal: false,
     }
   }
 

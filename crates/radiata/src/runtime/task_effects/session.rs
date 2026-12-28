@@ -74,6 +74,7 @@ async fn reconcile_connect(
     planes.config.dial_deadline(),
   )
   .await?;
+  super::kick_self_descriptor_publication(&deps);
   Ok(EffectOutcome::new(encode_connect(&authenticated)?))
 }
 

@@ -31,11 +31,6 @@ use crate::{
   },
 };
 
-/// The seeded record's deterministic writer key seeds: bounded and shared
-/// so every side reproduces the same tuples.
-const RECORD_SEED: [u8; 32] = [51; 32];
-const SECOND_SEED: [u8; 32] = [53; 32];
-
 fn writer_a() -> NodeId {
   NodeId::parse("node-000000000000000000001").unwrap()
 }
@@ -57,7 +52,6 @@ fn labels() -> LabelSet {
     .unwrap()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn resource(
   name: &ResourceName, timestamp_millis: i64, writer: &NodeId, uri: &str,
 ) -> ResourceRecord {
@@ -98,7 +92,7 @@ async fn put_resource(store: &MetadataStore, record: &ResourceRecord) {
     .await
     .unwrap()
   {
-    resource_store::ResourceCommitOutcome::Installed(_) => {}
+    resource_store::ResourceCommitOutcome::Installed => {}
     other => panic!("seed resource must install, got {other:?}"),
   }
 }
@@ -131,15 +125,13 @@ async fn converge(sides: [&MetadataStore; 2]) -> ConvergeStats {
         let page = resource_page::sync::emit_test_page(emitter, cursor.as_deref(), PAGE_MAX_ITEMS)
           .await
           .unwrap();
-        let done = page.cursor().is_none();
-        cursor = page.cursor().map(|value| value.to_vec());
-        total.visited += page.records().len();
-        applied += resource_page::sync::apply_page(receiver, &SystemEntropy, &page)
+        cursor = page.next;
+        total.visited += page.items.len();
+        applied += resource_page::sync::apply_page(receiver, &SystemEntropy, page.items.iter())
           .await
           .unwrap()
-          .installed
           .len();
-        if done {
+        if cursor.is_none() {
           break;
         }
       }
@@ -156,7 +148,7 @@ async fn converge(sides: [&MetadataStore; 2]) -> ConvergeStats {
         }
       }
       for chunk in descriptors.chunks(16) {
-        let page = member_page::MembershipPage::new(chunk.to_vec(), None).unwrap();
+        let page = member_page::MembershipPage::new(chunk.to_vec()).unwrap();
         total.visited += chunk.len();
         applied += descriptor_store::apply_descriptor_batch(receiver, &SystemEntropy, &page)
           .await
@@ -197,13 +189,6 @@ async fn eight_plus_eight_components_merge_by_revision_and_tuple() {
   put_descriptor(&side_a, &descriptor(&shared, 1, [2_u8; 32])).await;
   put_descriptor(&side_b, &descriptor(&shared, 1, [2_u8; 32])).await;
   put_descriptor(&side_b, &descriptor(&shared, 2, [2_u8; 32])).await;
-  // The resource writers must be trusted members on both sides or every
-  // resource page entry would skip for an unknown writer: seed their
-  // descriptors through the ordinary membership path.
-  put_descriptor(&side_a, &descriptor(&writer_a(), 1, RECORD_SEED)).await;
-  put_descriptor(&side_b, &descriptor(&writer_a(), 1, RECORD_SEED)).await;
-  put_descriptor(&side_a, &descriptor(&writer_b(), 1, SECOND_SEED)).await;
-  put_descriptor(&side_b, &descriptor(&writer_b(), 1, SECOND_SEED)).await;
 
   // Side A wins resource r1 (later tuple); side B wins r2 (later tuple);
   // both write r3 at different times.
@@ -273,11 +258,11 @@ async fn eight_plus_eight_components_merge_by_revision_and_tuple() {
     );
   }
 
-  // Each side visits 3 resources and 11 descriptors (8 nodes, the
-  // shared record and both writers).
+  // Each side visits 3 resources and 9 descriptors (8 nodes and the
+  // shared record). Neither resource writer needs a descriptor.
   let second_pass = converge([&side_a, &side_b]).await;
   assert_eq!(second_pass.applied, 0, "a changeless pass installs nothing");
-  assert_eq!(second_pass.visited, 2 * (3 + 11));
+  assert_eq!(second_pass.visited, 2 * (3 + 9));
 }
 
 /// The 1,024-profile participates with no over-population rejection, no
@@ -287,16 +272,9 @@ async fn one_thousand_twenty_four_profile_converges_without_a_ceiling() {
   let (_, side_a) = open_store().await;
   let (_, side_b) = open_store().await;
 
-  // The two resource writers are known members of both components, so
-  // the convergence below exercises true cross-side page application.
-  // The two dedicated writers sit beyond the 1,024 profile
-  // range so the seeding below cannot collide with them.
+  // Both resource writers sit outside the 1,024 descriptor range.
   let bulk_writer_a = NodeId::parse("node-000000000000000001024").unwrap();
   let bulk_writer_b = NodeId::parse("node-000000000000000001025").unwrap();
-  put_descriptor(&side_a, &descriptor(&bulk_writer_a, 1, RECORD_SEED)).await;
-  put_descriptor(&side_b, &descriptor(&bulk_writer_a, 1, RECORD_SEED)).await;
-  put_descriptor(&side_a, &descriptor(&bulk_writer_b, 1, SECOND_SEED)).await;
-  put_descriptor(&side_b, &descriptor(&bulk_writer_b, 1, SECOND_SEED)).await;
 
   for index in 0..1_024_u32 {
     let node = NodeId::parse(&format!("node-{index:021}")).unwrap();
@@ -310,7 +288,7 @@ async fn one_thousand_twenty_four_profile_converges_without_a_ceiling() {
         &resource(
           &name(u8::try_from(index % 251).unwrap()),
           i64::from(index),
-          &NodeId::parse("node-000000000000000001024").unwrap(),
+          &bulk_writer_a,
           "u://a",
         ),
       )
@@ -321,7 +299,7 @@ async fn one_thousand_twenty_four_profile_converges_without_a_ceiling() {
         &resource(
           &name(u8::try_from(index % 251).unwrap()),
           i64::from(index),
-          &NodeId::parse("node-000000000000000001025").unwrap(),
+          &bulk_writer_b,
           "u://b",
         ),
       )
@@ -352,10 +330,9 @@ async fn one_thousand_twenty_four_profile_converges_without_a_ceiling() {
     let page = resource_page::sync::emit_test_page(&side_a, cursor.as_deref(), PAGE_MAX_ITEMS)
       .await
       .unwrap();
-    let done = page.cursor().is_none();
-    cursor = page.cursor().map(|value| value.to_vec());
-    seen += page.records().len();
-    if done {
+    cursor = page.next;
+    seen += page.items.len();
+    if cursor.is_none() {
       break;
     }
   }
@@ -375,14 +352,13 @@ async fn one_thousand_twenty_four_profile_converges_without_a_ceiling() {
       "name {seed} must converge identically on both components"
     );
   }
-  // Each side visits 251 resource winners and 1,026 descriptors
-  // (1,024 profile nodes and both bulk writers).
+  // Each side visits 251 resource winners and 1,024 descriptors.
   let second_pass = converge([&side_a, &side_b]).await;
   assert_eq!(
     second_pass.applied, 0,
     "the converged pair installs nothing"
   );
-  assert_eq!(second_pass.visited, 2 * (251 + 1_026));
+  assert_eq!(second_pass.visited, 2 * (251 + 1_024));
   // Hygiene guard only: this layer makes no latency qualification claim.
   // The bound tolerates parallel-test contention on slow CI runners.
   assert!(started.elapsed() < Duration::from_secs(120));
@@ -400,10 +376,10 @@ async fn restart_and_readdress_repair_through_ordinary_pages() {
   let (_factory_a, side_a) = open_store().await;
   let (factory_b, side_b) = open_store().await;
 
-  // Shared trust baseline: both writers are known members on both sides.
+  // Both sides know B's original endpoint before the readdress.
+  let seed = [53; 32];
   for side in [&side_a, &side_b] {
-    put_descriptor(side, &descriptor(&writer_a(), 1, RECORD_SEED)).await;
-    put_descriptor(side, &descriptor(&writer_b(), 1, SECOND_SEED)).await;
+    put_descriptor(side, &descriptor(&writer_b(), 1, seed)).await;
   }
   // Divergent resources: one contended name, one A-only name.
   put_resource(&side_a, &resource(&name(1), 1_000, &writer_a(), "u://a1")).await;
@@ -419,7 +395,7 @@ async fn restart_and_readdress_repair_through_ordinary_pages() {
     .unwrap();
 
   // Readdress: writer B's endpoint candidate changes at revision 2.
-  put_descriptor(&side_b, &descriptor(&writer_b(), 2, SECOND_SEED)).await;
+  put_descriptor(&side_b, &descriptor(&writer_b(), 2, seed)).await;
 
   // Ordinary bounded pages heal everything after the partition.
   let stats = converge([&side_a, &side_b]).await;

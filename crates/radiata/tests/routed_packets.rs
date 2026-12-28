@@ -1,6 +1,6 @@
 //! Multi-hop routed packet streams over real TLS, in two lanes.
 //!
-//! Four nodes form a chain A-B-C-D with an additional A-C session.
+//! Most cases form a chain A-B-C-D with an additional A-C session.
 //! The explicit policy pins the three-hop chain; the built-in
 //! `DefaultNextHop` can also use the A-C shortcut. In either case the
 //! body arrives in order at D's consumer, the acknowledgement names
@@ -8,6 +8,7 @@
 
 use std::{
   collections::{BTreeMap, BTreeSet},
+  hash::{DefaultHasher, Hash, Hasher},
   sync::{Arc, Mutex},
   time::Duration,
 };
@@ -172,9 +173,9 @@ impl Node {
 /// explicit-override lane); without one, the node runs with the default
 /// configuration and no registered policy at all (the default lane).
 async fn start_node(
-  seed: u64, collector: Arc<Collector>, policy_table: Option<SharedTable>,
-  recovery_schedule: Option<&str>,
+  seed: u64, config: NodeConfig, policy_table: Option<SharedTable>, recovery_schedule: Option<&str>,
 ) -> Node {
+  let collector = Arc::new(Collector::default());
   let keys = Arc::new(ScriptedKeys::full_at(800_000 + seed * 1_000));
   let factory: Arc<dyn radiata::extension::StorageFactory> =
     Arc::new(MemoryStorageFactory::new(required_capabilities()));
@@ -197,7 +198,7 @@ async fn start_node(
   // Every edge this file reasons about is dialed or cut explicitly, and
   // the five-minute bridge-probe bracket sits far outside the test
   // bound.
-  let mut config = NodeConfig::new().with_connection_degree(1);
+  let mut config = config.with_connection_degree(1);
   if let Some(schedule) = recovery_schedule {
     config = config.with_recovery_schedule(schedule).unwrap();
   }
@@ -354,15 +355,15 @@ async fn wait_until_terminal(handle: &NodeHandle, route: &radiata::RouteHandle) 
   }
 }
 
-/// Boots four merged members of one cluster: node 0 is the merge anchor
-/// and holds its identity from its local view, members 1..=3 join with
-/// rotated credentials and learn theirs from the merge view, every member
-/// listens, and every member converges to all four trust bindings.
 async fn boot_linear_four(with_policy: bool) -> (Vec<Node>, SharedTable) {
-  let table: SharedTable = Arc::default();
-  let collectors: Vec<Arc<Collector>> = (0..4).map(|_| Arc::new(Collector::default())).collect();
+  boot_star(4, with_policy, NodeConfig::new()).await
+}
 
-  // Start all four nodes before identities exist to fill the policy map.
+/// Merge every member into node 0, start listeners and converge trust.
+async fn boot_star(
+  count: usize, with_policy: bool, config: NodeConfig,
+) -> (Vec<Node>, SharedTable) {
+  let table: SharedTable = Arc::default();
   // The chain's tail never runs recovery: once the last leg is cut it is
   // the only isolated member, and the default ten-second cadence
   // re-dials the head of the chain on a slow runner before the
@@ -372,10 +373,10 @@ async fn boot_linear_four(with_policy: bool) -> (Vec<Node>, SharedTable) {
   // schedule has no next occurrence and the controller never ticks.
   let never = "{*}-02-30T{*}:{*}:{*}Z";
   let mut nodes = Vec::new();
-  for (seed, collector) in collectors.iter().enumerate() {
+  for seed in 0..count {
     let policy_table = with_policy.then(|| Arc::clone(&table));
-    let recovery = (seed == 3).then_some(never);
-    nodes.push(start_node(seed as u64, Arc::clone(collector), policy_table, recovery).await);
+    let recovery = (seed + 1 == count).then_some(never);
+    nodes.push(start_node(seed as u64, config.clone(), policy_table, recovery).await);
   }
 
   // Merge anchor: A's own identity comes from its local view; members
@@ -391,7 +392,7 @@ async fn boot_linear_four(with_policy: bool) -> (Vec<Node>, SharedTable) {
   nodes[0].set_id(anchor_id);
   nodes[0].listen().await;
 
-  for member_index in 1..=3usize {
+  for member_index in 1..count {
     let issued = nodes[0]
       .handle
       .credentials()
@@ -451,7 +452,7 @@ async fn boot_linear_four(with_policy: bool) -> (Vec<Node>, SharedTable) {
         .list(radiata::PageSpec::first(64).unwrap())
         .await;
       match page {
-        Ok(page) if page.items().len() >= 4 => {}
+        Ok(page) if page.items().len() >= count => {}
         _ => complete = false,
       }
     }
@@ -460,7 +461,7 @@ async fn boot_linear_four(with_policy: bool) -> (Vec<Node>, SharedTable) {
     }
     assert!(
       std::time::Instant::now() < deadline,
-      "every member must hold all four trust bindings"
+      "every member must hold all trust bindings"
     );
     // Schedule the next convergence observation: one deterministic
     // anti-entropy round per node.
@@ -481,25 +482,27 @@ async fn boot_linear_four(with_policy: bool) -> (Vec<Node>, SharedTable) {
 async fn settle_linear_chain(nodes: &[Node]) {
   nodes[1].connect_to(&nodes[2]).await;
   nodes[2].connect_to(&nodes[3]).await;
-  nodes[0]
-    .handle
-    .disconnect(nodes[3].id().clone())
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
-  nodes[3]
-    .handle
-    .disconnect(nodes[0].id().clone())
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
+  cut_pair(&nodes[0], &nodes[3]).await;
+  settle_edges(nodes, &[(0, 1), (0, 2), (1, 2), (2, 3)]).await;
+}
 
-  let expected: BTreeSet<(String, String)> = [(0usize, 1usize), (0, 2), (1, 2), (2, 3)]
-    .into_iter()
+async fn cut_pair(a: &Node, b: &Node) {
+  for (node, peer) in [(a, b), (b, a)] {
+    node
+      .handle
+      .disconnect(peer.id().clone())
+      .await
+      .unwrap()
+      .wait()
+      .await
+      .unwrap();
+  }
+}
+
+async fn settle_edges(nodes: &[Node], edges: &[(usize, usize)]) {
+  let expected: BTreeSet<(String, String)> = edges
+    .iter()
+    .copied()
     .map(|(i, j)| {
       let (lo, hi) = if nodes[i].id().as_str() < nodes[j].id().as_str() {
         (nodes[i].id().as_str(), nodes[j].id().as_str())
@@ -542,6 +545,335 @@ async fn settle_linear_chain(nodes: &[Node]) {
       "topology did not settle to the linear chain: {live:?}"
     );
     tokio::time::sleep(Duration::from_millis(100)).await;
+  }
+}
+
+// Mirror the trace-keyed fallback so a lucky cold choice cannot pass a test.
+fn cold_rank(trace: &radiata::TraceId, peer: &Node) -> u64 {
+  let mut hash = DefaultHasher::new();
+  (trace.as_str(), peer.id().as_str()).hash(&mut hash);
+  hash.finish()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn one_default_send_escapes_a_cold_first_hop_dead_end() {
+  let (nodes, _) = boot_linear_four(false).await;
+  let destination = nodes[3].id().clone();
+  let open = |target| {
+    nodes[0]
+      .handle
+      .open_stream(
+        target,
+        ProtocolTag::parse(PROTOCOL_TAG).unwrap(),
+        StreamPolicy::new(RoutingPolicy::DIRECT, 1).unwrap(),
+        StreamMetadata::new(),
+      )
+      .unwrap()
+  };
+  let packet = open(StreamTarget::Exact(destination.clone()));
+  let trace = packet.trace_id().clone();
+  // Mirror DefaultNextHop's cold rank for this one allocated trace. Wire
+  // only the other peer to D, rather than retrying until a trace fits.
+  let rank = |i: usize| cold_rank(&trace, &nodes[i]);
+  let (leaf, relay) = if rank(1) < rank(2) { (1, 2) } else { (2, 1) };
+  assert!(rank(leaf) < rank(relay));
+  nodes[relay].connect_to(&nodes[3]).await;
+  cut_pair(&nodes[0], &nodes[3]).await;
+  settle_edges(&nodes, &[(0, 1), (0, 2), (relay, 3)]).await;
+
+  let ack = tokio::time::timeout(
+    Duration::from_secs(10),
+    packet.send_sync(vec_body(&[b"first", b"second", b"third"])),
+  )
+  .await
+  .unwrap()
+  .unwrap();
+  assert_eq!(ack.trace_id(), &trace);
+  assert_eq!(ack.destination(), &destination);
+  let collector = &nodes[3].collector;
+  wait_for(
+    || !collector.packets.lock().unwrap().is_empty(),
+    Duration::from_secs(10),
+    "normal EOF on the only viable branch",
+  )
+  .await;
+  // A named path through the same dead leaf must not escape it.
+  wait_for_member_descriptors(&nodes).await;
+  let pinned = open(StreamTarget::Path {
+    destination: destination.clone(),
+    path: vec![nodes[leaf].id().clone(), destination],
+  });
+  let error = pinned.send_sync(vec_body(&[b"never"])).await.unwrap_err();
+  assert_eq!(error.kind(), ErrorKind::RouteUnavailable);
+  assert_eq!(
+    *collector.packets.lock().unwrap(),
+    [(trace.to_string(), b"firstsecondthird".to_vec())]
+  );
+  for node in &nodes {
+    assert!(node.collector.interruptions.lock().unwrap().is_empty());
+    if node.id() != nodes[3].id() {
+      assert!(node.collector.packets.lock().unwrap().is_empty());
+    }
+    node.handle.shutdown().await.unwrap();
+  }
+}
+
+#[derive(Default)]
+struct Decision(BTreeMap<String, String>);
+
+impl tracing::field::Visit for Decision {
+  fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+    self.0.insert(field.name().into(), value.into());
+  }
+
+  fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+    self.record_str(field, &format!("{value:?}"));
+  }
+}
+
+#[derive(Clone, Default)]
+struct Decisions(Arc<Mutex<Vec<Decision>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Decisions {
+  fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+    if event.metadata().target() == "radiata::route" {
+      let mut row = Decision::default();
+      event.record(&mut row);
+      if matches!(
+        row.0.get("stage").map(String::as_str),
+        Some("selected" | "retry")
+      ) {
+        self.0.lock().unwrap().push(row);
+      }
+    }
+  }
+}
+
+// Keep the subscriber local to this test and its current-thread runtime.
+#[tokio::test]
+async fn default_policy_prefers_the_shorter_advertised_path_on_the_first_send() {
+  use tracing_subscriber::prelude::*;
+
+  let decisions = Decisions::default();
+  let _guard =
+    tracing::subscriber::set_default(tracing_subscriber::registry().with(decisions.clone()));
+  // Equal link costs: wall-clock pings must not turn scheduler jitter into a
+  // cheaper detour.
+  let config = NodeConfig::new()
+    .with_session_liveness(Duration::from_secs(120), "", Duration::ZERO)
+    .unwrap();
+  let (nodes, _) = boot_star(5, false, config).await;
+  let [leaf, source, b, c, destination] = nodes.as_slice() else {
+    unreachable!()
+  };
+  // Source and destination joined the same anchor but were never peers.
+  let packet = source
+    .handle
+    .open_stream(
+      StreamTarget::Exact(destination.id().clone()),
+      ProtocolTag::parse(PROTOCOL_TAG).unwrap(),
+      StreamPolicy::direct(2).unwrap(),
+      StreamMetadata::new(),
+    )
+    .unwrap();
+  let trace = packet.trace_id().clone();
+  let mut relays = [b, c];
+  relays.sort_by_key(|peer| cold_rank(&trace, peer));
+  let [long, short] = relays;
+  assert!(cold_rank(&trace, long) < cold_rank(&trace, short));
+
+  // Both S-long-short-D and S-short-D fit the budget. Leave the merge
+  // anchor as a third (dead-end) choice, with only its session to S.
+  source.connect_to(long).await;
+  source.connect_to(short).await;
+  long.connect_to(short).await;
+  short.connect_to(destination).await;
+  for peer in [long, short, destination] {
+    cut_pair(leaf, peer).await;
+  }
+  let expected: BTreeSet<_> = [
+    (source, leaf),
+    (source, long),
+    (source, short),
+    (long, short),
+    (short, destination),
+  ]
+  .into_iter()
+  .flat_map(|(a, b)| [(a.id(), b.id()), (b.id(), a.id())])
+  .collect();
+  let deadline = std::time::Instant::now() + Duration::from_secs(30);
+  loop {
+    for node in &nodes {
+      node.handle.sync().await.unwrap();
+    }
+    let page = source
+      .handle
+      .topology()
+      .learned(radiata::PageSpec::first(64).unwrap())
+      .await
+      .unwrap();
+    let edges: BTreeSet<_> = page
+      .items()
+      .iter()
+      .map(|edge| (edge.source(), edge.destination()))
+      .collect();
+    if edges == expected {
+      break;
+    }
+    assert!(
+      std::time::Instant::now() < deadline,
+      "source learned {edges:?}, expected {expected:?}"
+    );
+  }
+
+  let ack = tokio::time::timeout(
+    Duration::from_secs(10),
+    packet.send_sync(vec_body(&[b"first", b"-send"])),
+  )
+  .await
+  .unwrap()
+  .unwrap();
+  assert_eq!(ack.trace_id(), &trace);
+  assert_eq!(ack.destination(), destination.id());
+  wait_for(
+    || !destination.collector.packets.lock().unwrap().is_empty(),
+    Duration::from_secs(10),
+    "complete delivery on the first send",
+  )
+  .await;
+  assert_eq!(
+    *destination.collector.packets.lock().unwrap(),
+    [(trace.to_string(), b"first-send".to_vec())]
+  );
+  {
+    let rows = decisions.0.lock().unwrap();
+    let mut selected = Vec::new();
+    for Decision(row) in rows
+      .iter()
+      .filter(|row| row.0["trace_id"] == trace.as_str())
+    {
+      assert_eq!(row["stage"], "selected", "unexpected retry: {row:?}");
+      selected.push((row["node"].as_str(), row["next_hop"].as_str()));
+    }
+    let relay = short.id().as_str();
+    assert_eq!(
+      selected,
+      [
+        (source.id().as_str(), relay),
+        (relay, destination.id().as_str())
+      ]
+    );
+  }
+  for node in &nodes {
+    node.handle.shutdown().await.unwrap();
+  }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_learned_first_hop_can_replace_its_stale_suffix_but_a_named_path_cannot() {
+  let (nodes, _) = boot_linear_four(false).await;
+  let [a, b, c, d] = nodes.as_slice() else {
+    unreachable!()
+  };
+  b.connect_to(d).await;
+  settle_edges(&nodes, &[(0, 1), (0, 2), (0, 3), (1, 3)]).await;
+  wait_for_member_descriptors(&nodes).await;
+  let open = |target| {
+    a.handle
+      .open_stream(
+        target,
+        ProtocolTag::parse(PROTOCOL_TAG).unwrap(),
+        StreamPolicy::direct(2).unwrap(),
+        StreamMetadata::new(),
+      )
+      .unwrap()
+  };
+  let named = StreamTarget::Path {
+    destination: d.id().clone(),
+    path: vec![b.id().clone(), d.id().clone()],
+  };
+  // Teach A the full route A-B-D. Then leave A with B as its ONLY
+  // neighbour, but change the sole suffix from B-D to B-C-D.
+  let warm = open(named.clone())
+    .send_sync(vec_body(&[b"warm"]))
+    .await
+    .unwrap();
+  wait_for(
+    || !d.collector.packets.lock().unwrap().is_empty(),
+    Duration::from_secs(10),
+    "warm route",
+  )
+  .await;
+  b.connect_to(c).await;
+  c.connect_to(d).await;
+  cut_pair(a, d).await;
+  cut_pair(a, c).await;
+  cut_pair(b, d).await;
+  settle_edges(&nodes, &[(0, 1), (1, 2), (2, 3)]).await;
+  let ack = open(StreamTarget::Exact(d.id().clone()))
+    .send_sync(vec_body(&[b"new", b"suffix"]))
+    .await
+    .unwrap();
+  wait_for(
+    || d.collector.packets.lock().unwrap().len() == 2,
+    Duration::from_secs(10),
+    "changed suffix",
+  )
+  .await;
+  let error = open(named)
+    .send_sync(vec_body(&[b"never"]))
+    .await
+    .unwrap_err();
+  assert_eq!(error.kind(), ErrorKind::RouteUnavailable);
+  assert_eq!(
+    *d.collector.packets.lock().unwrap(),
+    [
+      (warm.trace_id().to_string(), b"warm".to_vec()),
+      (ack.trace_id().to_string(), b"newsuffix".to_vec()),
+    ]
+  );
+  for node in &nodes {
+    assert!(node.collector.interruptions.lock().unwrap().is_empty());
+    if node.id() != d.id() {
+      assert!(node.collector.packets.lock().unwrap().is_empty());
+    }
+    node.handle.shutdown().await.unwrap();
+  }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn no_branch_does_not_override_a_stream_or_node_plugins_path() {
+  let (nodes, table) = boot_linear_four(true).await;
+  settle_linear_chain(&nodes).await;
+  let [a, b, _, d] = nodes.as_slice() else {
+    unreachable!()
+  };
+  // Both A-C-D and A-B-C-D work. Neither is the plugin's A-B-D.
+  for (from, to) in [(a, b), (b, d)] {
+    table
+      .lock()
+      .unwrap()
+      .insert(format!("{}|{}", from.id(), d.id()), to.id().to_string());
+  }
+  for policy in [
+    RoutingPolicy::DIRECT,
+    RoutingPolicy::from(QualifiedTag::parse(STREAM_POLICY_TAG).unwrap()),
+  ] {
+    let packet = a
+      .handle
+      .open_stream(
+        StreamTarget::Exact(d.id().clone()),
+        ProtocolTag::parse(PROTOCOL_TAG).unwrap(),
+        StreamPolicy::new(policy, 3).unwrap(),
+        StreamMetadata::new(),
+      )
+      .unwrap();
+    let error = packet.send_sync(vec_body(&[b"never"])).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::RouteUnavailable);
+  }
+  for node in &nodes {
+    assert!(node.collector.packets.lock().unwrap().is_empty());
+    node.handle.shutdown().await.unwrap();
   }
 }
 

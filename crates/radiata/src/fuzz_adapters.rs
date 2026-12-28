@@ -4,9 +4,8 @@
 //! The module exists only under `cfg(any(test, fuzzing))`: the corpus
 //! replay suites reuse it for the out-of-libFuzzer ordered replay, the
 //! libFuzzer targets drive it under `cargo fuzz`, and no production or
-//! test-only surface outside this module changes. Every adapter is
-//! panic-free by construction: it feeds the exact same fail-closed
-//! decoders the production paths use and maps every outcome to a value.
+//! test-only surface outside this module changes. Malformed inputs use
+//! the production rejection paths; invariant violations fail the run.
 
 use crate::{
   Digest, Error, FeatureTag, Result, Selector, StoreValue,
@@ -22,7 +21,7 @@ use crate::{
   protocol::{CONTROL_CBOR_LIMITS, envelope, wire as protocol_wire},
   reconcile::wire as reconcile_wire,
   resource::ResourceRecord,
-  routing::{SELECTOR_INPUT_MAX_BYTES, trace::decode_trace_record},
+  routing::SELECTOR_INPUT_MAX_BYTES,
   storage::{RowEnvelope, migration::decode_schema_record, pending::PendingTransaction},
 };
 
@@ -50,8 +49,9 @@ pub fn wire_decode(input: &[u8]) -> Vec<WireFrame> {
   if input.len() >= 4 {
     let schema = u16::from_be_bytes([input[0], input[1]]);
     let kind = u16::from_be_bytes([input[2], input[3]]);
-    if protocol_wire::lookup(schema, kind).is_some() {
-      decoded.push(WireFrame::Open);
+    if let Some(handshake) = protocol_wire::lookup(schema, kind) {
+      assert_eq!(schema, protocol_wire::BASE_SCHEMA_ID);
+      assert_eq!(kind, handshake.kind_id());
     }
   }
   // Frame-body lane: the same caller-selected limits production uses.
@@ -71,7 +71,7 @@ pub fn wire_decode(input: &[u8]) -> Vec<WireFrame> {
 }
 
 /// The persisted target (`persisted_decode`): every frozen
-/// metadata record decoder across the identity, node, resource, trace,
+/// metadata record decoder across the identity, node, resource,
 /// transaction, and migration families. Each decoder is the exact
 /// fail-closed production path; any outcome other than a clean
 /// `Ok`/typed-`Err` is a fuzz finding.
@@ -85,7 +85,6 @@ pub fn persisted_decode(input: &[u8]) {
   let _ = MergeGrant::decode(input);
   let _ = decode_descriptor(input);
   let _ = ResourceRecord::decode(input);
-  let _ = decode_trace_record(input);
   let _ = PendingTransaction::decode(input);
   // The row envelope wraps every migrated metadata family's persisted
   // row; its decoder is on the same frozen fail-closed contract.
@@ -259,9 +258,8 @@ enum AdmissionOp {
   Propose,
   /// Replay the last successful proposal (idempotence).
   Replay,
-  /// Reuse the last successful generation with a different subject
-  /// (single-subject binding).
-  DoubleBook,
+  /// Admit a subject under the last generation and re-admit the original.
+  ShareGeneration,
   /// Commit the last successful proposal with a different subject key.
   WrongKey,
 }
@@ -270,57 +268,44 @@ fn admission_op(byte: u8) -> AdmissionOp {
   match byte % 4 {
     0 => AdmissionOp::Propose,
     1 => AdmissionOp::Replay,
-    2 => AdmissionOp::DoubleBook,
+    2 => AdmissionOp::ShareGeneration,
     _ => AdmissionOp::WrongKey,
   }
 }
 
-/// The admission target: derived operation
-/// sequences preserve the single-subject generation binding, replay
-/// rejection/idempotence, and commit reconciliation against the reference
-/// storage, with every error a typed value. The target allocates a fresh
-/// deterministic fixture per input; generation/replay/double-book order
-/// comes from the bytes.
+/// The admission target checks independent use of a generation by multiple
+/// subjects, idempotent replay and rejection of conflicting subject keys.
+/// Each input drives a fresh deterministic reference store.
 pub fn admission(input: &[u8]) {
   let runtime = tokio::runtime::Builder::new_current_thread()
     .enable_all()
-    .build();
-  let Ok(runtime) = runtime else {
-    return;
-  };
+    .build()
+    .unwrap_or_else(|error| panic!("admission runtime: {error:?}"));
   runtime.block_on(async move {
     let (_reference, factory) = fresh_reference();
     let keys = ScriptedKeys::full();
     let entropy = SharedArc::new(SequenceEntropy::default());
-    let context = SharedArc::new(match open_context(&factory, &keys, &entropy).await {
-      Ok(context) => context,
-      // A fixture failure is an environment error, not an input
-      // finding: skip the run.
-      Err(_) => return,
-    });
-    if ensure_self_binding(&context, entropy.as_ref())
+    let context = open_context(&factory, &keys, &entropy)
       .await
-      .is_err()
-    {
-      return;
-    }
+      .unwrap_or_else(|error| panic!("admission context: {error:?}"));
+    ensure_self_binding(&context, entropy.as_ref())
+      .await
+      .unwrap_or_else(|error| panic!("issuer binding: {error:?}"));
+    let next_merge =
+      || MergeId::generate(entropy.as_ref()).unwrap_or_else(|error| panic!("merge id: {error:?}"));
     let mut last: Option<(MergeProposal, MergeGrant)> = None;
     for pair in input.chunks(2) {
       let op = admission_op(pair[0]);
       let subject_index = u64::from(pair.get(1).copied().unwrap_or(0)) % 4;
       match op {
         AdmissionOp::Propose => {
-          let (Some(generation), Some(merge_id)) = (
-            GenerationId::generate(entropy.as_ref()).ok(),
-            MergeId::generate(entropy.as_ref()).ok(),
-          ) else {
-            return;
-          };
+          let generation = GenerationId::generate(entropy.as_ref())
+            .unwrap_or_else(|error| panic!("generation: {error:?}"));
           let proposal = MergeProposal::new(
             node(u128::from(subject_index) + 1_000),
             crate::identity::testing::scripted_public_key(subject_index),
             generation,
-            merge_id,
+            next_merge(),
           );
           match commit_merge(&context, &keys.as_provider(), entropy.as_ref(), &proposal).await {
             Ok(grant) => {
@@ -335,10 +320,7 @@ pub fn admission(input: &[u8]) {
               }
               last = Some((proposal, grant));
             }
-            Err(error) => {
-              // Every failure is a typed error, never a panic.
-              let _ = error.kind();
-            }
+            Err(error) => panic!("fresh admission failed: {error:?}"),
           }
         }
         AdmissionOp::Replay => {
@@ -351,18 +333,42 @@ pub fn admission(input: &[u8]) {
             }
           }
         }
-        AdmissionOp::DoubleBook => {
+        AdmissionOp::ShareGeneration => {
           if let Some((proposal, grant)) = &last {
+            let shared = MergeProposal::new(
+              node(u128::from(subject_index) + 1_000),
+              crate::identity::testing::scripted_public_key(subject_index),
+              proposal.generation().clone(),
+              next_merge(),
+            );
+            // A repeated subject can return its earlier grant, but never
+            // another subject's grant from the same generation.
+            let admitted = commit_merge(&context, &keys.as_provider(), entropy.as_ref(), &shared)
+              .await
+              .unwrap_or_else(|error| panic!("shared generation admission: {error:?}"));
+            assert_eq!(admitted.subject(), shared.subject());
+            assert_eq!(admitted.subject_key(), shared.subject_key());
+            assert_eq!(admitted.generation(), proposal.generation());
+            if shared.subject() != proposal.subject() {
+              assert_ne!(admitted.merge(), grant.merge());
+            }
+            let committed = MergeProposal::new(
+              shared.subject().clone(),
+              shared.subject_key().clone(),
+              shared.generation().clone(),
+              admitted.merge().clone(),
+            );
+            match merge_state(&context, &committed).await {
+              Ok(MergeState::Consumed(_, existing)) if *existing == admitted => {}
+              other => panic!("shared generation state diverged: {other:?}"),
+            }
             // Re-admission: same (generation, subject) pair, fresh
             // merge id. The committed grant returns idempotently.
-            let Some(merge_id) = MergeId::generate(entropy.as_ref()).ok() else {
-              return;
-            };
             let rejoin = MergeProposal::new(
               proposal.subject().clone(),
               proposal.subject_key().clone(),
               proposal.generation().clone(),
-              merge_id,
+              next_merge(),
             );
             match commit_merge(&context, &keys.as_provider(), entropy.as_ref(), &rejoin).await {
               Ok(existing) if existing == *grant => {}
@@ -370,16 +376,13 @@ pub fn admission(input: &[u8]) {
             }
             // Conflicting reuse: the same subject with another key
             // fails closed and never disturbs the committed triple.
-            let Some(merge_id) = MergeId::generate(entropy.as_ref()).ok() else {
-              return;
-            };
-            let double = MergeProposal::new(
+            let conflict = MergeProposal::new(
               proposal.subject().clone(),
               crate::identity::testing::scripted_public_key(subject_index + 4),
               proposal.generation().clone(),
-              merge_id,
+              next_merge(),
             );
-            match commit_merge(&context, &keys.as_provider(), entropy.as_ref(), &double).await {
+            match commit_merge(&context, &keys.as_provider(), entropy.as_ref(), &conflict).await {
               Err(error) => {
                 if error.kind() != ErrorKind::Conflict {
                   panic!("conflicting key reuse must fail closed as Conflict: {error:?}");
@@ -389,7 +392,7 @@ pub fn admission(input: &[u8]) {
             }
             // The original admission survives the rejected attempt.
             match merge_state(&context, proposal).await {
-              Ok(MergeState::Consumed(..)) => {}
+              Ok(MergeState::Consumed(_, existing)) if *existing == *grant => {}
               _ => panic!("the rejected attempt must not disturb the committed triple"),
             }
           }
@@ -588,20 +591,44 @@ mod replay_tests {
     files
   }
 
-  /// Replays one input exactly once through the wire target.
   #[test]
   fn wire_corpus_replays_in_filename_order() {
-    let files = corpus_files("wire_decode");
-    for (name, path, bytes) in &files {
-      // The replay result is a value: any clean frame list is
-      // acceptable, a panic is a finding.
-      let frames = super::wire_decode(bytes);
+    // The frozen golden bodies use legacy trace_ identifiers. They exercise
+    // rejection, not the current Open success path.
+    for (name, _, bytes) in corpus_files("wire_decode") {
       assert!(
-        frames.len() <= 4,
-        "wire corpus entry {name} ({}) produced an impossible frame list",
-        path.display()
+        super::wire_decode(&bytes).is_empty(),
+        "unexpected frame: {name}"
       );
     }
+  }
+
+  #[test]
+  fn wire_decode_reports_open_only_for_a_decoded_body() {
+    use super::{CONTROL_CBOR_LIMITS, WireFrame, protocol_wire, wire, wire_decode};
+    use crate::{NodeId, ProtocolTag, StreamMetadata, TraceId};
+
+    assert!(protocol_wire::lookup(1, 1).is_some());
+    assert!(wire_decode(&[0, 1, 0, 1]).is_empty());
+
+    let frame = wire::OpenFrame {
+      trace_id: TraceId::parse("trace-000000000000000000001").unwrap(),
+      source: NodeId::parse("node-000000000000000000001").unwrap(),
+      destination: NodeId::parse("node-000000000000000000002").unwrap(),
+      protocol: ProtocolTag::parse("radiata.woooo.tech/protocols/test-packets").unwrap(),
+      metadata: StreamMetadata::new(),
+      route: None,
+    };
+    let body = wire::encode_open(&frame).unwrap();
+    assert_eq!(wire_decode(&body), [WireFrame::Open]);
+    let decoded = wire::decode_open(&body, CONTROL_CBOR_LIMITS).unwrap();
+    assert_eq!(decoded.trace_id, frame.trace_id);
+    assert_eq!(decoded.source, frame.source);
+    assert_eq!(decoded.destination, frame.destination);
+    assert_eq!(decoded.protocol, frame.protocol);
+    assert_eq!(decoded.metadata, frame.metadata);
+    assert!(decoded.route.is_none());
+    assert!(wire_decode(&body[..body.len() - 1]).is_empty());
   }
 
   /// Replays one input exactly once through the persisted target.

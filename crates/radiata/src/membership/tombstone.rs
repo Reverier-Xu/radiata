@@ -37,7 +37,7 @@ use crate::{
     wire::{LaneId, TombstoneKind},
   },
   runtime::RuntimeClient,
-  session::stream::{AuthorizationBoundary, SessionTable, retire_session},
+  session::stream::{AuthorizationBoundary, SessionTable, retire_session_deferred},
   storage::{MetadataStore, families::namespace as storage_namespace},
   sync_common::{delivered_within_bound, send_payload},
 };
@@ -141,9 +141,9 @@ pub(super) async fn apply_leave_record(
   .encode()?;
   let protocol = ProtocolTag::parse(MEMBERSHIP_SYNC_PROTOCOL)?;
   // The applied receipt: one durable-install confirmation back to the
-  // leaver, best-effort and retried by the announcement budget. Peers
-  // that do not apply the record never send it. The admission ack is
-  // still observed (delivery truth): the wait runs detached so the
+  // leaver, best-effort within the announcement budget. Peers that do
+  // not apply the record never send it. Receipt admission is observed
+  // separately: the wait runs detached so the
   // pump never serializes behind it, and a failed admission is
   // diagnostics only: the receipt is a hint, never a trust decision.
   let entropy = Arc::clone(entropy);
@@ -230,8 +230,9 @@ async fn apply_revocation_record(
   let transition = persist_revocation_record(store, entropy.as_ref(), record).await?;
   let mut revoked = authorization.section().await;
   revoked.record(record.subject());
-  retire_session(sessions, record.subject())?;
+  let retired = retire_session_deferred(sessions, record.subject())?;
   drop(revoked);
+  retired.report();
   // The paired notification the local revoke effect emits: the
   // retirement above removed the session-table entry, so the session
   // task's own exit path cannot report the change, and this lane reports

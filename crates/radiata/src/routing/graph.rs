@@ -1,103 +1,75 @@
-//! The node-local learned topology graph.
-//!
-//! Every routed delivery attempt the origin observes ends in one terminal
-//! fact, and that fact is an observation about the path the attempt took:
-//! either the path carried the stream to its destination, or it did not.
-//! The graph keeps those observations per destination as directed edge
-//! statistics, `(destination, from, to) -> (successes, failures,
-//! last_seen)`, and answers one question: the cheapest known path from
-//! this node to a destination, where an edge costs
-//! `(failures + 1) / (successes + 1)`. An edge never observed costs one,
-//! a reliably succeeding edge costs less, and an edge that keeps failing
-//! grows arbitrarily expensive, so the default policy prefers the paths
-//! that have been working and routes around the ones that have not.
-//!
-//! The graph is node-local and bounded: observations expire after
-//! [`TOPOLOGY_EDGE_TTL`] and the population never exceeds
-//! [`TOPOLOGY_MAX_ENTRIES`] edges (the least recently observed leaves
-//! first). Paths are simple by construction (Dijkstra over non-negative
-//! weights never revisits a settled node), which is what makes the plan
-//! the origin computes loop-free: every hop of a planned path moves
-//! strictly forward along it.
-//!
-//! The graph knows only paths some earlier attempt actually walked, and
-//! only from this node's point of view. A destination it has never
-//! reached falls back to the caller policy's own heuristic (for the
-//! built-in policy, the trace-keyed single relay), so delivery works
-//! before anything has been learned.
+//! A bounded, volatile link-state database. Each origin replaces its own
+//! adjacency as a unit. A peer's report is a planning hint, never membership,
+//! a session, or a reason to skip an otherwise eligible branch.
 
 use std::{
-  collections::{BTreeMap, BTreeSet},
-  fmt::{self, Debug, Formatter},
-  sync::Mutex,
-  time::{Duration, SystemTime},
+  collections::{BTreeMap, VecDeque},
+  sync::{Arc, Mutex},
+  time::{Duration, Instant, SystemTime},
 };
 
-use crate::{NodeId, time::now};
+use crate::{
+  Error, NodeId, Result,
+  packet::STREAM_PATH_MAX_HOPS,
+  time::{now, now_millis},
+};
 
-/// The maximum number of observed edges the graph retains. A node with a
-/// large membership keeps bounded routing state: the least recently
-/// observed edge leaves first.
-pub(crate) const TOPOLOGY_MAX_ENTRIES: usize = 1_024;
+// Bound memory and per-round work independently. A partial graph affects
+// preference only. Renewals repair skipped updates without a retry queue.
+const MAX_ORIGINS: usize = 512;
+pub(super) const MAX_NEIGHBORS: usize = 128;
+const RENEW: Duration = Duration::from_secs(30);
+const EXPIRE: Duration = Duration::from_secs(120);
+const MAX_FEEDBACK: usize = 1024;
+const MAX_RELAY_ROWS: usize = 16;
+pub(crate) const HOP_COST: u16 = 10;
+const FIRST_HOP_PENALTY: u16 = 10 * HOP_COST;
 
-/// How long one observation stays usable. Older edges are dropped so a
-/// healed topology is re-learned.
-pub(crate) const TOPOLOGY_EDGE_TTL: Duration = Duration::from_secs(600);
-
-/// The observed outcome of one routed delivery attempt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RouteOutcome {
-  /// The attempt reached the destination's admission.
   Delivered,
-  /// The attempt ended in a typed failure before admission.
   Failed,
 }
 
-/// The observation counters of one directed edge toward one destination.
-#[derive(Clone, Copy, Debug)]
-struct EdgeStats {
-  successes: u32,
-  failures: u32,
-  last_seen: SystemTime,
+#[derive(Clone, Debug)]
+pub(super) struct Links {
+  pub owner: NodeId,
+  pub revision: i64,
+  pub neighbors: Arc<[(NodeId, u16)]>,
+  pub remaining: u8,
 }
 
-impl EdgeStats {
-  fn new(at: SystemTime) -> Self {
+#[derive(Debug)]
+struct Row {
+  links: Links,
+  observed: SystemTime,
+  received: Instant,
+  via: Option<NodeId>,
+}
+
+impl Row {
+  fn new(links: Links, via: Option<NodeId>) -> Self {
     Self {
-      successes: 0,
-      failures: 0,
-      last_seen: at,
+      links,
+      observed: now(),
+      received: Instant::now(),
+      via,
     }
   }
-
-  /// The edge cost: one for a never-observed edge, less as successes
-  /// accumulate, more as failures do.
-  fn weight(&self) -> f64 {
-    (f64::from(self.failures) + 1.0) / (f64::from(self.successes) + 1.0)
-  }
-
-  fn expired(&self, now: SystemTime) -> bool {
-    now
-      .duration_since(self.last_seen)
-      .is_ok_and(|age| age >= TOPOLOGY_EDGE_TTL)
-  }
 }
 
-/// One directed edge keyed by the destination it was observed toward.
-type EdgeKey = (NodeId, NodeId, NodeId);
-
-/// The guarded edge population.
-#[derive(Default)]
-struct GraphState {
-  edges: BTreeMap<EdgeKey, EdgeStats>,
+#[derive(Debug, Default)]
+struct State {
+  rows: BTreeMap<NodeId, Row>,
+  pending: VecDeque<NodeId>,
+  // A local observation cannot identify which downstream link failed.
+  // Keep it scoped to this destination and the first hop we actually used.
+  feedback: BTreeMap<(NodeId, NodeId), (RouteOutcome, Instant)>,
 }
 
-/// The node-local learned topology: bounded, pruned, and shared between
-/// the routing plane (which records outcomes) and the default next-hop
-/// policy (which plans over it).
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct TopologyGraph {
-  state: Mutex<GraphState>,
+  state: Mutex<State>,
 }
 
 impl TopologyGraph {
@@ -105,355 +77,348 @@ impl TopologyGraph {
     Self::default()
   }
 
-  /// Records one attempt's outcome along `path`, which starts at `origin`
-  /// (exclusive) and ends at `destination` (inclusive). Every edge of the
-  /// attempt carries the same verdict: the attempt as a whole either
-  /// delivered or did not, and the origin cannot attribute a failure to a
-  /// single hop.
-  pub(crate) fn record(
-    &self, destination: &NodeId, origin: &NodeId, path: &[NodeId], outcome: RouteOutcome,
-  ) {
-    let Ok(mut state) = self.state.lock() else {
-      // A poisoned graph loses observations, never routing: the policy
-      // falls back to its unlearned heuristic.
-      return;
-    };
-    let now = now();
-    // Expire before refreshing last_seen, including edges on this path.
-    state.edges.retain(|_, stats| !stats.expired(now));
-    let mut previous = origin.clone();
-    for hop in path {
-      let stats = state
-        .edges
-        .entry((destination.clone(), previous.clone(), hop.clone()))
-        .or_insert_with(|| EdgeStats::new(now));
-      match outcome {
-        RouteOutcome::Delivered => {
-          stats.successes = stats.successes.saturating_add(1);
-        }
-        RouteOutcome::Failed => {
-          stats.failures = stats.failures.saturating_add(1);
-        }
-      }
-      stats.last_seen = now;
-      previous = hop.clone();
-    }
-    enforce_capacity(&mut state);
+  fn lock(&self) -> Result<std::sync::MutexGuard<'_, State>> {
+    self.state.lock().map_err(|_| Error::poisoned("topology"))
   }
 
-  /// The cheapest known path from `origin` to `destination` over the
-  /// learned edges, or `None` when nothing has been learned. The path
-  /// excludes `origin`, ends at `destination`, and is simple; its first
-  /// hop is always one of the live `peers` (a plan may only leave this
-  /// node along a session it actually holds) and its length never exceeds
-  /// `remaining_hops + 1` entries: the relays the budget pays for plus
-  /// the destination, which the walk reaches before the budget is
-  /// checked.
+  /// Compare revisions only within one origin. Duplicate reports never
+  /// extend a lease. An origin whose clock rolled back can recover when
+  /// the previous report expires, independently of receiver wall clocks.
+  pub(super) fn learn(&self, local: &NodeId, peer: &NodeId, mut links: Links) -> Result<()> {
+    if &links.owner == local {
+      return Ok(());
+    }
+    let mut state = self.lock()?;
+    if let Some(current) = state.rows.get(&links.owner) {
+      if current.received.elapsed() < EXPIRE && current.links.revision >= links.revision {
+        return Ok(());
+      }
+    } else if state.rows.len() >= MAX_ORIGINS - usize::from(!state.rows.contains_key(local)) {
+      return Ok(());
+    }
+    links.remaining = links.remaining.saturating_sub(1);
+    if links.remaining > 0 && !state.pending.contains(&links.owner) {
+      state.pending.push_back(links.owner.clone());
+    }
+    state
+      .rows
+      .insert(links.owner.clone(), Row::new(links, Some(peer.clone())));
+    Ok(())
+  }
+
+  /// Called on the existing sync cadence, not once per message. A full
+  /// replacement withdraws vanished links, including the last one.
+  pub(super) fn updates(
+    &self, local: &NodeId, neighbors: Vec<(NodeId, u16)>,
+  ) -> Result<Vec<(Links, Option<NodeId>)>> {
+    let mut state = self.lock()?;
+    // Discard queued origins together with their expired rows. Otherwise
+    // churn faster than forwarding could grow this queue without bound.
+    let State { rows, pending, .. } = &mut *state;
+    rows.retain(|owner, row| owner == local || row.received.elapsed() < EXPIRE);
+    pending.retain(|owner| rows.contains_key(owner));
+    let mut updates = Vec::new();
+    let previous = state.rows.get(local);
+    if previous.is_none_or(|row| {
+      row.links.neighbors.as_ref() != neighbors || row.received.elapsed() >= RENEW
+    }) {
+      let revision = previous.map_or_else(now_millis, |row| {
+        now_millis().max(row.links.revision.saturating_add(1))
+      });
+      let links = Links {
+        owner: local.clone(),
+        revision,
+        neighbors: neighbors.into(),
+        remaining: STREAM_PATH_MAX_HOPS as u8,
+      };
+      state
+        .rows
+        .insert(local.clone(), Row::new(links.clone(), None));
+      updates.push((links, None));
+    }
+    for _ in 0..MAX_RELAY_ROWS {
+      let Some(owner) = state.pending.pop_front() else {
+        break;
+      };
+      if let Some(row) = state.rows.get(&owner)
+        && row.links.remaining > 0
+      {
+        updates.push((row.links.clone(), row.via.clone()));
+      }
+    }
+    Ok(updates)
+  }
+
+  pub(crate) fn edges(&self) -> Result<Vec<(NodeId, NodeId, u16, SystemTime)>> {
+    let state = self.lock()?;
+    let mut edges = Vec::new();
+    for row in state
+      .rows
+      .values()
+      .filter(|row| row.received.elapsed() < EXPIRE)
+    {
+      for (to, cost) in row.links.neighbors.iter() {
+        edges.push((row.links.owner.clone(), to.clone(), *cost, row.observed));
+      }
+    }
+    Ok(edges)
+  }
+
+  pub(crate) fn record(&self, destination: &NodeId, first: &NodeId, outcome: RouteOutcome) {
+    let Ok(mut state) = self.lock() else {
+      return;
+    };
+    let key = (destination.clone(), first.clone());
+    if state.feedback.len() >= MAX_FEEDBACK
+      && !state.feedback.contains_key(&key)
+      && let Some(oldest) = state
+        .feedback
+        .iter()
+        .min_by_key(|(_, (_, at))| *at)
+        .map(|(key, _)| key.clone())
+    {
+      state.feedback.remove(&oldest);
+    }
+    state.feedback.insert(key, (outcome, Instant::now()));
+  }
+
+  /// Minimize additive link cost subject to the relay budget. Relaxing
+  /// layer by layer preserves a dearer short prefix when the cheaper
+  /// detour cannot finish within budget. Only the first hop is binding.
   pub(crate) fn path(
     &self, origin: &NodeId, destination: &NodeId, peers: &[NodeId], remaining_hops: u32,
   ) -> Option<Vec<NodeId>> {
-    let budget = usize::try_from(remaining_hops).ok()?;
-    if budget == 0 {
+    if remaining_hops == 0 || peers.is_empty() {
       return None;
     }
-    let state = self.state.lock().ok()?;
-    let now = now();
-    // The adjacency of this destination's learned edges, expired
-    // observations excluded.
-    let mut adjacency: BTreeMap<NodeId, Vec<(NodeId, f64)>> = BTreeMap::new();
-    for ((edge_destination, from, to), stats) in &state.edges {
-      if edge_destination != destination || stats.expired(now) {
-        continue;
+    let state = self.lock().ok()?;
+    let mut adjacency: BTreeMap<_, _> = state
+      .rows
+      .iter()
+      .filter(|(_, row)| row.received.elapsed() < EXPIRE)
+      .map(|(id, row)| (id.clone(), Arc::clone(&row.links.neighbors)))
+      .collect();
+    // Never route through a stale first edge. A newly live session need
+    // not wait for the next publication to be considered.
+    let local = adjacency.remove(origin).unwrap_or_default();
+    let mut proven = None;
+    let mut live = Vec::with_capacity(peers.len());
+    for peer in peers {
+      let mut cost = local
+        .binary_search_by_key(&peer, |(id, _)| id)
+        .map(|i| local[i].1)
+        .unwrap_or(HOP_COST);
+      if let Some((outcome, at)) = state.feedback.get(&(destination.clone(), peer.clone()))
+        && at.elapsed() < RENEW
+      {
+        match outcome {
+          RouteOutcome::Failed => cost = cost.saturating_add(FIRST_HOP_PENALTY),
+          RouteOutcome::Delivered => {
+            if proven.is_none_or(|(_, latest)| *at > latest) {
+              proven = Some((peer, *at));
+            }
+          }
+        }
       }
-      adjacency
-        .entry(from.clone())
-        .or_default()
-        .push((to.clone(), stats.weight()));
+      live.push((peer.clone(), cost));
     }
-    // Seed the search with the live peers this node holds an edge toward:
-    // the first hop of any usable plan is a session this node can use.
-    let mut distance: BTreeMap<NodeId, f64> = BTreeMap::new();
-    let mut previous: BTreeMap<NodeId, NodeId> = BTreeMap::new();
-    let mut frontier: BTreeSet<NodeId> = BTreeSet::new();
-    for (peer, weight) in adjacency.get(origin).into_iter().flatten() {
-      if !peers.contains(peer) {
-        continue;
-      }
-      let better = distance.get(peer).is_none_or(|known| *weight < *known);
-      if better {
-        distance.insert(peer.clone(), *weight);
-        previous.insert(peer.clone(), origin.clone());
-        frontier.insert(peer.clone());
-      }
-    }
-    // Dijkstra over non-negative weights. Ties resolve by canonical node
-    // order, so the same observations always plan the same path.
-    let mut settled: BTreeSet<NodeId> = BTreeSet::new();
-    loop {
-      let next = frontier
-        .iter()
-        .min_by(|left, right| {
-          distance[*left]
-            .total_cmp(&distance[*right])
-            .then_with(|| left.cmp(right))
-        })
-        .cloned();
-      let Some(current) = next else {
-        break;
-      };
-      frontier.remove(&current);
-      settled.insert(current.clone());
-      if current == *destination {
-        break;
-      }
-      let Some(edges) = adjacency.get(&current) else {
-        continue;
-      };
-      let reached = distance[&current];
-      for (to, weight) in edges {
-        if settled.contains(to) {
+    drop(state);
+    adjacency.insert(origin.clone(), live.into());
+    let bound = super::path_entry_bound(remaining_hops)
+      .min(adjacency.len())
+      .min(STREAM_PATH_MAX_HOPS);
+    let mut best = BTreeMap::from([(origin, 0_u32)]);
+    let mut frontier = best.clone();
+    let mut layers = Vec::new();
+    for _ in 0..bound {
+      let mut next = BTreeMap::new();
+      let mut previous = BTreeMap::new();
+      for (from, cost) in frontier {
+        let Some(edges) = adjacency.get(from) else {
           continue;
-        }
-        let candidate = reached + weight;
-        let better = distance.get(to).is_none_or(|known| candidate < *known);
-        if better {
-          distance.insert(to.clone(), candidate);
-          previous.insert(to.clone(), current.clone());
-          frontier.insert(to.clone());
+        };
+        for (to, weight) in edges.iter() {
+          let candidate = cost + u32::from(*weight);
+          // A peer without an advertisement can be a destination, but
+          // there is no evidence for extending a path through it.
+          if (to != destination && !adjacency.contains_key(to))
+            || best.get(to).is_some_and(|known| *known <= candidate)
+          {
+            continue;
+          }
+          best.insert(to, candidate);
+          previous.insert(to, from);
+          if to != destination {
+            next.insert(to, candidate);
+          }
         }
       }
-    }
-    if !distance.contains_key(destination) {
-      return None;
-    }
-    // Walk the predecessor chain back to the origin.
-    let mut path = vec![destination.clone()];
-    let mut cursor = destination.clone();
-    while let Some(step) = previous.get(&cursor) {
-      if *step == *origin {
+      layers.push(previous);
+      if next.is_empty() {
         break;
       }
-      path.push(step.clone());
-      cursor = step.clone();
+      frontier = next;
+    }
+    let Some(last) = layers
+      .iter()
+      .rposition(|layer| layer.contains_key(destination))
+    else {
+      return proven.map(|(peer, _)| vec![peer.clone()]);
+    };
+    let mut path = Vec::with_capacity(last + 1);
+    let mut cursor = destination;
+    for layer in layers[..=last].iter().rev() {
+      path.push(cursor.clone());
+      cursor = layer.get(cursor)?;
     }
     path.reverse();
-    if path.len() > budget.saturating_add(1)
-      || !path.first().is_some_and(|first| peers.contains(first))
-    {
-      return None;
-    }
     Some(path)
   }
 
-  /// The number of retained observations (diagnostics and tests).
   #[cfg(test)]
-  pub(crate) fn len(&self) -> usize {
+  pub(crate) fn report(&self, local: &NodeId, owner: &NodeId, neighbors: &[(NodeId, u16)]) {
     self
-      .state
-      .lock()
-      .map(|state| state.edges.len())
-      .unwrap_or(0)
+      .learn(
+        local,
+        owner,
+        Links {
+          owner: owner.clone(),
+          revision: 1,
+          neighbors: neighbors.into(),
+          remaining: 4,
+        },
+      )
+      .unwrap();
   }
 
-  /// The observed cost of one edge (tests): the input the planner weighs.
   #[cfg(test)]
-  pub(crate) fn edge_weight(
-    &self, destination: &NodeId, from: &NodeId, to: &NodeId,
-  ) -> Option<f64> {
+  pub(crate) fn observed(&self, destination: &NodeId, first: &NodeId) -> Option<RouteOutcome> {
     self
-      .state
       .lock()
       .ok()?
-      .edges
-      .get(&(destination.clone(), from.clone(), to.clone()))
-      .map(EdgeStats::weight)
-  }
-}
-
-impl Debug for TopologyGraph {
-  fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-    formatter
-      .debug_struct("TopologyGraph")
-      .field(
-        "edges",
-        &self.state.lock().map(|state| state.edges.len()).ok(),
-      )
-      .finish()
-  }
-}
-
-/// Drops the least recently observed edges beyond the entry cap.
-fn enforce_capacity(state: &mut GraphState) {
-  while state.edges.len() > TOPOLOGY_MAX_ENTRIES {
-    let oldest = state
-      .edges
-      .iter()
-      .min_by(|(left_key, left), (right_key, right)| {
-        left
-          .last_seen
-          .cmp(&right.last_seen)
-          .then_with(|| left_key.cmp(right_key))
-      })
-      .map(|(key, _)| key.clone());
-    match oldest {
-      Some(key) => {
-        state.edges.remove(&key);
-      }
-      None => break,
-    }
+      .feedback
+      .get(&(destination.clone(), first.clone()))
+      .map(|(outcome, _)| *outcome)
   }
 }
 
 #[cfg(test)]
 mod tests {
-  use std::time::{Duration, SystemTime};
+  use super::*;
 
-  use super::{EdgeStats, TOPOLOGY_EDGE_TTL, TOPOLOGY_MAX_ENTRIES, TopologyGraph};
-  use crate::{NodeId, routing::graph::RouteOutcome};
-
-  fn node(value: u8) -> NodeId {
+  fn node(value: usize) -> NodeId {
     NodeId::parse(&format!("node-{value:021}")).unwrap()
   }
 
-  fn path(values: &[u8]) -> Vec<NodeId> {
-    values.iter().map(|value| node(*value)).collect()
+  fn path(values: &[usize]) -> Vec<NodeId> {
+    values.iter().copied().map(node).collect()
   }
 
-  // ---- success-rate weighted path selection ----
-
-  /// The policy prefers the path whose edges have been delivering: a
-  /// cheaper (better success rate) two-hop path beats a more expensive
-  /// one, and a failed edge steers the plan away from the path that
-  /// carries it.
   #[test]
-  fn the_better_success_rate_wins_and_a_failed_edge_is_avoided() {
+  fn additive_cost_respects_the_budget_even_when_prefixes_share_a_relay() {
     let graph = TopologyGraph::new();
-    let peers = path(&[2, 3]);
-    // Path 1 -> 2 -> 9 delivered twice; path 1 -> 3 -> 9 failed twice.
-    for _ in 0..2 {
-      graph.record(&node(9), &node(1), &path(&[2, 9]), RouteOutcome::Delivered);
-      graph.record(&node(9), &node(1), &path(&[3, 9]), RouteOutcome::Failed);
-    }
+    let local = node(1);
+    graph
+      .updates(&local, vec![(node(2), 10), (node(5), 50)])
+      .unwrap();
+    graph.report(&local, &node(2), &[(node(3), 10)]);
+    graph.report(&local, &node(3), &[(node(4), 10)]);
+    graph.report(&local, &node(5), &[(node(4), 10)]);
+    graph.report(&local, &node(4), &[(node(9), 10)]);
+    let peers = path(&[2, 5]);
+    let route = |hops| graph.path(&local, &node(9), &peers, hops);
+    assert_eq!(route(3), Some(path(&[2, 3, 4, 9])));
+    assert_eq!(route(2), Some(path(&[5, 4, 9])));
+    assert_eq!(route(1), None);
+    assert_eq!(route(0), None);
     assert_eq!(
-      graph.path(&node(1), &node(9), &peers, 4),
-      Some(path(&[2, 9])),
-      "the delivering path must win"
+      graph.path(&local, &node(9), &[node(5)], 4),
+      Some(path(&[5, 4, 9]))
     );
-
-    // Once the failing path starts working and the good one starts
-    // failing, the plan follows the current evidence.
-    for _ in 0..4 {
-      graph.record(&node(9), &node(1), &path(&[2, 9]), RouteOutcome::Failed);
-      graph.record(&node(9), &node(1), &path(&[3, 9]), RouteOutcome::Delivered);
-    }
-    assert_eq!(
-      graph.path(&node(1), &node(9), &peers, 4),
-      Some(path(&[3, 9])),
-      "the plan must follow the current evidence"
-    );
+    assert_eq!(graph.path(&local, &node(9), &[], 4), None);
+    graph.record(&node(9), &node(2), RouteOutcome::Failed);
+    assert_eq!(route(3), Some(path(&[5, 4, 9])));
+    graph.record(&node(9), &node(2), RouteOutcome::Delivered);
+    assert_eq!(route(3), Some(path(&[2, 3, 4, 9])));
   }
 
-  /// A learned multi-hop path is returned whole, and one longer than the
-  /// remaining budget can carry is refused. The budget counts relays: a
-  /// path of `relays + 1` entries (the relays plus the destination) fits
-  /// a `relays` budget, because the origin's dispatch consumes none and
-  /// arrival is checked before it.
   #[test]
-  fn a_learned_path_is_returned_whole_and_respects_the_budget() {
+  fn cycles_and_a_large_budget_do_not_change_canonical_tie_breaking() {
     let graph = TopologyGraph::new();
-    let peers = path(&[2, 4]);
-    graph.record(
-      &node(9),
-      &node(1),
-      &path(&[2, 5, 9]),
-      RouteOutcome::Delivered,
-    );
-    assert_eq!(
-      graph.path(&node(1), &node(9), &peers, 3),
-      Some(path(&[2, 5, 9]))
-    );
-    assert_eq!(
-      graph.path(&node(1), &node(9), &peers, 2),
-      Some(path(&[2, 5, 9])),
-      "a two-relay path fits a two-relay budget"
-    );
-    assert_eq!(
-      graph.path(&node(1), &node(9), &peers, 1),
-      None,
-      "a two-relay path does not fit a one-relay budget"
-    );
-    assert_eq!(
-      graph.path(&node(1), &node(9), &peers, 0),
-      None,
-      "an exhausted budget plans nothing"
-    );
-  }
-
-  /// A plan may only leave along a live session: an edge whose first hop
-  /// is not a current peer is unusable, and the search then finds the
-  /// alternative that does start at a peer.
-  #[test]
-  fn a_plan_only_starts_at_a_live_peer() {
-    let graph = TopologyGraph::new();
-    graph.record(&node(9), &node(1), &path(&[2, 9]), RouteOutcome::Delivered);
-    graph.record(&node(9), &node(1), &path(&[3, 9]), RouteOutcome::Delivered);
-    // Node 2 is not a live peer any more (its session died).
-    assert_eq!(
-      graph.path(&node(1), &node(9), &path(&[3]), 4),
-      Some(path(&[3, 9]))
-    );
-    assert_eq!(graph.path(&node(1), &node(9), &[], 4), None);
-  }
-
-  /// Nothing learned means no plan: the caller policy's own fallback
-  /// decides, so delivery works before any evidence exists.
-  #[test]
-  fn an_unlearned_destination_has_no_plan() {
-    let graph = TopologyGraph::new();
-    assert_eq!(graph.path(&node(1), &node(9), &path(&[2, 3]), 4), None);
-    // Observations toward another destination never leak into this one.
-    graph.record(&node(8), &node(1), &path(&[2, 8]), RouteOutcome::Delivered);
-    assert_eq!(graph.path(&node(1), &node(9), &path(&[2, 3]), 4), None);
-  }
-
-  // ---- bounded, pruned observations ----
-
-  /// Expired observations stop steering the plan, and the entry cap keeps
-  /// the population bounded by dropping the least recently observed edge.
-  #[test]
-  fn observations_expire_and_the_population_stays_bounded() {
-    let graph = TopologyGraph::new();
-    let now = SystemTime::now();
-    // One observation that is already past its time to live.
-    {
-      let mut state = graph.state.lock().unwrap();
-      state.edges.insert(
-        (node(9), node(1), node(2)),
-        EdgeStats {
-          successes: 5,
-          failures: 0,
-          last_seen: now - TOPOLOGY_EDGE_TTL - Duration::from_secs(1),
-        },
+    graph.report(&node(1), &node(2), &[(node(3), 1), (node(9), 8)]);
+    graph.report(&node(1), &node(3), &[(node(2), 1), (node(9), 8)]);
+    for peers in [path(&[3, 2]), path(&[2, 3])] {
+      assert_eq!(
+        graph.path(&node(1), &node(9), &peers, u32::MAX),
+        Some(path(&[2, 9]))
       );
     }
-    assert_eq!(
-      graph.path(&node(1), &node(9), &path(&[2]), 4),
-      None,
-      "an expired observation must not steer the plan"
-    );
-    // Reobserving the same edge must not revive its old successes.
-    graph.record(&node(9), &node(1), &path(&[2, 9]), RouteOutcome::Failed);
-    assert_eq!(graph.len(), 2);
-    assert_eq!(
-      graph.state.lock().unwrap().edges[&(node(9), node(1), node(2))].successes,
-      0
-    );
+  }
 
-    // Overflow the cap: the population stays at the cap.
-    for index in 0..TOPOLOGY_MAX_ENTRIES + 16 {
-      let hop = NodeId::parse(&format!("node-{:021}", index + 1)).unwrap();
-      graph.record(&node(9), &node(1), &[hop], RouteOutcome::Delivered);
+  #[test]
+  fn a_cold_destination_learns_one_choice_without_inventing_edges() {
+    let graph = TopologyGraph::new();
+    let route = |destination| graph.path(&node(1), &node(destination), &path(&[2, 3]), 4);
+    assert_eq!(route(9), None);
+    graph.record(&node(9), &node(3), RouteOutcome::Delivered);
+    assert_eq!(route(9), Some(path(&[3])));
+    assert_eq!(route(8), None);
+    assert_eq!(graph.path(&node(1), &node(9), &[node(2)], 4), None);
+    assert!(graph.edges().unwrap().is_empty());
+    for i in 0..MAX_FEEDBACK + 1 {
+      graph.record(&node(i), &node(2), RouteOutcome::Delivered);
     }
-    assert_eq!(graph.len(), TOPOLOGY_MAX_ENTRIES);
+    assert_eq!(graph.lock().unwrap().feedback.len(), MAX_FEEDBACK);
+  }
+
+  #[test]
+  fn expiry_reclaims_unsent_reports_as_well_as_edges() {
+    let graph = TopologyGraph::new();
+    let local = node(0);
+    for i in 1..=MAX_ORIGINS + 2 {
+      graph.report(&local, &node(i), &[(node(999), 10)]);
+    }
+    {
+      let mut state = graph.lock().unwrap();
+      assert_eq!(state.pending.len(), MAX_ORIGINS - 1);
+      for row in state.rows.values_mut() {
+        row.received -= EXPIRE;
+      }
+    }
+    assert_eq!(graph.updates(&local, vec![]).unwrap().len(), 1);
+    assert!(graph.lock().unwrap().pending.is_empty());
+    assert!(graph.edges().unwrap().is_empty());
+  }
+
+  #[test]
+  fn reports_replace_whole_adjacencies_and_replays_do_not_renew_them() {
+    let graph = TopologyGraph::new();
+    let local = node(1);
+    graph.report(&local, &node(2), &[(node(9), 10)]);
+    graph.report(&local, &node(2), &[]);
+    assert_eq!(graph.edges().unwrap().len(), 1);
+    let mut update = graph.updates(&local, vec![]).unwrap();
+    assert_eq!(update.len(), 2);
+    let (mut next, via) = update.pop().unwrap();
+    assert_eq!(via, Some(node(2)));
+    assert_eq!(next.remaining, 3);
+    assert!(graph.updates(&local, vec![]).unwrap().is_empty());
+    next.revision += 1;
+    next.neighbors = Arc::default();
+    graph.learn(&local, &node(3), next).unwrap();
+    graph.report(&local, &node(2), &[(node(9), 10)]);
+    assert!(graph.edges().unwrap().is_empty());
+    graph.report(&local, &local, &[(node(9), 10)]);
+    assert!(graph.edges().unwrap().is_empty());
+    graph.report(&local, &node(3), &[(node(9), 10)]);
+    graph
+      .lock()
+      .unwrap()
+      .rows
+      .get_mut(&node(3))
+      .unwrap()
+      .received -= EXPIRE;
+    assert!(graph.edges().unwrap().is_empty());
+    assert_eq!(graph.path(&local, &node(9), &[node(3)], 2), None);
   }
 }

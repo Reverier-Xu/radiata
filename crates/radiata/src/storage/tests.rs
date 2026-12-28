@@ -29,6 +29,7 @@ use crate::{
 #[derive(Clone, Debug)]
 enum CommitScript {
   Outcome(CommitOutcome),
+  Wait(Arc<tokio::sync::Notify>, CommitOutcome),
   Error(ProviderErrorKind),
   Pending,
 }
@@ -124,6 +125,10 @@ impl Storage for ScriptStorage {
     Box::pin(async move {
       match script {
         CommitScript::Outcome(outcome) => Ok(outcome),
+        CommitScript::Wait(release, outcome) => {
+          release.notified().await;
+          Ok(outcome)
+        }
         CommitScript::Error(kind) => {
           Err(Error::provider(kind, ProviderErrorContext::StorageCommit))
         }
@@ -309,6 +314,98 @@ async fn storage_contract_engine_unknown_and_commit_unknown_freeze_writes_but_al
     ErrorKind::NotReady,
   );
   assert_eq!(state.commit_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn reconcile_waiter_stops_when_commit_succeeds() {
+  let submitted = transaction(0);
+  let receipt = CommitReceipt::new(
+    submitted.id().clone(),
+    submitted.operation_digest().clone(),
+    revision(2),
+  );
+  let release = Arc::new(tokio::sync::Notify::new());
+  let (store, state) = scripted(
+    vec![CommitScript::Wait(
+      release.clone(),
+      CommitOutcome::Committed(receipt),
+    )],
+    vec![],
+  )
+  .await;
+  let mut commit = pin::pin!(store.commit(submitted));
+  assert!(futures_util::poll!(commit.as_mut()).is_pending());
+  let mut waiter = pin::pin!(store.reconcile());
+  assert!(futures_util::poll!(waiter.as_mut()).is_pending());
+  release.notify_one();
+  assert!(matches!(commit.await.unwrap(), CommitOutcome::Committed(_)));
+  assert!(matches!(
+    futures_util::poll!(waiter.as_mut()),
+    std::task::Poll::Ready(Err(error)) if error.kind() == ErrorKind::NotReady
+  ));
+  assert_eq!(state.reconcile_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn reconcile_waiters_only_enter_for_the_original_frozen_transaction() {
+  let first = transaction(0);
+  let second = transaction(1);
+  let unknown = |tx: &PreparedTransaction| CommitOutcome::Unknown {
+    transaction: tx.id().clone(),
+    operation_digest: tx.operation_digest().clone(),
+  };
+  let release = Arc::new(tokio::sync::Notify::new());
+  let (store, state) = scripted(
+    vec![
+      CommitScript::Wait(release.clone(), unknown(&first)),
+      CommitScript::Outcome(unknown(&second)),
+    ],
+    vec![
+      ReconcileScript::Outcome(ReconcileOutcome::Aborted),
+      ReconcileScript::Outcome(ReconcileOutcome::Aborted),
+    ],
+  )
+  .await;
+  let expected = (first.id().clone(), first.operation_digest().clone());
+  let mut commit = pin::pin!(store.commit(first));
+  assert!(futures_util::poll!(commit.as_mut()).is_pending());
+  let mut waiter = pin::pin!(store.reconcile());
+  let mut stale = pin::pin!(store.reconcile());
+  assert!(futures_util::poll!(waiter.as_mut()).is_pending());
+  assert!(futures_util::poll!(stale.as_mut()).is_pending());
+  release.notify_one();
+  assert!(matches!(
+    commit.await.unwrap(),
+    CommitOutcome::Unknown { .. }
+  ));
+  assert!(matches!(waiter.await.unwrap(), ReconcileOutcome::Aborted));
+
+  // Reuse the slot before the other waiter gets its wake-up.
+  store.commit(second).await.unwrap();
+  assert_eq!(stale.await.unwrap_err().kind(), ErrorKind::NotReady);
+  assert!(store.is_blocked().unwrap());
+  assert_eq!(
+    state.reconcile_arguments.lock().unwrap().as_slice(),
+    &[expected]
+  );
+}
+
+#[tokio::test]
+async fn reconcile_waiter_wakes_when_the_provider_call_is_cancelled() {
+  let (store, _) = scripted(
+    vec![CommitScript::Pending],
+    vec![ReconcileScript::Outcome(ReconcileOutcome::Aborted)],
+  )
+  .await;
+  let mut commit = Box::pin(store.commit(transaction(0)));
+  assert!(futures_util::poll!(commit.as_mut()).is_pending());
+  let mut waiter = pin::pin!(store.reconcile());
+  assert!(futures_util::poll!(waiter.as_mut()).is_pending());
+  drop(commit);
+  assert!(matches!(
+    futures_util::poll!(waiter.as_mut()),
+    std::task::Poll::Ready(Ok(ReconcileOutcome::Aborted))
+  ));
 }
 
 #[tokio::test]

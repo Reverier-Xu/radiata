@@ -118,12 +118,10 @@ impl TransportListener for TlsListener {
     let rules = self.rules;
     Box::pin(async move {
       let tcp = self.base.accept_tcp().await?;
-      // The hint is evaluated after the kernel accept, exactly like the
-      // WebSocket class: the served generation is always the issuer's
-      // current one.
-      let hint = hint();
       let (tls_stream, peer_addr, channel_binding) = accept_tls_raw(tcp, config).await?;
       let (read, write) = tokio::io::split(tls_stream);
+      // The issuer can rotate while TLS negotiates. Sample for the first frame.
+      let hint = hint();
       Connection::accept_raw(
         Box::new(read),
         super::framing::shared_write(Box::new(write)),
@@ -142,5 +140,59 @@ impl TransportListener for TlsListener {
       self.base.close();
       Ok(())
     })
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::sync::Mutex;
+
+  use super::*;
+  use crate::{
+    identity::credential::MergeCredentialIssuer,
+    time::now,
+    transport::{framing::shared_write, testing::SeedEntropy},
+  };
+
+  #[tokio::test]
+  async fn tls_hint_reflects_rotation_during_tls_handshake() -> Result<()> {
+    let listener = TlsTransport::new()
+      .bind(Endpoint::parse("tls://127.0.0.1:0")?)
+      .await?;
+    let endpoint = listener.local_endpoint();
+    let issuer = Mutex::new(MergeCredentialIssuer::new());
+    issuer.lock().unwrap().issue(&SeedEntropy(1), now())?;
+    let hint = || issuer.lock().unwrap().generation_id().map(MergeHint::new);
+    let old = hint();
+    let dial = async {
+      let tcp = tcp_io::dial(&endpoint, ProviderErrorContext::TransportConnect).await?;
+      tcp.writable().await.unwrap();
+      let mut handshake = tokio_rustls::TlsConnector::from(tls_config::client_config()?)
+        .connect(endpoint.server_name()?, tcp);
+      // Send ClientHello, then withhold Finished until the server has replied.
+      assert!(futures_util::poll!(&mut handshake).is_pending());
+      let mut first_byte = [0];
+      let reply = handshake.get_ref().unwrap().peek(&mut first_byte);
+      assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), reply)
+          .await
+          .expect("server handshake response")
+          .unwrap(),
+        1
+      );
+      issuer.lock().unwrap().rotate(&SeedEntropy(2), now())?;
+      let (read, write) = tokio::io::split(handshake.await.unwrap());
+      Connection::connect_raw(
+        Box::new(read),
+        shared_write(Box::new(write)),
+        [0; 32],
+        connection_frame_rules()?,
+      )
+      .await
+    };
+    let (client, _server) = tokio::try_join!(dial, listener.accept(&hint))?;
+    assert_ne!(old, hint());
+    assert_eq!(client.merge_hint(), hint().as_ref());
+    Ok(())
   }
 }

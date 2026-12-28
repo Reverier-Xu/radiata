@@ -22,7 +22,7 @@ use crate::http_client;
 pub struct AppState {
   pub node: NodeHandle,
   pub node_id: NodeId,
-  pub probe_delivered: Arc<std::sync::atomic::AtomicUsize>,
+  pub probe: Arc<crate::ProbeConsumer>,
   pub started: std::time::Instant,
 }
 
@@ -127,9 +127,7 @@ async fn status(state: State<SharedState>) -> Json<Value> {
     "listeners": counter("listeners"),
     "store_available": counter("metadata-store-available"),
     "queued_session_messages": counter("queued-session-messages"),
-    "trace_records": counter("trace-records"),
-    "trace_records_dropped": counter("trace-records-dropped"),
-    "probe_chunks_received": state.probe_delivered.load(std::sync::atomic::Ordering::Relaxed),
+    "probe_streams_consumed": state.probe.streams_consumed.load(std::sync::atomic::Ordering::Relaxed),
   }))
 }
 
@@ -698,7 +696,8 @@ async fn cleanup_checkpoint(
   Ok(Json(json!({"watermark": watermark})))
 }
 
-/// Measures admission latency for a one-chunk probe to a session peer.
+/// Time to the peer's admission ACK, not body consumption or an application
+/// receipt.
 async fn stream_probe(state: State<SharedState>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
   let sessions = state
     .node
@@ -734,7 +733,7 @@ async fn stream_probe(state: State<SharedState>) -> Result<Json<Value>, (StatusC
       )
     })?;
   let acked = started.elapsed();
-  Ok(Json(json!({"ack_us": acked.as_micros() as u64})))
+  Ok(Json(json!({"admission_ack_us": acked.as_micros() as u64})))
 }
 
 /// Owner-revision node metadata write: reads the node's current revision
@@ -814,7 +813,7 @@ async fn self_owner_revision(state: &SharedState) -> Result<u64, (StatusCode, Js
 /// picks one member whose owned labels match the selector, and the
 /// packet rides the authenticated data plane (multi-hop relay within
 /// the hop budget when the pair is not directly connected). The SLO
-/// harness times this round-trip as the routed-packet stratum.
+/// harness times the admission round-trip, not consumer completion.
 async fn routed_probe(
   state: State<SharedState>, Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
@@ -850,7 +849,7 @@ async fn routed_probe(
     })?;
   let acked = started.elapsed();
   Ok(Json(json!({
-    "ack_us": acked.as_micros() as u64,
+    "admission_ack_us": acked.as_micros() as u64,
     "destination": ack.destination().as_str(),
   })))
 }
@@ -901,4 +900,68 @@ pub fn router(state: SharedState) -> Router {
     .route("/metadata", post(update_metadata))
     .route("/packets/routed", post(routed_probe))
     .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+  use std::{sync::Arc, time::Duration};
+
+  use axum::extract::State;
+  use futures_util::{StreamExt, stream};
+  use radiata::{ExtensionRegistry, NodeBuilder, ProtocolTag, StreamPolicy, StreamTarget};
+
+  use super::{AppState, PROBE_PROTOCOL, status};
+  use crate::ProbeConsumer;
+
+  #[tokio::test]
+  async fn status_counts_one_multi_chunk_probe_only_after_clean_eof() {
+    let mut extensions = ExtensionRegistry::new();
+    let probe = ProbeConsumer::register(&mut extensions).unwrap();
+    let node = NodeBuilder::new(radiata::adapters::memory_store())
+      .extensions(extensions)
+      .start()
+      .await
+      .unwrap();
+    let node_id = node.local_node().await.unwrap().node_id().clone();
+    let state = Arc::new(AppState {
+      node,
+      node_id,
+      probe,
+      started: std::time::Instant::now(),
+    });
+    let (finish, wait) = tokio::sync::oneshot::channel();
+    let body = stream::iter([Ok(Arc::from([1_u8])), Ok(Arc::from([2_u8]))]).chain(stream::once(
+      async move {
+        wait.await.unwrap();
+        Ok(Arc::from([3_u8]))
+      },
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+      let ack = state
+        .node
+        .send(
+          StreamTarget::Exact(state.node_id.clone()),
+          ProtocolTag::parse(PROBE_PROTOCOL).unwrap(),
+          StreamPolicy::direct(1).unwrap(),
+          body,
+        )
+        .await
+        .unwrap();
+      assert_eq!(ack.destination(), &state.node_id);
+      let before = status(State(state.clone())).await;
+      assert_eq!(before["probe_streams_consumed"], 0);
+      finish.send(()).unwrap();
+      loop {
+        let after = status(State(state.clone())).await;
+        if after["probe_streams_consumed"] != 0 {
+          assert_eq!(after["probe_streams_consumed"], 1);
+          break;
+        }
+        tokio::task::yield_now().await;
+      }
+    })
+    .await
+    .expect("admission must precede EOF and the consumer must finish");
+    state.node.shutdown().await.unwrap();
+  }
 }

@@ -24,10 +24,7 @@
 
 #![cfg(test)]
 
-use std::{
-  collections::{BTreeMap, BTreeSet, VecDeque},
-  mem,
-};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::{
   engine::{Drive, Engine},
@@ -207,10 +204,10 @@ struct Node {
   /// Held inbound hints (rows stripped and applied) whose lane still
   /// negotiates elsewhere at the node; inbound roots in the same window
   /// drop instead (a stale whole-lane claim must never initiate).
-  held: BTreeMap<usize, Vec<Message>>,
+  held: VecDeque<(usize, Message)>,
   /// Peers whose root-exchange drive waits out the lane's open round
   /// (the prime and the cadence re-drive are initiations too).
-  held_roots: Vec<usize>,
+  held_roots: VecDeque<usize>,
 }
 
 impl Node {
@@ -218,8 +215,8 @@ impl Node {
     Self {
       store: BTreeMap::new(),
       engines: BTreeMap::new(),
-      held: BTreeMap::new(),
-      held_roots: Vec::new(),
+      held: VecDeque::new(),
+      held_roots: VecDeque::new(),
     }
   }
 
@@ -322,10 +319,11 @@ impl Mesh {
   /// Drives one root exchange unless the lane is busy elsewhere at the
   /// node (the held re-drive releases with the lane's quiet).
   fn root_exchange_gated(&mut self, index: usize, peer: usize) {
-    if self.nodes[index].lane_in_round(Some(peer))
-      && self.nodes[index].held_roots.len() < HELD_HINTS_PER_LANE
-    {
-      self.nodes[index].held_roots.push(peer);
+    if self.nodes[index].lane_in_round(Some(peer)) {
+      let held = &mut self.nodes[index].held_roots;
+      if held.len() < HELD_HINTS_PER_LANE && !held.contains(&peer) {
+        held.push_back(peer);
+      }
       return;
     }
     let out = self.nodes[index].engine(peer).drive(Drive::RootExchange);
@@ -408,10 +406,7 @@ impl Mesh {
       // rows, done) always process: a peer's negotiation must never
       // wait on ours, or two nodes holding each other deadlock.
       let hold = match &message {
-        Message::Hint { lane, ranges, .. }
-          if self.nodes[to].lane_in_round(Some(from))
-            && self.nodes[to].held.values().map(Vec::len).sum::<usize>() < HELD_HINTS_PER_LANE =>
-        {
+        Message::Hint { lane, ranges, .. } if self.nodes[to].lane_in_round(Some(from)) => {
           Some(Message::Hint {
             lane: *lane,
             ranges: ranges.clone(),
@@ -428,13 +423,14 @@ impl Mesh {
       }
       if let Some(held_message) = hold {
         for (key, content) in &rows {
-          let _ = self.nodes[to].engine(from).insert_row(key, content);
+          self.nodes[to]
+            .engine(from)
+            .insert_row_quiet(key, content)
+            .unwrap();
         }
-        self.nodes[to]
-          .held
-          .entry(from)
-          .or_default()
-          .push(held_message);
+        if self.nodes[to].held.len() < HELD_HINTS_PER_LANE {
+          self.nodes[to].held.push_back((from, held_message));
+        }
       } else {
         let out = self.nodes[to].engine(from).drive(Drive::Message(message));
         self.emit(to, from, out);
@@ -471,21 +467,15 @@ impl Mesh {
   /// engine of the lane has an open round, driving each into its source
   /// engine.
   fn release_held(&mut self, index: usize) {
-    if self.nodes[index].lane_in_round(None) {
-      return;
-    }
-    let held = mem::take(&mut self.nodes[index].held);
-    let roots = mem::take(&mut self.nodes[index].held_roots);
-    for (from, messages) in held {
-      for message in messages {
-        let out = self.nodes[index]
-          .engine(from)
-          .drive(Drive::Message(message));
-        self.emit(index, from, out);
-      }
-    }
-    for peer in roots {
-      let out = self.nodes[index].engine(peer).drive(Drive::RootExchange);
+    while !self.nodes[index].lane_in_round(None) {
+      let (peer, drive) = if let Some((peer, message)) = self.nodes[index].held.pop_front() {
+        (peer, Drive::Message(message))
+      } else if let Some(peer) = self.nodes[index].held_roots.pop_front() {
+        (peer, Drive::RootExchange)
+      } else {
+        break;
+      };
+      let out = self.nodes[index].engine(peer).drive(drive);
       self.emit(index, peer, out);
     }
   }

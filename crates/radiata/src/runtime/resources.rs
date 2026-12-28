@@ -13,10 +13,11 @@ use std::{
   time::Duration,
 };
 
+use super::task_effects::OperationDeps;
 use crate::{
   Error, ProviderErrorContext, ProviderErrorKind, ResourceChanged, ResourceMutationView,
-  ResourceName, ResourceOrigin, Result, node::EventHub, resource::store::ResourceCommitOutcome,
-  time::now_millis,
+  ResourceOrigin, ResourceVersion, ResourceView, Result, resource::store::ResourceCommitOutcome,
+  task::notify_resource_observers, time::now_millis,
 };
 
 /// The commit-race retry budget for the resource write paths.
@@ -67,34 +68,31 @@ where
   }
 }
 
-/// The shared post-commit mapping for one resource mutation: a
-/// committed install emits exactly one change event (tagged with the
-/// effect's origin and the committed record's removal flag) and wins; a
-/// superseded mutation reports the accepted loser (plain put) or
-/// conflicts (a preconditioned write or a removal whose register
-/// moved); an indeterminate commit is never guessed into an outcome.
+/// Only a fresh local install emits a local change event and schedules
+/// resource observers. A superseded plain put reports the accepted loser;
+/// a superseded conditional put or removal reports a version conflict.
 pub(super) fn resource_mutation_outcome(
-  events: &EventHub, name: &ResourceName, origin: ResourceOrigin, removal: bool,
-  outcome: ResourceCommitOutcome, winner: ResourceMutationView,
-  superseded: Option<ResourceMutationView>,
+  deps: &OperationDeps, outcome: ResourceCommitOutcome, candidate: ResourceView,
+  expected: Option<&ResourceVersion>,
 ) -> Result<ResourceMutationView> {
   match outcome {
-    ResourceCommitOutcome::Installed(_) => {
-      // The emitted event carries the committed record's labels: they are
-      // already in hand on the winner view, so emit-side predicate
-      // evaluation needs no register re-read.
-      events.emit(ResourceChanged::new(
-        name.clone(),
-        winner.accepted().labels().clone(),
-        origin,
-        removal,
+    ResourceCommitOutcome::Installed => {
+      deps.events().emit(ResourceChanged::new(
+        candidate.clone(),
+        ResourceOrigin::Local,
       ));
-      Ok(winner)
+      notify_resource_observers(
+        deps.observation_lanes()?,
+        &deps.extensions().resource_hooks(),
+        &candidate,
+      );
+      Ok(ResourceMutationView::new(candidate, true))
     }
-    ResourceCommitOutcome::Superseded(_) => superseded
-      .map(Ok)
-      .unwrap_or_else(|| Err(Error::conflict("resource version"))),
-    ResourceCommitOutcome::Indeterminate { .. } => Err(Error::provider(
+    ResourceCommitOutcome::Superseded if expected.is_none() => {
+      Ok(ResourceMutationView::new(candidate, false))
+    }
+    ResourceCommitOutcome::Superseded => Err(Error::conflict("resource version")),
+    ResourceCommitOutcome::Indeterminate => Err(Error::provider(
       ProviderErrorKind::CommitUnknown,
       ProviderErrorContext::StorageCommit,
     )),

@@ -1,6 +1,5 @@
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::task_manager::TaskClient;
 use crate::{
   ConnectionDegreeView, Error, ErrorKind, ListenerPage, MemberPage, MemberView, NodeId,
   ObservabilitySnapshot, PageSpec, PublicKey, RecoveryView, ResourceName, ResourcePage,
@@ -192,8 +191,15 @@ pub(crate) enum Control {
 }
 
 #[derive(Clone)]
+enum ControlAccess {
+  External(mpsc::Sender<Control>),
+  Trigger(mpsc::WeakSender<Control>),
+  RoutingOnly,
+}
+
+#[derive(Clone)]
 pub(crate) struct RuntimeClient {
-  control: Option<mpsc::Sender<Control>>,
+  control: ControlAccess,
   state: watch::Receiver<LifecycleSnapshot>,
   routes: RouteTable,
   packet: mpsc::Sender<OutboundRequest>,
@@ -209,7 +215,7 @@ impl RuntimeClient {
     packet: mpsc::Sender<OutboundRequest>, tasks: Option<super::task_manager::TaskClient>,
   ) -> Self {
     Self {
-      control: Some(control),
+      control: ControlAccess::External(control),
       state,
       routes,
       packet,
@@ -224,7 +230,7 @@ impl RuntimeClient {
   /// drops.
   pub(crate) fn routing_only(packet: mpsc::Sender<OutboundRequest>, routes: RouteTable) -> Self {
     Self {
-      control: None,
+      control: ControlAccess::RoutingOnly,
       state: watch::channel(LifecycleSnapshot::running()).1,
       routes,
       packet,
@@ -232,23 +238,14 @@ impl RuntimeClient {
     }
   }
 
-  /// An internal engine client: the task surface and lifecycle watch
-  /// without the node-command sender, so a runtime-owned engine holding
-  /// it (the trigger dispatch engine's reconciler contexts) never keeps
-  /// the supervisor's command channel open after the last external
-  /// `NodeHandle` drops, so the drop-detection contract stays with the
-  /// caller's handles.
-  pub(crate) fn internal_engine_client(
-    state: watch::Receiver<LifecycleSnapshot>, routes: RouteTable,
-    packet: mpsc::Sender<OutboundRequest>, tasks: TaskClient,
-  ) -> Self {
-    Self {
-      control: None,
-      state,
-      routes,
-      packet,
-      tasks: Some(tasks),
+  /// Trigger tasks can query the node, but the engine and its contexts
+  /// must not keep it running after the last external handle drops.
+  pub(crate) fn internal_engine_client(&self) -> Self {
+    let mut client = self.clone();
+    if let ControlAccess::External(sender) = &self.control {
+      client.control = ControlAccess::Trigger(sender.downgrade());
     }
+    client
   }
 
   /// The task manager's client for one mutating verb. Both halves of the
@@ -307,7 +304,7 @@ impl RuntimeClient {
     }
 
     let (reply, response) = oneshot::channel();
-    let Some(control) = self.control.as_ref() else {
+    let ControlAccess::External(control) = &self.control else {
       return Err(Error::not_ready("node command channel"));
     };
     if control.send(Control::Shutdown { reply }).await.is_err() {
@@ -325,14 +322,24 @@ impl RuntimeClient {
     Build: FnOnce(oneshot::Sender<Result<Output>>) -> Control,
     Output: Send + 'static, {
     let (reply, response) = oneshot::channel();
-    let control = self
-      .control
-      .as_ref()
-      .ok_or_else(|| Error::not_ready("node command channel"))?;
-    control
-      .send(build(reply))
-      .await
-      .map_err(|_| Error::shutting_down("node control"))?;
+    // A trigger borrows liveness only to enqueue, never while awaiting a reply.
+    {
+      let upgraded;
+      let control = match &self.control {
+        ControlAccess::External(sender) => sender,
+        ControlAccess::Trigger(sender) => {
+          upgraded = sender
+            .upgrade()
+            .ok_or_else(|| Error::shutting_down("node control"))?;
+          &upgraded
+        }
+        ControlAccess::RoutingOnly => return Err(Error::not_ready("node command channel")),
+      };
+      control
+        .send(build(reply))
+        .await
+        .map_err(|_| Error::shutting_down("node control"))?;
+    }
     match response.await {
       Ok(result) => result,
       // The command's executor is gone: a shutdown races the reply, and

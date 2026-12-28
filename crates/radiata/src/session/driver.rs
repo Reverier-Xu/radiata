@@ -194,27 +194,6 @@ impl SessionDriver {
   /// Returns the authenticated session. In join mode this commits
   /// the admission triple and delivers the signed grant before returning.
   pub(crate) async fn respond(&self, connection: &mut Connection) -> Result<EstablishedSession> {
-    let result = timeout(self.authentication_deadline, self.respond_inner(connection))
-      .await
-      .map_err(|_| authentication_deadline_elapsed())?;
-    if result.is_err() {
-      // A clean close lets the initiator observe a typed authentication
-      // failure. Early
-      // rejections (rate window, frozen store) can race
-      // the initiator's in-flight hello; draining one pending message
-      // under a bounded grace keeps the close free of unread inbound bytes
-      // (whose reset would mask the typed rejection on some platforms).
-      let _ = timeout(
-        CLOSE_DRAIN_GRACE,
-        receive_kind(connection, HandshakeKind::InitiatorHello),
-      )
-      .await;
-      let _ = connection.close().await;
-    }
-    result
-  }
-
-  async fn respond_inner(&self, connection: &mut Connection) -> Result<EstablishedSession> {
     // The admission source is the accepted peer socket address,
     // normalized here because the identity domain owns merge-admission
     // semantics and transport only carries the raw address. A medium that
@@ -227,8 +206,35 @@ impl SessionDriver {
     let source = match connection.peer_addr() {
       Some(address) => MergeSource::normalize(address),
       None if !connection.attributable() => MergeSource::medium(connection.channel_binding()),
-      None => return Err(Error::authentication_failed("admission source")),
+      None => {
+        // Only this rejection precedes the first read. Drain one in-flight
+        // hello so unread bytes cannot turn the close into a reset.
+        let _ = timeout(
+          CLOSE_DRAIN_GRACE,
+          receive_kind(connection, HandshakeKind::InitiatorHello),
+        )
+        .await;
+        let _ = connection.close().await;
+        return Err(Error::authentication_failed("admission source"));
+      }
     };
+    let result = timeout(
+      self.authentication_deadline,
+      self.respond_inner(connection, source),
+    )
+    .await
+    .map_err(|_| authentication_deadline_elapsed())?;
+    if result.is_err() {
+      // A clean close lets the initiator observe a typed authentication
+      // failure. Never wait for another hello after the first read.
+      let _ = connection.close().await;
+    }
+    result
+  }
+
+  async fn respond_inner(
+    &self, connection: &mut Connection, source: MergeSource,
+  ) -> Result<EstablishedSession> {
     // The bounded hello peek classifies the attempt before admission:
     // joins (credentials from strangers) and member reconnects (holders
     // of a trusted binding, the self-healing path) draw from separate
@@ -626,12 +632,7 @@ mod deadline_tests {
     },
   };
 
-  /// An exhausted authentication deadline is a transient scheduling/storage
-  /// outcome: the responder whose peer never sends its hello surfaces the
-  /// retryable `NotReady` category, distinguishable from
-  /// `AuthenticationFailed` (audit O4).
-  #[tokio::test]
-  async fn authentication_deadline_exhaustion_is_retryable_not_a_permanent_rejection() {
+  async fn responder(deadline: Duration) -> (SessionDriver, Arc<SequenceEntropy>) {
     let (_reference, factory) = fresh_reference();
     let keys = ScriptedKeys::full();
     let entropy = Arc::new(SequenceEntropy::default());
@@ -648,10 +649,82 @@ mod deadline_tests {
       Arc::new(std::sync::Mutex::new(MergeCredentialIssuer::new())),
       offer,
       registry,
-      Duration::from_millis(50),
+      deadline,
       NodeConfig::new().merge_admission(),
     );
+    (driver, entropy)
+  }
 
+  async fn raw_peer(address: Option<std::net::SocketAddr>) -> (Connection, Connection) {
+    use crate::transport::{TransportAdmission, framing::shared_write};
+
+    let (client, server) = tokio::io::duplex(512);
+    let (read, write) = tokio::io::split(server);
+    let rules = connection_frame_rules().unwrap();
+    let server = Connection::accept_raw(
+      Box::new(read),
+      shared_write(Box::new(write)),
+      [0; 32],
+      rules,
+      address,
+      TransportAdmission::PeerAddressed,
+      None,
+    )
+    .await
+    .unwrap();
+    let (read, write) = tokio::io::split(client);
+    let client = Connection::connect_raw(
+      Box::new(read),
+      shared_write(Box::new(write)),
+      [0; 32],
+      rules,
+    )
+    .await
+    .unwrap();
+    (client, server)
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn rejected_hello_does_not_wait_for_a_second_hello() {
+    let (driver, _) = responder(Duration::from_secs(1)).await;
+    let (mut peer, mut server) = raw_peer(Some("127.0.0.1:1234".parse().unwrap())).await;
+    super::send(&mut peer, super::HandshakeKind::InitiatorHello, b"invalid")
+      .await
+      .unwrap();
+    let start = tokio::time::Instant::now();
+    assert!(driver.respond(&mut server).await.is_err());
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert!(peer.receive().await.unwrap().is_none());
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn missing_admission_source_drains_only_one_hello_with_bounded_grace() {
+    let (driver, _) = responder(Duration::from_millis(50)).await;
+    let (mut peer, mut server) = raw_peer(None).await;
+    for body in [b"first".as_slice(), b"second"] {
+      super::send(&mut peer, super::HandshakeKind::InitiatorHello, body)
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+      driver.respond(&mut server).await.unwrap_err().kind(),
+      ErrorKind::AuthenticationFailed
+    );
+    assert_eq!(server.receive().await.unwrap().unwrap().body, b"second");
+
+    let (_silent, mut server) = raw_peer(None).await;
+    let start = tokio::time::Instant::now();
+    assert!(driver.respond(&mut server).await.is_err());
+    assert_eq!(start.elapsed(), super::CLOSE_DRAIN_GRACE);
+  }
+
+  /// An exhausted authentication deadline is a transient scheduling/storage
+  /// outcome: the responder whose peer never sends its hello surfaces the
+  /// retryable `NotReady` category, distinguishable from
+  /// `AuthenticationFailed` (audit O4).
+  #[tokio::test]
+  async fn authentication_deadline_exhaustion_is_retryable_not_a_permanent_rejection() {
+    let (driver, entropy) = responder(Duration::from_millis(50)).await;
     let certificate = EphemeralCertificate::generate(entropy.as_ref()).unwrap();
     let server = server_config(&certificate).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -678,7 +751,7 @@ mod deadline_tests {
       server,
       connection_frame_rules().unwrap(),
       crate::transport::TransportAdmission::PeerAddressed,
-      None,
+      || None,
     )
     .await
     .unwrap();

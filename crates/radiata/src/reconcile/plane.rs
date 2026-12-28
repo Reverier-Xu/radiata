@@ -91,16 +91,15 @@
 //! Rows carry each lane's merge state in their content and apply through
 //! the lane's merge semantics: descriptors batch into one
 //! [`crate::membership::page::MembershipPage`] commit, trust bindings
-//! adopt per record, resource records ride one
-//! [`crate::resource::page::ResourcePage`] (preserving the per-writer
-//! bounded wait), and tombstones verify against the trusted-binding set
-//! exactly as the announcement plane does. The cleanup checkpoint GC is
+//! adopt per record, resource records apply in a batch without waiting
+//! for writer descriptors, and tombstones verify against the trusted-binding
+//! set exactly as the announcement plane does. The cleanup checkpoint GC is
 //! untouched; collected tombstones fail open at the apply boundary
 //! (a record at or before the local checkpoint watermark was collected
 //! on purpose, and re-persisting it would resurrect collected evidence).
 
 use std::{
-  collections::{BTreeMap, BTreeSet},
+  collections::{BTreeMap, BTreeSet, VecDeque},
   fmt::{Debug, Formatter},
   mem,
   sync::{Arc, Mutex, MutexGuard, OnceLock, Weak},
@@ -340,12 +339,12 @@ struct PlaneState {
   /// per lane. Responses are never
   /// held (a peer's initiation must always answer, or two nodes holding
   /// each other's hints would deadlock).
-  held_hints: BTreeMap<LaneId, Vec<(NodeId, Vec<wire::RangeFingerprint>)>>,
+  held_hints: BTreeMap<LaneId, VecDeque<(NodeId, Vec<wire::RangeFingerprint>)>>,
   /// Root-exchange drives waiting out their lane's open round: the
   /// prime's and the cadence's initiations, re-driven at the release
   /// point when the lane goes quiet (a fresh whole-lane claim then
   /// replaces the stale one the wait would have acted on).
-  held_roots: BTreeMap<LaneId, Vec<NodeId>>,
+  held_roots: BTreeMap<LaneId, VecDeque<NodeId>>,
   /// The monotonic tick counter (the hint-retry backoff clock).
   tick_count: u64,
 }
@@ -387,85 +386,64 @@ impl PlaneState {
     })
   }
 
-  /// Whether one more held entry fits the lane's bounded hold.
-  fn hold_room(&self, lane: LaneId) -> bool {
-    self
-      .held_hints
-      .get(&lane)
-      .is_none_or(|held| held.len() < HELD_HINTS_PER_LANE)
-      && self
-        .held_roots
-        .get(&lane)
-        .is_none_or(|held| held.len() < HELD_HINTS_PER_LANE)
+  /// A busy lane always defers another session's initiation. When the
+  /// hold is full, the next cadence replaces the dropped drive.
+  fn defer_root_exchange(&mut self, lane: LaneId, peer: &NodeId) -> bool {
+    if !self.lane_in_round(lane, Some(peer)) {
+      return false;
+    }
+    let held = self.held_roots.entry(lane).or_default();
+    if held.len() < HELD_HINTS_PER_LANE && !held.contains(peer) {
+      held.push_back(peer.clone());
+    }
+    true
   }
 
-  /// Holds one root-exchange drive (the prime's or the cadence's
-  /// initiation) until the lane goes quiet.
-  fn hold_root_exchange(&mut self, lane: LaneId, peer: NodeId) {
-    self.held_roots.entry(lane).or_default().push(peer);
-  }
-
-  /// Releases every held hint and root-exchange drive whose lane went
-  /// quiet, driving each into its source engine; returns the outbound
-  /// messages the releases generated.
-  fn release_held_hints(&mut self) -> Vec<(NodeId, Message)> {
+  /// Release hints before ROOT drives. Each drive may open a new round;
+  /// leave the rest queued until that round settles.
+  fn release_held_hints(&mut self) -> Outbound {
     let mut outbound = Vec::new();
-    let lanes: Vec<LaneId> = self
-      .held_hints
-      .keys()
-      .chain(self.held_roots.keys())
-      .copied()
-      .collect();
-    for lane in lanes {
-      if self.lane_in_round(lane, None) {
+    for lane in LaneId::all() {
+      if !self.held_hints.contains_key(&lane) && !self.held_roots.contains_key(&lane) {
         continue;
       }
-      if let Some(held) = self.held_hints.remove(&lane) {
-        for (source, ranges) in held {
-          let Some(state) = self.peers.get_mut(&source) else {
-            continue;
-          };
-          let hint = Message::Hint {
-            lane,
-            ranges,
-            rows: Vec::new(),
-          };
-          match state.engine(lane).drive(Drive::Message(hint)) {
-            Ok(messages) => {
-              outbound.extend(
-                messages
-                  .into_iter()
-                  .map(|message| (source.clone(), message)),
-              );
+      while !self.lane_in_round(lane, None) {
+        let (peer, drive) = if let Some((peer, ranges)) =
+          self.held_hints.get_mut(&lane).and_then(VecDeque::pop_front)
+        {
+          (
+            peer,
+            Drive::Message(Message::Hint {
+              lane,
+              ranges,
+              rows: Vec::new(),
+            }),
+          )
+        } else if let Some(peer) = self.held_roots.get_mut(&lane).and_then(VecDeque::pop_front) {
+          (peer, Drive::RootExchange)
+        } else {
+          break;
+        };
+        let Some(state) = self.peers.get_mut(&peer) else {
+          continue;
+        };
+        let root = matches!(drive, Drive::RootExchange);
+        let engine = state.engine(lane);
+        match engine.drive(drive) {
+          Ok(messages) => {
+            if root && engine.peer_agrees() {
+              lane.policy().pass_settled(&peer);
             }
-            Err(error) => {
-              tracing::debug!(lane = ?lane, kind = ?error.kind(), "reconcile held hint failed");
-            }
+            outbound.extend(messages.into_iter().map(|message| (peer.clone(), message)));
           }
-        }
-      }
-      if let Some(held) = self.held_roots.remove(&lane) {
-        for peer in held {
-          let Some(state) = self.peers.get_mut(&peer) else {
-            continue;
-          };
-          match state.engine(lane).drive(Drive::RootExchange) {
-            Ok(messages) => {
-              // The same quiet-pass audit hook the direct cadence drive
-              // emits: a released re-drive that observes agreement is a
-              // settled pass like any other.
-              if state.engine(lane).peer_agrees() {
-                lane.policy().pass_settled(&peer);
-              }
-              outbound.extend(messages.into_iter().map(|message| (peer.clone(), message)));
-            }
-            Err(error) => {
-              tracing::debug!(lane = ?lane, kind = ?error.kind(), "reconcile held root failed");
-            }
+          Err(error) => {
+            tracing::debug!(lane = ?lane, kind = ?error.kind(), "reconcile held drive failed");
           }
         }
       }
     }
+    self.held_hints.retain(|_, held| !held.is_empty());
+    self.held_roots.retain(|_, held| !held.is_empty());
     outbound
   }
 }
@@ -601,6 +579,7 @@ impl ReconcilePlane {
     };
     let mut outbound: Outbound = Vec::new();
     let mut repair: LaneScan = Vec::new();
+    let retries;
     {
       let mut guard = self.shared.lock()?;
       // One state borrow for the whole pass: the lock is never released
@@ -608,7 +587,7 @@ impl ReconcilePlane {
       // half-applied tick.
       let plane = &mut *guard;
       let listed = scan_view(&mut plane.install_epoch, &plan.lanes, plan.epoch, &rows);
-      let (driven, prime_holds) = drive_peers(
+      outbound.extend(drive_peers(
         plane,
         &peers,
         &rows,
@@ -616,13 +595,7 @@ impl ReconcilePlane {
         &listed,
         &basis,
         checkpoint,
-      );
-      outbound.extend(driven);
-      // The prime's held root exchanges land now that the state
-      // borrows are spent.
-      for (lane, peer) in prime_holds {
-        plane.hold_root_exchange(lane, peer);
-      }
+      ));
       if !plan.lanes.is_empty() {
         repair = repair_index(
           &plane.peers,
@@ -639,14 +612,17 @@ impl ReconcilePlane {
       outbound.extend(plane.release_held_hints());
       outbound.extend(drain_engines(&mut plane.peers, &peers));
       let tick_now = plane.tick_count;
-      outbound.extend(retry_hints(&mut plane.peers, tick_now));
+      retries = retry_hints(&mut plane.peers, tick_now);
     }
     // Only the asynchronous repairs remain unconfirmed. Keep them armed
     // until each succeeds, even if the tick is cancelled during apply.
     plan.lanes = repair.iter().map(|(lane, _)| *lane).collect();
     self.apply_repair(runtime, &repair, &mut plan).await;
     for (peer, message) in outbound {
-      send_message(&self.shared, runtime, &peer, message);
+      send_message(&self.shared, runtime, &peer, message, Dispatch::Initial);
+    }
+    for (peer, message) in retries {
+      send_message(&self.shared, runtime, &peer, message, Dispatch::Retry);
     }
     Ok(())
   }
@@ -755,14 +731,11 @@ impl ReconcilePlane {
     if rows.len() != carried {
       message = retain_rows(message, &rows);
     }
-    // A dropped root ends the delivery: its whole-lane claim was stale,
-    // and a held hint's payload already rode the source engine above.
-    let Some(mut outbound) = self.negotiate(&lane, source, message, &rows)? else {
+    let Some(outbound) = self.negotiate(&lane, source, message, &rows)? else {
       return Ok(());
     };
-    outbound.extend(self.fan_out(&lane, source, &rows)?);
     for (peer, message) in outbound {
-      send_message(&self.shared, runtime, &peer, message);
+      send_message(&self.shared, runtime, &peer, message, Dispatch::Initial);
     }
     Ok(())
   }
@@ -875,20 +848,14 @@ impl ReconcilePlane {
     // set instead (its own discipline). Responses are never held: a
     // peer's initiation must always answer, or two nodes holding
     // each other's hints would deadlock.
-    let hold = match &message {
-      Message::Hint { ranges, .. }
-        if guard.lane_in_round(*lane, Some(source)) && guard.hold_room(*lane) =>
-      {
-        Some(ranges.clone())
+    if let Message::Hint { ranges, .. } = &message
+      && guard.lane_in_round(*lane, Some(source))
+    {
+      // Overflow drops only the advisory ranges, never the lane gate.
+      let held = guard.held_hints.entry(*lane).or_default();
+      if held.len() < HELD_HINTS_PER_LANE {
+        held.push_back((source.clone(), ranges.clone()));
       }
-      _ => None,
-    };
-    if let Some(ranges) = hold {
-      guard
-        .held_hints
-        .entry(*lane)
-        .or_default()
-        .push((source.clone(), ranges));
       // The piggyback rows still enter the source engine: payload is
       // never held, only the negotiation candidacy, and without
       // eager candidacy (a receive path is not the originator's
@@ -926,37 +893,45 @@ impl ReconcilePlane {
         }
       }
     }
-    // A round the delivery just closed releases whatever it was
-    // holding: the released hint compares against the settled state
-    // and stays silent when its divergence was the round's own.
+    // Publish the completed pull to siblings under the same lock before
+    // any held hint can compare against their fingerprints.
+    outbound.extend(Self::fan_out(&mut guard, lane, source, rows));
     outbound.extend(guard.release_held_hints());
     Ok(Some(outbound))
   }
 
-  /// The sibling fan-out phase: the kept rows enter every other primed
-  /// peer's engine and drive. Propagation and application are decoupled
-  /// (the derived-view repair retries the application side on the next
-  /// epoch pass), and a refused row never propagates from a node that
+  /// The sibling fan-out phase: update existing engines even before
+  /// prime, but only drive primed peers. Propagation and application are
+  /// decoupled (the derived-view repair retries the application side on the
+  /// next epoch pass), and a refused row never propagates from a node that
   /// will not hold it.
-  fn fan_out(&self, lane: &LaneId, source: &NodeId, rows: &LaneRows) -> Result<Outbound> {
+  fn fan_out(guard: &mut PlaneState, lane: &LaneId, source: &NodeId, rows: &LaneRows) -> Outbound {
     let mut outbound: Outbound = Vec::new();
     if rows.is_empty() {
-      return Ok(outbound);
+      return outbound;
     }
-    let mut guard = self.shared.lock()?;
     // Arm confirmation under the last engine mutation's lock. A tick
     // between store apply and fan-out cannot spend this delivery's mark
     // before the rows are visible, even if the lane was already forced.
     guard.force_rescan.insert(*lane);
     for (peer, state) in guard.peers.iter_mut() {
-      if peer == source || !state.primed {
+      if peer == source {
+        continue;
+      }
+      // A held hint already created its lane engine. It must see these
+      // rows on release, even if the session's first tick is still due.
+      let primed = state.primed;
+      if !primed && !state.engines.contains_key(lane) {
         continue;
       }
       let engine = state.engine(*lane);
       for (key, content) in rows {
-        if let Err(error) = engine.insert_row(key, content) {
+        if let Err(error) = engine.insert_row_quiet(key, content) {
           tracing::debug!(kind = ?error.kind(), "reconcile fan-out row skipped");
         }
+      }
+      if !primed {
+        continue;
       }
       match engine.drive(Drive::LocalChange) {
         Ok(messages) => {
@@ -967,7 +942,7 @@ impl ReconcilePlane {
         }
       }
     }
-    Ok(outbound)
+    outbound
   }
 }
 
@@ -1039,26 +1014,25 @@ fn scan_view(
 
 /// One pass of the per-peer loop: the scanned rows enter every live
 /// peer's engines, a fresh peer is primed and opens its first negotiation
-/// over the full set (the lanes still negotiating elsewhere come back as
-/// holds), and every primed peer drives its local
+/// over the full set (deferring lanes still negotiating elsewhere),
+/// and every primed peer drives its local
 /// changes and prunes the engine rows the store scan superseded or
 /// collected. `basis` and `checkpoint` are the pass's reclaim bases (the
 /// swept predicate's clock and retention window, the tombstone watermark),
-/// the same values the repair set judges against. Returns the outbound
-/// messages and the prime's held root exchanges, which the caller lands
-/// once this state borrow is spent.
+/// the same values the repair set judges against.
 fn drive_peers(
   plane: &mut PlaneState, peers: &[NodeId], rows: &LaneScan, plan: &BTreeSet<LaneId>,
   listed: &LaneListed, basis: &SweptBasis, checkpoint: Option<i64>,
-) -> (Outbound, Vec<(LaneId, NodeId)>) {
+) -> Outbound {
   let mut outbound: Outbound = Vec::new();
-  let mut prime_holds: Vec<(LaneId, NodeId)> = Vec::new();
   for peer in peers {
-    // The per-lane gating computed ahead of the state borrow: which
-    // lanes' root exchanges hold out the rounds of other sessions.
-    let held_prime_lanes: Vec<LaneId> = LaneId::all()
-      .filter(|lane| plane.lane_in_round(*lane, Some(peer)) && plane.hold_room(*lane))
-      .collect();
+    let held_prime_lanes: Vec<LaneId> = if plane.peers.get(peer).is_some_and(|state| state.primed) {
+      Vec::new()
+    } else {
+      LaneId::all()
+        .filter(|lane| plane.defer_root_exchange(*lane, peer))
+        .collect()
+    };
     let state = plane
       .peers
       .entry(peer.clone())
@@ -1093,9 +1067,6 @@ fn drive_peers(
             tracing::debug!(lane = ?lane, kind = ?error.kind(), "reconcile prime failed");
           }
         }
-      }
-      for lane in held_prime_lanes {
-        prime_holds.push((lane, peer.clone()));
       }
     } else {
       // The local-write drive over the scanned lanes: the eager
@@ -1160,7 +1131,7 @@ fn drive_peers(
       }
     }
   }
-  (outbound, prime_holds)
+  outbound
 }
 
 /// The derived-view repair set: engine rows the store scan did not list
@@ -1247,7 +1218,7 @@ fn cadence_window(plane: &mut PlaneState) -> Outbound {
   for peer in window.iter().copied() {
     // The cadence's per-lane gating, computed ahead of the state borrow.
     let held_cadence_lanes: Vec<LaneId> = LaneId::all()
-      .filter(|lane| plane.lane_in_round(*lane, Some(peer)) && plane.hold_room(*lane))
+      .filter(|lane| plane.defer_root_exchange(*lane, peer))
       .collect();
     if let Some(state) = plane.peers.get_mut(peer) {
       state.ticks_since_exchange = 0;
@@ -1274,9 +1245,6 @@ fn cadence_window(plane: &mut PlaneState) -> Outbound {
           }
         }
       }
-    }
-    for lane in held_cadence_lanes {
-      plane.hold_root_exchange(lane, peer.clone());
     }
   }
   outbound
@@ -1389,6 +1357,13 @@ fn reconcile_protocol_tag() -> Option<&'static ProtocolTag> {
     .as_ref()
 }
 
+/// Only a first send may arm the retry slot. A retry can complete after
+/// the tick that retired its slot, so vacancy is not authority to re-arm.
+enum Dispatch {
+  Initial,
+  Retry,
+}
+
 /// Sends one message to one peer: encode, envelope, one bounded body on
 /// the shared pump with the admission-ack discipline. A dispatch
 /// failure is diagnostics only: loss heals at the next root exchange
@@ -1398,6 +1373,7 @@ fn reconcile_protocol_tag() -> Option<&'static ProtocolTag> {
 /// undelivered dispatch is a loss sample.
 fn send_message(
   shared: &Arc<PlaneShared>, runtime: &RuntimeClient, peer: &NodeId, message: Message,
+  dispatch: Dispatch,
 ) {
   let lane = message.lane();
   let rows = match &message {
@@ -1426,7 +1402,8 @@ fn send_message(
   let peer = peer.clone();
   let shared = Arc::clone(shared);
   let is_hint = matches!(message, Message::Hint { .. });
-  let retry_message = (is_hint && rows == 0).then(|| message.clone());
+  let retry_message =
+    (matches!(dispatch, Dispatch::Initial) && is_hint && rows == 0).then_some(message);
   let sent_at = Instant::now();
   tokio::spawn(async move {
     let delivered = match send_payload(&runtime, &entropy, &peer, &protocol, &encoded).await {
@@ -1563,12 +1540,13 @@ mod tests {
       retention::{RESOURCE_REMOVAL_RETENTION, reclaimed, sweep_removed},
       store::{commit_expected_record, read_record},
     },
-    routing::{RouteTable, trace::TRACE_NAMESPACE},
+    routing::RouteTable,
     runtime::RuntimeClient,
     session::stream::{AuthorizationBoundary, SessionTable, test_entry},
     storage::families::namespace,
     sync_common::{decode_plain_sync_envelope, drain_body},
     time::{HostWallClock, now_millis},
+    trigger::TRIGGER_NAMESPACE,
   };
 
   #[test]
@@ -1580,7 +1558,7 @@ mod tests {
       }
     }
     // A namespace outside every lane's key space arms no scan.
-    let unrelated = namespace(TRACE_NAMESPACE).unwrap();
+    let unrelated = namespace(TRIGGER_NAMESPACE).unwrap();
     assert_eq!(lane_of_namespace(&unrelated), None);
   }
 
@@ -1766,27 +1744,14 @@ mod tests {
     );
   }
 
-  /// The poison-row contract, resources arm: the same skip policy with
-  /// the per-writer trust intact: a good record from a trusted writer
-  /// lands, poison rows skip, and the repair shape does not wedge.
+  /// A valid resource row applies without a writer descriptor even when
+  /// another row in the same batch is corrupt.
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn poison_rows_skip_and_good_resource_rows_apply() {
     use crate::resource::ResourceRecord;
 
     let context = context_with_bindings(&[]).await;
     let shared = plane_shared(&context).await;
-    // The writer is trusted: its descriptor is in the local store.
-    let writer = node(57);
-    let descriptor = NodeDescriptor::new(
-      writer.clone(),
-      key(57),
-      vec![Endpoint::parse("wss://writer:9000").unwrap()],
-      1,
-      1,
-    );
-    store_descriptor(context.store(), &SystemEntropy, &descriptor)
-      .await
-      .unwrap();
     let name = ResourceName::parse("example.org/resources/good").unwrap();
     let record = ResourceRecord::new(
       name.clone(),
@@ -1794,7 +1759,7 @@ mod tests {
       ResourceUri::parse("u://good").unwrap(),
       LabelSet::new(),
       1_000,
-      writer,
+      node(57),
       0,
       false,
     )
@@ -2031,6 +1996,221 @@ mod tests {
       .unwrap_or_default()
   }
 
+  fn resource_hint(key: &[u8], content: &[u8]) -> Message {
+    let digest = crate::reconcile::digest::item_digest(key, content).unwrap();
+    Message::Hint {
+      lane: LaneId::Resources,
+      ranges: vec![wire::RangeFingerprint {
+        start: digest,
+        end: digest,
+        count: 1,
+        xor: digest,
+      }],
+      rows: Vec::new(),
+    }
+  }
+
+  fn resource_done() -> Message {
+    Message::Done {
+      lane: LaneId::Resources,
+      round_token: 0,
+    }
+  }
+
+  fn negotiate_resources(
+    plane: &super::ReconcilePlane, peer: u64, message: Message,
+  ) -> super::Outbound {
+    let rows = super::carried_rows(&message);
+    plane
+      .negotiate(&LaneId::Resources, &node(peer), message, &rows)
+      .unwrap()
+      .unwrap()
+  }
+
+  #[tokio::test]
+  async fn held_hints_recheck_the_lane_and_compare_against_the_completed_pull() {
+    for primed in [false, true] {
+      check_held_hints_after_pull(primed).await;
+    }
+  }
+
+  async fn check_held_hints_after_pull(primed: bool) {
+    let context = context_with_bindings(&[101, 102]).await;
+    let shared = plane_shared(&context).await;
+    let plane = super::ReconcilePlane {
+      shared: Arc::clone(&shared),
+    };
+    let lane = LaneId::Resources;
+    if primed {
+      for peer in 1..=3 {
+        let mut state = super::PeerState::fresh();
+        state.primed = true;
+        shared.lock().unwrap().peers.insert(node(peer), state);
+      }
+    }
+    let hint = resource_hint(b"key", b"value");
+    let opening = negotiate_resources(&plane, 1, resource_hint(b"other", b"row"));
+    assert!(matches!(opening.as_slice(), [(_, Message::Need { .. })]));
+    for peer in [2, 3] {
+      assert!(negotiate_resources(&plane, peer, hint.clone()).is_empty());
+    }
+    let release = negotiate_resources(&plane, 1, resource_done());
+    assert!(
+      matches!(release.as_slice(), [(peer, Message::Need { .. })] if *peer == node(2)),
+      "only the first held peer may start pulling: {release:?}"
+    );
+    assert_eq!(shared.lock().unwrap().held_hints[&lane].len(), 1);
+    let row = wire::Row {
+      key: b"key".to_vec(),
+      content: b"value".to_vec(),
+    };
+    let settled = negotiate_resources(
+      &plane,
+      2,
+      Message::Rows {
+        lane,
+        rows: vec![row],
+      },
+    );
+    assert!(
+      !settled
+        .iter()
+        .any(|(_, message)| matches!(message, Message::Need { .. } | Message::Offer { .. })),
+      "a sibling must see the completed pull even before prime (primed={primed}): {settled:?}"
+    );
+    if !primed {
+      assert!(
+        !settled
+          .iter()
+          .any(|(_, message)| matches!(message, Message::Hint { .. }))
+      );
+    }
+    assert!(!shared.lock().unwrap().lane_in_round(lane, None));
+    assert!(!shared.lock().unwrap().held_hints.contains_key(&lane));
+    assert_eq!(engine_rows(&shared, &node(3), lane).len(), 1);
+  }
+
+  #[tokio::test]
+  async fn full_hint_hold_still_applies_rows_and_answers_requests_without_opening_a_round() {
+    let context = context_with_bindings(&[101, 102]).await;
+    let shared = plane_shared(&context).await;
+    let (_, runtime) = live_peer(&shared);
+    let plane = super::ReconcilePlane {
+      shared: Arc::clone(&shared),
+    };
+    let lane = LaneId::Resources;
+    negotiate_resources(&plane, 1, resource_hint(b"other", b"row"));
+    for _ in 0..super::HELD_HINTS_PER_LANE {
+      negotiate_resources(&plane, 2, resource_hint(b"held", b"row"));
+    }
+    let name = ResourceName::parse("radiata.woooo.tech/resources/held").unwrap();
+    let (key, content) = resource_row(&name, 101, now_millis(), false);
+    let row = wire::Row { key, content };
+    let mut overflow = resource_hint(b"missing", b"row");
+    if let Message::Hint { rows, .. } = &mut overflow {
+      rows.push(row.clone());
+    }
+    plane.deliver(&runtime, &node(3), overflow).await.unwrap();
+    assert!(read_record(context.store(), &name).await.unwrap().is_some());
+    let answer = negotiate_resources(
+      &plane,
+      3,
+      Message::Need {
+        lane,
+        bounds: vec![wire::DigestRange {
+          start: 0,
+          end: u64::MAX,
+        }],
+      },
+    );
+    assert!(matches!(answer.as_slice(), [(_, Message::Rows { rows, .. })] if rows == &[row]));
+    {
+      let guard = shared.lock().unwrap();
+      assert_eq!(guard.held_hints[&lane].len(), super::HELD_HINTS_PER_LANE);
+      assert!(!guard.lane_in_round(lane, Some(&node(1))));
+    }
+    // Once the held work settles, a fresh notice for the dropped range
+    // can immediately initiate its own pull.
+    let release = negotiate_resources(&plane, 1, resource_done());
+    assert!(matches!(release.as_slice(), [(peer, Message::Need { .. })] if *peer == node(2)));
+    let held = wire::Row {
+      key: b"held".to_vec(),
+      content: b"row".to_vec(),
+    };
+    negotiate_resources(
+      &plane,
+      2,
+      Message::Rows {
+        lane,
+        rows: vec![held],
+      },
+    );
+    assert!(!shared.lock().unwrap().held_hints.contains_key(&lane));
+    let resumed = negotiate_resources(&plane, 3, resource_hint(b"missing", b"row"));
+    assert!(matches!(resumed.as_slice(), [(peer, Message::Need { .. })] if *peer == node(3)));
+  }
+
+  #[tokio::test]
+  async fn held_roots_are_bounded_at_prime_and_cadence_and_release_one_round_at_a_time() {
+    let context = context_with_bindings(&[101, 102]).await;
+    let shared = plane_shared(&context).await;
+    let plane = super::ReconcilePlane {
+      shared: Arc::clone(&shared),
+    };
+    let lane = LaneId::Resources;
+    let (_, runtime) = live_peer(&shared);
+    let overflow = super::HELD_HINTS_PER_LANE as u64 + 1;
+    for peer in 1..=overflow {
+      let (entry, _rx) = test_entry(shared.entropy.as_ref());
+      shared.sessions.lock().unwrap().insert(node(peer), entry);
+      // Leave a known divergence for each deferred ROOT drive.
+      negotiate_resources(
+        &plane,
+        peer,
+        Message::Root {
+          lane,
+          count: 1,
+          xor: peer,
+        },
+      );
+      negotiate_resources(&plane, peer, resource_done());
+    }
+    // The priming re-drive must still see a divergent peer root, so its
+    // own round remains open through the tick's drain.
+    negotiate_resources(
+      &plane,
+      900,
+      Message::Root {
+        lane,
+        count: 1,
+        xor: 900,
+      },
+    );
+    plane.tick(&runtime).await.unwrap();
+    {
+      let mut guard = shared.lock().unwrap();
+      assert_eq!(guard.held_roots[&lane].len(), super::HELD_HINTS_PER_LANE);
+      guard
+        .peers
+        .get_mut(&node(overflow))
+        .unwrap()
+        .ticks_since_exchange = super::DETECTION_CADENCE_TICKS;
+      let cadence = super::cadence_window(&mut guard);
+      assert!(!cadence.iter().any(|(_, message)| message.lane() == lane));
+      assert!(!guard.lane_in_round(lane, Some(&node(900))));
+    }
+    for peer in [900, 1] {
+      let release = negotiate_resources(&plane, peer, resource_done());
+      assert_eq!(
+        release
+          .iter()
+          .filter(|(_, message)| matches!(message, Message::Need { .. }))
+          .count(),
+        1
+      );
+    }
+  }
+
   /// The hint-retry budget exhausts. A weak link's pending hint
   /// spends its attempts one backoff at a time, the exhausted slot
   /// drops (the detection cadence is the backstop), and the budget
@@ -2038,19 +2218,33 @@ mod tests {
   /// failing session cannot loop forever.
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn the_hint_retry_budget_exhausts_to_the_cadence() {
+    for last_fails_late in [true, false] {
+      check_retry_completion_order(last_fails_late).await;
+    }
+  }
+
+  async fn check_retry_completion_order(last_fails_late: bool) {
     let context = context_with_bindings(&[101, 102]).await;
     let shared = plane_shared(&context).await;
-    let (peer, runtime) = live_peer(&shared);
+    let peer = node(900);
+    let (entry, _rx) = test_entry(shared.entropy.as_ref());
+    shared.sessions.lock().unwrap().insert(peer.clone(), entry);
+    let (packet_tx, mut packet_rx) = tokio::sync::mpsc::channel(8);
+    let routes: RouteTable = Arc::new(Mutex::new(BTreeMap::new()));
+    let runtime = RuntimeClient::routing_only(packet_tx, routes);
     let plane = super::ReconcilePlane {
       shared: Arc::clone(&shared),
     };
     {
       let mut guard = shared.state.lock().unwrap();
+      // Start after prime so only the controlled hints affect the profile.
+      guard.install_epoch = context.store().dirty_namespaces_since(0).epoch;
       let state = guard
         .peers
         .entry(peer.clone())
         .or_insert_with(super::PeerState::fresh);
-      // A weak link (sustained loss) with one retry attempt left.
+      state.primed = true;
+      // A weak link (sustained loss) with two retry attempts left.
       for _ in 0..12 {
         state.profile.observe(None);
       }
@@ -2074,6 +2268,26 @@ mod tests {
         "the due retry spent one attempt and kept its remaining budget"
       );
     }
+    // Dropping the admission sender fails a dispatch. Wait for its profile
+    // sample so the assertion observes completion, not just submission.
+    let fail = async |request| {
+      let loss = shared.lock().unwrap().peers[&peer].profile.loss_ewma;
+      drop(request);
+      tokio::time::timeout(Duration::from_secs(5), async {
+        while shared.lock().unwrap().peers[&peer].profile.loss_ewma == loss {
+          tokio::task::yield_now().await;
+        }
+      })
+      .await
+      .unwrap();
+    };
+    let mut receive = async || {
+      tokio::time::timeout(Duration::from_secs(5), packet_rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    let first = receive().await;
     // The unexpired 4-tick backoff holds the slot: ticks 2-4 neither
     // spend nor drop it, and an unexpired retry keeps its message and
     // its remaining budget until the due tick.
@@ -2089,10 +2303,15 @@ mod tests {
         "the unexpired backoff kept the retry slot with its budget"
       );
     }
-    // Burn the last attempt at its due tick (tick 5), then the next
-    // tick drops the exhausted slot; a further tick never resurrects
-    // it.
+    // Fail one retry before the spent slot drops, the other after it.
     plane.tick(&runtime).await.unwrap();
+    let last = receive().await;
+    let (early, late) = if last_fails_late {
+      (first, last)
+    } else {
+      (last, first)
+    };
+    fail(early).await;
     plane.tick(&runtime).await.unwrap();
     {
       let guard = shared.state.lock().unwrap();
@@ -2102,15 +2321,24 @@ mod tests {
         "the exhausted retry slot dropped to the detection cadence"
       );
     }
-    plane.tick(&runtime).await.unwrap();
-    {
-      let guard = shared.state.lock().unwrap();
-      let state = guard.peers.get(&peer).unwrap();
-      assert!(
-        state.hint_retry.is_none(),
-        "a spent budget never re-arms on its own"
-      );
-    }
+    fail(late).await;
+    assert!(
+      shared.lock().unwrap().peers[&peer].hint_retry.is_none(),
+      "a late retry failure must not start another budget"
+    );
+
+    // A new first send, even of the same summary, may start a new budget.
+    let fresh = Message::Hint {
+      lane: LaneId::Trust,
+      ranges: Vec::new(),
+      rows: Vec::new(),
+    };
+    super::send_message(&shared, &runtime, &peer, fresh, super::Dispatch::Initial);
+    fail(receive().await).await;
+    let guard = shared.lock().unwrap();
+    let pending = guard.peers[&peer].hint_retry.as_ref().unwrap();
+    assert_eq!(pending.attempts_left, super::HINT_RETRY_MAX);
+    assert_eq!(pending.resume_at_tick, guard.tick_count + 1);
   }
 
   /// Counts the hint re-sends the recording sink holds: a bare hint
@@ -2335,7 +2563,7 @@ mod tests {
       state.repair_pending.insert(LaneId::Trust);
     }
     // Only the outstanding repair makes this unrelated write relevant.
-    store.note_local_write_tag(TRACE_NAMESPACE);
+    store.note_local_write_tag(TRIGGER_NAMESPACE);
     let namespace = namespace(CHECKPOINT_NAMESPACE).unwrap();
     inject_enveloped_entry(&reference, &namespace, &checkpoint_key(), vec![0xFF]);
     assert!(plane.tick(&runtime).await.is_err());
@@ -2551,17 +2779,6 @@ mod tests {
       shared: Arc::clone(&shared),
     };
     // A removal record committed directly into the store.
-    let writer = node(701);
-    let descriptor = NodeDescriptor::new(
-      writer.clone(),
-      key(701),
-      vec![Endpoint::parse("wss://127.0.0.1:3").unwrap()],
-      1,
-      1,
-    );
-    store_descriptor(context.store(), &SystemEntropy, &descriptor)
-      .await
-      .unwrap();
     let name = ResourceName::parse("radiata.woooo.tech/resources/swept").unwrap();
     let removal = ResourceRecord::new(
       name.clone(),
@@ -2569,7 +2786,7 @@ mod tests {
       ResourceUri::parse("file:///swept").unwrap(),
       LabelSet::new(),
       1_000,
-      writer,
+      node(701),
       1,
       true,
     )
@@ -2647,21 +2864,6 @@ mod tests {
     );
   }
 
-  /// Stores one writer's descriptor so the resources lane sees the
-  /// writer as a known member of the mesh.
-  async fn trusted_resource_writer(context: &Arc<LocalIdentityContext>, value: u64) {
-    let descriptor = NodeDescriptor::new(
-      node(value),
-      key(value),
-      vec![Endpoint::parse("wss://127.0.0.1:3").unwrap()],
-      1,
-      1,
-    );
-    store_descriptor(context.store(), &SystemEntropy, &descriptor)
-      .await
-      .unwrap();
-  }
-
   /// One resources-lane record row for `name`: the row shape
   /// `(key, content)` exactly as a peer's ROWS message carries it.
   fn resource_row(
@@ -2696,7 +2898,6 @@ mod tests {
     let mut events = shared
       .events
       .subscribe::<ResourceChanged>(EventOptions::new());
-    trusted_resource_writer(&context, 761).await;
     let name = ResourceName::parse("radiata.woooo.tech/resources/remote-event").unwrap();
     let fresh = now_millis();
     let (row_key, live) = resource_row(&name, 761, fresh - 1_000, false);
@@ -2809,7 +3010,6 @@ mod tests {
       (Duration::from_secs(60 * 60), false),
     ] {
       let context = context_with_bindings(&[101, 102]).await;
-      trusted_resource_writer(&context, 731).await;
       let shared = plane_shared_with_retention(&context, retention).await;
       let (peer, runtime) = live_peer(&shared);
       let plane = super::ReconcilePlane {
@@ -2851,7 +3051,6 @@ mod tests {
     let plane = super::ReconcilePlane {
       shared: Arc::clone(&shared),
     };
-    trusted_resource_writer(&context, 731).await;
     let name = ResourceName::parse("radiata.woooo.tech/resources/unseen-removal-first").unwrap();
     let fresh = now_millis();
     let (removal_key, removal) = resource_row(&name, 731, fresh, true);
@@ -2933,7 +3132,6 @@ mod tests {
     let plane = super::ReconcilePlane {
       shared: Arc::clone(&shared),
     };
-    trusted_resource_writer(&context, 741).await;
     let name = ResourceName::parse("radiata.woooo.tech/resources/unseen-live-first").unwrap();
     let fresh = now_millis();
     let (row_key, older_live) = resource_row(&name, 741, fresh - 60_000, false);
@@ -2999,7 +3197,6 @@ mod tests {
     let plane = super::ReconcilePlane {
       shared: Arc::clone(&shared),
     };
-    trusted_resource_writer(&context, 751).await;
     let name = ResourceName::parse("radiata.woooo.tech/resources/expired-unseen").unwrap();
     let (row_key, expired) = resource_row(&name, 751, 1_000, true);
     plane

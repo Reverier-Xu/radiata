@@ -311,10 +311,14 @@ enum FinalRemovalAction {
   RetentionCandidate,
 }
 
-pub(super) struct GroupedReceiptChange {
-  target: Option<ReceiptIdentity>,
-  remove: bool,
-  tokens: Vec<ReceiptReferenceToken>,
+impl ReceiptReferenceChange {
+  fn tokens(&self) -> &[ReceiptReferenceToken] {
+    match self {
+      Self::AddSelf(tokens) | Self::Remove { tokens, .. } => tokens,
+      #[cfg(test)]
+      Self::Add { tokens, .. } => tokens,
+    }
+  }
 }
 
 /// The direct reference-commit classification (test-only: production
@@ -1087,56 +1091,38 @@ enum LiveMarker {
   Forgotten,
 }
 
-pub(super) fn group_receipt_changes(
-  self_id: &TransactionId, changes: Vec<ReceiptReferenceChange>,
-) -> crate::Result<Vec<GroupedReceiptChange>> {
-  let mut groups: Vec<GroupedReceiptChange> = Vec::new();
-  groups
-    .try_reserve_exact(changes.len())
-    .map_err(|_| Error::resource_exhausted("receipt reference change"))?;
-  let mut tokens_seen: BTreeSet<Digest> = BTreeSet::new();
+/// Each change already groups one target's tokens. Validate the whole
+/// batch before the first snapshot read, preserving input order and kind.
+fn validate_receipt_changes(
+  self_id: &TransactionId, changes: &[ReceiptReferenceChange],
+) -> crate::Result<()> {
+  let mut targets_seen = BTreeSet::new();
+  let mut tokens_seen = BTreeSet::new();
   for change in changes {
-    let (target, remove, tokens) = match change {
-      ReceiptReferenceChange::AddSelf(tokens) => (None, false, tokens),
-      #[cfg(test)]
-      ReceiptReferenceChange::Add { target, tokens } => (Some(target), false, tokens),
-      ReceiptReferenceChange::Remove { target, tokens } => (Some(target), true, tokens),
-    };
-    if tokens.is_empty() {
+    if change.tokens().is_empty() {
       return Err(Error::invalid_input("receipt reference change tokens"));
     }
-    for token in &tokens {
-      if !tokens_seen.insert(token.0.clone()) {
+    for token in change.tokens() {
+      if !tokens_seen.insert(&token.0) {
         return Err(Error::invalid_input("receipt reference change token"));
       }
     }
-    let target = match target {
-      Some(target) if target.transaction() == self_id => None,
-      target => target,
+    let target = match change {
+      ReceiptReferenceChange::AddSelf(_) => self_id,
+      #[cfg(test)]
+      ReceiptReferenceChange::Add { target, .. } => target.transaction(),
+      ReceiptReferenceChange::Remove { target, .. } => {
+        if target.transaction() == self_id {
+          return Err(Error::invalid_input("receipt reference change target"));
+        }
+        target.transaction()
+      }
     };
-    if target.is_none() && remove {
+    if !targets_seen.insert(target) {
       return Err(Error::invalid_input("receipt reference change target"));
     }
-    let target_id = target
-      .as_ref()
-      .map_or(self_id, ReceiptIdentity::transaction);
-    let duplicate = groups.iter().any(|group: &GroupedReceiptChange| {
-      group
-        .target
-        .as_ref()
-        .map_or(self_id, ReceiptIdentity::transaction)
-        == target_id
-    });
-    if duplicate {
-      return Err(Error::invalid_input("receipt reference change target"));
-    }
-    groups.push(GroupedReceiptChange {
-      target,
-      remove,
-      tokens,
-    });
   }
-  Ok(groups)
+  Ok(())
 }
 
 /// Builds one grouped change's final operations. Only reachable within
@@ -1144,19 +1130,19 @@ pub(super) fn group_receipt_changes(
 /// [`FinalRemovalAction`] disposition stays module-private.
 async fn build_receipt_change_operations(
   snapshot: &dyn StoreSnapshot, namespace: &StoreNamespace, self_id: &TransactionId,
-  group: &GroupedReceiptChange, removal: FinalRemovalAction,
+  change: &ReceiptReferenceChange, removal: FinalRemovalAction,
 ) -> crate::Result<Vec<StoreOperation>> {
-  let additional = u64::try_from(group.tokens.len())
+  let tokens = change.tokens();
+  let additional = u64::try_from(tokens.len())
     .map_err(|_| Error::resource_exhausted("receipt reference count"))?;
-  let Some(target) = &group.target else {
-    return build_self_reference_operations(
-      snapshot,
-      namespace,
-      self_id,
-      &group.tokens,
-      additional,
-    )
-    .await;
+  let target = match change {
+    ReceiptReferenceChange::Remove { target, .. } => target,
+    #[cfg(test)]
+    ReceiptReferenceChange::Add { target, .. } if target.transaction() != self_id => target,
+    _ => {
+      return build_self_reference_operations(snapshot, namespace, self_id, tokens, additional)
+        .await;
+    }
   };
   let active_marker = match verify_live_marker(snapshot, namespace, target.transaction()).await? {
     LiveMarker::Active(marker) => marker,
@@ -1174,9 +1160,9 @@ async fn build_receipt_change_operations(
   let anchor = snapshot.get(namespace, &anchor_key).await?;
   let mut edges = Vec::new();
   edges
-    .try_reserve_exact(group.tokens.len())
+    .try_reserve_exact(tokens.len())
     .map_err(|_| Error::resource_exhausted("receipt reference change"))?;
-  for token in &group.tokens {
+  for token in tokens {
     edges.push(
       snapshot
         .get(namespace, &reference_edge_key(target.transaction(), token)?)
@@ -1193,125 +1179,124 @@ async fn build_receipt_change_operations(
   .await?;
 
   let mut operations = Vec::new();
-  if group.remove {
-    for edge in &edges {
-      if edge.is_none() {
-        return Err(Error::conflict("receipt reference token"));
-      }
-    }
-    let head = head.ok_or_else(|| super::storage_corrupt(ProviderErrorContext::StorageSnapshot))?;
-    let remaining = count
-      .checked_sub(additional)
-      .ok_or_else(|| super::storage_corrupt(ProviderErrorContext::StorageSnapshot))?;
-    let final_removal = remaining == 0;
+  #[cfg(test)]
+  if matches!(change, ReceiptReferenceChange::Add { .. }) {
+    let next = count
+      .checked_add(additional)
+      .ok_or_else(|| Error::resource_exhausted("receipt reference count"))?;
     operations
-      .try_reserve_exact(
-        group.tokens.len()
-          + 1
-          + usize::from(final_removal)
-          + usize::from(final_removal && matches!(removal, FinalRemovalAction::ForgetInline)),
-      )
+      .try_reserve_exact(1 + tokens.len() + usize::from(anchor.is_some()))
       .map_err(|_| Error::resource_exhausted("receipt reference change"))?;
-    for (token, edge) in group.tokens.iter().zip(&edges) {
-      let Some(edge) = edge else {
+    let head_expectation = match &head {
+      Some(value) => StoreExpectation::Exact(value.digest().clone()),
+      None => StoreExpectation::Absent,
+    };
+    operations.push(StoreOperation::Put {
+      namespace: namespace.clone(),
+      key: head_key,
+      expected: head_expectation,
+      value: encode_reference_count(next),
+    });
+    for (token, edge) in tokens.iter().zip(&edges) {
+      if edge.is_some() {
         return Err(Error::conflict("receipt reference token"));
-      };
-      operations.push(StoreOperation::Delete {
-        namespace: namespace.clone(),
-        key: reference_edge_key(target.transaction(), token)?,
-        expected: edge.digest().clone(),
-      });
-    }
-    if final_removal {
-      operations.push(StoreOperation::Delete {
-        namespace: namespace.clone(),
-        key: head_key,
-        expected: head.digest().clone(),
-      });
-      match removal {
-        FinalRemovalAction::ForgetInline => {
-          // The receipt just lost its last reference inside a
-          // deterministic completion, so the same transaction drives the
-          // cleanup state machine's forget arm: the permanent used-ID
-          // marker flips to forgotten (the transaction id stays
-          // reserved forever) and the provider receipt row is dropped,
-          // leaving no retention work for the background sweep. The
-          // reference audit already proved no anchor exists (a
-          // referenced receipt never carries one), so this forget arm
-          // needs no anchor step.
-          operations.push(StoreOperation::Put {
-            namespace: namespace.clone(),
-            key: used_id_key(target.transaction())?,
-            expected: StoreExpectation::Exact(active_marker.digest().clone()),
-            value: marker_value(FORGOTTEN_MARKER_VALUE),
-          });
-          operations.push(StoreOperation::ForgetReceipt {
-            transaction: target.transaction().clone(),
-            expected_operation_digest: target.operation_digest().clone(),
-          });
-        }
-        FinalRemovalAction::RetentionCandidate => {
-          // The interrupted-flow resolution cannot know the receipt's
-          // fate from durable evidence, so nothing durable but the
-          // receipt's own provider row names its operation digest any
-          // more. The same transaction writes the retention candidate
-          // that carries it (see [`RETENTION_CANDIDATE_TAG`]); the
-          // eligibility sweep drives the receipt through the cleanup
-          // state machine and consumes the marker again, so it never
-          // accumulates. The marker is not an anchor: a receipt that
-          // still carried a reference never reaches this branch.
-          operations.push(StoreOperation::Put {
-            namespace: namespace.clone(),
-            key: retention_candidate_key(target.transaction())?,
-            expected: StoreExpectation::Absent,
-            value: candidate_value(target.operation_digest()),
-          });
-        }
       }
-    } else {
       operations.push(StoreOperation::Put {
         namespace: namespace.clone(),
-        key: head_key,
-        expected: StoreExpectation::Exact(head.digest().clone()),
-        value: encode_reference_count(remaining),
+        key: reference_edge_key(target.transaction(), token)?,
+        expected: StoreExpectation::Absent,
+        value: StoreValue::new(Arc::from([])),
+      });
+    }
+    if let Some(anchor) = anchor {
+      decode_anchor_value(anchor.as_bytes())?;
+      operations.push(StoreOperation::Delete {
+        namespace: namespace.clone(),
+        key: anchor_key,
+        expected: anchor.digest().clone(),
       });
     }
     return Ok(operations);
   }
 
-  let next = count
-    .checked_add(additional)
-    .ok_or_else(|| Error::resource_exhausted("receipt reference count"))?;
-  operations
-    .try_reserve_exact(1 + group.tokens.len() + usize::from(anchor.is_some()))
-    .map_err(|_| Error::resource_exhausted("receipt reference change"))?;
-  let head_expectation = match &head {
-    Some(value) => StoreExpectation::Exact(value.digest().clone()),
-    None => StoreExpectation::Absent,
-  };
-  operations.push(StoreOperation::Put {
-    namespace: namespace.clone(),
-    key: head_key,
-    expected: head_expectation,
-    value: encode_reference_count(next),
-  });
-  for (token, edge) in group.tokens.iter().zip(&edges) {
-    if edge.is_some() {
-      return Err(Error::conflict("receipt reference token"));
-    }
-    operations.push(StoreOperation::Put {
-      namespace: namespace.clone(),
-      key: reference_edge_key(target.transaction(), token)?,
-      expected: StoreExpectation::Absent,
-      value: StoreValue::new(Arc::from([])),
-    });
+  if edges.iter().any(Option::is_none) {
+    return Err(Error::conflict("receipt reference token"));
   }
-  if let Some(anchor) = anchor {
-    decode_anchor_value(anchor.as_bytes())?;
+  let head = head.ok_or_else(|| super::storage_corrupt(ProviderErrorContext::StorageSnapshot))?;
+  let remaining = count
+    .checked_sub(additional)
+    .ok_or_else(|| super::storage_corrupt(ProviderErrorContext::StorageSnapshot))?;
+  let final_removal = remaining == 0;
+  operations
+    .try_reserve_exact(
+      tokens.len()
+        + 1
+        + usize::from(final_removal)
+        + usize::from(final_removal && matches!(removal, FinalRemovalAction::ForgetInline)),
+    )
+    .map_err(|_| Error::resource_exhausted("receipt reference change"))?;
+  for (token, edge) in tokens.iter().zip(&edges) {
+    let Some(edge) = edge else {
+      return Err(Error::conflict("receipt reference token"));
+    };
     operations.push(StoreOperation::Delete {
       namespace: namespace.clone(),
-      key: anchor_key,
-      expected: anchor.digest().clone(),
+      key: reference_edge_key(target.transaction(), token)?,
+      expected: edge.digest().clone(),
+    });
+  }
+  if final_removal {
+    operations.push(StoreOperation::Delete {
+      namespace: namespace.clone(),
+      key: head_key,
+      expected: head.digest().clone(),
+    });
+    match removal {
+      FinalRemovalAction::ForgetInline => {
+        // The receipt just lost its last reference inside a
+        // deterministic completion, so the same transaction drives the
+        // cleanup state machine's forget arm: the permanent used-ID
+        // marker flips to forgotten (the transaction id stays
+        // reserved forever) and the provider receipt row is dropped,
+        // leaving no retention work for the background sweep. The
+        // reference audit already proved no anchor exists (a
+        // referenced receipt never carries one), so this forget arm
+        // needs no anchor step.
+        operations.push(StoreOperation::Put {
+          namespace: namespace.clone(),
+          key: used_id_key(target.transaction())?,
+          expected: StoreExpectation::Exact(active_marker.digest().clone()),
+          value: marker_value(FORGOTTEN_MARKER_VALUE),
+        });
+        operations.push(StoreOperation::ForgetReceipt {
+          transaction: target.transaction().clone(),
+          expected_operation_digest: target.operation_digest().clone(),
+        });
+      }
+      FinalRemovalAction::RetentionCandidate => {
+        // The interrupted-flow resolution cannot know the receipt's
+        // fate from durable evidence, so nothing durable but the
+        // receipt's own provider row names its operation digest any
+        // more. The same transaction writes the retention candidate
+        // that carries it (see [`RETENTION_CANDIDATE_TAG`]); the
+        // eligibility sweep drives the receipt through the cleanup
+        // state machine and consumes the marker again, so it never
+        // accumulates. The marker is not an anchor: a receipt that
+        // still carried a reference never reaches this branch.
+        operations.push(StoreOperation::Put {
+          namespace: namespace.clone(),
+          key: retention_candidate_key(target.transaction())?,
+          expected: StoreExpectation::Absent,
+          value: candidate_value(target.operation_digest()),
+        });
+      }
+    }
+  } else {
+    operations.push(StoreOperation::Put {
+      namespace: namespace.clone(),
+      key: head_key,
+      expected: StoreExpectation::Exact(head.digest().clone()),
+      value: encode_reference_count(remaining),
     });
   }
   Ok(operations)
@@ -1348,10 +1333,10 @@ async fn expand_receipt_change_operations(
   changes: Vec<ReceiptReferenceChange>, removal: FinalRemovalAction,
   operations: &mut Vec<StoreOperation>,
 ) -> crate::Result<()> {
-  let groups = group_receipt_changes(self_id, changes)?;
-  for group in &groups {
+  validate_receipt_changes(self_id, &changes)?;
+  for change in &changes {
     let built =
-      build_receipt_change_operations(snapshot, namespace, self_id, group, removal).await?;
+      build_receipt_change_operations(snapshot, namespace, self_id, change, removal).await?;
     operations
       .try_reserve_exact(built.len())
       .map_err(|_| Error::resource_exhausted("metadata storage transaction"))?;

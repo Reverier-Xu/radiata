@@ -1,18 +1,7 @@
-//! Bounded resource-metadata pages for ordinary anti-entropy repair.
-//!
-//! One page carries a bounded list of whole records plus a continuation
-//! cursor, so population-sized catalogs stream without ever materializing
-//! the full catalog. The test emit pages the local store from a cursor;
-//! application validates each record's digest at decode (the row is
-//! trusted through the authenticated session that delivered it, exactly
-//! as member descriptors are, so there is no per-record signature to
-//! check) and then installs it through the conditional register commit:
-//! losing permutations stay harmless and duplicates are idempotent, so
-//! duplicate, reordered, truncated, and changing pages all converge to one
-//! stable winner set.
+//! Bounded resource apply batches. Only convergence tests page a store
+//! by cursor; production receives decoded rows from the reconcile lane.
 
 use super::ResourceRecord;
-use crate::Result;
 
 /// The resource page schema in the built-in registry.
 #[cfg(test)]
@@ -22,33 +11,8 @@ pub(crate) const RESOURCE_PAGE_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/res
 /// of being truncated.
 pub(crate) use crate::paging::PAGE_MAX_ITEMS as MAX_PAGE_RECORDS;
 
-/// One bounded page of resource records plus a continuation cursor.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ResourcePage {
-  records: Vec<ResourceRecord>,
-  cursor: Option<Vec<u8>>,
-}
-
-impl ResourcePage {
-  pub(crate) fn new(records: Vec<ResourceRecord>, cursor: Option<Vec<u8>>) -> Result<Self> {
-    crate::paging::check_page_shape(records.len(), MAX_PAGE_RECORDS, &cursor, "resource page")?;
-    Ok(Self { records, cursor })
-  }
-
-  pub(crate) fn records(&self) -> &[ResourceRecord] {
-    &self.records
-  }
-
-  #[cfg(test)]
-  pub(crate) fn cursor(&self) -> Option<&[u8]> {
-    self.cursor.as_deref()
-  }
-}
-
-/// The anti-entropy driver for resource pages: pages the local register
-/// from a cursor and applies received pages under strict validation.
 pub(crate) mod sync {
-  use super::{ResourcePage, ResourceRecord};
+  use super::ResourceRecord;
   use crate::{Result, api::Entropy, storage::MetadataStore};
 
   /// The unfiltered page emit for the convergence tests: one page
@@ -59,33 +23,18 @@ pub(crate) mod sync {
   #[cfg(test)]
   pub(crate) async fn emit_test_page(
     store: &MetadataStore, cursor: Option<&[u8]>, limit: usize,
-  ) -> Result<ResourcePage> {
+  ) -> Result<crate::paging::Paged<ResourceRecord>> {
     let namespace = super::super::store::namespace()?;
     let snapshot = store.snapshot().await?;
-    let mut scan = snapshot.scan_from(&namespace, &[], cursor).await?;
-    let mut records = Vec::new();
-    let mut last: Option<Vec<u8>> = None;
-    let mut exhausted = true;
-    while let Some(entry) = scan.next().await? {
-      if let Ok(record) = super::super::store::decode_stored_row(entry.value().as_bytes()) {
-        if records.len() >= limit.clamp(1, super::MAX_PAGE_RECORDS) {
-          exhausted = false;
-          break;
-        }
-        records.push(record);
-      }
-      last = Some(entry.key().as_bytes().to_vec());
-    }
-    let cursor = if exhausted { None } else { last };
-    ResourcePage::new(records, cursor)
-  }
-
-  /// The outcome of one received page's apply: the committed records, in
-  /// commit order. The caller reports each one as a peer-converged
-  /// resource change.
-  pub(crate) struct PageApply {
-    /// The committed records, in commit order.
-    pub(crate) installed: Vec<ResourceRecord>,
+    crate::paging::scan_paged(
+      snapshot.as_ref(),
+      &namespace,
+      &[],
+      cursor,
+      limit.clamp(1, super::MAX_PAGE_RECORDS),
+      |_, value| Ok(super::super::store::decode_stored_row(value).ok()),
+    )
+    .await
   }
 
   /// Applies one received page over the running node's metadata store and
@@ -97,15 +46,12 @@ pub(crate) mod sync {
   /// signature to check and no writer descriptor to resolve. Installation
   /// goes through the conditional register commit, so stale, duplicated,
   /// and losing permutations cannot replace a greater stored winner.
-  pub(crate) async fn apply_page(
-    store: &MetadataStore, entropy: &dyn Entropy, page: &ResourcePage,
-  ) -> Result<PageApply> {
-    // One batched register commit for the whole page: it lands in a
-    // single durable transaction, so the page commits under one permit
-    // hold and one fsync-bound commit.
-    let records: Vec<&ResourceRecord> = page.records().iter().collect();
-    let installed = super::super::store::commit_page_batch(store, entropy, &records).await?;
-    Ok(PageApply { installed })
+  pub(crate) async fn apply_page<'a>(
+    store: &MetadataStore, entropy: &dyn Entropy,
+    records: impl ExactSizeIterator<Item = &'a ResourceRecord>,
+  ) -> Result<Vec<ResourceRecord>> {
+    crate::paging::check_page_shape(records.len(), super::MAX_PAGE_RECORDS, "resource page")?;
+    super::super::store::commit_page_batch(store, entropy, records).await
   }
 }
 
@@ -113,7 +59,7 @@ pub(crate) mod sync {
 mod tests {
   use std::sync::Arc;
 
-  use super::{ResourcePage, ResourceRecord, sync};
+  use super::{ResourceRecord, sync};
   use crate::{
     LabelKey, LabelSet, LabelValue, NodeId, api::SystemEntropy, provider::StorageFactory,
     resource::ResourceName, storage::MetadataStore,
@@ -167,8 +113,9 @@ mod tests {
     (factory, store)
   }
 
-  #[test]
-  fn resource_page_enforces_capacity() {
+  #[tokio::test]
+  async fn resource_page_enforces_capacity() {
+    let (_factory, store) = open_store().await;
     let mut records: Vec<_> = (1..=super::MAX_PAGE_RECORDS)
       .map(|seed| {
         record(
@@ -179,10 +126,29 @@ mod tests {
         )
       })
       .collect();
-    ResourcePage::new(records.clone(), Some(vec![1])).unwrap();
+    let installed = sync::apply_page(&store, &SystemEntropy, records.iter())
+      .await
+      .unwrap();
+    assert_eq!(installed, records);
     records.push(record(&name(0), 1_000, &writer(), "u://x"));
-    let error = ResourcePage::new(records, None).unwrap_err();
+    let error = sync::apply_page(&store, &SystemEntropy, records.iter())
+      .await
+      .unwrap_err();
     assert_eq!(error.kind(), crate::ErrorKind::ResourceExhausted);
+    assert_eq!(read_current(&store, &name(0)).await, None);
+  }
+
+  #[tokio::test]
+  async fn same_key_winners_commit_once_in_first_seen_order() {
+    let (_factory, store) = open_store().await;
+    let older = record(&name(2), 1_000, &writer(), "u://old");
+    let newer = record(&name(2), 2_000, &writer(), "u://new");
+    let other = record(&name(1), 1_000, &writer(), "u://other");
+    let rows = [&older, &other, &newer, &newer, &older];
+    let installed = sync::apply_page(&store, &SystemEntropy, rows.into_iter())
+      .await
+      .unwrap();
+    assert_eq!(installed, [newer, other]);
   }
 
   /// Reordered pages converge to one stable winner set. A second pass
@@ -203,7 +169,7 @@ mod tests {
         .await
         .unwrap()
       {
-        super::super::store::ResourceCommitOutcome::Installed(_) => {}
+        super::super::store::ResourceCommitOutcome::Installed => {}
         other => panic!("source commit must install, got {other:?}"),
       }
     }
@@ -215,10 +181,9 @@ mod tests {
       let page = sync::emit_test_page(&source, cursor.as_deref(), 2)
         .await
         .unwrap();
-      let done = page.cursor().is_none();
-      cursor = page.cursor().map(|value| value.to_vec());
-      pages.push(page);
-      if done {
+      cursor = page.next;
+      pages.push(page.items);
+      if cursor.is_none() {
         break;
       }
     }
@@ -231,12 +196,12 @@ mod tests {
     let (_factory_a, store_a) = open_store().await;
     let (_factory_b, store_b) = open_store().await;
     for page in &pages {
-      sync::apply_page(&store_a, &SystemEntropy, page)
+      sync::apply_page(&store_a, &SystemEntropy, page.iter())
         .await
         .unwrap();
     }
     for page in pages.iter().rev() {
-      sync::apply_page(&store_b, &SystemEntropy, page)
+      sync::apply_page(&store_b, &SystemEntropy, page.iter())
         .await
         .unwrap();
     }
@@ -259,16 +224,14 @@ mod tests {
       let page = sync::emit_test_page(&source, cursor.as_deref(), 2)
         .await
         .unwrap();
-      let done = page.cursor().is_none();
-      cursor = page.cursor().map(|value| value.to_vec());
-      second_pass_records += page.records().len();
+      cursor = page.next;
+      second_pass_records += page.items.len();
       second_pass_pages += 1;
-      applied_second_pass += sync::apply_page(&store_a, &SystemEntropy, &page)
+      applied_second_pass += sync::apply_page(&store_a, &SystemEntropy, page.items.iter())
         .await
         .unwrap()
-        .installed
         .len();
-      if done {
+      if cursor.is_none() {
         break;
       }
     }
@@ -299,15 +262,10 @@ mod tests {
 
     // The receiver holds no descriptor for this writer at all.
     let delivered = record(&name(9), 5_000, &writer(), "u://delivered");
-    let page = ResourcePage::new(vec![delivered.clone()], None).unwrap();
-    let outcome = sync::apply_page(&receiver, &SystemEntropy, &page)
+    let installed = sync::apply_page(&receiver, &SystemEntropy, std::iter::once(&delivered))
       .await
       .unwrap();
-    assert_eq!(outcome.installed.len(), 1, "the delivered row installs");
-    assert_eq!(
-      outcome.installed.as_slice(),
-      std::slice::from_ref(&delivered)
-    );
+    assert_eq!(installed.as_slice(), std::slice::from_ref(&delivered));
     let mut tampered = delivered.encode().unwrap();
     assert_eq!(read_current(&receiver, &name(9)).await, Some(delivered));
     assert!(ResourceRecord::decode(&tampered[..tampered.len() - 4]).is_err());
@@ -358,12 +316,12 @@ mod tests {
 
     let poisoned_record = record(&poisoned, 5_000, &writer(), "u://poisoned");
     let good = record(&name(8), 5_000, &writer(), "u://good");
-    let page = ResourcePage::new(vec![poisoned_record.clone(), good], None).unwrap();
-    let outcome = sync::apply_page(&store, &SystemEntropy, &page)
+    let page = [poisoned_record.clone(), good];
+    let installed = sync::apply_page(&store, &SystemEntropy, page.iter())
       .await
       .unwrap();
     assert_eq!(
-      outcome.installed.len(),
+      installed.len(),
       2,
       "both records apply over the corrupt incumbent"
     );
@@ -386,13 +344,9 @@ mod tests {
 
     // A second apply of the same page installs nothing: the register
     // already holds the record.
-    let outcome = sync::apply_page(&store, &SystemEntropy, &page)
+    let installed = sync::apply_page(&store, &SystemEntropy, page.iter())
       .await
       .unwrap();
-    assert_eq!(
-      outcome.installed.len(),
-      0,
-      "a converged page does not re-install"
-    );
+    assert_eq!(installed.len(), 0, "a converged page does not re-install");
   }
 }

@@ -60,7 +60,7 @@ EXPECTED_KINDS = {
     "IssueCredential", "RotateCredential", "StartRecovery",
     "ApplyReceiptRetention", "SyncRound",
     # Core-owned controllers, visible as bounded task records:
-    "TraceRetention", "ResourceRemovalRetention", "ReceiptRetention",
+    "ResourceRemovalRetention", "ReceiptRetention",
     "TombstoneCollection", "TriggerEvaluation", "RegisterTrigger",
     "RemoveTrigger",
 }

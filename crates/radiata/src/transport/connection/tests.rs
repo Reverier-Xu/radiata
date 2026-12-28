@@ -60,7 +60,7 @@ async fn tls_transport_merge_hint_round_trips_inside_the_tls_channel() {
         config,
         rules(),
         crate::transport::TransportAdmission::PeerAddressed,
-        Some(&hint),
+        || Some(hint),
       )
       .await
     }
@@ -162,7 +162,7 @@ async fn loopback_pair_with(
       config,
       rules(),
       crate::transport::TransportAdmission::PeerAddressed,
-      None,
+      || None,
     )
     .await
   });
@@ -187,7 +187,7 @@ async fn raw_loopback() -> (
   let server = tokio::spawn(async move {
     let (tcp, _) = listener.accept().await.unwrap();
     let tls = TlsAcceptor::from(config).accept(tcp).await.unwrap();
-    ws_upgrade::accept(TlsStream::from(tls), None)
+    ws_upgrade::accept(TlsStream::from(tls), || None)
       .await
       .unwrap()
   });
@@ -741,7 +741,7 @@ async fn tls_transport_maps_a_transient_io_accept_failure_to_io() {
     config,
     rules(),
     crate::transport::TransportAdmission::PeerAddressed,
-    None,
+    || None,
   )
   .await
   .unwrap_err();

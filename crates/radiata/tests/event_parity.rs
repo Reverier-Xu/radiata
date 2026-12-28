@@ -319,8 +319,8 @@ async fn session_gone(node: &NodeHandle, peer: &NodeId) -> bool {
 ///   the leaver closes the socket);
 /// - issuer `ResourceChanged`: the member's synced row, once, with `Remote`
 ///   origin (a peer-converged commit reports like a local one);
-/// - member `MemberChanged`: self at the resource write (its first descriptor
-///   install precedes the commit): the one member-initiated round carries the
+/// - member `MemberChanged`: self exactly once, even when join publication
+///   races the first resource write. The one member-initiated round carries the
 ///   member's rows to the issuer; the issuer's own rows flow back on the
 ///   issuer's rounds, which never run in this script, so no issuer-side install
 ///   fires on the member;
@@ -370,9 +370,8 @@ async fn existing_events_fire_exactly_once_for_the_scripted_sequence() {
   )
   .await;
 
-  // One local resource write: the writer's first descriptor install
-  // (the member never listens) then exactly one committed-candidate
-  // event on the writer.
+  // Do not wait for the join's asynchronous self-publication here. The
+  // resource write also ensures that same listenerless descriptor.
   member
     .resources()
     .put(resource_write(1))
@@ -382,10 +381,8 @@ async fn existing_events_fire_exactly_once_for_the_scripted_sequence() {
     .await
     .unwrap();
 
-  // One manual convergence round: the issuer installs the member's
-  // descriptor (one member-set change); the member installs the
-  // issuer's (one member-set change). The synced resource row reports
-  // once on the issuer as a remote commit.
+  // The member's manual round sends its descriptor and resource to the
+  // issuer. Each install reports one change on the issuer.
   member.sync().await.unwrap();
   let probe_issuer = issuer.clone();
   let probe_member_id = member_id.clone();
@@ -502,7 +499,7 @@ async fn existing_events_fire_exactly_once_for_the_scripted_sequence() {
       .map(|event| event.node_id().clone())
       .collect::<Vec<_>>(),
     vec![member_id.clone()],
-    "member member-set: self at the write; the issuer's rows return on issuer rounds"
+    "member member-set: one self install across join and write; no issuer round"
   );
   let member_session = drain(&mut member_events.session);
   assert_eq!(

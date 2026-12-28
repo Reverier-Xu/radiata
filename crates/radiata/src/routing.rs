@@ -21,17 +21,10 @@
 //! relay, so a relay may rewrite the fields it forwards; what no peer can
 //! do is hand a frame to this node while claiming to be someone else.
 //!
-//! The path is the routing decision: a [`RouteNextHop`] policy plans it
-//! once, at the node that opens the delivery, and every hop then follows
-//! it: the next entry is the next hop, no per-hop policy runs. The walk
-//! is bounded by the hop budget: a mid-route re-plan
-//! (a hop that received an exhausted path plans the remainder from
-//! itself) may revisit the visited chain when the next leg has failed,
-//! because backtracking through an already-relayed node can be the only
-//! escape when the forward links are broken. Under a sparse mesh with
-//! extra connections this costs budget, never correctness: the budget
-//! caps every walk, and the per-hop predecessor check plus the visited
-//! chain give every node the facts it needs to forward or refuse.
+//! Caller-named paths and explicit policy prefixes are binding. Once a
+//! prefix ends, the holder plans again. The built-in policy uses only
+//! the first hop of its weighted plan and excludes visited neighbours;
+//! a stale topology never overrides a session or the relay budget.
 
 use std::{
   collections::{BTreeMap, BTreeSet},
@@ -45,16 +38,22 @@ use crate::{
   ConnectivityStatus, Error, LabelKey, LabelSet, MemberPage, NodeId, PageCursor, QualifiedTag,
   Result, RoutingPolicy,
   api::{BoxFuture, insert_once},
+  identity::{
+    cleanup::{CLEANUP_NAMESPACE, cleanup_key},
+    leave::{LEAVE_NAMESPACE, leave_record_key},
+  },
   label::validate_bounded_value,
   membership::{descriptor_namespace, member_view, page::decode_stored_row},
-  paging::{PAGE_MAX_ITEMS, finish_page, scan_paged},
+  paging::{PAGE_MAX_ITEMS, Paged, finish_page, scan_paged},
   protocol::tag::{CATEGORY_LABELS, CATEGORY_RESOURCES, require_caller_domain},
   provider::StoreSnapshot,
   resource::RESERVED_RESOURCE_LABEL_KEYS,
+  storage::families,
 };
 
 pub(crate) mod forward;
 pub(crate) mod graph;
+pub(crate) mod links;
 pub(crate) mod outbound;
 pub(crate) mod table;
 pub(crate) mod trace;
@@ -873,24 +872,46 @@ impl CandidateNodeReader for StoreCandidateReader {
       let limit = limit.clamp(1, PAGE_MAX_ITEMS);
       let namespace = descriptor_namespace()?;
       let snapshot = self.snapshot.as_ref();
-      let paged = scan_paged(
-        snapshot,
-        &namespace,
-        &[],
-        cursor.as_ref().map(|cursor| cursor.as_bytes()),
-        limit,
-        |_key, bytes| {
-          let Ok(descriptor) = decode_stored_row(bytes) else {
-            return Ok(None);
-          };
-          if !selector.matches(descriptor.labels()) {
-            return Ok(None);
+      let leave = families::namespace(LEAVE_NAMESPACE)?;
+      let cleanup = families::namespace(CLEANUP_NAMESPACE)?;
+      let mut items = Vec::new();
+      let mut next = cursor.map(|cursor| cursor.as_bytes().to_vec());
+      // Check terminal keys on the descriptor snapshot, without collecting
+      // the entire departed population. Refill skipped slots before exposing
+      // a page: even a limit-one reader must see the first eligible match.
+      loop {
+        let batch = scan_paged(
+          snapshot,
+          &namespace,
+          &[],
+          next.as_deref(),
+          limit - items.len(),
+          |_key, bytes| {
+            Ok(
+              decode_stored_row(bytes)
+                .ok()
+                .filter(|descriptor| selector.matches(descriptor.labels())),
+            )
+          },
+        )
+        .await?;
+        for descriptor in batch.items {
+          let node = descriptor.node();
+          if snapshot
+            .get(&leave, &leave_record_key(node))
+            .await?
+            .is_some()
+            || snapshot.get(&cleanup, &cleanup_key(node)).await?.is_some()
+          {
+            continue;
           }
-          member_view(&descriptor, ConnectivityStatus::Unknown).map(Some)
-        },
-      )
-      .await?;
-      finish_page(paged, MemberPage::new)
+          items.push(member_view(&descriptor, ConnectivityStatus::Unknown)?);
+        }
+        next = batch.next;
+        if items.len() == limit || next.is_none() {
+          return finish_page(Paged { items, next }, MemberPage::new);
+        }
+      }
     })
   }
 }
@@ -941,50 +962,31 @@ impl NextHopView<'_> {
   }
 }
 
-/// The node-registered policy that plans the route for a packet whose
-/// destination is not directly connected. Implementations run at the node
-/// that opens the delivery (and at a hop whose carried path ran out)
-/// under bounded work; a returned path fails closed at the route
-/// boundary unless it is non-empty, duplicate-free, no longer than
-/// `remaining_hops + 1` entries, ends at the destination, and starts at
-/// one of [`NextHopView::peers`].
+/// A registered stream or node-level route policy. For a remote target
+/// without a caller-named path the stream policy decides first, even if
+/// the destination is directly connected. A plan must be non-empty,
+/// duplicate-free, no longer than `remaining_hops + 1` entries, and start
+/// at one of [`NextHopView::peers`].
 pub trait RouteNextHop: fmt::Debug + Send + Sync + 'static {
-  /// The ordered path from [`NextHopView::local`] to
-  /// [`NextHopView::destination`]: the nodes the packet is forwarded
-  /// through, excluding the local node and ending at the destination.
+  /// The ordered path toward [`NextHopView::destination`], excluding
+  /// [`NextHopView::local`]. A prefix leaves the remaining route to the
+  /// node-level policy at its last hop.
   ///
-  /// `Ok(None)` is the explicit defer signal: this lane is not for the
-  /// policy, and the caller falls back to the node-level route policy.
-  /// The built-in direct stream policy is the ordinary defer
-  /// implementation; no special case recognizes its tag anywhere in the
-  /// data plane.
+  /// `Ok(None)` from a stream policy defers to direct delivery when
+  /// connected and to the node-level policy otherwise. An error or an
+  /// invalid plan is a refusal, not a defer signal.
   fn plan<'a>(&'a self, view: NextHopView<'a>) -> BoxFuture<'a, Result<Option<Vec<NodeId>>>>;
 }
 
-/// The built-in next-hop policy: it plans over the node's learned
-/// topology graph (the success-rate weighted shortest path from this
-/// node to the destination), and falls back to the trace-keyed
-/// single relay while the graph holds no route.
+/// The built-in next-hop policy prefers a direct session, then a
+/// minimum-cost path through recent link-state reports within the relay
+/// budget. Reports are clues, not proof of connectivity. Only the next
+/// hop is used: each relay can plan around a changed link.
 ///
-/// The learned plan is the primary behavior: every routed delivery the
-/// node observes records its path with a success or failure, so a
-/// destination the node has reached before is reached along the path
-/// that has been working, and an edge that keeps failing grows expensive
-/// enough to route around. A learned path is simple by construction,
-/// which is what makes the walk loop-free: the plan is computed once at
-/// the origin and every hop follows it.
-///
-/// The fallback keeps delivery working before anything has been learned:
-/// one hop to the live peer that minimizes a trace-keyed hash of the peer
-/// id, a stable, uniform shuffle of the candidate set for the current
-/// delivery attempt. The choice is deterministic for a given trace and
-/// candidate set (the same attempt always picks the same relay, which
-/// keeps replay tests simple) and fresh per retry: a caller retrying a
-/// failed delivery opens a new trace, so the next attempt takes a
-/// different relay path. On branching
-/// topologies, where no stateless policy can tell which neighbor leads
-/// toward the destination, that per-attempt variation is what turns
-/// bounded caller-level retries into delivery.
+/// Local outcomes affect only this destination's first-hop preference.
+/// When the graph is incomplete, try a recent successful relay or rank
+/// live peers by trace. A definite dead end before admission permits
+/// bounded exploration; an ambiguous admission does not.
 ///
 /// This is the default policy: the node builder registers it under
 /// [`DefaultNextHop::TAG`], and a node
@@ -1051,6 +1053,9 @@ impl RouteNextHop for DefaultNextHop {
           view.remaining_hops(),
         )
       }) {
+        tracing::info!(target: crate::packet::observe::TARGET, trace_id = %view.trace(),
+          node = %view.local(), destination = %view.destination(), stage = "planned",
+          remaining_hops = view.remaining_hops(), ?path, "preferred route, not a pinned path");
         return Ok(Some(path));
       }
       // Nothing learned yet: relay one hop, ranked per attempt.
@@ -1070,8 +1075,7 @@ impl RouteNextHop for DefaultNextHop {
 /// implementation always defers (this lane is never its own), so a
 /// stream carrying it keeps the node-level route policy's behavior
 /// (direct delivery when the destination is connected, the configured
-/// policy's plan otherwise). It is an ordinary registered implementation:
-/// no data-plane code recognizes its tag.
+/// policy's plan otherwise).
 #[derive(Debug)]
 pub(crate) struct DirectRouting;
 
@@ -1218,7 +1222,7 @@ pub(crate) async fn plan_of(
   policy: &dyn RouteNextHop, trace: &TraceId, destination: &NodeId, local: &NodeId,
   peers: &[NodeId], remaining_hops: u32,
 ) -> Result<Option<Vec<NodeId>>> {
-  policy
+  let plan = policy
     .plan(NextHopView {
       trace,
       destination,
@@ -1226,7 +1230,14 @@ pub(crate) async fn plan_of(
       peers,
       remaining_hops,
     })
-    .await
+    .await?;
+  if let Some(path) = &plan {
+    validate_planned_path(path, remaining_hops)?;
+    if path.contains(local) || (path.last() != Some(destination) && path.contains(destination)) {
+      return Err(Error::invalid_input("route path"));
+    }
+  }
+  Ok(plan)
 }
 
 /// The origin's decided route for one outbound pump: the planned path and
@@ -1234,9 +1245,12 @@ pub(crate) async fn plan_of(
 /// pump means a direct delivery: no route envelope and no topology
 /// observation.
 pub(crate) struct PlannedRoute {
-  /// The path from the origin to the destination: excluding the origin,
-  /// ending at the destination.
+  /// The preferred path or relay prefix. Empty for a direct session
+  /// with a fallback if the session dies before enqueue.
   pub(crate) path: Vec<NodeId>,
+  /// Only the built-in policy can explore alternative first hops. Take
+  /// one live-neighbour snapshot lazily, on the first definite miss.
+  pub(crate) fallback: Option<crate::session::stream::SessionTable>,
   /// The node's learned topology, which records the attempt's outcome.
   pub(crate) graph: Arc<TopologyGraph>,
 }
@@ -1323,8 +1337,7 @@ mod tests {
   }
 
   /// A connected destination is planned directly, and a learned path is
-  /// planned whole: the policy answers with the path the routing plane
-  /// then carries in the envelope.
+  /// planned whole: the built-in dispatcher uses its first hop.
   #[tokio::test]
   async fn the_default_policy_plans_direct_and_learned_paths() {
     use super::{DefaultNextHop, NextHopView, RouteNextHop, TopologyGraph};
@@ -1351,12 +1364,8 @@ mod tests {
     assert_eq!(plan, vec![node(9)]);
 
     // A learned path: the whole path, not just its first hop.
-    graph.record(
-      &destination,
-      &local,
-      &[node(2), node(5), destination.clone()],
-      super::RouteOutcome::Delivered,
-    );
+    graph.report(&local, &node(2), &[(node(5), 10)]);
+    graph.report(&local, &node(5), &[(destination.clone(), 10)]);
     let peers = [node(2), node(3)];
     let plan = policy
       .plan(NextHopView {
@@ -1422,12 +1431,8 @@ mod tests {
     // with one (the budget pays for the relays, and the destination is
     // reached before it is checked).
     let graph = Arc::new(TopologyGraph::new());
-    graph.record(
-      &node(9),
-      &local,
-      &[node(2), node(5), node(9)],
-      super::RouteOutcome::Delivered,
-    );
+    graph.report(&local, &node(2), &[(node(5), 10)]);
+    graph.report(&local, &node(5), &[(node(9), 10)]);
     let policy = DefaultNextHop::with_graph(graph);
     let plan = policy
       .plan(NextHopView {

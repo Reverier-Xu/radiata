@@ -30,7 +30,7 @@ use crate::{
   BoxFuture, Error, ErrorKind, IssuedMergeCredential, LabelSet, LeaveOutcome, ListenerView,
   MemberView, MergeView, NodeHandle, NodeId, PageCursor, PageSpec, QualifiedTag,
   ReceiptRetentionReport, RecoveryView, ResourceMutationView, ResourceView, ResourceWrite, Result,
-  RevokeOutcome,
+  RevokeOutcome, TriggerResource,
   identity::id::{Id, IdFamily, IdGenerator, Sealed},
   paging::{finish_page, page_keys},
   task::output::{decode, encode},
@@ -334,7 +334,6 @@ pub(crate) fn builtin_task_policies() -> impl Iterator<Item = (TaskKind, TaskRec
     crate::membership::sync::TASK_KINDS,
     crate::resource::retention::TASK_KINDS,
     crate::resource::store::TASK_KINDS,
-    crate::routing::trace::TASK_KINDS,
     crate::runtime::listeners::TASK_KINDS,
     crate::runtime::recovery::TASK_KINDS,
     crate::session::TASK_KINDS,
@@ -991,7 +990,6 @@ impl TaskResult for () {
       TaskKind::RESOLVE_FROZEN_JOURNAL,
       TaskKind::STOP_LISTENER,
       TaskKind::SYNC_ROUND,
-      TaskKind::TRACE_RETENTION,
       TaskKind::RESOURCE_REMOVAL_RETENTION,
       TaskKind::RECEIPT_RETENTION,
       TaskKind::TOMBSTONE_COLLECTION,
@@ -1131,7 +1129,7 @@ pub trait ResourceHook: Debug + Send + Sync + 'static {
 
   /// Defaults or normalizes the write at admission; the hooks compose
   /// left to right in canonical tag order, and the composed result is
-  /// the intent the effect signs.
+  /// the intent the effect attempts to commit.
   fn mutate(&self, write: ResourceWrite) -> Result<ResourceWrite> {
     Ok(write)
   }
@@ -1144,10 +1142,10 @@ pub trait ResourceHook: Debug + Send + Sync + 'static {
   /// and its [`removal`](crate::ResourceChanged::removal) says whether
   /// the winner is a removal. The observation runs on the node's
   /// bounded observation lanes (a crate-private facility), off the
-  /// write task's execution slot and after the commit lands;
-  /// scheduling does not await the observer, so an error or a panic is
-  /// a diagnostic and never fails, delays, or blocks the task or its
-  /// shutdown.
+  /// write task's execution slot. Observations for one name run in
+  /// enqueue order; a full lane drops new observations with a warning.
+  /// Scheduling does not await the observer, so errors and panics are
+  /// diagnostics and never reverse a commit.
   fn observed<'a>(&'a self, _view: &'a ResourceView) -> BoxFuture<'a, Result<()>> {
     Box::pin(async { Ok(()) })
   }
@@ -1157,13 +1155,14 @@ pub trait ResourceHook: Debug + Send + Sync + 'static {
 ///
 /// Hooks registered through
 /// [`ExtensionRegistry::register_action_hook`](crate::ExtensionRegistry::register_action_hook)
-/// observe each transition sequentially in canonical tag order, in the
-/// task's own spawned observation task, never on the manager task and
-/// never on one of the manager's execution slots. One task's
-/// observations run in transition order (each awaits its predecessor);
-/// different tasks never observe through each other. They observe only:
-/// an error or a panic is a `tracing` diagnostic, so no hook can fail,
-/// wedge, or delay a task, its slot, or its shutdown drain.
+/// run in canonical tag order on bounded lanes shared with other tasks
+/// and resource observers. Accepted observations for one task run in
+/// transition order. A slow hook can delay other observations on its
+/// lane; a full lane drops new observations with a warning, and shutdown
+/// can cancel pending work. The task manager never waits for observers.
+/// Unlike [`ResourceHook::validate`] and [`ResourceHook::mutate`], these
+/// hooks cannot reject an operation: errors and panics are diagnostics
+/// and never change the task result.
 pub trait ActionHook: Debug + Send + Sync + 'static {
   fn on_transition<'a>(&'a self, _transition: &'a TaskTransition) -> BoxFuture<'a, Result<()>> {
     Box::pin(async { Ok(()) })
@@ -1276,9 +1275,9 @@ struct Observation {
 /// deps, so the resource-write effects schedule onto the same lanes.
 /// One observation's lane is a deterministic function of its subject
 /// (the task id, or the resource name), and each lane is consumed by
-/// exactly one runner, so one task's observations always run in
-/// transition order (and one resource's in commit order) without
-/// per-subject bookkeeping and without detached predecessor chains.
+/// exactly one runner. Accepted observations for one subject run in
+/// enqueue order without per-subject bookkeeping or detached predecessor
+/// chains.
 pub(crate) struct ObservationLanes {
   scheduler: ObservationScheduler,
   runners: Vec<tokio::task::JoinHandle<()>>,
@@ -1418,15 +1417,11 @@ pub(crate) fn apply_resource_hooks(
 /// Schedules one write's post-commit observations on the node's
 /// bounded observation lanes: each write's hooks run sequentially in
 /// canonical tag order inside one lane runner, pinned to the resource
-/// so one resource's observations keep their commit order, off the
-/// write task's execution slot. Awaiting the call only performs the
-/// scheduling, so the write task never waits on observer code: an
-/// error or a panic in an observer is a `tracing` diagnostic that
-/// never fails, delays, or blocks anything. A wedged observer
-/// parks its lane, further observations drop with a warn once the
-/// inbox fills, and the runners are aborted at shutdown with the
-/// lanes' owner.
-pub(crate) async fn notify_resource_observers(
+/// so accepted observations for one resource keep their enqueue order.
+/// The write task never waits for observer code. Errors and panics are
+/// logged; a wedged observer stalls its lane, whose full inbox drops
+/// new observations with a warning. Shutdown aborts the runners.
+pub(crate) fn notify_resource_observers(
   lanes: &ObservationScheduler, hooks: &[Arc<dyn ResourceHook>], view: &ResourceView,
 ) {
   if hooks.is_empty() {
@@ -1434,9 +1429,7 @@ pub(crate) async fn notify_resource_observers(
   }
   let hooks = hooks.to_vec();
   let view = view.clone();
-  // The pin is the resource name, so one resource's observations stay
-  // in commit order on their lane; it is owned before the move into
-  // the scheduled observation.
+  // Take the lane key before moving the view into the observation.
   let pin = view.name().as_str().to_owned();
   lanes.schedule(
     &pin,
@@ -1531,6 +1524,9 @@ pub struct ReconcileContext {
 
 impl ReconcileContext {
   /// The ordinary public node surface this attempt reconciles through.
+  /// A trigger's handle supports queries while the node runs, but cannot
+  /// request shutdown or keep the node running after the last external
+  /// handle drops. This also applies to clones of that handle.
   pub const fn handle(&self) -> &NodeHandle {
     &self.handle
   }
@@ -1581,11 +1577,40 @@ impl Debug for ReconcileContext {
 pub struct CustomTaskSpec {
   kind: QualifiedTag,
   labels: LabelSet,
+  resource_change: Option<Arc<TriggerResource>>,
 }
 
 impl CustomTaskSpec {
+  /// Builds a manual submission without a triggering resource.
   pub fn new(kind: QualifiedTag, labels: LabelSet) -> Self {
-    Self { kind, labels }
+    Self {
+      kind,
+      labels,
+      resource_change: None,
+    }
+  }
+
+  pub(crate) fn triggered(
+    kind: QualifiedTag, resource_change: Option<Arc<TriggerResource>>,
+  ) -> Self {
+    Self {
+      kind,
+      labels: LabelSet::new(),
+      resource_change,
+    }
+  }
+
+  /// The change that matched the event trigger, unchanged across retries.
+  /// Time triggers and specs built with [`Self::new`] have none.
+  ///
+  /// For latest-state reconciliation, re-read the name through
+  /// [`crate::Resources::get`] and recheck any selector: the resource may
+  /// already have changed, disappeared or been recreated. Live events can
+  /// be missed or skipped on overlap. The application can use a periodic
+  /// task to reconcile the whole set, including previously applied names
+  /// that no longer match; the runtime does not replay missed fires.
+  pub fn resource_change(&self) -> Option<&TriggerResource> {
+    self.resource_change.as_deref()
   }
 
   pub const fn kind(&self) -> &QualifiedTag {
@@ -1864,9 +1889,9 @@ mod tests {
     ];
 
     let lanes = ObservationLanes::new();
-    notify_resource_observers(&lanes.scheduler(), &hooks, &first).await;
-    notify_resource_observers(&lanes.scheduler(), &hooks, &second).await;
-    // Awaiting the call performed only the scheduling: on this test's
+    notify_resource_observers(&lanes.scheduler(), &hooks, &first);
+    notify_resource_observers(&lanes.scheduler(), &hooks, &second);
+    // The calls only scheduled observations: on this test's
     // single-threaded runtime the lane runners have not been polled,
     // so neither observation has run: the write task moved on.
     assert!(

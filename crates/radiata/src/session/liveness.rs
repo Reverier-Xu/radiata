@@ -5,16 +5,89 @@
 use std::{
   future,
   sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicU64, Ordering},
   },
   time::Duration,
 };
 
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 
 use super::{pending::PendingAdmissions, stream::clock_seconds};
 use crate::time::WallClock;
+
+/// Heartbeats carry no nonce. Time the first pong against one outstanding
+/// send, without changing the liveness cadence. A late or unsolicited pong
+/// during that window is indistinguishable from a reply, and the measured
+/// interval includes transport flushing and reader scheduling.
+#[derive(Debug, Default)]
+pub(super) struct SessionRtt(Mutex<RttState>);
+
+#[derive(Debug, Default)]
+struct RttState {
+  sent: Option<Instant>,
+  estimate: Option<(Instant, Duration)>,
+}
+
+// Bound an unanswered measurement separately from the liveness deadline.
+const PROBE_TTL: Duration = Duration::from_secs(5);
+// Three default keepalive intervals without a sample discard the EWMA.
+const ESTIMATE_TTL: Duration = Duration::from_secs(60);
+
+impl RttState {
+  fn fresh_estimate(&self, now: Instant) -> Option<Duration> {
+    self
+      .estimate
+      .filter(|(at, _)| now.duration_since(*at) < ESTIMATE_TTL)
+      .map(|(_, rtt)| rtt)
+  }
+}
+
+impl SessionRtt {
+  pub(super) fn on_ping(&self) {
+    if let Ok(mut state) = self.0.lock() {
+      let now = Instant::now();
+      if state
+        .sent
+        .is_none_or(|sent| now.duration_since(sent) >= PROBE_TTL)
+      {
+        state.sent = Some(now);
+      }
+    }
+  }
+
+  pub(super) fn on_pong(&self) {
+    if let Ok(mut state) = self.0.lock()
+      && let Some(sent) = state.sent.take()
+    {
+      let now = Instant::now();
+      let sample = now.duration_since(sent);
+      if sample < PROBE_TTL {
+        let smoothed = match state.fresh_estimate(now) {
+          Some(previous) => (previous * 3 + sample) / 4,
+          None => sample,
+        };
+        state.estimate = Some((now, smoothed));
+      }
+    }
+  }
+
+  pub(super) fn link_cost(&self) -> u16 {
+    use crate::routing::graph::HOP_COST;
+    const MAX_COST: u16 = 1_000;
+    let Some(rtt) = self
+      .0
+      .lock()
+      .ok()
+      .and_then(|state| state.fresh_estimate(Instant::now()))
+    else {
+      return HOP_COST;
+    };
+    // Round the EWMA to 5 ms bands so small jitter rarely changes a route.
+    let band_ms = (rtt.as_micros() + 2_500) / 5_000 * 5;
+    HOP_COST + band_ms.min(u128::from(MAX_COST - HOP_COST)) as u16
+  }
+}
 
 /// Enforces the session liveness policy on host wall time:
 /// a session with no authenticated traffic or owned in-flight work for the
@@ -111,6 +184,53 @@ fn timestamp_at(seconds: u64) -> sched::Timestamp {
 /// The UNIX-second reading of a `sched` instant, saturating at the epoch.
 fn timestamp_seconds(at: sched::Timestamp) -> u64 {
   u64::try_from(at.as_second()).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod rtt_tests {
+  use super::{Duration, ESTIMATE_TTL, PROBE_TTL, SessionRtt};
+  use crate::{api::SystemEntropy, session::stream::test_entry};
+
+  #[tokio::test(start_paused = true)]
+  async fn one_ping_stamp_per_incarnation_and_only_one_pong_per_sample() {
+    let (entry, writer) = test_entry(&SystemEntropy);
+    let reader = entry.frames.clone();
+    reader.rtt().on_pong();
+    assert_eq!(entry.link_cost(), 10);
+    writer.rtt().on_ping();
+    tokio::time::advance(Duration::from_millis(30)).await;
+    writer.rtt().on_ping();
+    tokio::time::advance(Duration::from_millis(10)).await;
+    reader.rtt().on_pong();
+    assert_eq!(entry.link_cost(), 50);
+    tokio::time::advance(Duration::from_millis(60)).await;
+    reader.rtt().on_pong();
+    assert_eq!(entry.link_cost(), 50);
+    assert_eq!(test_entry(&SystemEntropy).0.link_cost(), 10);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn link_cost_smooths_buckets_caps_and_forgets_stale_samples() {
+    let rtt = SessionRtt::default();
+    for (millis, cost) in [(20, 30), (60, 40), (34, 40)] {
+      rtt.on_ping();
+      tokio::time::advance(Duration::from_millis(millis)).await;
+      rtt.on_pong();
+      assert_eq!(rtt.link_cost(), cost);
+    }
+    tokio::time::advance(ESTIMATE_TTL).await;
+    assert_eq!(rtt.link_cost(), 10);
+    rtt.on_ping();
+    tokio::time::advance(PROBE_TTL).await;
+    rtt.on_pong();
+    assert_eq!(rtt.link_cost(), 10);
+    rtt.on_ping();
+    tokio::time::advance(PROBE_TTL).await;
+    rtt.on_ping();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    rtt.on_pong();
+    assert_eq!(rtt.link_cost(), 1_000);
+  }
 }
 
 #[cfg(test)]

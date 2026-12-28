@@ -626,7 +626,7 @@ impl ManagerShared {
 
 /// Spawns the task manager. Admission draws one fresh task id per
 /// admitted task from the node entropy source.
-pub(crate) fn spawn_task_manager(deps: TaskManagerDeps) -> Result<(TaskClient, TaskManagerHandle)> {
+pub(crate) fn spawn_task_manager(deps: TaskManagerDeps) -> (TaskClient, TaskManagerHandle) {
   let (submit, submissions) = mpsc::channel(TASK_CHANNEL_CAPACITY);
   let (cancel, cancel_rx) = watch::channel(false);
   let table = TaskTable::new();
@@ -670,10 +670,10 @@ pub(crate) fn spawn_task_manager(deps: TaskManagerDeps) -> Result<(TaskClient, T
     cancel.clone(),
     cancel_rx,
   ));
-  Ok((
+  (
     TaskClient { submit, observer },
     TaskManagerHandle { cancel, task },
-  ))
+  )
 }
 
 /// One scheduled retry wake.
@@ -1412,7 +1412,7 @@ mod tests {
       .operations
       .events()
       .subscribe::<crate::TaskChanged>(Default::default());
-    let (client, _manager) = spawn_task_manager(deps).expect("manager");
+    let (client, _manager) = spawn_task_manager(deps);
     let release = Arc::new(Notify::new());
     let gate = release.clone();
     let id = client
@@ -1481,7 +1481,7 @@ mod tests {
       operations,
       leave_signal,
     };
-    let (client, _manager) = spawn_task_manager(deps).expect("manager");
+    let (client, _manager) = spawn_task_manager(deps);
     let id = client
       .submit(
         TaskSpec::new(TaskKind::LEAVE, TaskPayload::None),
@@ -1554,7 +1554,7 @@ mod tests {
         }),
       )
       .expect("registration");
-    let (client, manager) = spawn_task_manager(deps_with(extensions).await).expect("manager");
+    let (client, manager) = spawn_task_manager(deps_with(extensions).await);
     let id = client
       .submit(
         TaskSpec::new(TaskKind::SYNC_ROUND, TaskPayload::None),
@@ -1635,7 +1635,7 @@ mod tests {
         }),
       )
       .expect("registration");
-    let (client, _manager) = spawn_task_manager(deps_with(extensions).await).expect("manager");
+    let (client, _manager) = spawn_task_manager(deps_with(extensions).await);
     let count = 8;
     let mut ids = Vec::with_capacity(count);
     for _ in 0..count {
@@ -1701,7 +1701,7 @@ mod tests {
     extensions
       .register_task_reconciler(kind_tag.clone(), RecordingReconciler::new(Vec::new()))
       .expect("registration");
-    let (client, _manager) = spawn_task_manager(deps_with(extensions).await).expect("manager");
+    let (client, _manager) = spawn_task_manager(deps_with(extensions).await);
     // One wedged core local task pins one of the local channel's two
     // default slots: exactly one slot remains for the workflow's child.
     let wedged = client
@@ -1768,7 +1768,7 @@ mod tests {
   /// backlog never consumes the network budget.
   #[tokio::test]
   async fn the_non_terminal_backlog_is_bounded_per_class_with_typed_overload() {
-    let (client, _manager) = spawn_task_manager(deps().await).expect("manager");
+    let (client, _manager) = spawn_task_manager(deps().await);
     // Distinct-intent wedged local tasks fill the local backlog: the
     // two default local slots wedge and the rest wait as non-terminal
     // `Pending` entries.
@@ -1827,7 +1827,7 @@ mod tests {
   /// dials typed but never blocks the core local writes.
   #[tokio::test]
   async fn a_saturated_network_backlog_never_blocks_local_admission() {
-    let (client, _manager) = spawn_task_manager(deps().await).expect("manager");
+    let (client, _manager) = spawn_task_manager(deps().await);
     for _ in 0..super::TASK_RECONCILE_BACKLOG {
       client
         .submit(
@@ -1953,7 +1953,7 @@ mod tests {
 
   #[tokio::test]
   async fn terminal_dial_failures_never_retry() {
-    let (client, _manager) = spawn_task_manager(deps().await).expect("manager");
+    let (client, _manager) = spawn_task_manager(deps().await);
     let scripted = Scripted::new(vec![Step::Fail(
       ErrorKind::AuthenticationFailed,
       "member handshake",
@@ -1979,7 +1979,7 @@ mod tests {
 
   #[tokio::test]
   async fn once_kinds_never_retry() {
-    let (client, _manager) = spawn_task_manager(deps().await).expect("manager");
+    let (client, _manager) = spawn_task_manager(deps().await);
     let scripted = Scripted::new(vec![Step::Fail(ErrorKind::NotFound, "anything")]);
     let id = client
       .submit(
@@ -1998,7 +1998,7 @@ mod tests {
 
   #[tokio::test]
   async fn final_cas_conflicts_terminalize_after_one_attempt() {
-    let (client, _manager) = spawn_task_manager(deps().await).expect("manager");
+    let (client, _manager) = spawn_task_manager(deps().await);
     // The resource effects return a lost CAS (the caller's expected
     // version no longer matches the register) as a final Conflict: the
     // bounded register-race retry lives inside the effect
@@ -2032,7 +2032,7 @@ mod tests {
   /// the first caller's exact outcome.
   #[tokio::test]
   async fn revoke_coalescing_compares_the_pinned_expected_key() {
-    let (client, _manager) = spawn_task_manager(deps().await).expect("manager");
+    let (client, _manager) = spawn_task_manager(deps().await);
     let subject = node('p');
     let revoke = |key: u8| TaskPayload::Revoke {
       subject: subject.clone(),
@@ -2086,7 +2086,7 @@ mod tests {
 
   #[tokio::test]
   async fn leave_is_exclusive_while_in_flight() {
-    let (client, _manager) = spawn_task_manager(deps().await).expect("manager");
+    let (client, _manager) = spawn_task_manager(deps().await);
     // A gated leave: terminalizes only when released, so the exclusivity
     // window is deterministic. `Notify::notify_one` stores its permit, so
     // the release is not lost to a gate that has not subscribed yet.
@@ -2164,7 +2164,7 @@ mod tests {
       operations,
       leave_signal,
     };
-    let (client, _manager) = spawn_task_manager(deps).expect("manager");
+    let (client, _manager) = spawn_task_manager(deps);
     // A gated leave: it holds the exclusivity slot until released, so the
     // window before its terminal report is deterministic.
     let release = Arc::new(Notify::new());
@@ -2219,7 +2219,7 @@ mod tests {
 
   #[tokio::test]
   async fn shutdown_cancels_cancellable_kinds_and_awaits_the_journaled_ones() {
-    let (client, manager) = spawn_task_manager(deps().await).expect("manager");
+    let (client, manager) = spawn_task_manager(deps().await);
     // A cancellable kind wedged mid-effect.
     let wedged = client
       .submit(
@@ -2284,7 +2284,7 @@ mod tests {
 
   #[tokio::test]
   async fn the_local_slot_channel_bounds_simultaneous_effects() {
-    let (client, _manager) = spawn_task_manager(deps().await).expect("manager");
+    let (client, _manager) = spawn_task_manager(deps().await);
     let live = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
     let mut ids = Vec::new();
@@ -2332,7 +2332,7 @@ mod tests {
 
   #[tokio::test]
   async fn dropping_every_client_stops_the_manager() {
-    let (client, manager) = spawn_task_manager(deps().await).expect("manager");
+    let (client, manager) = spawn_task_manager(deps().await);
     let wedged = client
       .submit(
         TaskSpec::new(TaskKind::SYNC_ROUND, TaskPayload::None),
@@ -2385,7 +2385,7 @@ mod tests {
   /// caller-visible decode of the wrong shape.
   #[tokio::test]
   async fn a_handle_of_the_wrong_kind_is_the_typed_internal_error() {
-    let (client, _manager) = spawn_task_manager(deps().await).expect("manager");
+    let (client, _manager) = spawn_task_manager(deps().await);
     let id = client
       .submit(
         TaskSpec::new(TaskKind::SYNC_ROUND, TaskPayload::None),
@@ -2466,7 +2466,7 @@ mod tests {
       operations,
       leave_signal,
     };
-    let (client, _manager) = spawn_task_manager(deps).expect("manager");
+    let (client, _manager) = spawn_task_manager(deps);
     let (control_tx, _control_rx) = mpsc::channel(32);
     let (_state_tx, state_rx) = watch::channel(LifecycleSnapshot::running());
     let (packet_tx, _packet_rx) = mpsc::channel(super::TASK_CHANNEL_CAPACITY);

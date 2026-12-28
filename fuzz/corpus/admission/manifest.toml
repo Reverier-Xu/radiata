@@ -3,7 +3,7 @@ status = "accepted"
 target = "admission"
 privacy_screen = { tool = "owner-manual-review", version = "1", result = "approved" }
 minimizer = { tool = "none", version = "0" }
-aggregate = { entry_count = 7, total_bytes = 133 }
+aggregate = { entry_count = 7, total_bytes = 26 }
 
 [[entry]]
 digest = "96a296d224f285c67bee93c30f8a309157f0daa35dc5b87e410b78630a09cfc7"
@@ -23,7 +23,7 @@ schema_tags = ["admission"]
 digest = "22564b7d3df0273dd9b4c6f23529d6c36d6ec114afbfa01124553fead21f5312"
 byte_count = 4
 origin = "synthetic-generator"
-lineage = "propose then double-book the generation"
+lineage = "admit a second subject under the same generation"
 schema_tags = ["admission"]
 
 [[entry]]
@@ -37,14 +37,14 @@ schema_tags = ["admission"]
 digest = "f1800fea609d012d2536e42db9bac7021c66cd7ddb9399019a39b47ca9d42e79"
 byte_count = 6
 origin = "synthetic-generator"
-lineage = "double-book then replay the original"
+lineage = "share a generation then replay the original admission"
 schema_tags = ["admission"]
 
 [[entry]]
 digest = "ec111aab7dd59ffc4fe418a8099ebea621bdeade4f4f64718824d3b4ddc56aa9"
 byte_count = 6
 origin = "synthetic-generator"
-lineage = "two proposals then a double-book"
+lineage = "two proposals then share the second generation with a third subject"
 schema_tags = ["admission"]
 
 [[entry]]

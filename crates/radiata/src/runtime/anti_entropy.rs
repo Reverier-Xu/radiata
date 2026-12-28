@@ -17,6 +17,7 @@ use crate::{
   node::{EventHub, MemberRevisionSignal},
   reconcile::plane::ReconcilePlane,
   runtime::RuntimeClient,
+  session::stream::SessionPacketContext,
   trigger::{timestamp_now, wait_until},
 };
 
@@ -40,6 +41,7 @@ pub(super) fn spawn_sync_driver(
   shutdown: tokio::sync::watch::Receiver<()>,
   mut round_requests: tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<()>>,
   events: Arc<EventHub>, revision: MemberRevisionSignal, reconcile: Option<ReconcilePlane>,
+  packet: Arc<SessionPacketContext>,
 ) -> tokio::task::JoinHandle<()> {
   let driver_context = Arc::clone(context);
   let driver_entropy = entropy;
@@ -57,8 +59,11 @@ pub(super) fn spawn_sync_driver(
     async fn dispatch_round(
       context: &Arc<LocalIdentityContext>, entropy: &Arc<dyn Entropy>, runtime: &RuntimeClient,
       endpoints: &[Endpoint], events: &Arc<EventHub>, revision: &MemberRevisionSignal,
-      reconcile: Option<&ReconcilePlane>,
+      reconcile: Option<&ReconcilePlane>, packet: &SessionPacketContext,
     ) {
+      if let Err(error) = packet.publish_links() {
+        tracing::warn!(kind = ?error.kind(), "link state publication failed");
+      }
       if let Err(error) =
         membership_maintenance_tick(context, entropy, endpoints, events, revision).await
       {
@@ -82,6 +87,7 @@ pub(super) fn spawn_sync_driver(
     let body_events = Arc::clone(&driver_events);
     let body_revision = driver_revision.clone();
     let body_reconcile = driver_reconcile.clone();
+    let body_packet = Arc::clone(&packet);
     let body = move || {
       let context = Arc::clone(&body_context);
       let entropy = Arc::clone(&body_entropy);
@@ -90,6 +96,7 @@ pub(super) fn spawn_sync_driver(
       let events = Arc::clone(&body_events);
       let revision = body_revision.clone();
       let reconcile = body_reconcile.clone();
+      let packet = Arc::clone(&body_packet);
       async move {
         let endpoints: Vec<Endpoint> = endpoints
           .lock()
@@ -103,6 +110,7 @@ pub(super) fn spawn_sync_driver(
           &events,
           &revision,
           reconcile.as_ref(),
+          &packet,
         )
         .await;
       }
@@ -156,6 +164,7 @@ pub(super) fn spawn_sync_driver(
             &driver_events,
             &driver_revision,
             driver_reconcile.as_ref(),
+            &packet,
           )
           .await;
           let _ = round.send(());

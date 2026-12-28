@@ -2,30 +2,22 @@
 //!
 //! Each format owner's round-trip tests cover encode/decode behavior,
 //! and accidental byte changes are visible in git history. This module
-//! asserts that unsupported format versions fail closed and that decoded
-//! trace records preserve their exact phase and endpoints, without
+//! asserts that unsupported format versions fail closed without
 //! depending on frozen bytes.
 
 use std::sync::Arc;
 
 use crate::{
-  Endpoint, LabelKey, LabelSet, LabelValue, NodeId, PublicKey, ResourceName, ResourceUri, TraceId,
+  Endpoint, LabelKey, LabelSet, LabelValue, NodeId, PublicKey, ResourceName, ResourceUri,
   identity::records,
   membership::{NODE_DESCRIPTOR_SCHEMA, NodeDescriptor, page::decode_descriptor},
-  packet::RouteState,
   provider::{KeyHandle, KeyOperationId},
   resource::{RESOURCE_RECORD_SCHEMA, ResourceRecord},
-  routing::trace::{TRACE_SCHEMA, TraceRecord, decode_trace_record},
   storage::migration::{METADATA_SCHEMA, decode_schema_record, encode_schema_record},
-  time::from_millis,
 };
 
 fn node(value: u8) -> NodeId {
   NodeId::parse(&format!("node-{value:021}")).unwrap()
-}
-
-fn trace() -> TraceId {
-  TraceId::parse("trace-000000000000000000001").unwrap()
 }
 
 fn endpoint() -> Endpoint {
@@ -82,13 +74,6 @@ fn unsupported_format_versions_fail_closed() {
       |bytes| ResourceRecord::decode(bytes).is_err(),
     ),
     (
-      TRACE_SCHEMA,
-      TraceRecord::new(trace(), node(1), node(3), from_millis(4_000))
-        .encode()
-        .unwrap(),
-      |bytes| decode_trace_record(bytes).is_err(),
-    ),
-    (
       records::KEY_DELETED_SCHEMA,
       records::KeyDeleted::new(
         KeyOperationId::parse("keyop-aaaaaaaaaaaaaaaaaaaaa").unwrap(),
@@ -123,20 +108,4 @@ fn unsupported_format_versions_fail_closed() {
     let mutated = encode_schema_record(kind, METADATA_SCHEMA);
     assert!(decode_schema_record(&mutated).is_err());
   }
-}
-
-/// Decoded trace records preserve their exact phase and endpoints.
-#[test]
-fn trace_vectors_decode_to_exact_phases() {
-  let routing = TraceRecord::new(trace(), node(1), node(3), from_millis(4_000));
-  let decoded = decode_trace_record(&routing.encode().unwrap()).unwrap();
-  assert_eq!(decoded.phase(), &RouteState::Routing);
-  assert_eq!(decoded.source(), &node(1));
-  assert_eq!(decoded.destination(), &node(3));
-  let delivered = routing
-    .with_transition(RouteState::Delivered, from_millis(5_000))
-    .encode()
-    .unwrap();
-  let decoded = decode_trace_record(&delivered).unwrap();
-  assert_eq!(decoded.phase(), &RouteState::Delivered);
 }

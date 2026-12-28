@@ -19,11 +19,6 @@
 // engine to the session and the tick.
 pub(crate) mod digest;
 pub(crate) mod engine;
-// The fingerprint index is the plane's primitive. The engine drives the
-// aggregate and range paths, while the count and membership probes
-// (`len`, `is_empty`, `contains`, `Fingerprint::is_empty`) carry no caller
-// in the plane, hence the `dead_code` allowance.
-#[allow(dead_code)]
 pub(crate) mod fingerprint;
 // The lane seam: one policy per reconciled key space, implemented next
 // to the module that owns the rows.

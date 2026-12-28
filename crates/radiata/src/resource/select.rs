@@ -156,7 +156,7 @@ mod tests {
       .await
       .unwrap()
     {
-      store::ResourceCommitOutcome::Installed(_) | store::ResourceCommitOutcome::Superseded(_) => {}
+      store::ResourceCommitOutcome::Installed | store::ResourceCommitOutcome::Superseded => {}
       other => panic!("seed record must commit deterministically, got {other:?}"),
     }
   }

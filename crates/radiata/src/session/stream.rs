@@ -40,6 +40,11 @@ use super::{
 use crate::{
   Error, ErrorKind, NodeId, QualifiedTag, Result, TraceId,
   extension_registry::ExtensionRegistry,
+  packet::{
+    observe::Point,
+    wire::{self, AckFrame, AckStatus},
+  },
+  protocol::wire::PacketKind,
   routing::{
     forward::{self, PendingAck},
     table::RouteTable,
@@ -47,6 +52,35 @@ use crate::{
   session::pending::PendingAdmissions,
   transport::connection::{Connection, ConnectionWriter},
 };
+
+impl BoundedSender {
+  pub(crate) fn point(&self, role: &'static str, direction: &'static str) -> Option<Point<'_>> {
+    self
+      .endpoints()
+      .map(|(local, peer)| Point::new(local, peer, role, direction))
+  }
+
+  /// Best-effort control frames must never wait for queue capacity.
+  pub(crate) fn try_ack(&self, ack: &AckFrame) -> bool {
+    wire::encode_ack(ack).is_ok_and(|body| self.try_send(SessionFrame::new(PacketKind::Ack, body)))
+  }
+
+  pub(crate) fn try_send_status(&self, trace_id: &TraceId, status: AckStatus) {
+    self.send_status_for(trace_id, status, "relay");
+  }
+
+  pub(super) fn send_status_for(&self, trace_id: &TraceId, status: AckStatus, role: &'static str) {
+    let ack = AckFrame {
+      trace_id: trace_id.clone(),
+      status,
+      admitted_at_millis: 0,
+    };
+    let sent = self.try_ack(&ack);
+    if let Some(point) = self.point(role, "out") {
+      point.ack(&ack, if sent { "queued" } else { "failed" });
+    }
+  }
+}
 
 /// The shared node-local session table: authenticated peer to live (or
 /// dead, pending replacement) session entry.
@@ -60,8 +94,7 @@ pub(crate) struct SessionPolicy {
   pub(crate) queue_messages: usize,
   pub(crate) queue_bytes: usize,
   /// Concurrent outbound admissions awaiting their peer's ack per
-  /// session (the pending-acknowledgement map). An internal protection
-  /// bound (like the trace persistence semaphore): it
+  /// session (the pending-acknowledgement map). This internal bound
   /// caps origin-side memory against a peer that accepts opens without
   /// acknowledging them. The inbound admitted-stream table instead shares
   /// the caller-selected `queue_messages` budget (see `admit_open`).
@@ -250,20 +283,14 @@ impl AuthorizationBoundary {
 
 /// The routing-plane collaborators of one node's packet context: the
 /// forwarding table, the next-hop policy, the terminal route records and
-/// their budgets, the durable trace sink, and the relay hop deadline.
+/// their budgets, and the relay hop deadline.
 /// Held as one field of [`SessionPacketContext`] so the session plane
 /// carries the routing plane without fusing their fields.
 pub(crate) struct RoutingPlaneContext {
   pub(super) forwarding: crate::routing::forward::ForwardingTable,
   pub(super) route_policy: QualifiedTag,
   pub(super) routes: RouteTable,
-  /// The node's durable trace sink: the origin pump's terminal facts and
-  /// the read loop's late-failure revisions persist through the one
-  /// bounded instance the supervisor owns. `None` only in unit-test
-  /// contexts without a store.
-  pub(super) trace: Option<crate::routing::trace::TraceSink>,
-  /// The node's configured bound on concurrently forwarded routes (the
-  /// trace metadata budget, shared with the terminal route records).
+  /// The node's configured bound on concurrently forwarded routes.
   pub(super) forwarding_capacity: usize,
   /// The node's configured bound on in-memory terminal route records;
   /// admission rejections must respect it like every other writer.
@@ -275,15 +302,13 @@ pub(crate) struct RoutingPlaneContext {
 
 impl RoutingPlaneContext {
   pub(crate) fn new(
-    route_policy: QualifiedTag, routes: RouteTable,
-    trace: Option<crate::routing::trace::TraceSink>, forwarding_capacity: usize,
+    route_policy: QualifiedTag, routes: RouteTable, forwarding_capacity: usize,
     route_capacity: usize, relay_hop_deadline: Duration,
   ) -> Self {
     Self {
       forwarding: crate::routing::forward::new_table(),
       route_policy,
       routes,
-      trace,
       forwarding_capacity,
       route_capacity,
       relay_hop_deadline,
@@ -306,13 +331,6 @@ impl RoutingPlaneContext {
     self.route_capacity
   }
 
-  /// The node's durable trace sink (None only in unit-test contexts
-  /// without a store): the read loop's late-failure revisions share the
-  /// one bounded instance the origin pump's terminal facts use.
-  pub(crate) fn trace_sink(&self) -> Option<&crate::routing::trace::TraceSink> {
-    self.trace.as_ref()
-  }
-
   /// The acknowledgment budget one forwarded-open hop gets.
   pub(crate) const fn relay_hop_deadline(&self) -> Duration {
     self.relay_hop_deadline
@@ -331,7 +349,7 @@ pub(crate) struct SessionPacketContext {
   pub(super) events: Arc<crate::node::EventHub>,
   pub(super) sessions: SessionTable,
   /// The node's routing plane (see [`RoutingPlaneContext`]): the
-  /// forwarding table, route records, trace sink, and relay budget the
+  /// forwarding table, route records, and relay budget the
   /// read loop's routing calls attach to.
   pub(super) routing: RoutingPlaneContext,
   /// The node owns admitted consumers from spawn through shutdown. A
@@ -357,6 +375,14 @@ pub(crate) struct SessionPacketContext {
 }
 
 impl SessionPacketContext {
+  pub(crate) fn publish_links(&self) -> Result<()> {
+    self
+      .registry
+      .routing()
+      .graph()
+      .publish(self.local(), &self.sessions)
+  }
+
   /// The argument list mirrors the context's session-plane collaborators
   /// plus the routing plane as one struct; no finer subset forms a
   /// meaningful grouping.
@@ -418,11 +444,6 @@ impl SessionPacketContext {
   pub(crate) const fn stream_drain_patience(&self) -> Duration {
     self.policy.stream_drain_patience
   }
-
-  /// The node's durable trace sink (see [`RoutingPlaneContext::trace_sink`]).
-  pub(crate) fn trace_sink(&self) -> Option<&crate::routing::trace::TraceSink> {
-    self.routing.trace_sink()
-  }
 }
 
 /// Which side initiated an established session.
@@ -475,8 +496,8 @@ pub(crate) enum SessionPublication {
 
 fn publish_session(
   table: &SessionTable, revoked: &RevokedSubjects, local: &NodeId, peer: &NodeId,
-  mut entry: SessionEntry, events: &crate::node::EventHub, shutdown: &watch::Receiver<()>,
-) -> Result<SessionPublication> {
+  mut entry: SessionEntry, shutdown: &watch::Receiver<()>,
+) -> Result<(SessionPublication, Option<RetiredAcks>)> {
   if revoked.contains(peer) {
     return Err(Error::revoked("session publication"));
   }
@@ -494,19 +515,15 @@ fn publish_session(
     && keep_connection(local, peer, previous.direction)
     && !keep_connection(local, peer, entry.direction)
   {
-    return Ok(SessionPublication::KeptExisting);
+    return Ok((SessionPublication::KeptExisting, None));
   }
   Arc::make_mut(&mut entry.meta).generation = previous
     .map(|previous| previous.meta.generation.saturating_add(1))
     .unwrap_or(1);
   let previous = sessions.insert(peer.clone(), entry);
   drop(sessions);
-  events.emit(crate::SessionChanged::new(peer.clone()));
-  if let Some(previous) = previous {
-    debug!("session replaced; draining the previous connection");
-    retire(&previous);
-  }
-  Ok(SessionPublication::Published)
+  let retired = previous.as_ref().map(retire_entry);
+  Ok((SessionPublication::Published, retired))
 }
 
 /// The public session metadata allocated at registration: the
@@ -552,8 +569,8 @@ impl SessionEntry {
     self.alive.load(Ordering::SeqCst)
   }
 
-  /// The session incarnation's server-allocated id: with the peer, the exact
-  /// session identity forwarded hops bind their ownership to.
+  /// The session incarnation's server-allocated id.
+  #[cfg(test)]
   pub(crate) fn session_id(&self) -> &crate::SessionId {
     &self.meta.id
   }
@@ -562,6 +579,11 @@ impl SessionEntry {
   /// pass in the recovery tick reads).
   pub(crate) fn dial_class(&self) -> DialClass {
     self.class
+  }
+
+  /// Hop overhead plus the recent heartbeat RTT, in milliseconds.
+  pub(crate) fn link_cost(&self) -> u16 {
+    self.frames.rtt().link_cost()
   }
 
   /// The queued outbound frame count (runtime status view).
@@ -587,7 +609,7 @@ impl SessionEntry {
   pub(crate) fn synthetic_entry(
     entropy: &dyn crate::api::Entropy, endpoint: crate::Endpoint, class: DialClass,
   ) -> crate::Result<Self> {
-    let (frames, _receiver) = super::queue::BoundedSender::channel(8, 4096);
+    let (frames, _receiver) = super::queue::BoundedSender::channel(8, 4096, None);
     Ok(Self {
       frames,
       pending_acks: PendingAdmissions::new(1),
@@ -608,9 +630,8 @@ impl SessionEntry {
 }
 
 /// Runs one established session until the connection closes or the node
-/// shuts down: spawns the writer task, registers the session in the table
-/// (retiring any previous session to the same peer), and serves incoming
-/// packet frames.
+/// shuts down: registers the session in the table (retiring any previous
+/// session to the same peer) and drives both halves of the connection.
 ///
 /// The argument list mirrors one session's node-shared collaborators; no
 /// subset forms a meaningful grouping.
@@ -624,12 +645,11 @@ pub(crate) async fn run_session(
 ) {
   let peer = session.peer().clone();
   let (writer, mut reader) = connection.into_split();
-  let (frames, frames_rx) =
-    BoundedSender::channel(context.policy.queue_messages, context.policy.queue_bytes);
-  let alive = Arc::new(AtomicBool::new(true));
-  let (retire_tx, retire_rx) = watch::channel(());
-  let pending_acks =
-    PendingAdmissions::for_session(context.policy.pending_admissions, retire_tx.clone());
+  let (frames, frames_rx) = BoundedSender::channel(
+    context.policy.queue_messages,
+    context.policy.queue_bytes,
+    Some((context.local().clone(), peer.clone())),
+  );
   let last_activity = Arc::new(std::sync::atomic::AtomicU64::new(clock_seconds(
     context.clock.as_ref(),
   )));
@@ -650,6 +670,8 @@ pub(crate) async fn run_session(
   // session for the same peer is a different identity.
   let identity = forward::SessionIdentity::new(peer.clone(), session_id.clone());
   let grant = SessionGrant::for_session(&session, identity.clone());
+  let pending_acks =
+    PendingAdmissions::for_session(context.policy.pending_admissions, grant.retire.clone());
   let entry = SessionEntry {
     frames: frames.clone(),
     pending_acks: pending_acks.clone(),
@@ -661,10 +683,10 @@ pub(crate) async fn run_session(
       endpoint: attachment,
       features: session.selected_features().to_vec(),
     }),
-    alive: Arc::clone(&alive),
+    alive: Arc::clone(&grant.alive),
     direction,
     class,
-    retire: retire_tx,
+    retire: grant.retire.clone(),
   };
   // The final authorization gate: the peer was
   // admitted against the durable binding before the exchange, but a
@@ -675,15 +697,20 @@ pub(crate) async fn run_session(
   // retirement ran and is removed with it. The section ends with the
   // insertion: it never spans the connection service below.
   let revoked = context.authorization_boundary().section().await;
-  let publication = publish_session(
-    &table,
-    &revoked,
-    context.local(),
-    &peer,
-    entry,
-    &context.events,
-    &shutdown,
-  );
+  let publication = publish_session(&table, &revoked, context.local(), &peer, entry, &shutdown);
+  drop(revoked);
+  let publication = publication.map(|(outcome, retired)| {
+    if outcome == SessionPublication::Published {
+      context
+        .events
+        .emit(crate::SessionChanged::new(peer.clone()));
+    }
+    if let Some(retired) = retired {
+      debug!("session replaced; drained the previous connection");
+      retired.report();
+    }
+    outcome
+  });
   let serve = match &publication {
     Ok(SessionPublication::Published) => true,
     Ok(SessionPublication::KeptExisting) => {
@@ -698,13 +725,13 @@ pub(crate) async fn run_session(
   if let Some(registered) = registered {
     let _ = registered.send(publication);
   }
-  drop(revoked);
   if !serve {
     return;
   }
 
   debug!("session established; serving packet streams");
-  let mut writer_task = tokio::spawn(run_writer(writer, frames_rx, ping_rx));
+  // Own the writer in this select: cancelling the session also drops a
+  // blocked write, even if the table still holds a frame sender.
   tokio::select! {
     () = read_loop(
       &mut reader,
@@ -719,7 +746,7 @@ pub(crate) async fn run_session(
     () = shutdown_observer(shutdown) => {
       trace!("session ended by shutdown signal");
     }
-    () = retire_observer(retire_rx) => {
+    () = retire_observer(grant.retirement.clone()) => {
       trace!("session retired");
     }
     () = liveness_observer(
@@ -733,7 +760,7 @@ pub(crate) async fn run_session(
     ) => {
       debug!("session closed by the liveness policy");
     }
-    _ = &mut writer_task => {
+    () = run_writer(writer, frames_rx, ping_rx) => {
       // A writer that ends (send/ping failure) must tear the session down;
       // otherwise a half-open connection would keep its table entry and
       // every outbound packet would fail forever.
@@ -746,22 +773,20 @@ pub(crate) async fn run_session(
     &table,
     &peer,
     &identity,
-    &alive,
+    &grant.alive,
     &pending_acks,
-    writer_task,
   )
   .await;
 }
 
 /// Tears one ended session down: marks it dead, removes its
 /// still-registered table entry (so a dead entry cannot block a later
-/// reconnection from either direction), aborts the writer, fails the
+/// reconnection from either direction), fails the
 /// session's pending admissions, and closes the forwarding hops this
 /// exact incarnation registered.
 async fn teardown_ended_session(
   context: &SessionPacketContext, table: &SessionTable, peer: &NodeId,
   identity: &forward::SessionIdentity, alive: &AtomicBool, pending_acks: &PendingAdmissions,
-  writer_task: tokio::task::JoinHandle<()>,
 ) {
   alive.store(false, Ordering::SeqCst);
   // Remove this session's entry when it is still the registered one, so a
@@ -779,7 +804,6 @@ async fn teardown_ended_session(
       .events
       .emit(crate::SessionChanged::new(peer.clone()));
   }
-  writer_task.abort();
   // Local pending acks fail with StreamInterrupted and dropped body
   // channels close without an end marker. Relaying the failure upstream
   // is best-effort. Every hop fed by THIS
@@ -818,14 +842,18 @@ pub(crate) fn clock_seconds(clock: &dyn crate::time::WallClock) -> u64 {
 /// writer loops end (DisconnectPeer, partition simulation).
 /// A missing or already-dead entry is a no-op.
 pub(crate) fn retire_session(table: &SessionTable, peer: &NodeId) -> Result<()> {
+  retire_session_deferred(table, peer)?.report();
+  Ok(())
+}
+
+/// Retire and enqueue failures inside the authorization section, deferring
+/// only the tracing callbacks until the caller has released its guard.
+pub(crate) fn retire_session_deferred(table: &SessionTable, peer: &NodeId) -> Result<RetiredAcks> {
   let entry = table
     .lock()
     .map_err(|_| crate::Error::poisoned("session table"))?
     .remove(peer);
-  if let Some(entry) = entry {
-    retire(&entry);
-  }
-  Ok(())
+  Ok(entry.as_ref().map(retire_entry).unwrap_or_default())
 }
 
 /// Tears down every registered session at node shutdown: each entry's
@@ -854,15 +882,41 @@ pub(crate) fn retire_all_sessions(table: &SessionTable) -> Result<()> {
 /// key: a reconnect in the scan window replaces the map entry, and the
 /// replacement must not be retired as the old edge).
 pub(crate) fn retire(entry: &SessionEntry) {
+  retire_entry(entry).report();
+}
+
+/// At most one outcome per slot in the session's bounded admission map.
+#[derive(Default)]
+#[must_use]
+pub(crate) struct RetiredAcks(Vec<(BoundedSender, AckFrame, bool)>);
+
+impl RetiredAcks {
+  pub(crate) fn report(self) {
+    for (upstream, ack, queued) in self.0 {
+      if let Some(point) = upstream.point("relay", "out") {
+        point.ack(&ack, if queued { "queued" } else { "failed" });
+      }
+    }
+  }
+}
+
+fn retire_entry(entry: &SessionEntry) -> RetiredAcks {
   entry.alive.store(false, Ordering::SeqCst);
   let (_, relays) = fail_pending_waits(&entry.pending_acks);
-  for (trace_id, upstream) in relays {
-    // Best-effort relay of the interruption; a saturated queue
-    // cannot be repaired here and the upstream liveness policy
-    // bounds the wait regardless.
-    upstream.try_send_status(&trace_id, crate::packet::wire::AckStatus::Failed);
-  }
+  let outcomes = relays
+    .into_iter()
+    .map(|(trace_id, upstream)| {
+      let ack = AckFrame {
+        trace_id,
+        status: AckStatus::Failed,
+        admitted_at_millis: 0,
+      };
+      let queued = upstream.try_ack(&ack);
+      (upstream, ack, queued)
+    })
+    .collect();
   let _ = entry.retire.send(());
+  RetiredAcks(outcomes)
 }
 
 /// Drains one session's pending admission acks, failing every local
@@ -906,7 +960,12 @@ async fn run_writer(
         }
         trace!(kind = ?frame.kind, "session frame sent");
       }
-      () = async { let _ = ping.changed().await; } => {
+      changed = ping.changed() => {
+        if changed.is_err() {
+          return;
+        }
+        // Arm before the send: the reader can observe a pong before it returns.
+        frames.rtt().on_ping();
         if writer.ping().await.is_err() {
           warn!("session keepalive ping failed");
           return;
@@ -948,12 +1007,45 @@ pub(crate) fn test_entry(entropy: &dyn crate::api::Entropy) -> (SessionEntry, Bo
 }
 
 #[cfg(test)]
+pub(super) async fn test_connection() -> (Connection, tokio::io::DuplexStream) {
+  use crate::transport::{
+    TransportAdmission, connection::CHANNEL_BINDING_LEN, framing::shared_write,
+  };
+
+  let (io, peer) = tokio::io::duplex(128);
+  let (read, write) = tokio::io::split(io);
+  let connection = Connection::accept_raw(
+    Box::new(read),
+    shared_write(Box::new(write)),
+    [0; CHANNEL_BINDING_LEN],
+    super::connection_frame_rules().unwrap(),
+    None,
+    TransportAdmission::Addressless,
+    None,
+  )
+  .await
+  .unwrap();
+  (connection, peer)
+}
+
+#[tokio::test]
+async fn closed_ping_channel_stops_the_writer() {
+  let (connection, _peer) = test_connection().await;
+  let (writer, _reader) = connection.into_split();
+  let (_frames, frames_rx) = test_queue(1, 4096);
+  let (ping, ping_rx) = watch::channel(());
+  drop(ping);
+  let mut task = Box::pin(run_writer(writer, frames_rx, ping_rx));
+  assert!(futures_util::poll!(&mut task).is_ready());
+}
+
+#[cfg(test)]
 mod replacement_tests {
   use super::{
     DialDirection, RevokedSubjects, SessionPublication, SessionTable, keep_connection,
     publish_session, test_entry,
   };
-  use crate::{NodeId, api::SystemEntropy, node::EventHub};
+  use crate::{NodeId, api::SystemEntropy};
 
   fn node(value: u8) -> NodeId {
     NodeId::parse(&format!("node-{value:021}")).unwrap()
@@ -962,15 +1054,17 @@ mod replacement_tests {
   #[test]
   fn crossed_publication_identifies_the_live_winner_but_replaces_a_dead_one() {
     let table = SessionTable::default();
-    let events = EventHub::new();
     let revoked = RevokedSubjects::default();
     let (local, peer) = (node(2), node(1));
     let (mut inbound, _rx) = test_entry(&SystemEntropy);
     inbound.direction = DialDirection::Incoming;
     let winner = inbound.session_id().clone();
     let (_tx, shutdown) = tokio::sync::watch::channel(());
-    let publish =
-      |entry| publish_session(&table, &revoked, &local, &peer, entry, &events, &shutdown).unwrap();
+    let publish = |entry| {
+      publish_session(&table, &revoked, &local, &peer, entry, &shutdown)
+        .unwrap()
+        .0
+    };
     assert_eq!(publish(inbound), SessionPublication::Published);
     assert_eq!(
       publish(test_entry(&SystemEntropy).0),
@@ -1049,6 +1143,68 @@ mod authorization_boundary_tests {
     assert!(!ledger.contains(&subject));
   }
 
+  #[tokio::test]
+  async fn retirement_queues_relay_failures_before_unlock_but_reports_them_afterwards() {
+    use tracing_subscriber::prelude::*;
+
+    use super::{
+      BoundedSender, PendingAck, SessionTable, publish_session, retire_session_deferred, test_entry,
+    };
+
+    struct Probe(AuthorizationBoundary, Arc<AtomicBool>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Probe {
+      fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() == crate::packet::observe::TARGET {
+          assert!(
+            self.0.revoked.try_lock().is_ok(),
+            "subscriber under authorization lock"
+          );
+          self.1.store(true, Ordering::SeqCst);
+        }
+      }
+    }
+
+    let boundary = AuthorizationBoundary::default();
+    let observed = Arc::new(AtomicBool::new(false));
+    let subscriber = tracing_subscriber::registry().with(Probe(boundary.clone(), observed.clone()));
+    let _guard = tracing::subscriber::set_default(subscriber);
+    for replace in [true, false] {
+      observed.store(false, Ordering::SeqCst);
+      let table = SessionTable::default();
+      let peer = node(2);
+      let (entry, _frames) = test_entry(&crate::api::SystemEntropy);
+      let (upstream, _reader) = BoundedSender::channel(1, 4096, Some((node(1), node(3))));
+      let trace = crate::TraceId::parse("trace-000000000000000000007").unwrap();
+      entry
+        .pending_acks
+        .try_reserve_admission(
+          &trace,
+          PendingAck::Relay {
+            upstream: upstream.clone(),
+          },
+        )
+        .unwrap();
+      table.lock().unwrap().insert(peer.clone(), entry);
+      let mut revoked = boundary.section().await;
+      let reports = if replace {
+        let (_tx, shutdown) = tokio::sync::watch::channel(());
+        let (replacement, _receiver) = test_entry(&crate::api::SystemEntropy);
+        publish_session(&table, &revoked, &node(1), &peer, replacement, &shutdown)
+          .unwrap()
+          .1
+          .unwrap()
+      } else {
+        revoked.record(&peer);
+        retire_session_deferred(&table, &peer).unwrap()
+      };
+      assert_eq!(upstream.queued_messages(), 1);
+      assert!(!observed.load(Ordering::SeqCst));
+      drop(revoked);
+      reports.report();
+      assert!(observed.load(Ordering::SeqCst));
+    }
+  }
+
   /// The boundary is one exclusive section: a
   /// second acquirer (the other side of the revocation/publication pair)
   /// waits until the first releases, so the two critical sections can
@@ -1111,7 +1267,7 @@ mod pending_admission_tests {
   /// A session entry whose pending map is pre-filled with relayed
   /// admissions, ready for one more outbound pump.
   fn saturated_entry(pending_admissions: usize) -> SessionEntry {
-    let (frames, _frames_rx) = BoundedSender::channel(8, 1 << 20);
+    let (frames, _frames_rx) = BoundedSender::channel(8, 1 << 20, None);
     let pending_acks = PendingAdmissions::new(pending_admissions);
     for seed in 0..pending_admissions {
       let trace_id = TraceId::parse(&format!("trace-{seed:021}")).unwrap();
@@ -1159,7 +1315,6 @@ mod pending_admission_tests {
       protocol: ProtocolTag::parse("radiata.woooo.tech/protocols/test").unwrap(),
       metadata: StreamMetadata::new(),
       body: Box::pin(StaticBody::new(Arc::from(&b"x"[..]))),
-      internal: true,
       ack_notify: ack_tx,
     };
     run_outbound(DeliveryLeg::Session(entry), node(1), request, None, None).await;

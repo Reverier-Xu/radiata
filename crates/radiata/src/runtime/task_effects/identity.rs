@@ -35,7 +35,7 @@ use crate::{
     page::decode_stored_row, store as membership_store, sync::announce_leave,
   },
   protocol::credential::CredentialSecret,
-  session::stream::{DialClass, retire_all_sessions, retire_session},
+  session::stream::{DialClass, retire_all_sessions, retire_session_deferred},
   task::encode_unit,
   time::now,
   transport::registry::Transport,
@@ -106,6 +106,9 @@ async fn reconcile_join(
       |session_task| track_connection_task(&connection_tasks, session_task),
     )
     .await?;
+    // A joiner need not bind a listener or read its own member page.
+    // Publish after session admission without delaying the committed join.
+    super::kick_self_descriptor_publication(&deps);
     Ok(EffectOutcome::new(encode_join(&view)?))
   }
   .await;
@@ -184,8 +187,9 @@ async fn reconcile_revoke(
   // is gone, so neither recovery candidates nor an inbound handshake can
   // admit this identity again, and a finishing handshake is refused at
   // the publication gate above.
-  retire_session(&planes.sessions, &subject)?;
+  let retired = retire_session_deferred(&planes.sessions, &subject)?;
   drop(revoked);
+  retired.report();
   if transition.changed_authorization() {
     deps.events().emit(SessionChanged::new(subject.clone()));
     deps.events().emit(NodeRevoked::new(subject.clone()));
@@ -342,9 +346,10 @@ async fn require_members_connected(planes: &EffectPlanes) -> Result<()> {
   while let Some(entry) = scan.next().await? {
     let descriptor = match decode_stored_row(entry.value().as_bytes()) {
       Ok(descriptor) => descriptor,
-      // The scan is best-effort over durable evidence, matching the
-      // recovery tick's enumeration; an undecodable entry stays visible
-      // in diagnostics.
+      // An unsupported version may identify a member still owed deliveries.
+      // Never advance the GC watermark on an incomplete membership set.
+      Err(error) if error.kind() == ErrorKind::UnsupportedSchema => return Err(error),
+      // Keep the recovery scan's best-effort policy for corrupt entries.
       Err(error) => {
         tracing::debug!(kind = ?error.kind(), "checkpoint guard skipped an undecodable descriptor");
         continue;
@@ -668,6 +673,66 @@ async fn stop_listener_for_leave(
     Ok(()) => Ok(()),
     Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
     Err(error) => Err(error),
+  }
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+  use std::sync::Arc;
+
+  use crate::{
+    ErrorKind, LabelSet, StoreKey,
+    identity::{
+      cleanup::latest_checkpoint_millis, testing::inject_entry, value::encode_tagged_bytes,
+    },
+    membership::{NODE_DESCRIPTOR_SCHEMA, descriptor_namespace},
+    protocol::{CONTROL_CBOR_LIMITS, encode_canonical},
+    runtime::supervisor::test_support::{
+      member_id, member_key, reference_and_config, runtime_fixture_over,
+    },
+    storage::{RowEnvelope, RowVersion},
+  };
+
+  #[tokio::test]
+  async fn offline_member_with_v1_descriptor_blocks_checkpoint_without_writing_an_epoch() {
+    let (factory, config) = reference_and_config();
+    let fixture = runtime_fixture_over(factory.clone(), config, |_| {}).await;
+    let deps = fixture.dependencies.operations.unwrap();
+    let store = deps.planes().context.store();
+    let peer = member_id(42);
+    let public_key = member_key(42);
+    // Record v1 ended after the protocol version, before capability labels.
+    let payload = encode_canonical(
+      &(
+        NODE_DESCRIPTOR_SCHEMA,
+        1_u16,
+        peer.as_str(),
+        minicbor::bytes::ByteVec::from(encode_tagged_bytes(
+          public_key.algorithm(),
+          public_key.as_bytes(),
+        )),
+        vec!["wss://offline:9000"],
+        1_u64,
+        1_u16,
+      ),
+      CONTROL_CBOR_LIMITS,
+    )
+    .unwrap();
+    let namespace = descriptor_namespace().unwrap();
+    let key = StoreKey::new(Arc::from(peer.as_str().as_bytes()));
+    let value = RowEnvelope::seal_versioned(
+      &namespace,
+      &key,
+      RowVersion::record_revision(1),
+      &LabelSet::new(),
+      Arc::from(payload),
+    )
+    .unwrap();
+    inject_entry(&factory, (namespace, key), value.as_bytes().to_vec());
+
+    let result = super::reconcile_issue_cleanup_checkpoint(Arc::clone(&deps)).await;
+    assert_eq!(latest_checkpoint_millis(store).await.unwrap(), None);
+    assert!(matches!(result, Err(error) if error.kind() == ErrorKind::UnsupportedSchema));
   }
 }
 

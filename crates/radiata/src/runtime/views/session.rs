@@ -93,7 +93,13 @@ impl Supervisor {
         .map(|(peer, entry)| {
           (
             peer.as_str().as_bytes().to_vec(),
-            TopologyEdgeView::new(context_node.clone(), peer.clone(), entry.alive(), now()),
+            TopologyEdgeView::new(
+              context_node.clone(),
+              peer.clone(),
+              entry.alive(),
+              entry.link_cost(),
+              now(),
+            ),
           )
         })
         .collect::<Vec<_>>(),

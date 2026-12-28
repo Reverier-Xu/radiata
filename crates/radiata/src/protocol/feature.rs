@@ -33,16 +33,20 @@ pub(crate) const DATA_MESSAGES: &str = "radiata.woooo.tech/features/data-message
 pub(crate) const DIRECT_REQUEST: &str = "radiata.woooo.tech/features/direct-request";
 pub(crate) const ROUTED_DELIVERY: &str = "radiata.woooo.tech/features/routed-delivery";
 
-/// The five built-in feature labels in declaration order. Fixtures and
-/// tests reuse this single list so adding a built-in feature cannot
-/// silently desynchronize the offer and selection fixtures.
+/// Link-state exchange is optional and only enabled on sessions that
+/// negotiate both this feature and routed delivery.
+pub(crate) const LINK_STATE: &str = "radiata.woooo.tech/features/link-state";
+
+/// Built-in labels in declaration order. Append new labels so existing
+/// feature-selection fuzz inputs retain their bit assignments.
 #[cfg(any(test, fuzzing))]
-pub(crate) const BUILTIN_FEATURE_LABELS: [&str; 5] = [
+pub(crate) const BUILTIN_FEATURE_LABELS: [&str; 6] = [
   AUTH_SIGNATURE_SESSION,
   SESSION_CORE,
   DATA_MESSAGES,
   DIRECT_REQUEST,
   ROUTED_DELIVERY,
+  LINK_STATE,
 ];
 pub(crate) const DIRECT_REQUEST_PROTOCOL: &str = "radiata.woooo.tech/protocols/v1/direct-request";
 
@@ -62,13 +66,16 @@ impl FeatureDefinition {
   /// Starts a definition for one feature label with its immutable 32-byte
   /// contract fingerprint.
   ///
-  /// The definition constructor is uniform: it does not reserve the
-  /// built-in domain. Reservation is a registration decision:
-  /// [`crate::ExtensionRegistry::register_feature`] refuses caller
-  /// definitions under that domain, while the explicit default path
-  /// installs the builtin definitions.
-  pub fn new(tag: FeatureTag, fingerprint: Digest) -> Result<Self> {
-    Ok(Self::unchecked(tag, fingerprint))
+  /// Construction is infallible. [`crate::ExtensionRegistry::register_feature`]
+  /// rejects caller definitions under the reserved built-in domain.
+  pub fn new(tag: FeatureTag, fingerprint: Digest) -> Self {
+    Self {
+      tag,
+      fingerprint,
+      dependencies: Vec::new(),
+      conflicts: Vec::new(),
+      protocols: Vec::new(),
+    }
   }
 
   /// Adds an immutable required feature label.
@@ -102,16 +109,6 @@ impl FeatureDefinition {
     }
     self.protocols.push(tag);
     Ok(self)
-  }
-
-  fn unchecked(tag: FeatureTag, fingerprint: Digest) -> Self {
-    Self {
-      tag,
-      fingerprint,
-      dependencies: Vec::new(),
-      conflicts: Vec::new(),
-      protocols: Vec::new(),
-    }
   }
 
   pub(crate) const fn tag(&self) -> &FeatureTag {
@@ -315,13 +312,14 @@ pub(crate) fn builtin_definitions() -> Result<Vec<FeatureDefinition>> {
     .dependency(FeatureTag::parse(DATA_MESSAGES)?)?
     .protocol(ProtocolTag::parse(DIRECT_REQUEST_PROTOCOL)?)?;
   let routed = builtin(ROUTED_DELIVERY)?.dependency(FeatureTag::parse(DATA_MESSAGES)?)?;
-  Ok(vec![auth, session, data, direct, routed])
+  let link_state = builtin(LINK_STATE)?.dependency(FeatureTag::parse(ROUTED_DELIVERY)?)?;
+  Ok(vec![auth, session, data, direct, routed, link_state])
 }
 
 fn builtin(tag: &str) -> Result<FeatureDefinition> {
   let tag = FeatureTag::parse(tag)?;
   let fingerprint = builtin_fingerprint(&tag);
-  FeatureDefinition::new(tag, fingerprint)
+  Ok(FeatureDefinition::new(tag, fingerprint))
 }
 
 fn builtin_fingerprint(tag: &FeatureTag) -> Digest {
@@ -406,8 +404,7 @@ mod tests {
     let builtin = FeatureDefinition::new(
       FeatureTag::parse(AUTH_SIGNATURE_SESSION).unwrap(),
       Digest::from_bytes([7; 32]),
-    )
-    .unwrap();
+    );
     let builtin_registry = FeatureRegistry::build(vec![builtin]).unwrap();
     assert!(
       builtin_registry

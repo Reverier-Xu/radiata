@@ -1,6 +1,6 @@
 //! Public-API integration tests for resource operations.
 //!
-//! Every test drives the facade only: `PutResource` commits one signed
+//! Every test drives the facade only: `PutResource` commits a winning
 //! candidate atomically, emits exactly one post-commit event, converges
 //! concurrent writers through ordinary sync, and never lets maintenance
 //! erase labels or emit phantom events.
@@ -90,7 +90,7 @@ async fn select_names(node: &NodeHandle, selector: &str) -> Vec<String> {
     .collect()
 }
 
-/// One valid write commits its complete signed candidate atomically and
+/// One valid write commits its complete candidate atomically and
 /// emits exactly one post-commit event naming the resource.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn put_resource_commits_atomically_and_emits_one_event() {
@@ -173,9 +173,9 @@ async fn put_resource_commits_atomically_and_emits_one_event() {
   assert_eq!(outcome.reason(), &ShutdownReason::Explicit);
 }
 
-/// Concurrent writers on different members each commit a signed
-/// candidate; ordinary sync converges every member to the same tuple
-/// winner, and the losing candidate is not a conflict.
+/// Concurrent writers on different members each submit a candidate.
+/// Ordinary sync converges every member to the same tuple winner, and
+/// the losing candidate is not a conflict.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_resource_writes_converge_to_one_winner() {
   let issuer = start_node(
@@ -206,7 +206,7 @@ async fn concurrent_resource_writes_converge_to_one_winner() {
       resource_labels("blob", 3)
     )),
   );
-  // Both candidates are accepted; at most one is the local winner.
+  // Both candidates can win locally before the members exchange records.
   let first = first.unwrap().wait().await.unwrap();
   let second = second.unwrap().wait().await.unwrap();
   assert!(

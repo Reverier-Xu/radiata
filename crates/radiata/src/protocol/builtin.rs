@@ -108,7 +108,7 @@ use crate::{
   protocol::{
     credential::{INITIATOR_KEY_INFO, RESPONDER_KEY_INFO},
     feature::{
-      AUTH_SIGNATURE_SESSION, DATA_MESSAGES, DIRECT_REQUEST, DIRECT_REQUEST_PROTOCOL,
+      AUTH_SIGNATURE_SESSION, DATA_MESSAGES, DIRECT_REQUEST, DIRECT_REQUEST_PROTOCOL, LINK_STATE,
       ROUTED_DELIVERY, SESSION_CORE,
     },
     handshake::{SESSION_INITIATOR_DOMAIN, SESSION_RESPONDER_DOMAIN},
@@ -121,7 +121,6 @@ use crate::{
     retention::TASK_RESOURCE_REMOVAL_RETENTION_TAG,
     store::{RESOURCE_RECORD_NAMESPACE, TASK_DELETE_RESOURCE_TAG, TASK_PUT_RESOURCE_TAG},
   },
-  routing::trace::{TASK_TRACE_RETENTION_TAG, TRACE_NAMESPACE, TRACE_SCHEMA},
   runtime::{
     listeners::{TASK_LISTEN_TAG, TASK_STOP_LISTENER_TAG},
     recovery::TASK_START_RECOVERY_TAG,
@@ -214,7 +213,6 @@ pub(crate) const BUILTIN_TAGS: &[&str] = &[
   RESOURCE_PAGE_SCHEMA,
   RESOURCE_RECORD_SCHEMA,
   REVOCATION_RECORD_SCHEMA,
-  TRACE_SCHEMA,
   TRIGGER_SCHEMA,
   // crypto - signature and key-derivation domain separators.
   INITIATOR_KEY_INFO,
@@ -244,7 +242,6 @@ pub(crate) const BUILTIN_TAGS: &[&str] = &[
   RESOURCE_CHANGE_FEED_NAMESPACE,
   RESOURCE_RECORD_NAMESPACE,
   REVOCATION_NAMESPACE,
-  TRACE_NAMESPACE,
   TRIGGER_NAMESPACE,
   SCHEMA_NAMESPACE,
   // protocols - authenticated stream wire contracts.
@@ -255,6 +252,7 @@ pub(crate) const BUILTIN_TAGS: &[&str] = &[
   AUTH_SIGNATURE_SESSION,
   DATA_MESSAGES,
   DIRECT_REQUEST,
+  LINK_STATE,
   ROUTED_DELIVERY,
   SESSION_CORE,
   // tasks - local admitted-verb names.
@@ -277,7 +275,6 @@ pub(crate) const BUILTIN_TAGS: &[&str] = &[
   TASK_START_RECOVERY_TAG,
   TASK_STOP_LISTENER_TAG,
   TASK_SYNC_ROUND_TAG,
-  TASK_TRACE_RETENTION_TAG,
   TASK_RESOURCE_REMOVAL_RETENTION_TAG,
   TASK_RECEIPT_RETENTION_TAG,
   TASK_TOMBSTONE_COLLECTION_TAG,
@@ -301,8 +298,6 @@ pub(crate) const BUILTIN_TAGS: &[&str] = &[
   ObservabilitySnapshot::QUEUED_SESSION_BYTES,
   ObservabilitySnapshot::QUEUED_SESSION_MESSAGES,
   ObservabilitySnapshot::SESSIONS,
-  ObservabilitySnapshot::TRACE_RECORDS,
-  ObservabilitySnapshot::TRACE_RECORDS_DROPPED,
   // resources - reserved resource label keys.
   RESERVED_TYPE_LABEL_KEY,
   RESERVED_URI_LABEL_KEY,
@@ -360,7 +355,6 @@ mod tests {
     "src/resource/retention.rs",
     "src/resource/store.rs",
     "src/routing.rs",
-    "src/routing/trace.rs",
     "src/runtime/listeners.rs",
     "src/runtime/recovery.rs",
     "src/runtime/views/observability.rs",

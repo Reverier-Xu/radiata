@@ -316,7 +316,7 @@ mod tests {
       .await
       .unwrap()
     {
-      crate::resource::store::ResourceCommitOutcome::Installed(_) => {}
+      crate::resource::store::ResourceCommitOutcome::Installed => {}
       other => panic!("install must commit, got {other:?}"),
     }
   }

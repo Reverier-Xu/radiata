@@ -11,7 +11,7 @@ Phases
 4. correctness    - writes converge to a digest-identical value on all
                     nine nodes
 5. latency        - convergence time distribution over many writes, plus
-                    local read latency and data-plane probe cost
+                    local read latency and probe admission latency
 6. fault recovery - graceful stop and SIGKILL crash of instances; the
                     survivors must keep accepting and converging writes,
                     and the restarted instance must catch back up
@@ -248,7 +248,7 @@ def phase_correctness_and_latency() -> dict:
         http("GET", 1, "/resources/demo.org/resources/kv-000", timeout=2)
         local_reads.append((time.monotonic() - started) * 1000)
     probes = [try_http("POST", random.randint(1, N), "/stream-probe", timeout=5) for _ in range(30)]
-    probe_times = [entry["ack_us"] / 1000 for entry in probes if entry]
+    probe_times = [entry["admission_ack_us"] / 1000 for entry in probes if entry]
     report = {
         "writes": len(convergence),
         "converge_p50_ms": percentile(convergence, 0.5) * 1000,
@@ -256,16 +256,17 @@ def phase_correctness_and_latency() -> dict:
         "converge_p99_ms": percentile(convergence, 0.99) * 1000,
         "converge_max_ms": max(convergence) * 1000,
         "local_get_p50_ms": percentile(local_reads, 0.5),
-        "stream_probe_p50_ms": percentile(probe_times, 0.5) if probe_times else 0.0,
-        "stream_probe_ok": len(probe_times),
+        "probe_admission_p50_ms": percentile(probe_times, 0.5) if probe_times else None,
+        "probe_admissions": len(probe_times),
     }
     print(
         f"[latency] converge p50 {report['converge_p50_ms']:.0f} ms | "
         f"p90 {report['converge_p90_ms']:.0f} ms | p99 {report['converge_p99_ms']:.0f} ms | "
         f"max {report['converge_max_ms']:.0f} ms (n={len(convergence)})"
     )
+    admission_p50 = f"{report['probe_admission_p50_ms']:.1f} ms" if probe_times else "n/a"
     print(f"[latency] local get p50 {report['local_get_p50_ms']:.1f} ms | "
-          f"stream probe p50 {report['stream_probe_p50_ms']:.1f} ms ({report['stream_probe_ok']}/30 ok)")
+          f"probe admission p50 {admission_p50} ({report['probe_admissions']}/30 admitted)")
     return report
 
 
@@ -344,13 +345,11 @@ def phase_observability(report: dict) -> None:
             "members": status.get("members"),
             "sessions": status.get("sessions"),
             "store_available": status.get("store_available"),
-            "trace_records_dropped": status.get("trace_records_dropped"),
         }
         for node, status in statuses.items()
     }
-    dropped = sum(entry["trace_records_dropped"] or 0 for entry in report["observability"].values())
     stores = all(entry["store_available"] == 1 for entry in report["observability"].values())
-    print(f"[observability] store available on all nodes: {stores}; dropped trace records total: {dropped}")
+    print(f"[observability] store available on all nodes: {stores}")
 
 
 def main() -> None:

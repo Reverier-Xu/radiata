@@ -33,7 +33,8 @@ pub(crate) const FAMILIES: &[families::MetadataFamily] = &[families::MetadataFam
   ),
 )];
 use crate::{
-  CommitReceipt, Digest, Error, Result, StoreKey, StoreNamespace, StoreOperation, TransactionId,
+  Error, Result, StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreValue,
+  TransactionId,
   api::Entropy,
   storage::{MetadataStore, RegisterTuple, RowEnvelope, RowVersion, families},
 };
@@ -56,6 +57,29 @@ pub(crate) fn decode_stored_row(bytes: &[u8]) -> Result<ResourceRecord> {
   ResourceRecord::decode(&RowEnvelope::open(bytes)?)
 }
 
+/// A corrupt incumbent can be repaired by exact CAS. An unsupported
+/// format is not corruption: its ordering tuple cannot be compared.
+fn decode_or_absent(
+  value: Option<StoreValue>, name: &ResourceName,
+) -> Result<Option<ResourceRecord>> {
+  let Some(value) = value else {
+    return Ok(None);
+  };
+  match decode_stored_row(value.as_bytes()) {
+    Ok(record) => Ok(Some(record)),
+    Err(error) if error.kind() == crate::ErrorKind::UnsupportedSchema => Err(error),
+    Err(error) => {
+      tracing::warn!(
+        incumbent = name.as_str(),
+        kind = ?error.kind(),
+        context = error.context(),
+        "stored incumbent is undecodable; treating it as absent"
+      );
+      Ok(None)
+    }
+  }
+}
+
 /// The register row's content-derived envelope version: the record's own
 /// writer-timestamp tuple (see [`RowVersion`]).
 fn register_row_version(record: &ResourceRecord) -> RowVersion {
@@ -64,6 +88,26 @@ fn register_row_version(record: &ResourceRecord) -> RowVersion {
     writer: record.writer().clone(),
     removal_rank: record.removal_rank(),
     digest: record.digest().clone(),
+  })
+}
+
+/// Local and replicated writes must encode the same winning tuple and
+/// labels into byte-identical register rows.
+fn record_put(
+  namespace: StoreNamespace, key: StoreKey, expected: StoreExpectation, record: &ResourceRecord,
+) -> Result<StoreOperation> {
+  let value = RowEnvelope::seal_versioned(
+    &namespace,
+    &key,
+    register_row_version(record),
+    record.labels(),
+    Arc::from(record.encode()?),
+  )?;
+  Ok(StoreOperation::Put {
+    namespace,
+    key,
+    expected,
+    value,
   })
 }
 
@@ -84,29 +128,13 @@ pub(crate) fn require_public_read() -> Result<()> {
 /// The outcome of one conditional resource commit.
 #[derive(Debug)]
 pub(crate) enum ResourceCommitOutcome {
-  /// The record is now the register's stored winner; the receipt proves
-  /// the durable commit. Production callers match the variant without
-  /// reading the receipt; only the crash-lane tests inspect it.
-  Installed(#[allow(dead_code)] CommitReceipt),
-  /// The register refused the write and keeps its stored winner: either
-  /// a greater tuple already occupies it (an accepted write that stores
-  /// nothing and wins nothing: accepted writes may lose tuple order;
-  /// losers stay harmless), or a preconditioned commit found the stored
-  /// winner moved past the caller's observed version (only the
-  /// preconditioned case maps to the caller's typed version conflict; a
-  /// plain put loser stays an accepted write). The payload names
-  /// the stored winner; production callers deliberately ignore it,
-  /// tests read it.
-  Superseded(#[allow(dead_code)] ResourceRecord),
-  /// The commit ended indeterminate: the caller must reconcile the
-  /// pending transaction identity before knowing whether old or new
-  /// metadata won. The register reopens to exactly one of them.
-  Indeterminate {
-    #[allow(dead_code)]
-    transaction: TransactionId,
-    #[allow(dead_code)]
-    operation_digest: Digest,
-  },
+  /// The record and its feed entry committed together.
+  Installed,
+  /// The stored winner prevailed. A plain put is accepted without a
+  /// change; a conditional mutation reports a version conflict.
+  Superseded,
+  /// The store retains the pending transaction for reconciliation.
+  Indeterminate,
 }
 
 /// Reads the stored winner for one resource name, if any.
@@ -130,9 +158,7 @@ pub(crate) async fn read_record(
   let Some(value) = value else {
     return Ok(None);
   };
-  Ok(Some(ResourceRecord::decode(&RowEnvelope::open(
-    value.as_bytes(),
-  )?)?))
+  Ok(Some(decode_stored_row(value.as_bytes())?))
 }
 
 /// The preconditioned commit for one resource record, the form
@@ -149,13 +175,9 @@ pub(crate) async fn read_record(
 /// version conflict). An empty register cannot match a named prior
 /// version and reports the same not-found the effect's pre-check does.
 ///
-/// An undecodable stored winner is non-evidence, exactly as it is for
-/// the page batches ([`crate::storage::incumbent::decode_or_absent`]):
-/// a plain put installs over it through the normal exact-CAS Put, so a
-/// corrupt register heals locally. A preconditioned write cannot
-/// verify the caller's observation against a row it cannot read, so it
-/// reports the same not-found an empty register does: the caller's
-/// remedy is the plain put that repairs the row.
+/// As in a page batch, unsupported formats block the write. A plain put
+/// repairs a corrupt row through exact CAS, while a preconditioned write
+/// sees the same not-found as for an empty register.
 pub(crate) async fn commit_expected_record(
   store: &MetadataStore, entropy: &dyn Entropy, record: &ResourceRecord,
   expected: Option<&ResourceVersion>,
@@ -167,26 +189,16 @@ pub(crate) async fn commit_expected_record(
   // decision, and the per-key CAS expectation, so a concurrent writer
   // can only produce a typed conflict, never an unordered overwrite.
   let snapshot = store.snapshot().await?;
-  let incumbent = snapshot.get(&namespace, &key).await?.and_then(|value| {
-    crate::storage::incumbent::decode_or_absent(
-      value.as_bytes(),
-      decode_stored_row,
-      record.name().as_str(),
-    )
-  });
+  let incumbent = decode_or_absent(snapshot.get(&namespace, &key).await?, record.name())?;
   match incumbent {
-    Some(existing) => {
-      if let Some(expected) = expected
-        && !expected.matches_record(&existing)
-      {
-        return Ok(ResourceCommitOutcome::Superseded(existing));
-      }
-      if !record.wins_over(&existing) {
-        return Ok(ResourceCommitOutcome::Superseded(existing));
-      }
+    Some(existing)
+      if expected.is_some_and(|version| !version.matches_record(&existing))
+        || !record.wins_over(&existing) =>
+    {
+      return Ok(ResourceCommitOutcome::Superseded);
     }
     None if expected.is_some() => return Err(Error::not_found("resource")),
-    None => {}
+    _ => {}
   }
   commit_put(
     store,
@@ -198,15 +210,6 @@ pub(crate) async fn commit_expected_record(
     "resource record",
   )
   .await
-  .inspect(|outcome| {
-    // Every put install path funnels through here (caller writes,
-    // retention rewrites), so this one bump is the change signal the sync
-    // driver turns into next-tick pushes. The feed wake-up rides the
-    // append itself (`commit_put`), so removals wake watchers too.
-    if matches!(outcome, ResourceCommitOutcome::Installed(_)) {
-      store.note_local_write_tag(crate::resource::store::RESOURCE_RECORD_NAMESPACE);
-    }
-  })
 }
 
 /// One batched register commit for a received page: every record that
@@ -218,11 +221,10 @@ pub(crate) async fn commit_expected_record(
 /// machine) would serialize the whole page. Returns the installed
 /// records in commit order; a conflicted commit landed nothing and retries
 /// once from a fresh snapshot before surfacing to the anti-entropy
-/// cadence. An
-/// undecodable stored incumbent is non-evidence: the incoming record
-/// installs over it through the normal exact-CAS Put.
-pub(crate) async fn commit_page_batch(
-  store: &MetadataStore, entropy: &dyn Entropy, records: &[&ResourceRecord],
+/// cadence. Corrupt rows can be repaired by exact CAS; an unsupported
+/// format aborts the batch before any record or feed entry is written.
+pub(crate) async fn commit_page_batch<'a>(
+  store: &MetadataStore, entropy: &dyn Entropy, records: impl Iterator<Item = &'a ResourceRecord>,
 ) -> Result<Vec<ResourceRecord>> {
   let _permit = store.write_permit().await;
   let namespace = namespace()?;
@@ -251,22 +253,7 @@ pub(crate) async fn commit_page_batch(
     let mut installed = Vec::new();
     for key in &order {
       let record = by_key[key];
-      // A corrupt stored incumbent is non-evidence, not a poison pill:
-      // treat it as absent and let the incoming record replace it. The
-      // normal Put below carries an exact CAS on the corrupt value's
-      // digest, so the overwrite is atomic and a concurrent change
-      // conflicts (the retry re-decodes).
-      let incumbent = snapshot
-        .get(&namespace, key)
-        .await?
-        .as_ref()
-        .and_then(|value| {
-          crate::storage::incumbent::decode_or_absent(
-            value.as_bytes(),
-            decode_stored_row,
-            record.name().as_str(),
-          )
-        });
+      let incumbent = decode_or_absent(snapshot.get(&namespace, key).await?, record.name())?;
       if let Some(incumbent) = incumbent
         && !record.wins_over(&incumbent)
       {
@@ -275,24 +262,12 @@ pub(crate) async fn commit_page_batch(
       }
       let expected =
         crate::provider::snapshot_expectation(snapshot.as_ref(), &namespace, key).await?;
-      // The persisted body is the row envelope: the record bytes ride as
-      // the payload element with the record's own label vocabulary beside
-      // them. The envelope version is the record's own writer-timestamp
-      // tuple (the register's ordering element), so a converged register
-      // row is byte-identical on every replica.
-      let value = crate::storage::RowEnvelope::seal_versioned(
-        &namespace,
-        key,
-        register_row_version(record),
-        record.labels(),
-        Arc::from(record.encode()?),
-      )?;
-      operations.push(StoreOperation::Put {
-        namespace: namespace.clone(),
-        key: key.clone(),
+      operations.push(record_put(
+        namespace.clone(),
+        key.clone(),
         expected,
-        value,
-      });
+        record,
+      )?);
       installed.push(record.clone());
     }
     if operations.is_empty() {
@@ -323,12 +298,16 @@ pub(crate) async fn commit_page_batch(
         crate::provider::commit_verdict(outcome, "resource page")?;
       }
     }
-    if !installed.is_empty() {
-      store.note_local_write_tag(crate::resource::store::RESOURCE_RECORD_NAMESPACE);
-      store.notify_metadata_change();
-    }
+    note_install(store);
     return Ok(installed);
   }
+}
+
+/// A committed put, removal, or nonempty peer page changes both the
+/// register namespace scanned by sync and the feed read by watchers.
+fn note_install(store: &MetadataStore) {
+  store.note_local_write_tag(RESOURCE_RECORD_NAMESPACE);
+  store.notify_metadata_change();
 }
 
 /// The shared conditional-put tail of both register commits: one
@@ -340,24 +319,7 @@ async fn commit_put(
   namespace: StoreNamespace, key: StoreKey, record: &ResourceRecord, conflict: &'static str,
 ) -> Result<ResourceCommitOutcome> {
   let expected = crate::provider::snapshot_expectation(snapshot, &namespace, &key).await?;
-  // The persisted body is the row envelope: the record bytes ride as the
-  // payload element with the record's own label vocabulary beside them.
-  // The envelope version is the record's own writer-timestamp tuple (the
-  // register's ordering element), so a converged register row is
-  // byte-identical on every replica.
-  let value = crate::storage::RowEnvelope::seal_versioned(
-    &namespace,
-    &key,
-    register_row_version(record),
-    record.labels(),
-    Arc::from(record.encode()?),
-  )?;
-  let mut operations = vec![StoreOperation::Put {
-    namespace,
-    key,
-    expected,
-    value,
-  }];
+  let mut operations = vec![record_put(namespace, key, expected, record)?];
   // The feed entry and its counter bump join the record put in the same
   // transaction, built from the same snapshot: the record cannot commit
   // without its entry, and the entry cannot commit without the record.
@@ -368,26 +330,16 @@ async fn commit_put(
     operations,
   )?;
   match store.commit(transaction).await? {
-    crate::CommitOutcome::Committed(receipt) => {
-      // The feed entry committed with the record, so exactly one change is
-      // now readable: wake every parked watch. The wake-up is the append's
-      // own post-commit step, which is why a removal (which bypasses the
-      // put path's lane note) still reaches live watchers.
-      store.notify_metadata_change();
-      Ok(ResourceCommitOutcome::Installed(receipt))
+    crate::CommitOutcome::Committed(_) => {
+      note_install(store);
+      Ok(ResourceCommitOutcome::Installed)
     }
     // A raced writer moved the register between snapshot and commit: the
     // exact-version expectation fails closed with a typed conflict.
     crate::CommitOutcome::Conflict | crate::CommitOutcome::Aborted => {
       Err(Error::conflict(conflict))
     }
-    crate::CommitOutcome::Unknown {
-      transaction,
-      operation_digest,
-    } => Ok(ResourceCommitOutcome::Indeterminate {
-      transaction,
-      operation_digest,
-    }),
+    crate::CommitOutcome::Unknown { .. } => Ok(ResourceCommitOutcome::Indeterminate),
   }
 }
 
@@ -403,8 +355,8 @@ async fn commit_put(
 /// as absent: a removal is constructed *from* the stored record (its
 /// type, URI, labels, and removal rank), so a row that does not decode
 /// yields no removable content and the commit fails closed. The caller's
-/// own read of the register fails the same way first; the plain put that
-/// repairs the row is the caller's remedy.
+/// own read of the register fails the same way first. A plain put can
+/// repair corruption but cannot replace an unsupported format.
 pub(crate) async fn commit_removal(
   store: &MetadataStore, entropy: &dyn Entropy, record: &ResourceRecord, expected: &ResourceRecord,
 ) -> Result<ResourceCommitOutcome> {
@@ -421,7 +373,7 @@ pub(crate) async fn commit_removal(
   let existing = decode_stored_row(existing.as_bytes())?;
   // The exact observed version must still occupy the register.
   if &existing != expected {
-    return Ok(ResourceCommitOutcome::Superseded(existing));
+    return Ok(ResourceCommitOutcome::Superseded);
   }
   // A removal that cannot win the tuple is never committed: the caller
   // sees a typed conflict.
@@ -503,27 +455,103 @@ mod tests {
   async fn the_install_epoch_observes_installs_not_losses() {
     let (_factory, store) = open_store().await;
     assert_eq!(store.register_epoch(), 0);
+    let live = put(2_000, "file:///live");
     assert!(matches!(
-      commit_expected_record(&store, &SystemEntropy, &put(2_000, "file:///live"), None)
+      commit_expected_record(&store, &SystemEntropy, &live, None)
         .await
         .unwrap(),
-      ResourceCommitOutcome::Installed(_)
+      ResourceCommitOutcome::Installed
     ));
     let after_install = store.register_epoch();
     assert_eq!(after_install, 1);
     // An older-stamped write loses the tuple: no install, no bump.
-    commit_expected_record(&store, &SystemEntropy, &put(1_000, "file:///loser"), None)
-      .await
-      .unwrap();
+    assert!(matches!(
+      commit_expected_record(&store, &SystemEntropy, &put(1_000, "file:///loser"), None)
+        .await
+        .unwrap(),
+      ResourceCommitOutcome::Superseded
+    ));
     assert_eq!(
       store.register_epoch(),
       after_install,
       "a superseded write does not arm the sync plane"
     );
+
+    let removal = variant(3_000, 1, true, "file:///live");
+    assert!(matches!(
+      super::commit_removal(&store, &SystemEntropy, &removal, &live)
+        .await
+        .unwrap(),
+      ResourceCommitOutcome::Installed
+    ));
+    let changes = store.dirty_namespaces_since(after_install);
+    assert_eq!(changes.epoch, after_install + 1);
+    assert_eq!(changes.namespaces, [super::namespace().unwrap()].into());
+    assert!(!changes.untracked);
+  }
+
+  #[tokio::test]
+  async fn unsupported_resource_formats_are_not_overwritten_by_puts_or_batches() {
+    use crate::{
+      ErrorKind,
+      identity::testing::inject_entry,
+      protocol::encode_canonical,
+      resource::{RECORD_LIMITS, ResourceRecordWire},
+      storage::{
+        RowEnvelope,
+        contract::{ReferenceFactory, required_capabilities},
+      },
+    };
+
+    let reference = Arc::new(ReferenceFactory::new(required_capabilities()));
+    let factory: Arc<dyn StorageFactory> = reference.clone();
+    let store = MetadataStore::open(&factory, Duration::from_secs(10))
+      .await
+      .unwrap();
+    let namespace = super::namespace().unwrap();
+    let key = super::record_key(&name());
+    let stored = put(1_000, "file:///original");
+    let incoming = put(2_000, "file:///replacement");
+    let bytes = stored.encode().unwrap();
+    let mut unknown_schema: ResourceRecordWire = minicbor::decode(&bytes).unwrap();
+    unknown_schema.schema.push_str("-unknown");
+    let mut unknown_version: ResourceRecordWire = minicbor::decode(&bytes).unwrap();
+    unknown_version.record_version += 1;
+
+    for wire in [unknown_schema, unknown_version] {
+      let value = RowEnvelope::seal_versioned(
+        &namespace,
+        &key,
+        super::register_row_version(&stored),
+        stored.labels(),
+        Arc::from(encode_canonical(&wire, RECORD_LIMITS).unwrap()),
+      )
+      .unwrap();
+      inject_entry(
+        &reference,
+        (namespace.clone(), key.clone()),
+        value.as_bytes().to_vec(),
+      );
+
+      let read = read_record(&store, &name()).await.unwrap_err();
+      let put = commit_expected_record(&store, &SystemEntropy, &incoming, None)
+        .await
+        .unwrap_err();
+      let batch = super::commit_page_batch(&store, &SystemEntropy, std::iter::once(&incoming))
+        .await
+        .unwrap_err();
+      for error in [read, put, batch] {
+        assert_eq!(error.kind(), ErrorKind::UnsupportedSchema);
+      }
+      let snapshot = store.snapshot().await.unwrap();
+      let unchanged = snapshot.get(&namespace, &key).await.unwrap().unwrap();
+      assert_eq!(unchanged.as_bytes(), value.as_bytes());
+      assert_eq!(store.register_epoch(), 0);
+    }
   }
 
   /// A corrupt stored winner must not make the register permanently
-  /// unwritable. The page batches already treat an undecodable row as
+  /// unwritable. The page batches already treat a corrupt row as
   /// non-evidence; the local writer path applies the same policy, and
   /// a node that is the register's only writer can repair it itself. A
   /// plain put therefore installs over the corrupt row
@@ -551,7 +579,7 @@ mod tests {
     // The corrupt row is not readable: the register's content is
     // genuinely unknown, so a read reports the decode fault.
     let error = read_record(&store, &name()).await.unwrap_err();
-    assert_ne!(error.kind(), crate::ErrorKind::NotFound);
+    assert_eq!(error.kind(), crate::ErrorKind::InvalidInput);
 
     // A preconditioned write cannot verify its observation against the
     // corrupt row and refuses exactly as it would on an empty register.
@@ -573,7 +601,7 @@ mod tests {
       .await
       .unwrap()
     {
-      ResourceCommitOutcome::Installed(_) => {}
+      ResourceCommitOutcome::Installed => {}
       other => panic!("the plain put must install over the corrupt row, got {other:?}"),
     }
     let stored = read_record(&store, &name()).await.unwrap().unwrap();
@@ -621,7 +649,7 @@ mod tests {
       .unwrap();
 
     let record = put(1_000, "file:///page-batch");
-    let error = super::commit_page_batch(&store, &SystemEntropy, &[&record])
+    let error = super::commit_page_batch(&store, &SystemEntropy, std::iter::once(&record))
       .await
       .unwrap_err();
     assert_eq!(error.kind(), crate::ErrorKind::CommitUnknown);

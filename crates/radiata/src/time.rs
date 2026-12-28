@@ -99,8 +99,18 @@ pub(crate) fn now_millis() -> i64 {
   to_millis(SystemTime::now())
 }
 
-/// Rebuilds a [`SystemTime`] from stored UNIX milliseconds (signed; a
-/// negative value is a pre-epoch instant).
+/// Signed UNIX milliseconds can exceed the host's `SystemTime` range.
+/// Check external values before using them as local instants.
+pub(crate) fn checked_from_millis(millis: i64) -> Option<SystemTime> {
+  let offset = Duration::from_millis(millis.unsigned_abs());
+  if millis < 0 {
+    UNIX_EPOCH.checked_sub(offset)
+  } else {
+    UNIX_EPOCH.checked_add(offset)
+  }
+}
+
+/// Rebuilds a [`SystemTime`] from known host-representable UNIX milliseconds.
 pub(crate) fn from_millis(millis: i64) -> SystemTime {
   if millis >= 0 {
     UNIX_EPOCH + Duration::from_millis(millis as u64)
@@ -118,7 +128,18 @@ pub(crate) fn from_seconds(seconds: u64) -> Option<SystemTime> {
 mod tests {
   use std::time::{Duration, UNIX_EPOCH};
 
-  use super::{from_millis, to_millis, to_seconds};
+  use super::{checked_from_millis, from_millis, to_millis, to_seconds};
+
+  #[test]
+  fn checked_millis_preserve_signed_extremes_when_representable() {
+    for millis in [i64::MIN, -1, 0, 1, i64::MAX] {
+      if let Some(instant) = checked_from_millis(millis) {
+        assert_eq!(to_millis(instant), millis);
+      } else {
+        assert!(matches!(millis, i64::MIN | i64::MAX));
+      }
+    }
+  }
 
   // Host `SystemTime` is the only ordering authority. Milliseconds are
   // the stored-and-ordered scale: the conversion is signed, so a

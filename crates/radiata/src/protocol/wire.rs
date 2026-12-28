@@ -130,11 +130,19 @@ pub(crate) enum PacketKind {
   /// Current-process admission acknowledgement (or typed rejection) for an
   /// open stream. Never a durable-retention claim.
   Ack,
+  /// Best-effort adjacency update on a link-state capable session.
+  Topology,
 }
 
 impl PacketKind {
   /// Every published packet-stream kind, in wire order.
-  pub(crate) const ALL: [Self; 4] = [Self::Open, Self::Chunk, Self::End, Self::Ack];
+  pub(crate) const ALL: [Self; 5] = [
+    Self::Open,
+    Self::Chunk,
+    Self::End,
+    Self::Ack,
+    Self::Topology,
+  ];
 
   /// The immutable kind ID under base schema `0x0001`.
   pub(crate) const fn kind_id(self) -> u16 {
@@ -143,6 +151,7 @@ impl PacketKind {
       Self::Chunk => 0x0011,
       Self::End => 0x0012,
       Self::Ack => 0x0013,
+      Self::Topology => 0x0020,
     }
   }
 }

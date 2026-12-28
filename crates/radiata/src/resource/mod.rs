@@ -45,8 +45,7 @@ pub(crate) const RESOURCE_RECORD_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/r
 /// One public resource observation: the winning record's stable name,
 /// its reserved-plus-custom labels, and its exact tuple version.
 ///
-/// A resource whose current winner is a signed removal is not observed:
-/// removal evidence stays internal, and a removed name reads as absent.
+/// When the winning record is a removal, the name reads as absent.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResourceView {
   name: ResourceName,
@@ -82,10 +81,9 @@ page_view!(
   ResourceView
 );
 
-/// The outcome of one local resource mutation: the accepted
-/// signed candidate plus whether that candidate is the register's current
-/// tuple winner. Acceptance is not a promise of winning or staying
-/// current; a losing candidate stays harmless.
+/// The outcome of one local resource mutation: the accepted candidate
+/// and whether it won the local tuple comparison. Acceptance does not
+/// guarantee that the candidate becomes or stays current.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResourceMutationView {
   accepted: ResourceView,
@@ -214,10 +212,10 @@ const RECORD_LIMITS: CborLimits = CborLimits::new(4, 256, 16 * 1024);
 
 const RECORD_VERSION: u16 = 1;
 
-/// One caller-authored resource write intent: the stable name
-/// plus its reserved and custom labels. Core stamps the wall-clock tuple
-/// and signs the candidate record when the write executes; the caller
-/// never supplies a timestamp, writer, or signature.
+/// One resource write intent: the stable name and its reserved and custom
+/// labels. When the write executes, the node supplies the timestamp and
+/// writer ID and computes the record digest. Replicas trust the authenticated
+/// session that delivers the record; the digest is not a writer signature.
 pub struct ResourceWrite {
   name: ResourceName,
   labels: ResourceLabels,
@@ -252,21 +250,25 @@ impl ResourceWrite {
 /// reacts on labels with no register re-read.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResourceChanged {
-  resource: ResourceName,
-  labels: ResourceLabels,
+  view: ResourceView,
   origin: ResourceOrigin,
-  removal: bool,
 }
 
 impl ResourceChanged {
   pub fn resource(&self) -> &ResourceName {
-    &self.resource
+    self.view.name()
+  }
+
+  /// The exact version installed by this change, even if a later write
+  /// has already replaced it. Not the node-local feed sequence number.
+  pub fn version(&self) -> &ResourceVersion {
+    self.view.version()
   }
 
   /// The committed record's full label space: the reserved type and URI
-  /// labels plus the custom labels.
+  /// labels plus the custom labels. A removal retains the deleted labels.
   pub const fn labels(&self) -> &ResourceLabels {
-    &self.labels
+    &self.view.labels
   }
 
   /// Whether this node wrote the candidate or applied it from a peer.
@@ -276,18 +278,11 @@ impl ResourceChanged {
 
   /// Whether the winning record is a removal.
   pub const fn removal(&self) -> bool {
-    self.removal
+    self.view.version.removal
   }
 
-  pub(crate) const fn new(
-    resource: ResourceName, labels: ResourceLabels, origin: ResourceOrigin, removal: bool,
-  ) -> Self {
-    Self {
-      resource,
-      labels,
-      origin,
-      removal,
-    }
+  pub(crate) const fn new(view: ResourceView, origin: ResourceOrigin) -> Self {
+    Self { view, origin }
   }
 }
 
@@ -509,7 +504,7 @@ impl ResourceVersion {
     self.timestamp
   }
 
-  /// The canonical writer that issued the winning record.
+  /// The writer ID recorded in the ordering tuple, not proof of authorship.
   pub fn writer(&self) -> &NodeId {
     &self.writer
   }
@@ -773,7 +768,7 @@ impl ResourceRecord {
     let wire: ResourceRecordWire =
       decode_canonical_strict(bytes, RECORD_LIMITS, "resource record canonical")?;
     if wire.schema != RESOURCE_RECORD_SCHEMA || wire.record_version != RECORD_VERSION {
-      return Err(Error::invalid_input("resource record schema"));
+      return Err(Error::unsupported_schema("resource record schema"));
     }
     let name = ResourceName::parse(&wire.name)?;
     let resource_type = LabelValue::parse(&wire.resource_type)?;
@@ -1186,15 +1181,19 @@ mod tests {
       .unwrap();
     let mut forged_schema = bytes.clone();
     forged_schema[position + schema.len() - 1] ^= 0x01;
-    assert!(ResourceRecord::decode(&forged_schema).is_err());
+    assert_eq!(
+      ResourceRecord::decode(&forged_schema).unwrap_err().kind(),
+      crate::ErrorKind::UnsupportedSchema
+    );
 
     // Unknown record versions (older, newer, maximum) are rejected.
     for version in [0_u16, 2, u16::MAX] {
       let mut wire: super::ResourceRecordWire = minicbor::decode(&bytes).unwrap();
       wire.record_version = version;
       let reencoded = crate::protocol::encode_canonical(&wire, super::RECORD_LIMITS).unwrap();
-      assert!(
-        ResourceRecord::decode(&reencoded).is_err(),
+      assert_eq!(
+        ResourceRecord::decode(&reencoded).unwrap_err().kind(),
+        crate::ErrorKind::UnsupportedSchema,
         "record version {version} must fail closed"
       );
     }
@@ -1301,14 +1300,12 @@ pub(crate) mod test_support {
             page::sync::emit_test_page(emitter, cursor.as_deref(), crate::paging::PAGE_MAX_ITEMS)
               .await
               .unwrap();
-          let done = page_out.cursor().is_none();
-          cursor = page_out.cursor().map(|value| value.to_vec());
-          applied += page::sync::apply_page(receiver, &SystemEntropy, &page_out)
+          cursor = page_out.next;
+          applied += page::sync::apply_page(receiver, &SystemEntropy, page_out.items.iter())
             .await
             .unwrap()
-            .installed
             .len();
-          if done {
+          if cursor.is_none() {
             break;
           }
         }

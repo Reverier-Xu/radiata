@@ -385,8 +385,7 @@ mod listener_lifecycle_tests {
       clock: Arc::new(HostWallClock),
       operations: Arc::clone(&deps),
       leave_signal: planes.leave_signal.clone(),
-    })
-    .unwrap();
+    });
     let endpoint = Endpoint::parse("tcp://127.0.0.1:0").unwrap();
     let mut bind = std::pin::pin!(reconcile_listen(
       Arc::clone(&deps),

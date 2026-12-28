@@ -222,7 +222,6 @@ fn outbound_request(
     protocol: protocol.clone(),
     metadata: StreamMetadata::new(),
     body,
-    internal: true,
     ack_notify,
   };
   (request, ack_rx)
@@ -231,31 +230,26 @@ fn outbound_request(
 /// The leave lane's dispatch: the same bounded request as
 /// [`send_payload`], but the session pump is spawned here and its
 /// handle returned: the leaver must hold the pump's lifetime so the
-/// record body flushes before the session teardown the lane drives.
+/// record body can be queued before the session teardown the lane drives.
 pub(crate) fn send_pumped_payload(
   entry: SessionEntry, local: &NodeId, entropy: &Arc<dyn Entropy>, peer: &NodeId,
   protocol: &ProtocolTag, encoded: &[u8],
-) -> Result<(
-  tokio::sync::oneshot::Receiver<RoutedAckOutcome>,
-  tokio::task::JoinHandle<()>,
-)> {
+) -> Result<tokio::task::JoinHandle<()>> {
   let trace_id = TraceId::generate(entropy.as_ref())?;
   let body: BodyStream = Box::pin(StaticBody::new(Arc::from(
     encoded.to_vec().into_boxed_slice(),
   )));
-  let (request, ack_rx) = outbound_request(peer, protocol, trace_id, body);
-  // The pump runs as its own task: the acknowledgement channel resolves
-  // at admission and the task itself completes after the record body
-  // flushed to the session. This direct dispatch bypasses route
-  // admission: it has neither a tracked record nor a planned route.
-  let pump = tokio::spawn(outbound::run_outbound(
+  // Only the observer of admission is dropped. The pump keeps its own
+  // session ACK waiter and queues the body after successful admission.
+  // Leave waits for the peer's separate application receipt instead.
+  let (request, _ack_rx) = outbound_request(peer, protocol, trace_id, body);
+  Ok(tokio::spawn(outbound::run_outbound(
     DeliveryLeg::Session(entry),
     local.clone(),
     request,
     None,
     None,
-  ));
-  Ok((ack_rx, pump))
+  )))
 }
 
 /// Resolves one dispatched payload's admission within [`SEND_ACK_WAIT`]:

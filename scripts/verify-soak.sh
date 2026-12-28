@@ -21,6 +21,7 @@ trap 'rm -rf "$TMP"' EXIT
 # the weekly 8h and release 24h budgets) and the returned baseline and
 # the attempt ledger record the evidence.
 COMMIT=$(git rev-parse HEAD)
+unset RADIATA_SOAK_NO_CHURN
 export RADIATA_SOAK_DURATION_SECS=90
 export RADIATA_SOAK_LEDGER="$TMP/soak-ledger.ndjson"
 export RADIATA_SOAK_COMMIT="$COMMIT"
@@ -29,7 +30,7 @@ cargo test --locked --all-features --test soak -- --ignored --exact soak_churn_t
 # The ledger line carries the frozen schema, the tested commit, the
 # workload counters, and every baseline proof.
 LINES=$(wc -l < "$RADIATA_SOAK_LEDGER")
-[[ $LINES -ge 1 ]] || { printf 'soak produced no ledger record\n' >&2; exit 1; }
+[[ $LINES -eq 1 ]] || { printf 'expected one soak ledger record\n' >&2; exit 1; }
 jq -e '
   .schema == "radiata.woooo.tech/schemas/v1/soak-attempt"
   and (.commit | length) > 0
@@ -37,6 +38,7 @@ jq -e '
   and .retry == "complete"
   and (.duration_secs | . >= 90)
   and (.packets_sent | . >= 100)
+  and (.reconnects | type == "number" and . > 0)
   and (.baseline_return.sessions == 3)
   and (.baseline_return.steady_state_queue_max | type == "number")
   and (.baseline_return.queued_session_frames <= .baseline_return.steady_state_queue_max)
@@ -49,8 +51,8 @@ jq -e '
   exit 1
 }
 
-# The lineage chain: a second attempt in the same ledger names the digest
-# of the first line exactly as the sealed validator computes it.
+# The isolated attempt names the SHA-256 digest of the first record,
+# excluding its terminating newline.
 RADIATA_SOAK_DURATION_SECS=20 \
 RADIATA_SOAK_LEDGER="$RADIATA_SOAK_LEDGER" \
 RADIATA_SOAK_NO_CHURN=1 \
@@ -66,8 +68,9 @@ sed -n '2p' "$RADIATA_SOAK_LEDGER" > "$TMP/second-line.json"
   printf 'soak lineage predecessor digest mismatch\n' >&2
   exit 1
 }
-[[ $(jq -r '.retry' "$TMP/second-line.json") == "complete" ]] || {
-  printf 'soak lineage retry classification missing\n' >&2
+jq -e '.retry == "complete" and .result == "pass" and .reconnects == 0' \
+  "$TMP/second-line.json" > /dev/null || {
+  printf 'isolated soak attempt failed validation\n' >&2
   exit 1
 }
 

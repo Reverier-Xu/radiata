@@ -15,7 +15,8 @@ use std::{
 use tokio::sync::mpsc;
 use tracing::warn;
 
-use crate::{Error, Result, TraceId, packet::wire, protocol::wire::PacketKind};
+use super::liveness::SessionRtt;
+use crate::{Error, NodeId, Result, protocol::wire::PacketKind};
 
 /// One framed outbound session message.
 pub(crate) struct SessionFrame {
@@ -39,6 +40,10 @@ impl SessionFrame {
 /// partially enqueued.
 #[derive(Debug, Default)]
 pub(super) struct QueueState {
+  // Bound once at session registration. Synthetic queues have no peer.
+  endpoints: Option<(NodeId, NodeId)>,
+  // Shared by the writer, reader and table entry for this incarnation only.
+  rtt: SessionRtt,
   count: AtomicUsize,
   bytes: AtomicUsize,
   admit: Mutex<()>,
@@ -142,9 +147,14 @@ impl BoundedSender {
   /// share one fresh admission state, and the count and byte bounds are
   /// fixed at construction. Field access stays private to this module so
   /// no caller can bypass the atomic admission invariants.
-  pub(crate) fn channel(max_count: usize, max_bytes: usize) -> (BoundedSender, BoundedReceiver) {
+  pub(crate) fn channel(
+    max_count: usize, max_bytes: usize, endpoints: Option<(NodeId, NodeId)>,
+  ) -> (BoundedSender, BoundedReceiver) {
     let (inner, receiver_inner) = mpsc::channel(max_count);
-    let state = Arc::new(QueueState::default());
+    let state = Arc::new(QueueState {
+      endpoints,
+      ..QueueState::default()
+    });
     (
       BoundedSender {
         inner,
@@ -187,25 +197,24 @@ impl BoundedSender {
     Arc::downgrade(&self.state)
   }
 
-  /// Relay status is best-effort, including during teardown: never wait
-  /// for a saturated upstream queue to make room for a failure report.
-  pub(crate) fn try_send_status(&self, trace_id: &TraceId, status: wire::AckStatus) {
-    if let Ok(body) = wire::encode_ack(&wire::AckFrame {
-      trace_id: trace_id.clone(),
-      status,
-      admitted_at_millis: 0,
-    }) {
-      self.try_send(SessionFrame::new(PacketKind::Ack, body));
-    }
+  pub(super) fn rtt(&self) -> &SessionRtt {
+    &self.state.rtt
+  }
+
+  pub(crate) fn endpoints(&self) -> Option<&(NodeId, NodeId)> {
+    self.state.endpoints.as_ref()
   }
 
   /// The non-blocking variant used for best-effort control frames (relay
   /// acknowledgements): saturation drops the frame.
-  pub(crate) fn try_send(&self, frame: SessionFrame) {
-    if let Ok(Some(reserved)) = self.reserve(frame.queued_bytes())
+  pub(crate) fn try_send(&self, frame: SessionFrame) -> bool {
+    if let Ok(Some(reserved)) = self.reserve(&frame)
       && self.inner.try_send(frame).is_ok()
     {
       reserved.commit();
+      true
+    } else {
+      false
     }
   }
 
@@ -213,12 +222,20 @@ impl BoundedSender {
   /// concurrent senders cannot both pass the count/byte check and exceed
   /// the budget (the check-then-act is synchronous, no await inside).
   /// `Ok(None)` means saturated; an error means poisoned state.
-  fn reserve(&self, bytes: usize) -> Result<Option<Reservation>> {
+  fn reserve(&self, frame: &SessionFrame) -> Result<Option<Reservation>> {
+    let bytes = frame.queued_bytes();
+    // Background gossip must never take the last ACK slot. Apply the
+    // lower watermark atomically with normal traffic, not as a precheck.
+    let (max_count, max_bytes) = if frame.kind == PacketKind::Topology {
+      (self.max_count / 2, self.max_bytes / 2)
+    } else {
+      (self.max_count, self.max_bytes)
+    };
     match self.state.admit.lock() {
       Ok(_guard) => {
         let count = self.state.count.load(Ordering::Relaxed);
         let queued_bytes = self.state.bytes.load(Ordering::Relaxed);
-        if count >= self.max_count || queued_bytes.saturating_add(bytes) > self.max_bytes {
+        if count >= max_count || queued_bytes.saturating_add(bytes) > max_bytes {
           Ok(None)
         } else {
           self.state.count.fetch_add(1, Ordering::Relaxed);
@@ -259,7 +276,7 @@ impl BoundedSender {
       return Err(Error::frame_too_large("session queue"));
     }
     loop {
-      match self.reserve(bytes)? {
+      match self.reserve(&frame)? {
         Some(reserved) => {
           return Ok(PreparedFrame {
             channel: &self.inner,
@@ -282,7 +299,7 @@ impl BoundedSender {
 
   /// Reject saturation immediately; only await enqueue after admission.
   pub(crate) async fn send(&self, frame: SessionFrame) -> Result<()> {
-    let Some(reserved) = self.reserve(frame.queued_bytes())? else {
+    let Some(reserved) = self.reserve(&frame)? else {
       return Err(Error::overloaded("session queue"));
     };
     self
@@ -302,6 +319,10 @@ pub(crate) struct BoundedReceiver {
 }
 
 impl BoundedReceiver {
+  pub(super) fn rtt(&self) -> &SessionRtt {
+    &self.state.rtt
+  }
+
   pub(crate) async fn recv(&mut self) -> Option<SessionFrame> {
     let frame = self.inner.recv().await?;
     self.state.release(frame.queued_bytes());
@@ -326,7 +347,7 @@ impl Drop for BoundedReceiver {
 
 #[cfg(test)]
 pub(crate) fn test_queue(max_count: usize, max_bytes: usize) -> (BoundedSender, BoundedReceiver) {
-  BoundedSender::channel(max_count, max_bytes)
+  BoundedSender::channel(max_count, max_bytes, None)
 }
 
 #[cfg(test)]
@@ -343,6 +364,19 @@ mod queue_tests {
       kind: PacketKind::Chunk,
       body: vec![0_u8; bytes],
     }
+  }
+
+  #[tokio::test]
+  async fn topology_leaves_room_for_admission_control() {
+    let (sender, _receiver) = queue(2, 256);
+    let update = || SessionFrame::new(PacketKind::Topology, vec![0; 64]);
+    assert!(sender.try_send(update()));
+    assert!(!sender.try_send(update()));
+    assert!(sender.try_send(SessionFrame::new(PacketKind::Ack, vec![0; 64])));
+    let (sender, _receiver) = queue(1, 256);
+    assert!(!sender.try_send(update()));
+    let (sender, _receiver) = queue(10, 128);
+    assert!(!sender.try_send(update()));
   }
 
   #[tokio::test]

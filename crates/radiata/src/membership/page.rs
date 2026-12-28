@@ -1,41 +1,28 @@
-//! Bounded membership anti-entropy pages.
-//!
-//! A normal anti-entropy tick emits [`MembershipPage`]s: a bounded list of
-//! [`NodeDescriptor`] records plus an opaque cursor, never a
-//! whole-population allocation. Entries are trusted through the
-//! authenticated session that delivered them; the receiver
-//! repairs missing owner revisions, converges stale peers to the highest
-//! revision, and rejects over-capacity pages and looping cursors.
+//! Bounded membership apply batches and canonical descriptor decoding.
 
 /// The schema of one membership sync page.
 #[cfg(test)]
 pub(crate) const MEMBERSHIP_PAGE_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/membership-page";
 
-use super::NodeDescriptor;
 #[cfg(test)]
 use super::store;
+use super::{DESCRIPTOR_RECORD_VERSION, DescriptorWire, NODE_DESCRIPTOR_SCHEMA, NodeDescriptor};
 /// The maximum page size a receiver accepts, bounding one page's bytes.
 pub(crate) use crate::paging::PAGE_MAX_ITEMS as MAX_PAGE_DESCRIPTORS;
 use crate::{
   Error, LabelKey, LabelSet, LabelValue, NodeId, Result,
-  protocol::{decode_canonical, encode_canonical},
+  protocol::{CONTROL_CBOR_LIMITS, decode_canonical_strict},
 };
 
-/// One bounded page of node descriptors plus a continuation cursor.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// One bounded batch of unique node descriptors.
+#[derive(Debug)]
 pub(crate) struct MembershipPage {
   descriptors: Vec<NodeDescriptor>,
-  cursor: Option<Vec<u8>>,
 }
 
 impl MembershipPage {
-  pub(crate) fn new(descriptors: Vec<NodeDescriptor>, cursor: Option<Vec<u8>>) -> Result<Self> {
-    crate::paging::check_page_shape(
-      descriptors.len(),
-      MAX_PAGE_DESCRIPTORS,
-      &cursor,
-      "membership page",
-    )?;
+  pub(crate) fn new(descriptors: Vec<NodeDescriptor>) -> Result<Self> {
+    crate::paging::check_page_shape(descriptors.len(), MAX_PAGE_DESCRIPTORS, "membership page")?;
     // One page carries at most one row per node: the page is the apply
     // unit, and a duplicate node would make the batch's installed/refused
     // split ambiguous (the caller maps the split back by node id). The
@@ -48,10 +35,7 @@ impl MembershipPage {
     {
       return Err(Error::invalid_input("membership page"));
     }
-    Ok(Self {
-      descriptors,
-      cursor,
-    })
+    Ok(Self { descriptors })
   }
 
   pub(crate) fn descriptors(&self) -> &[NodeDescriptor] {
@@ -72,91 +56,43 @@ pub(crate) fn decode_stored_row(bytes: &[u8]) -> Result<NodeDescriptor> {
 /// The single canonical descriptor decoder: wire rules and error strings
 /// live in exactly one place. Entries are trusted through the session
 /// that delivered them, so decoding checks only schema, version, and
-/// canonical wire rules. Both record shapes are accepted: version 2
-/// records carry capability labels, and version 1 records carry no labels
-/// and decode to an empty label set.
+/// canonical wire rules. Only record version 2 carries the required shape.
 pub(crate) fn decode_descriptor(bytes: &[u8]) -> Result<NodeDescriptor> {
-  // The version 2 record shape carries capability labels.
-  if let Ok(wire) =
-    decode_canonical::<super::DescriptorWire>(bytes, crate::protocol::CONTROL_CBOR_LIMITS)
-    && encode_canonical(&wire, crate::protocol::CONTROL_CBOR_LIMITS)
-      .is_ok_and(|encoded| encoded == bytes)
-  {
-    return decode_wire(
-      wire.schema,
-      wire.record_version,
-      wire.version,
-      DescriptorFields {
-        node: &wire.node,
-        public_key: &wire.public_key,
-        endpoints: &wire.endpoints,
-        revision: wire.revision,
-        labels: Some(&wire.labels),
+  let wire: DescriptorWire =
+    decode_canonical_strict(bytes, CONTROL_CBOR_LIMITS, "node descriptor canonical").map_err(
+      |error| {
+        // Other versions can have a different shape. Inspect only the
+        // header on failure so a stored version mismatch is never healed
+        // as corruption. This path cannot accept a record.
+        let mut header = minicbor::Decoder::new(bytes);
+        if matches!(header.array(), Ok(Some(2..)))
+          && let Ok(schema) = header.str()
+          && let Ok(version) = header.u64()
+          && (schema != NODE_DESCRIPTOR_SCHEMA || version != u64::from(DESCRIPTOR_RECORD_VERSION))
+        {
+          return Error::unsupported_schema("node descriptor schema");
+        }
+        error
       },
-    );
+    )?;
+  if wire.schema != NODE_DESCRIPTOR_SCHEMA || wire.record_version != DESCRIPTOR_RECORD_VERSION {
+    return Err(Error::unsupported_schema("node descriptor schema"));
   }
-  // A record-version-1 descriptor ends at the `version` element; a strict
-  // version 2 decode fails on the missing labels and the record decodes
-  // through this shape.
-  let wire: super::PreviousDescriptorWire =
-    decode_canonical(bytes, crate::protocol::CONTROL_CBOR_LIMITS)
-      .map_err(|_| Error::invalid_input("node descriptor decode"))?;
-  if !encode_canonical(&wire, crate::protocol::CONTROL_CBOR_LIMITS)
-    .is_ok_and(|encoded| encoded == bytes)
-  {
-    return Err(Error::invalid_input("node descriptor canonical"));
+  if wire.version != 1 {
+    return Err(Error::unsupported_schema("node descriptor version"));
   }
-  decode_wire(
-    wire.schema,
-    wire.record_version,
-    wire.version,
-    DescriptorFields {
-      node: &wire.node,
-      public_key: &wire.public_key,
-      endpoints: &wire.endpoints,
-      revision: wire.revision,
-      labels: None,
-    },
-  )
-}
-
-/// The version-independent decoded fields of one descriptor record.
-struct DescriptorFields<'a> {
-  node: &'a str,
-  public_key: &'a minicbor::bytes::ByteVec,
-  endpoints: &'a [String],
-  revision: u64,
-  /// `Some` for record versions that carry capability labels.
-  labels: Option<&'a [(String, String)]>,
-}
-
-fn decode_wire(
-  schema: String, record_version: u16, version: u16, fields: DescriptorFields<'_>,
-) -> Result<NodeDescriptor> {
-  if schema != super::NODE_DESCRIPTOR_SCHEMA || !(record_version == 1 || record_version == 2) {
-    return Err(Error::invalid_input("node descriptor schema"));
-  }
-  // Version 1 records carry no labels element; version 2 records must
-  // carry it. Unknown wire or record versions fail closed.
-  if version != 1 {
-    return Err(Error::invalid_input("node descriptor version"));
-  }
-  if (record_version == 2) != fields.labels.is_some() {
-    return Err(Error::invalid_input("node descriptor version"));
-  }
-  let node =
-    NodeId::parse(fields.node).map_err(|_| Error::invalid_input("node descriptor node"))?;
-  let public_key = crate::identity::value::decode_public_key(fields.public_key.as_ref())
+  let node = NodeId::parse(&wire.node).map_err(|_| Error::invalid_input("node descriptor node"))?;
+  let public_key = crate::identity::value::decode_public_key(wire.public_key.as_ref())
     .map_err(|_| Error::invalid_input("node descriptor key"))?;
-  let mut endpoints = Vec::with_capacity(fields.endpoints.len());
-  for text in fields.endpoints {
+  let mut endpoints = Vec::with_capacity(wire.endpoints.len());
+  for text in &wire.endpoints {
     endpoints.push(
       crate::Endpoint::parse(text).map_err(|_| Error::invalid_input("node descriptor endpoint"))?,
     );
   }
   let mut labels = LabelSet::new();
   let mut previous_key: Option<&str> = None;
-  for (key_text, value_text) in fields.labels.unwrap_or(&[]) {
+  for (key_text, value_text) in &wire.labels {
     // Strictly ascending canonical keys fail closed on reordered or
     // duplicate entries; values are validated bounded opaque text.
     if previous_key.is_some_and(|previous| previous >= key_text.as_str()) {
@@ -169,7 +105,10 @@ fn decode_wire(
         .map_err(|_| Error::invalid_input("node descriptor label value"))?,
     )?;
   }
-  Ok(NodeDescriptor::new(node, public_key, endpoints, fields.revision, version).with_labels(labels))
+  Ok(
+    NodeDescriptor::new(node, public_key, endpoints, wire.revision, wire.version)
+      .with_labels(labels),
+  )
 }
 
 #[cfg(test)]
@@ -197,7 +136,7 @@ mod tests {
     )
   }
 
-  fn factory() -> Arc<dyn StorageFactory> {
+  pub(super) fn factory() -> Arc<dyn StorageFactory> {
     Arc::new(crate::storage::contract::ReferenceFactory::new(
       crate::storage::contract::required_capabilities(),
     ))
@@ -229,7 +168,7 @@ mod tests {
     crate::membership::testing::store_descriptor(&receiver, &descriptor(1, 1, "one"))
       .await
       .unwrap();
-    let page = MembershipPage::new(vec![descriptor(1, 2, "one-updated")], None).unwrap();
+    let page = MembershipPage::new(vec![descriptor(1, 2, "one-updated")]).unwrap();
     // The repair slice: the page repairs the stale receiver exactly
     // once (the row applies), and re-applying is idempotent: no
     // downgrade, no duplicate install.
@@ -255,13 +194,13 @@ mod tests {
     let mut descriptors: Vec<_> = (1..=super::MAX_PAGE_DESCRIPTORS)
       .map(|index| descriptor(u8::try_from(index).unwrap(), 1, "x"))
       .collect();
-    MembershipPage::new(descriptors.clone(), Some(vec![1])).unwrap();
+    MembershipPage::new(descriptors.clone()).unwrap();
     descriptors.push(descriptor(0, 1, "x"));
-    let error = MembershipPage::new(descriptors, None).unwrap_err();
+    let error = MembershipPage::new(descriptors).unwrap_err();
     assert_eq!(error.kind(), crate::ErrorKind::ResourceExhausted);
 
     let duplicate = vec![descriptor(1, 1, "one"), descriptor(1, 2, "one-again")];
-    let error = MembershipPage::new(duplicate, None).unwrap_err();
+    let error = MembershipPage::new(duplicate).unwrap_err();
     assert_eq!(error.kind(), crate::ErrorKind::InvalidInput);
   }
 }
@@ -315,33 +254,90 @@ mod label_fixture_tests {
     assert_eq!(decoded.encode().unwrap(), bytes);
   }
 
-  /// A record-version-1 descriptor (no labels element) decodes to an
-  /// empty label set and re-encodes as version 2.
-  #[test]
-  fn version_one_descriptor_decodes_with_empty_labels() {
-    let previous = base(2);
-    // Hand-encode a record-version-1 descriptor.
-    let wire = super::super::PreviousDescriptorWire {
-      schema: NODE_DESCRIPTOR_SCHEMA.to_owned(),
-      record_version: 1,
-      node: previous.node().to_string(),
-      public_key: minicbor::bytes::ByteVec::from(crate::identity::value::encode_tagged_bytes(
-        previous.public_key().algorithm(),
-        previous.public_key().as_bytes(),
-      )),
-      endpoints: previous
-        .endpoints()
-        .iter()
-        .map(|endpoint| endpoint.as_str().to_owned())
-        .collect(),
-      revision: previous.revision(),
-      version: 1,
+  #[tokio::test]
+  async fn unsupported_descriptors_are_rejected_and_not_overwritten() {
+    use std::sync::Arc;
+
+    use crate::{
+      ErrorKind, StoreExpectation, StoreKey, StoreOperation, TransactionId,
+      api::SystemEntropy,
+      membership::{descriptor_namespace, page::MembershipPage, store, testing},
+      storage::{RowEnvelope, RowVersion},
     };
-    let bytes = encode_canonical(&wire, CONTROL_CBOR_LIMITS).unwrap();
-    let decoded = decode_descriptor(&bytes).unwrap();
-    assert_eq!(decoded.labels().entries().count(), 0);
-    assert_eq!(decoded.node(), previous.node());
-    assert_eq!(decoded.revision(), previous.revision());
+
+    let incoming = base(2);
+    let wire = incoming.wire();
+    assert_eq!(wire.record_version, 2);
+    // The old seven-element record ends before the capability labels.
+    let old = encode_canonical(
+      &(
+        NODE_DESCRIPTOR_SCHEMA,
+        1_u16,
+        wire.node,
+        wire.public_key,
+        wire.endpoints,
+        wire.revision,
+        wire.version,
+      ),
+      CONTROL_CBOR_LIMITS,
+    )
+    .unwrap();
+    let mut future = incoming.wire();
+    future.record_version = 3;
+    for bytes in [old, encode_canonical(&future, CONTROL_CBOR_LIMITS).unwrap()] {
+      assert_eq!(
+        decode_descriptor(&bytes).unwrap_err().kind(),
+        ErrorKind::UnsupportedSchema
+      );
+      let store = testing::open_store(&super::tests::factory()).await.unwrap();
+      let namespace = descriptor_namespace().unwrap();
+      let key = StoreKey::new(Arc::from(incoming.node().as_str().as_bytes()));
+      let value = RowEnvelope::seal_versioned(
+        &namespace,
+        &key,
+        RowVersion::record_revision(1),
+        incoming.labels(),
+        Arc::from(bytes),
+      )
+      .unwrap();
+      let transaction = store
+        .prepare_core_verb_transaction(
+          TransactionId::generate(&SystemEntropy).unwrap(),
+          store.snapshot().await.unwrap().revision().clone(),
+          vec![StoreOperation::Put {
+            namespace: namespace.clone(),
+            key: key.clone(),
+            expected: StoreExpectation::Absent,
+            value: value.clone(),
+          }],
+        )
+        .unwrap();
+      store.commit(transaction).await.unwrap();
+      let page = MembershipPage::new(vec![incoming.clone()]).unwrap();
+      assert_eq!(
+        store::store_descriptor(&store, &SystemEntropy, &incoming)
+          .await
+          .unwrap_err()
+          .kind(),
+        ErrorKind::UnsupportedSchema
+      );
+      assert_eq!(
+        store::apply_descriptor_batch(&store, &SystemEntropy, &page)
+          .await
+          .unwrap_err()
+          .kind(),
+        ErrorKind::UnsupportedSchema
+      );
+      let stored = store
+        .snapshot()
+        .await
+        .unwrap()
+        .get(&namespace, &key)
+        .await
+        .unwrap()
+        .unwrap();
+      assert_eq!(stored.as_bytes(), value.as_bytes());
+    }
   }
 
   /// Reordered or duplicate capability labels fail closed, keeping

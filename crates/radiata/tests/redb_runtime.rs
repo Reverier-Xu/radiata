@@ -197,15 +197,13 @@ async fn redb_runtime_concurrent_open_is_typed_locked() {
   first.shutdown().await.unwrap();
 }
 
-/// The receiver side of the trace-tail lane below: drains every body so
-/// the origin's stream (and with it the origin pump's durable terminal
-/// fact) actually completes.
+/// Count completed bodies to prove the burst reached the peer before shutdown.
 #[derive(Debug, Default)]
-struct TraceDrain {
+struct StreamDrain {
   received: Mutex<usize>,
 }
 
-impl PacketConsumer for TraceDrain {
+impl PacketConsumer for StreamDrain {
   fn accept<'a>(&'a self, mut packet: IncomingStream) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
       let mut chunks = packet.body();
@@ -221,42 +219,19 @@ impl PacketConsumer for TraceDrain {
   }
 }
 
-/// One bounded chunk: the routed bodies below are single-chunk streams,
-/// so a burst of them interleaves admission and terminal facts tightly.
-fn trace_lane_body(
+fn stream_body(
   index: usize,
 ) -> impl futures_core::Stream<Item = Result<Arc<[u8]>>> + Send + 'static {
-  let chunk: Arc<[u8]> = Arc::from(
-    format!("trace-lane-{index}")
-      .into_bytes()
-      .into_boxed_slice(),
-  );
+  let chunk: Arc<[u8]> = Arc::from(format!("stream-{index}").into_bytes().into_boxed_slice());
   futures_util::stream::iter([Ok(chunk)])
 }
 
-/// The routed-traffic twin of the lock-release regression above: the trace
-/// sink's detached terminal-fact tasks would otherwise hold their identity
-/// context (and with it the redb file lock) invisibly to the shutdown
-/// barrier, so a shutdown with routed traffic in flight could answer its
-/// reply while trace persistence still pinned the file. The sink holds that
-/// context weakly: every task the barrier cannot see (still queued, still
-/// parked on the sink's persistence permits, or not yet polled) finds the
-/// store released and skips its write. Each round drives a burst of routed
-/// streams (the only producer of terminal trace facts) until the first
-/// durable fact proves the scenario, shuts the redb node down, and reopens
-/// the same file immediately and un-retried. Like the lane above, the race
-/// lands in a minority of rounds under load, so the rounds repeat the exact
-/// reproduction shape (terminal-fact burst, shutdown, immediate reopen);
-/// the skip itself and its accounting are pinned deterministically by the
-/// lib tests in `routing::trace`.
+/// After a burst of routed streams, the shutdown reply must still allow
+/// an immediate, un-retried reopen of the same redb file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn redb_runtime_shutdown_releases_the_file_lock_with_inflight_trace_persistence() {
-  const PROTOCOL_TAG: &str = "example.org/protocols/redb-trace-tail";
+async fn redb_runtime_shutdown_releases_the_file_lock_after_routed_traffic() {
+  const PROTOCOL_TAG: &str = "example.org/protocols/redb-streams";
   const FEATURE_TAG: &str = "radiata.woooo.tech/features/session-core";
-  /// Streams per round: well beyond the sink's sixteen
-  /// concurrent-persistence permits, so when the first durable terminal
-  /// fact lands the rest of the burst is still admitted, permit-parked,
-  /// or mid-commit: the population the shutdown barrier cannot see.
   const STREAMS: usize = 40;
   const ROUNDS: usize = 8;
 
@@ -280,14 +255,6 @@ async fn redb_runtime_shutdown_releases_the_file_lock_with_inflight_trace_persis
     registry
   }
 
-  let trace_counter = |snapshot: &radiata::ObservabilitySnapshot| {
-    snapshot
-      .counter(
-        &radiata::QualifiedTag::parse(radiata::ObservabilitySnapshot::TRACE_RECORDS).unwrap(),
-      )
-      .unwrap()
-  };
-
   common::init_tracing();
   let dir = tempfile::tempdir().unwrap();
   let path = dir.path().join("store.redb");
@@ -302,7 +269,7 @@ async fn redb_runtime_shutdown_releases_the_file_lock_with_inflight_trace_persis
     let anchor = NodeBuilder::new(radiata::adapters::redb_store(path.clone()))
       .keys(Arc::clone(&anchor_keys) as Arc<dyn KeyProvider>)
       .config(quiet_config())
-      .extensions(registry_with(Arc::new(TraceDrain::default())))
+      .extensions(registry_with(Arc::new(StreamDrain::default())))
       .start()
       .await
       .unwrap_or_else(|error| panic!("round {round} open failed: {error:?}"));
@@ -317,7 +284,7 @@ async fn redb_runtime_shutdown_releases_the_file_lock_with_inflight_trace_persis
 
     // The peer on an in-memory store: only its endpoint matters, its
     // storage never touches the measured file.
-    let drain = Arc::new(TraceDrain::default());
+    let drain = Arc::new(StreamDrain::default());
     let peer = NodeBuilder::new(Arc::new(MemoryStorageFactory::new(required_capabilities())))
       .keys(Arc::new(DeterministicKeys::new(
         22,
@@ -331,10 +298,6 @@ async fn redb_runtime_shutdown_releases_the_file_lock_with_inflight_trace_persis
     common::merge_with_retry(&peer, &anchor, listener.endpoint().clone()).await;
     let peer_id = peer.local_node().await.unwrap().node_id().clone();
 
-    // The burst: every stream's origin pump lands a durable terminal
-    // fact on the anchor's redb store, and the store's commits
-    // fsync-serialize, so under load the tail of the burst is still
-    // admitted or permit-parked when the shutdown below fires.
     let protocol = ProtocolTag::parse(PROTOCOL_TAG).unwrap();
     let mut sends = tokio::task::JoinSet::new();
     for index in 0..STREAMS {
@@ -347,33 +310,24 @@ async fn redb_runtime_shutdown_releases_the_file_lock_with_inflight_trace_persis
             target,
             protocol.clone(),
             StreamPolicy::new(RoutingPolicy::DIRECT, 1).unwrap(),
-            trace_lane_body(index),
+            stream_body(index),
           )
           .await
           .unwrap();
       });
     }
-    while sends.join_next().await.is_some() {}
-
-    // The scenario guard: wait only until the FIRST durable terminal
-    // fact lands (proof the burst really produces trace persistence),
-    // and nothing more. Waiting for the whole burst to drain would wait
-    // away the very tail this lane measures: under load the remaining
-    // facts are still admitted, permit-parked, or mid-commit when the
-    // shutdown below fires.
-    let durable_trace = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while trace_counter(&anchor.metrics().await.unwrap()) < 1 {
-      assert!(
-        std::time::Instant::now() < durable_trace,
-        "round {round}: no durable trace fact ever landed"
-      );
-      tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    while let Some(result) = sends.join_next().await {
+      result.unwrap();
     }
-    let received = *drain.received.lock().unwrap();
-    assert!(
-      received >= 1,
-      "round {round}: the routed bodies never flowed ({received}/{STREAMS} received)"
-    );
+
+    // Wait only for the first completed body, not for the burst to drain.
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+      while *drain.received.lock().unwrap() == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+      }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("round {round}: no routed body reached the peer"));
 
     // The measured window: shutdown reply, then the immediate
     // un-retried reopen of the same file.
@@ -381,12 +335,10 @@ async fn redb_runtime_shutdown_releases_the_file_lock_with_inflight_trace_persis
     let reopened = NodeBuilder::new(radiata::adapters::redb_store(path.clone()))
       .keys(Arc::clone(&anchor_keys) as Arc<dyn KeyProvider>)
       .config(quiet_config())
-      .extensions(registry_with(Arc::new(TraceDrain::default())))
+      .extensions(registry_with(Arc::new(StreamDrain::default())))
       .start()
       .await
-      .unwrap_or_else(|error| {
-        panic!("round {round} reopen hit the residual trace lock tail: {error:?}")
-      });
+      .unwrap_or_else(|error| panic!("round {round} reopen failed: {error:?}"));
     reopened.shutdown().await.unwrap();
     peer.shutdown().await.unwrap();
   }

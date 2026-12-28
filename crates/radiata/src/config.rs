@@ -109,7 +109,7 @@ pub struct NodeConfig {
   // applies the overload policy. Local scheduling slack only: it never
   // crosses the wire, so per-device scaling is safe.
   stream_drain_patience: Duration,
-  trace_metadata_limits: TraceMetadataLimits,
+  route_capacity: usize,
   route_policy: Option<QualifiedTag>,
   // The caller-selected endpoint-selection policy tag, if any. Resolved
   // against the extension registry once in the registration channel (the
@@ -120,7 +120,7 @@ pub struct NodeConfig {
   // time; unmatched candidate schemes fall back to published order.
   endpoint_preference: Option<Vec<TransportName>>,
   receipt_retention: Duration,
-  // The resource removal-evidence policy: how long a signed removal
+  // The resource removal-evidence policy: how long a removal
   // record stays convergence-eligible after its own timestamp, and the
   // stored-removal population cap the sweep enforces oldest-first. Both
   // halves are one policy because the reconcile plane's "reclaimed
@@ -274,13 +274,13 @@ impl NodeConfig {
     Ok(self)
   }
 
-  /// Sets the trace metadata budget: the bounded population of in-flight
-  /// route traces, terminal records, and their retention. Purely local
-  /// diagnostics: it never crosses the wire, so shrinking it per
-  /// device is safe (the cost is only diagnostic depth).
-  pub fn with_trace_metadata_limits(mut self, value: TraceMetadataLimits) -> Self {
-    self.trace_metadata_limits = value;
-    self
+  /// Sets the maximum number of entries in each in-memory route table
+  /// (outbound routes and forwarding entries). Must be positive; defaults
+  /// to 8,192 entries per table.
+  pub fn with_route_capacity(mut self, value: usize) -> Result<Self> {
+    value.zero_checked("route capacity")?;
+    self.route_capacity = value;
+    Ok(self)
   }
 
   /// Selects the node's next-hop routing policy tag: when a routed
@@ -413,7 +413,7 @@ impl NodeConfig {
   }
 
   /// Sets the resource removal-evidence policy: `retention` is how long
-  /// a signed removal record survives after its own timestamp before the
+  /// a removal record survives after its own timestamp before the
   /// periodic sweep may drop it, and `cap` bounds the stored removal
   /// population (the oldest evict first). Live resource metadata is
   /// never evicted by either half.
@@ -464,16 +464,13 @@ impl NodeConfig {
     Ok(self)
   }
 
-  /// Sets the per-hop relay budget: how long one forwarded-open hop
-  /// waits for its downstream acknowledgment before the attempt fails
-  /// locally (the branch search continues, or the typed `Failed`
-  /// surfaces upstream). The same budget bounds the origin pump's wait
-  /// for its own open's admission, so a peer that accepts the open but
-  /// never acknowledges it fails the stream typed. Each hop bounds its
-  /// own branch and the value never crosses the wire, but uniform values
-  /// keep a k-hop attempt's latency predictable
-  /// at `k *` this budget. Without a budget at all a stuck hop would hang
-  /// to the transitive liveness bound of the sessions on the path.
+  /// Sets the admission budget shared by the origin's first-hop attempts,
+  /// including queueing and waiting for acknowledgement. Each relay has
+  /// its own local budget across alternative branches. An explicit dead
+  /// end can trigger another attempt; silence never does, because the
+  /// destination may already have admitted the stream. On timeout the
+  /// sender interrupts the outstanding open or retires that session if
+  /// the interruption cannot be queued.
   ///
   /// A timed-out relay releases its admission slot immediately, but its
   /// trace ID remains reserved on that session until the late ACK arrives.
@@ -575,9 +572,11 @@ impl NodeConfig {
     self.stream_drain_patience
   }
 
-  pub(crate) const fn trace_metadata_limits(&self) -> &TraceMetadataLimits {
-    &self.trace_metadata_limits
+  /// The capacity of each in-memory route table.
+  pub const fn route_capacity(&self) -> usize {
+    self.route_capacity
   }
+
   /// The caller-selected next-hop routing policy tag, if any. This is a
   /// plain configuration read: the effective tag (this selection, or
   /// the built-in default policy's tag when unset) resolves in the
@@ -718,7 +717,7 @@ impl Default for NodeConfig {
       // tail, short enough that a stalled stream holds up its session's
       // other frames for well under a keepalive interval.
       stream_drain_patience: Duration::from_millis(200),
-      trace_metadata_limits: TraceMetadataLimits::default(),
+      route_capacity: 8_192,
       route_policy: None,
       endpoint_policy: None,
       endpoint_preference: None,
@@ -854,52 +853,6 @@ impl Default for MergeAdmissionLimits {
     // 64-node deployments the chaos lane exercises, and every value is
     // overridable through `for_cluster` or the pool setters.
     Self::scaled(64)
-  }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TraceMetadataLimits {
-  active: usize,
-  terminal: usize,
-  retention: Duration,
-}
-
-impl TraceMetadataLimits {
-  pub fn new(active: usize, terminal: usize, retention: Duration) -> Result<Self> {
-    active.zero_checked("active trace metadata")?;
-    terminal.zero_checked("terminal trace metadata")?;
-    retention.zero_checked("trace metadata retention")?;
-    Ok(Self {
-      active,
-      terminal,
-      retention,
-    })
-  }
-
-  pub(crate) const fn active(&self) -> usize {
-    self.active
-  }
-
-  /// The caller-selected terminal-record population cap, enforced by the
-  /// trace retention sweep.
-  pub(crate) const fn terminal(&self) -> usize {
-    self.terminal
-  }
-
-  /// The caller-selected host-wall-clock retention window for terminal
-  /// records.
-  pub(crate) const fn retention(&self) -> Duration {
-    self.retention
-  }
-}
-
-impl Default for TraceMetadataLimits {
-  fn default() -> Self {
-    Self {
-      active: 8_192,
-      terminal: 262_144,
-      retention: Duration::from_secs(24 * 60 * 60),
-    }
   }
 }
 

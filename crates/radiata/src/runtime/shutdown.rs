@@ -11,7 +11,9 @@ use tokio::{
 
 use super::supervisor::{CONTROL_CAPACITY, LifecyclePublisher, RuntimeDependencies};
 use crate::{
-  ShutdownOutcome, ShutdownReason,
+  ErrorKind, RouteChanged, ShutdownOutcome, ShutdownReason,
+  packet::observe::TARGET,
+  routing::table::shutdown_routes,
   runtime::{Control, LifecycleSnapshot},
   session::stream::retire_all_sessions,
 };
@@ -114,6 +116,18 @@ pub(super) async fn finish_shutdown(
     {
       consumers.shutdown().await;
     }
+  }
+  // A registered route may have lost its handoff or its pump. Wait for
+  // session readers too, so a late downstream failure takes precedence.
+  for route in shutdown_routes(&dependencies.routes) {
+    tracing::info!(target: TARGET, trace_id = %route.trace_id(),
+      node = dependencies.context.as_ref().map(|context| context.identity().node().as_str()),
+      role = "source", destination = route.selected_node().map(crate::NodeId::as_str),
+      stage = "terminal", phase = "shutdown", result = "failed", error = ?ErrorKind::ShuttingDown,
+      bytes = route.bytes_forwarded(), "outbound cancelled at shutdown");
+    dependencies
+      .events
+      .emit(RouteChanged::new(route.handle().clone()));
   }
   // The storage execution completion barrier:
   // every runtime plane is torn down above, so no new execution can

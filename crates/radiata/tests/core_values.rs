@@ -3,8 +3,7 @@ use std::time::Duration;
 use proptest::prelude::*;
 use radiata::{
   Digest, Endpoint, ErrorKind, FeatureTag, NodeConfig, NodeId, ProviderErrorContext,
-  ProviderErrorKind, PublicKey, QualifiedTag, RecoveryConfig, Signature, TraceId,
-  TraceMetadataLimits, TransactionId,
+  ProviderErrorKind, PublicKey, QualifiedTag, RecoveryConfig, Signature, TraceId, TransactionId,
 };
 
 #[test]
@@ -85,10 +84,23 @@ fn core_endpoints_reject_noncanonical_dns_hosts() {
 }
 
 #[test]
+fn route_capacity_defaults_to_8192_and_requires_a_positive_value() {
+  assert_eq!(NodeConfig::new().route_capacity(), 8_192);
+  assert_eq!(
+    NodeConfig::new()
+      .with_route_capacity(1)
+      .unwrap()
+      .route_capacity(),
+    1
+  );
+  assert_eq!(
+    NodeConfig::new().with_route_capacity(0).unwrap_err().kind(),
+    ErrorKind::InvalidInput
+  );
+}
+
+#[test]
 fn core_config_rejects_only_invalid_foundation_relationships() {
-  assert!(TraceMetadataLimits::new(0, 1, Duration::from_secs(1)).is_err());
-  assert!(TraceMetadataLimits::new(1, 0, Duration::from_secs(1)).is_err());
-  assert!(TraceMetadataLimits::new(1, 1, Duration::ZERO).is_err());
   assert!(RecoveryConfig::new(0, Duration::from_secs(1), Duration::from_secs(2)).is_err());
   assert!(RecoveryConfig::new(1, Duration::ZERO, Duration::from_secs(2)).is_err());
   assert!(RecoveryConfig::new(1, Duration::from_secs(2), Duration::from_secs(1)).is_err());

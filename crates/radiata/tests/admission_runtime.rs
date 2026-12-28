@@ -32,10 +32,7 @@ async fn start_configured(
   common::init_tracing();
   // The runtime default entropy (system randomness) keeps every node's id
   // unique; deterministic entropy would collide across nodes. The open is
-  // un-retried: the trace sink holds its identity context weakly, so no
-  // detached trace-persistence tail
-  // can hold the factory's exclusive-open flag past the shutdown
-  // barrier: a `StorageLocked` here is a regression.
+  // un-retried: a `StorageLocked` after graceful shutdown is a regression.
   let handle = NodeBuilder::new(factory.clone())
     .keys(keys.clone())
     .config(config.clone())
@@ -307,9 +304,8 @@ async fn admission_runtime_declared_uncommitted_resolution_unfreezes_permanent_c
   //
   // The restart goes through the graceful shutdown reply, the contract
   // the un-retried reopen in `start_configured` relies on: the reply
-  // returns only once the storage execution barrier released the store,
-  // and the trace sink's weak identity context cannot re-pin it behind
-  // that barrier. A bare handle drop
+  // returns only once the storage execution barrier released the store.
+  // A bare handle drop
   // tears the runtime down asynchronously instead, which races any
   // immediate reopen with a `StorageLocked` owned by this drop path.
   let receiver_keys = receiver.keys.clone();

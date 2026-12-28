@@ -12,7 +12,6 @@ use std::{
   time::Duration,
 };
 
-use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use minicbor::bytes::ByteVec;
 
 use crate::{
@@ -223,24 +222,18 @@ impl LeaveAppliedSignal {
   }
 }
 
-/// The bounded wait for the first leave-record admission acknowledgement:
-/// five seconds, well inside the configured authentication deadline's
-/// order of magnitude.
-const LEAVE_ACK_WAIT: Duration = Duration::from_secs(5);
+/// The bounded wait for the first peer to confirm durable installation.
+const LEAVE_APPLIED_WAIT: Duration = Duration::from_secs(5);
 
-/// The bounded wait for flushing the record bodies after the first
-/// acknowledgement. Deliberately a fresh budget, not the ack wait's
-/// remainder: a slow acknowledgement must not shrink the flush window
-/// toward zero, or the record body dies in the outbound queue when the
-/// teardown retires the sessions (at-most-once loss of terminal
-/// evidence).
+/// A fresh budget for draining the outbound pumps, even when no peer
+/// confirmed application before the receipt deadline.
 const LEAVE_FLUSH_WAIT: Duration = Duration::from_secs(5);
 
 /// The leave-plane announcement: injects the
 /// owner-signed leave record into every connected session and waits at
-/// most [`LEAVE_ACK_WAIT`] for the first durable-install receipt or the
-/// first admission acknowledgement, then [`LEAVE_FLUSH_WAIT`] for the
-/// local flush of the record bodies. The caller owns the record, signed
+/// most [`LEAVE_APPLIED_WAIT`] for the first durable-install receipt,
+/// then [`LEAVE_FLUSH_WAIT`] for the outbound pumps to finish queuing
+/// the record bodies. The caller owns the record, signed
 /// exactly once and journaled before this call, so re-drives cannot
 /// diverge from what peers already hold. A timeout degrades to the
 /// documented silent leave, which the cleanup path covers.
@@ -264,7 +257,6 @@ pub(crate) async fn announce_leave(
   let applied = leave_applied.wait();
   tokio::pin!(applied);
   applied.as_mut().enable();
-  let acks = FuturesUnordered::new();
   let local = context.identity().node().clone();
   let mut pumps = Vec::new();
   for peer in peers {
@@ -279,9 +271,9 @@ pub(crate) async fn announce_leave(
     let Some(entry) = entry else {
       continue;
     };
-    let (ack, pump) = send_pumped_payload(entry, &local, entropy, &peer, &protocol, &encoded)?;
-    acks.push(ack);
-    pumps.push(pump);
+    pumps.push(send_pumped_payload(
+      entry, &local, entropy, &peer, &protocol, &encoded,
+    )?);
   }
   if pumps.is_empty() {
     // Every alive-peer entry died between the table read and the pump
@@ -289,20 +281,16 @@ pub(crate) async fn announce_leave(
     leave_announcement_skipped();
     return Ok(());
   }
-  // If every admission fails, keep listening for a receipt until the
-  // original deadline. A closed channel is not an acknowledgement.
-  let applied_in_time = tokio::select! {
-    _ = applied => true,
-    true = acks.any(|ack| std::future::ready(matches!(ack, Ok(Ok(_))))) => false,
-    _ = tokio::time::sleep(LEAVE_ACK_WAIT) => false,
-  };
-  tracing::debug!(
-    applied = applied_in_time,
-    "leave announcement wait completed"
-  );
-  // Drain the pumps with their own fresh budget so the record bodies
-  // are flushed before the leave's network teardown retires the
-  // sessions, regardless of how long the acknowledgement took.
+  // Admission precedes the body. Retiring the session on that ACK can
+  // interrupt the leave before even one peer has persisted it.
+  if tokio::time::timeout(LEAVE_APPLIED_WAIT, applied)
+    .await
+    .is_err()
+  {
+    tracing::warn!("leave proceeding without a confirmed peer install");
+  } else {
+    tracing::debug!("leave application confirmed by a peer");
+  }
   let flush_deadline = tokio::time::Instant::now() + LEAVE_FLUSH_WAIT;
   for pump in pumps {
     let _ = tokio::time::timeout_at(flush_deadline, pump).await;
@@ -391,22 +379,14 @@ pub(crate) async fn ensure_local_descriptor(
 /// the recovery worker's retention sweeps (`runtime/retention.rs`), gated
 /// on the cleanup checkpoint.
 ///
-/// The quiescence contract: before any member is admitted the node's
-/// store writes are quiescent (the listen
-/// effect publishes the local descriptor eagerly at the listener bind,
-/// and a member query only SCHEDULES the listenerless node's lazy
-/// publication off the supervisor's select loop), keeping the admission
-/// commit sequence deterministic for fault-injecting providers: nothing
-/// here runs before membership exists.
+/// Keep startup quiescent for fault-injecting providers. Listener binds
+/// publish eagerly; successful outbound sessions and member queries
+/// schedule publication even without a listener.
 pub(crate) async fn membership_maintenance_tick(
   context: &Arc<LocalIdentityContext>, entropy: &Arc<dyn Entropy>, local_endpoints: &[Endpoint],
   events: &Arc<EventHub>, revision: &MemberRevisionSignal,
 ) -> Result<()> {
-  // Nothing to advertise at startup: the listen effect publishes the
-  // local descriptor (with endpoints) when the first listener binds,
-  // and a member query schedules the listenerless node's publication
-  // off the supervisor's select loop, so the maintenance loop never races a
-  // transient empty endpoint set into a revision bump.
+  // Do not create an empty descriptor just because a startup tick fired.
   if !local_endpoints.is_empty() {
     ensure_local_descriptor(context, entropy, local_endpoints.to_vec(), events, revision).await?;
   }
@@ -481,6 +461,81 @@ mod tests {
         .is_err(),
       "without a fresh bump the next wait parks"
     );
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn announce_leave_waits_for_application_not_admission_and_degrades_on_timeout() {
+    use tokio::time::{Instant, timeout};
+
+    use crate::{
+      identity::{
+        leave::sign_leave_record,
+        testing::{ScriptedKeys, SequenceEntropy, fresh_reference, open_context},
+      },
+      packet::wire::{self, EndReason},
+      protocol::CONTROL_CBOR_LIMITS,
+      routing::forward::PendingAck,
+    };
+
+    let (_, factory) = fresh_reference();
+    let keys = ScriptedKeys::full();
+    let entropy = Arc::new(SequenceEntropy::default());
+    let context = open_context(&factory, &keys, &entropy).await.unwrap();
+    let record = sign_leave_record(&context, &keys.as_provider())
+      .await
+      .unwrap();
+    let entropy: Arc<dyn Entropy> = entropy;
+    for receipt in [true, false] {
+      let sessions = SessionTable::default();
+      let (entry, mut frames) = crate::session::stream::test_entry(entropy.as_ref());
+      sessions.lock().unwrap().insert(node(2), entry.clone());
+      let signal = LeaveAppliedSignal::new();
+      let start = Instant::now();
+      let mut announce = std::pin::pin!(announce_leave(
+        &context, &entropy, &record, &sessions, &signal
+      ));
+      assert!(futures_util::poll!(&mut announce).is_pending());
+      timeout(Duration::from_secs(1), async {
+        let open =
+          wire::decode_open(&frames.recv().await.unwrap().body, CONTROL_CBOR_LIMITS).unwrap();
+        let Some(PendingAck::Wait { notify, .. }) = entry.pending_acks.take(&open.trace_id) else {
+          panic!("leave admission waiter missing");
+        };
+        notify.send(Ok(std::time::UNIX_EPOCH)).unwrap();
+        let chunk =
+          wire::decode_chunk(&frames.recv().await.unwrap().body, CONTROL_CBOR_LIMITS).unwrap();
+        assert_eq!(
+          SyncPayload::decode(&chunk.bytes).unwrap(),
+          SyncPayload::Leave(record.encode().unwrap().into())
+        );
+        let end =
+          wire::decode_end(&frames.recv().await.unwrap().body, CONTROL_CBOR_LIMITS).unwrap();
+        assert_eq!(end.reason, EndReason::Completed);
+      })
+      .await
+      .expect("admitted leave body did not finish");
+      assert!(
+        timeout(Duration::from_secs(1), &mut announce)
+          .await
+          .is_err(),
+        "admission is not durable application"
+      );
+      if receipt {
+        signal.bump();
+      }
+      timeout(Duration::from_secs(5), announce)
+        .await
+        .unwrap()
+        .unwrap();
+      assert_eq!(
+        start.elapsed(),
+        if receipt {
+          Duration::from_secs(1)
+        } else {
+          LEAVE_APPLIED_WAIT
+        }
+      );
+    }
   }
 
   #[tokio::test]
@@ -606,6 +661,46 @@ mod tests {
     assert_eq!(shrunk.revision(), 4);
     assert_eq!(shrunk.endpoints(), &[one.clone()][..]);
     assert_eq!(shrunk.labels().get(&tier), Some(&gold));
+  }
+
+  /// Join and the first resource write can both observe a missing self
+  /// descriptor. Only the winner of the identical revision-1 writes reports it.
+  #[tokio::test]
+  async fn concurrent_identical_descriptor_installs_emit_one_member_change() {
+    use crate::identity::testing::{ScriptedKeys, SequenceEntropy, fresh_reference, open_context};
+
+    let (_, factory) = fresh_reference();
+    let entropy = Arc::new(SequenceEntropy::default());
+    let context = Arc::new(
+      open_context(&factory, &ScriptedKeys::full(), &entropy)
+        .await
+        .unwrap(),
+    );
+    let entropy: Arc<dyn Entropy> = entropy;
+    let events = Arc::new(EventHub::new());
+    let mut changes = events.subscribe::<crate::MemberChanged>(crate::EventOptions::new());
+    let (tx, rx) = tokio::sync::watch::channel(0_u64);
+    let revision = MemberRevisionSignal::new(tx);
+
+    // Both reads complete before either caller can take the writer permit.
+    let permit = context.store().write_permit().await;
+    let ensure = || ensure_local_descriptor(&context, &entropy, Vec::new(), &events, &revision);
+    let mut join = std::pin::pin!(ensure());
+    let mut write = std::pin::pin!(ensure());
+    assert!(futures_util::poll!(&mut join).is_pending());
+    assert!(futures_util::poll!(&mut write).is_pending());
+    drop(permit);
+    tokio::try_join!(join, write).unwrap();
+
+    assert_eq!(*rx.borrow(), 1);
+    assert!(
+      matches!(changes.try_recv().unwrap(), crate::EventReceive::Item(event)
+      if event.node_id() == context.identity().node())
+    );
+    assert!(matches!(
+      changes.try_recv().unwrap(),
+      crate::EventReceive::Empty
+    ));
   }
 
   /// The tolerated-conflict path must not notify the member set. A

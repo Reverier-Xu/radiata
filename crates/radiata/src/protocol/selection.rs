@@ -188,10 +188,13 @@ mod tests {
   use super::{
     super::{
       feature::{
-        AUTH_SIGNATURE_SESSION, DATA_MESSAGES, DIRECT_REQUEST, FeatureRegistry, ROUTED_DELIVERY,
-        SESSION_CORE,
+        AUTH_SIGNATURE_SESSION, DATA_MESSAGES, DIRECT_REQUEST, FeatureRegistry, LINK_STATE,
+        ROUTED_DELIVERY, SESSION_CORE, builtin_definitions,
       },
-      offer::fixtures::{self, initiator_offer, responder_offer},
+      offer::{
+        fixtures::{self, initiator_offer, responder_offer},
+        node_offer,
+      },
     },
     *,
   };
@@ -231,6 +234,7 @@ mod tests {
         AUTH_SIGNATURE_SESSION,
         DATA_MESSAGES,
         DIRECT_REQUEST,
+        LINK_STATE,
         ROUTED_DELIVERY,
         SESSION_CORE,
       ]
@@ -250,6 +254,48 @@ mod tests {
     )
     .unwrap();
     assert_eq!(reselected.bytes(), as_initiator.bytes());
+  }
+
+  fn select_pair(
+    registry: &FeatureRegistry, local: &FeatureOffer, remote: &FeatureOffer,
+  ) -> Selection {
+    select(registry, local, remote, local.required(), remote.required()).unwrap()
+  }
+
+  #[test]
+  fn link_state_is_optional_when_only_one_peer_supports_it() {
+    let registry = FeatureRegistry::builtin().unwrap();
+    let mut prior_definitions = builtin_definitions().unwrap();
+    prior_definitions.retain(|definition| definition.tag().as_str() != LINK_STATE);
+    let prior_registry = FeatureRegistry::build(prior_definitions).unwrap();
+    let current = node_offer(&registry, &BTreeSet::new()).unwrap();
+    let prior = node_offer(&prior_registry, &BTreeSet::new()).unwrap();
+    assert_eq!(current.required(), prior.required());
+
+    let local = select_pair(&registry, &current, &prior);
+    let remote = select_pair(&prior_registry, &prior, &current);
+    assert_eq!(local, remote);
+    assert!(
+      local
+        .features()
+        .contains(&fixtures::feature("routed-delivery"))
+    );
+    assert!(!local.features().contains(&fixtures::feature("link-state")));
+  }
+
+  #[test]
+  fn link_state_is_pruned_without_routed_delivery() {
+    let registry = FeatureRegistry::builtin().unwrap();
+    let current = node_offer(&registry, &BTreeSet::new()).unwrap();
+    let mut supported = current.supported().to_vec();
+    supported.retain(|(tag, _)| tag.as_str() != ROUTED_DELIVERY);
+    let partial = FeatureOffer::new(supported, current.required().to_vec()).unwrap();
+    let selection = select_pair(&registry, &current, &partial);
+    assert!(
+      !selection
+        .features()
+        .contains(&fixtures::feature("link-state"))
+    );
   }
 
   #[test]

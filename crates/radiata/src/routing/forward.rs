@@ -29,27 +29,27 @@ use std::{
 };
 
 use tokio::sync::oneshot;
-use tracing::{debug, trace, warn};
+use tracing::{info, warn};
 
 use super::{
   RouteContext, RoutingRegistry, resolve_plan,
   table::{RouteTable, update_route},
-  trace::TraceSink,
 };
 use crate::{
   Error, ErrorKind, NodeId, QualifiedTag, Result, RouteChanged, RouteHandle, SessionId, TraceId,
   node::EventHub,
   packet::{
     AckOutcome, RouteState,
+    observe::{Point, TARGET},
     wire::{self, AckFrame, AckStatus, ChunkFrame, EndFrame, EndReason, OpenFrame},
   },
   protocol::wire::PacketKind,
   session::{
-    pending::PendingAdmissions,
+    pending::{PendingAdmissions, RelayReservation},
     stream::{BoundedSender, PreparedFrame, SessionFrame, SessionTable},
   },
   sync_common::alive_peers,
-  time::from_millis,
+  time::checked_from_millis,
 };
 
 /// One pending outbound admission on a session: a synchronous waiter at
@@ -77,10 +77,11 @@ pub(crate) enum PendingAck {
 /// remainder; a failed subtree costs one re-dispatch here.
 #[derive(Clone)]
 pub(crate) struct RetryState {
+  /// Queueing and all branch attempts share the original hop budget.
+  pub(crate) started: tokio::time::Instant,
   pub(crate) open: OpenFrame,
   pub(crate) context: RouteContext,
   pub(crate) candidates: Vec<NodeId>,
-  pub(crate) downstream_acks: PendingAdmissions,
 }
 
 /// The exact session incarnation one forwarded hop attaches to: the
@@ -161,7 +162,8 @@ pub(crate) struct ForwardingHop {
   /// The exact upstream session that feeds this hop: teardown cleanup binds
   /// to this identity, never to the peer alone.
   pub(crate) upstream_session: SessionIdentity,
-  /// The exact downstream session of the current attempt.
+  /// Test peer for simulated ACKs. Attribution uses `downstream_acks`.
+  #[cfg(test)]
   pub(crate) downstream_session: SessionIdentity,
   /// Serializes an in-flight chunk relay against [`close_for_session`]: the
   /// relay holds this lock across its unbounded backpressure await so a
@@ -225,19 +227,30 @@ pub(crate) async fn open(
     open.destination.clone(),
     open.route.clone(),
   );
+  // Never replace a carried path or a plugin's choice with local branches.
+  let explore = envelope.path().is_empty() && route_policy.as_str() == super::DefaultNextHop::TAG;
   match envelope.needs_forwarding(local, peer) {
     Ok(true) => {}
+    Err(error) if error.kind() == ErrorKind::ResourceExhausted => {
+      // A valid holder with no relay budget cannot dispatch this open,
+      // independent of whether its policy allows other branches.
+      info!(target: TARGET, trace_id = %open.trace_id, node = %local, role = "relay", %peer,
+        stage = "exhausted", reason = "hop_budget", "no route within the remaining hop budget");
+      upstream.try_send_status(&open.trace_id, AckStatus::NoBranch);
+      return true;
+    }
     other => {
       // Arrival belongs to local admission, never to the forwarder.
-      debug!(local = %local, validation = ?other, "routed open failed envelope validation");
+      info!(target: TARGET, trace_id = %open.trace_id, node = %local, role = "relay", %peer,
+        stage = "rejected", reason = "envelope", error = ?other, "routed open failed envelope validation");
       reject_open(upstream, &open.trace_id);
       return true;
     }
   }
-  // A poisoned table lock yields an empty set: `open` reports boolean
-  // handling and surfaces the empty set as a typed route rejection
-  // downstream.
-  let peers = alive_peers(sessions).unwrap_or_default();
+  let Ok(peers) = alive_peers(sessions) else {
+    fail_upstream(upstream, &open.trace_id);
+    return true;
+  };
   // The branch candidates of this hop: the alive peers minus the visited
   // chain, the source, and the current holder. They are the fallback
   // plan's eligible first hops and the alternative branches of a failed
@@ -263,7 +276,14 @@ pub(crate) async fn open(
       envelope.remaining_hops(),
     )
     .await
-    .map(Some)
+    .map(|mut path| {
+      // A learned suffix is evidence for this choice, not a constraint
+      // on the next relay, whose live neighbours may have changed.
+      if explore {
+        path.truncate(1);
+      }
+      Some(path)
+    })
   } else {
     Ok(None)
   };
@@ -278,14 +298,19 @@ pub(crate) async fn open(
         sessions,
         forwarding,
         forwarding_capacity,
-        &candidates,
+        if explore { &candidates } else { &[] },
         relay_hop_deadline,
       )
       .await;
     }
     Err(error) => {
-      debug!(local = %local, ?error, "routed open failed path validation");
-      reject_open(upstream, &open.trace_id);
+      info!(target: TARGET, trace_id = %open.trace_id, node = %local, role = "relay", %peer,
+        stage = "rejected", reason = "path", error = ?error.kind(), "routed open failed path validation");
+      if error.kind() == ErrorKind::RouteUnavailable {
+        upstream.try_send_status(&open.trace_id, AckStatus::NoBranch);
+      } else {
+        reject_open(upstream, &open.trace_id);
+      }
     }
   }
   true
@@ -295,11 +320,11 @@ pub(crate) async fn open(
 /// a local stream with the same trace. Pin this registration across awaits.
 fn upstream_relay(
   table: &ForwardingTable, source: &SessionIdentity, trace_id: &TraceId,
-) -> Option<RelayLock> {
+) -> Option<(RelayLock, BoundedSender)> {
   locked(table)
     .get(trace_id)
     .filter(|hop| hop.upstream_session == *source)
-    .map(|hop| Arc::clone(&hop.relay_lock))
+    .map(|hop| (Arc::clone(&hop.relay_lock), hop.upstream.clone()))
 }
 
 /// Relays one chunk in strict wire order. `false` leaves the frame to the
@@ -307,16 +332,22 @@ fn upstream_relay(
 pub(crate) async fn relay_chunk(
   table: &ForwardingTable, source: &SessionIdentity, frame: &ChunkFrame,
 ) -> bool {
-  let Some(owner) = upstream_relay(table, source, &frame.trace_id) else {
+  // Snapshot the authenticated ingress together with its owner. The relay
+  // may be cancelled while waiting for either serialization or capacity.
+  let Some((owner, upstream)) = upstream_relay(table, source, &frame.trace_id) else {
     return false;
   };
+  if let Some(point) = upstream.point("relay", "in") {
+    point.chunk(&frame.trace_id, frame.sequence, &frame.bytes, "received");
+  }
+  drop(upstream);
   // Hold the relay lock across the unbounded backpressure await: the entry
   // stays visible to close_for_session, and a concurrent close either queues
   // its end after this chunk or removes the entry before this relay starts.
   // Dropping the guard before `send_waiting` would let a closing session
   // enqueue its end while this chunk is still waiting, breaking the strict
   // chunk-then-end order downstream.
-  let _relay = owner.lock().await;
+  let relay = owner.lock().await;
   let Some(downstream) = locked(table)
     .get(&frame.trace_id)
     .filter(|hop| Arc::ptr_eq(&hop.relay_lock, &owner))
@@ -324,16 +355,34 @@ pub(crate) async fn relay_chunk(
   else {
     return true;
   };
-  let body = match wire::encode_chunk(frame) {
-    Ok(body) => body,
-    Err(error) => return fail_hop(table, &frame.trace_id, &owner, error.kind()),
+  let result = match wire::encode_chunk(frame) {
+    Ok(body) => downstream
+      .send_waiting(SessionFrame::new(PacketKind::Chunk, body))
+      .await
+      .map_err(|_| ErrorKind::StreamInterrupted),
+    Err(error) => Err(error.kind()),
   };
-  if downstream
-    .send_waiting(SessionFrame::new(PacketKind::Chunk, body))
-    .await
-    .is_err()
-  {
-    return fail_hop(table, &frame.trace_id, &owner, ErrorKind::StreamInterrupted);
+  let failed = result
+    .err()
+    .and_then(|kind| take(table, &frame.trace_id, &owner).map(|hop| (hop, kind)));
+  drop(relay);
+  if let Some(point) = downstream.point("relay", "out") {
+    point.chunk(
+      &frame.trace_id,
+      frame.sequence,
+      &frame.bytes,
+      if result.is_ok() {
+        "forwarded"
+      } else {
+        "failed"
+      },
+    );
+  }
+  if let Some((hop, kind)) = failed {
+    warn!(?kind, trace_id = %frame.trace_id, "forwarded route interrupted");
+    hop
+      .upstream
+      .try_send_status(&frame.trace_id, AckStatus::from_kind(kind));
   }
   true
 }
@@ -343,33 +392,80 @@ pub(crate) async fn relay_chunk(
 pub(crate) async fn relay_end(
   table: &ForwardingTable, source: &SessionIdentity, frame: &EndFrame,
 ) -> bool {
-  let Some(owner) = upstream_relay(table, source, &frame.trace_id) else {
+  let Some((owner, upstream)) = upstream_relay(table, source, &frame.trace_id) else {
     return false;
   };
-  let relay = owner.lock().await;
-  // Removal under the relay lock makes this terminal relay exclusive with
-  // close_for_session: whichever acquires the lock first sends the one end.
-  let Some(hop) = take(table, &frame.trace_id, &owner) else {
-    return true;
-  };
-  drop(relay);
-  let body = match wire::encode_end(frame) {
-    Ok(body) => body,
-    Err(error) => {
-      warn!(kind = ?error.kind(), trace_id = %frame.trace_id, "end frame encode failed");
-      fail_upstream(&hop.upstream, &frame.trace_id);
-      return true;
-    }
-  };
-  if hop
-    .downstream
-    .send_waiting(SessionFrame::new(PacketKind::End, body))
-    .await
-    .is_err()
-  {
-    fail_upstream(&hop.upstream, &frame.trace_id);
+  if let Some(point) = upstream.point("relay", "in") {
+    point.end(&frame.trace_id, frame.reason, "received");
+  }
+  if !send_end(table, &owner, frame, "forwarded").await {
+    fail_upstream(&upstream, &frame.trace_id);
   }
   true
+}
+
+/// A silent Open may already own a remote consumer. Cancel it without
+/// waiting past the admission budget. If this queue cannot carry the
+/// interruption, only teardown can reliably release the remote slot.
+pub(super) fn interrupt_open(
+  downstream: &BoundedSender, pending: &PendingAdmissions, trace_id: &TraceId, role: &'static str,
+) {
+  let frame = EndFrame {
+    trace_id: trace_id.clone(),
+    reason: EndReason::Interrupted,
+  };
+  let sent = wire::encode_end(&frame)
+    .is_ok_and(|body| downstream.try_send(SessionFrame::new(PacketKind::End, body)));
+  if !sent {
+    pending.request_retirement();
+  }
+  if let Some(point) = downstream.point(role, "out") {
+    point.end(
+      trace_id,
+      frame.reason,
+      if sent { "queued" } else { "failed" },
+    );
+  }
+}
+
+/// Keep the registration visible through every cancellation point. A
+/// competing teardown or deadline that already took it owns the outcome.
+async fn send_end(
+  table: &ForwardingTable, owner: &RelayLock, frame: &EndFrame, stage: &str,
+) -> bool {
+  let relay = owner.lock().await;
+  let Some(downstream) = locked(table)
+    .get(&frame.trace_id)
+    .filter(|hop| Arc::ptr_eq(&hop.relay_lock, owner))
+    .map(|hop| hop.downstream.clone())
+  else {
+    return true;
+  };
+  let prepared = match wire::encode_end(frame) {
+    Ok(body) => {
+      downstream
+        .prepare_send(SessionFrame::new(PacketKind::End, body))
+        .await
+    }
+    Err(error) => Err(error),
+  };
+  if take(table, &frame.trace_id, owner).is_none() {
+    return true;
+  }
+  let result = prepared.and_then(PreparedFrame::enqueue);
+  drop(relay);
+  let queued = result.is_ok();
+  if let Err(error) = result {
+    warn!(kind = ?error.kind(), trace_id = %frame.trace_id, "end frame relay failed");
+  }
+  if let Some(point) = downstream.point("relay", "out") {
+    point.end(
+      &frame.trace_id,
+      frame.reason,
+      if queued { stage } else { "failed" },
+    );
+  }
+  queued
 }
 
 /// The drained admission entries already own discovering hops' failure
@@ -415,26 +511,14 @@ pub(crate) async fn close_for_session(table: &ForwardingTable, upstream: &Sessio
     .map(|(trace, hop)| (trace.clone(), Arc::clone(&hop.relay_lock)))
     .collect();
   for (trace_id, owner) in candidates {
-    // Wait out any in-flight chunk relay so the end queues strictly after
-    // the last chunk; a cancelled reader leaves its entry in place, so the
-    // end is sent exactly once by whoever holds the lock next.
-    let relay = owner.lock().await;
-    let Some(hop) = take(table, &trace_id, &owner) else {
-      continue;
-    };
-    drop(relay);
     // The feeding leg died mid-stream: the synthesized end carries the
     // typed interruption discriminant, which the destination maps to a
     // `StreamInterrupted` body error.
-    if let Ok(body) = wire::encode_end(&EndFrame {
+    let end = EndFrame {
       trace_id,
       reason: EndReason::Interrupted,
-    }) {
-      let _ = hop
-        .downstream
-        .send_waiting(SessionFrame::new(PacketKind::End, body))
-        .await;
-    }
+    };
+    send_end(table, &owner, &end, "synthesized").await;
   }
 }
 
@@ -462,114 +546,42 @@ async fn relay_open(
   upstream: &BoundedSender, sessions: &SessionTable, forwarding: &ForwardingTable,
   forwarding_capacity: usize, candidates: &[NodeId], relay_hop_deadline: Duration,
 ) {
+  let started = tokio::time::Instant::now();
+  info!(target: TARGET, trace_id = %open.trace_id, node = %context.current(), role = "relay", %next_hop,
+    stage = "selected", attempt = %next_hop, reason = if open.route.as_ref().is_some_and(|route| !route.path.is_empty()) { "carried" } else { "planned" },
+    ?candidates, "relay leg selected");
   // Refuse known overload before waiting for a saturated queue. Only
   // the check under the publication lock below can admit the route.
   let rejection = registration_rejection(&locked(forwarding), forwarding_capacity, &open.trace_id);
   if let Some(status) = rejection {
     return upstream.try_send_status(&open.trace_id, status);
   }
-  let downstream = match sessions.lock() {
-    Ok(guard) => guard
-      .get(next_hop)
-      .filter(|entry| entry.alive())
-      .map(|entry| {
-        (
-          entry.frames.clone(),
-          entry.pending_acks.clone(),
-          SessionIdentity::new(next_hop.clone(), entry.session_id().clone()),
-        )
-      }),
-    // The table lock never spans an await: failures resolve to "no path"
-    // and the typed rejection still reaches the upstream holder.
-    Err(_) => None,
-  };
-  let Some((downstream_frames, downstream_acks, downstream_session)) = downstream else {
-    debug!(next_hop = %next_hop, "routed open has no live downstream session");
-    return fail_upstream(upstream, &open.trace_id);
-  };
-  let reservation = {
-    // The downstream session's admission bound applies to relayed opens
-    // too: beyond it the hop fails closed with typed backpressure, and a
-    // duplicate routed open for one trace is the protocol violation the
-    // branch search reports upstream.
-    match downstream_acks.reserve_relay(&open.trace_id) {
-      Ok(reservation) => reservation,
-      Err(ErrorKind::Overloaded) => {
-        return upstream.try_send_status(&open.trace_id, AckStatus::Overloaded);
-      }
-      Err(ErrorKind::StreamInterrupted) => return fail_upstream(upstream, &open.trace_id),
-      Err(_) => return reject_open(upstream, &open.trace_id),
-    }
-  };
-  let body = match wire::encode_open(&OpenFrame {
-    trace_id: open.trace_id.clone(),
-    source: open.source.clone(),
-    destination: open.destination.clone(),
-    protocol: open.protocol.clone(),
-    metadata: open.metadata.clone(),
-    route: Some(context.hop.clone()),
-  }) {
-    Ok(body) => body,
-    Err(_) => return fail_upstream(upstream, &open.trace_id),
-  };
-  // The pending entry and the open frame share one lifetime under the
-  // hop's own budget: a downstream whose queue stays saturated past the
-  // budget cannot park the entry forever, and cancelling the parked
-  // send before admission means the open can never land on a branch
-  // this hop already abandoned (the queue's admission is one critical
-  // section, so a cancelled park leaves no partial enqueue, and a
-  // cancelled send releases any reservation it held).
-  let Some(frame) = prepare_open(&downstream_frames, body, relay_hop_deadline).await else {
-    return fail_upstream(upstream, &open.trace_id);
-  };
-  let owner = RelayLock::default();
-  let hop = ForwardingHop {
-    upstream: upstream.clone(),
-    downstream: downstream_frames.clone(),
-    downstream_acks: downstream_acks.clone(),
-    upstream_session: source.clone(),
-    downstream_session,
-    relay_lock: owner.clone(),
-    // Armed below once the open is on the wire (the hop owns its
-    // attempt's timer; see [`arm_hop_deadline`]).
-    deadline: None,
-    // The untried branches of this hop: a failure acknowledgement from
-    // downstream re-dispatches here before surfacing upstream. The
-    // re-dispatch carries no path: the alternative branch plans its
-    // own remainder from itself.
-    phase: HopPhase::Discovering(Box::new(RetryState {
-      open: open.clone(),
-      context: context.clone().replanned(),
-      candidates: candidates
-        .iter()
-        .filter(|candidate| *candidate != next_hop)
-        .cloned()
-        .collect(),
-      downstream_acks: downstream_acks.clone(),
-    })),
-  };
-  {
-    // ACK attribution uses this same lock. Competing opens that parked
-    // concurrently cannot both hit the wire.
-    let mut table = locked(forwarding);
-    if let Some(status) = registration_rejection(&table, forwarding_capacity, &open.trace_id) {
-      drop(table);
-      return upstream.try_send_status(&open.trace_id, status);
-    }
-    if !reservation.publish(upstream.clone(), frame) {
-      drop(table);
-      return fail_upstream(upstream, &open.trace_id);
-    }
-    table.insert(open.trace_id.clone(), hop);
-  }
-  arm_hop_deadline(
+  // The selected leg goes first. A carried path or plugin supplies no
+  // alternatives, even when this leg disappears before publication.
+  let retry = Box::new(RetryState {
+    started,
+    open: open.clone(),
+    context: context.clone(),
+    candidates: candidates
+      .iter()
+      .filter(|candidate| *candidate != next_hop)
+      .chain([next_hop])
+      .cloned()
+      .collect(),
+  });
+  dispatch_open(
     forwarding,
-    &owner,
-    &downstream_acks,
-    sessions,
     &open.trace_id,
+    sessions,
     relay_hop_deadline,
-  );
+    (RelayLock::default(), retry),
+    Some(NewHop {
+      source,
+      upstream,
+      capacity: forwarding_capacity,
+    }),
+  )
+  .await;
 }
 
 /// Whether this node's forwarding table owns `trace_id` in its
@@ -593,26 +605,17 @@ fn mark_admitted(hop: &mut ForwardingHop) {
   }
 }
 
-/// Claim the failed attempt under the same table guard as attribution.
-/// An expiry detaches its own timer and leaves the wire ACK outstanding.
+/// Claim a confirmed empty branch under the same guard as attribution.
 fn begin_retry(
-  hop: &mut ForwardingHop, trace_id: &TraceId, expired: bool,
+  hop: &mut ForwardingHop, trace_id: &TraceId,
 ) -> Option<(RelayLock, Box<RetryState>)> {
-  let HopPhase::Discovering(retry) = &hop.phase else {
+  if !matches!(hop.phase, HopPhase::Discovering(_))
+    || !hop.downstream_acks.resolve_failed_relay(trace_id)
+  {
     return None;
-  };
-  if expired {
-    if !retry.downstream_acks.retire_relay(trace_id) {
-      return None;
-    }
-    hop.deadline = None;
-  } else {
-    if !retry.downstream_acks.resolve_failed_relay(trace_id) {
-      return None;
-    }
-    if let Some(deadline) = hop.deadline.take() {
-      deadline.abort();
-    }
+  }
+  if let Some(deadline) = hop.deadline.take() {
+    deadline.abort();
   }
   Some((hop.relay_lock.clone(), hop.phase.take_retry()?))
 }
@@ -636,117 +639,160 @@ impl Drop for RedispatchGuard<'_> {
   }
 }
 
-/// One downstream attempt failed before admission (a typed failure from
-/// downstream, or this hop's own relay deadline expiring): consume the
-/// failed attempt's pending entry, re-dispatch the open to this hop's
-/// next untried candidate, and re-register there, a distributed
-/// depth-first search over this hop's loop-free branches. Exhausted
-/// candidates fail the route upstream, where the upstream holder runs
-/// its own retry; the whole exploration is bounded because every
-/// (hop, candidate) pair is tried at most once per trace.
-async fn redispatch(
+struct NewHop<'a> {
+  source: &'a SessionIdentity,
+  upstream: &'a BoundedSender,
+  capacity: usize,
+}
+
+/// A candidate may be skipped only before publication. After publication
+/// only an attributed NoBranch can bring this hop back here.
+async fn dispatch_open(
   forwarding: &ForwardingTable, trace_id: &TraceId, sessions: &SessionTable,
   relay_hop_deadline: Duration, (owner, mut retry): (RelayLock, Box<RetryState>),
+  initial: Option<NewHop<'_>>,
 ) {
   let mut guard = RedispatchGuard {
     table: forwarding,
     trace_id,
-    owner: Some(&owner),
+    owner: initial.is_none().then_some(&owner),
   };
-  loop {
-    // Serialize a single bounded dispatch with upstream teardown. Between
-    // candidates a queued close gets its turn and retires this registration.
-    let _relay = owner.lock().await;
-    let Some(upstream) = locked(forwarding)
-      .get(trace_id)
-      .filter(|hop| Arc::ptr_eq(&hop.relay_lock, &owner))
-      .map(|hop| hop.upstream.clone())
-    else {
-      return;
+  let local = retry.context.current().clone();
+  let started = retry.started;
+  let mut exhausted = AckStatus::NoBranch;
+  let status = loop {
+    // Between candidates a queued close can retire this registration.
+    let relay = if initial.is_none() {
+      let remaining = relay_hop_deadline.saturating_sub(started.elapsed());
+      let Ok(lock) = tokio::time::timeout(remaining, owner.lock()).await else {
+        break AckStatus::Failed;
+      };
+      if !locked(forwarding)
+        .get(trace_id)
+        .is_some_and(|hop| Arc::ptr_eq(&hop.relay_lock, &owner))
+      {
+        return;
+      }
+      Some(lock)
+    } else {
+      None
     };
+    if started.elapsed() >= relay_hop_deadline {
+      break AckStatus::Failed;
+    }
     let Some(candidate) = retry.candidates.pop() else {
-      // The guard reports the exhausted search to the upstream holder.
-      debug!(trace_id = %trace_id, "forwarded route exhausted its branches; failing upstream");
-      return;
+      drop(relay);
+      info!(target: TARGET, %trace_id, node = %local, role = "relay", stage = "exhausted",
+        status = ?exhausted, "forwarded route exhausted its branches; failing upstream");
+      break exhausted;
     };
-    let entry = sessions
-      .lock()
-      .ok()
-      .and_then(|guard| guard.get(&candidate).cloned())
-      .filter(|entry| entry.alive());
+    let entry = match sessions.lock() {
+      Ok(guard) => guard.get(&candidate).filter(|entry| entry.alive()).cloned(),
+      Err(_) => break AckStatus::Failed,
+    };
     let Some(entry) = entry else {
-      debug!(
-        candidate = %candidate,
-        trace_id = %trace_id,
-        "retry candidate has no live session"
-      );
+      drop(relay);
+      info!(target: TARGET, %trace_id, node = %local, role = "relay", stage = "skipped",
+        reason = "no_session", next_hop = %candidate, "relay candidate has no live session");
       continue;
     };
-    let downstream_acks = entry.pending_acks.clone();
-    let downstream_session = SessionIdentity::new(candidate.clone(), entry.session_id().clone());
-    // Re-encode the open with the same envelope state and no path: the
-    // retry is an alternative branch at this hop, not extra depth, and the
-    // branch plans its own remainder.
-    let body = wire::encode_open(&OpenFrame {
-      trace_id: trace_id.clone(),
-      source: retry.open.source.clone(),
-      destination: retry.open.destination.clone(),
-      protocol: retry.open.protocol.clone(),
-      metadata: retry.open.metadata.clone(),
+    let point = Point::new(&local, &candidate, "relay", "out");
+    let outgoing = OpenFrame {
       route: Some(retry.context.hop.clone()),
-    })
-    .ok();
-    let Some(body) = body else {
-      continue;
+      ..retry.open.clone()
     };
-    // The candidate's admission bound and the trace's duplicate rule
-    // apply to the re-dispatch exactly as to the first attempt: a
-    // candidate that cannot carry the entry right now counts as a failed
-    // attempt.
-    let Ok(reservation) = downstream_acks.reserve_relay(trace_id) else {
-      continue;
+    // Alternatives plan their own remainder without charging another hop.
+    retry.context = retry.context.replanned();
+    let prepared = prepare_open(
+      &entry.frames,
+      &entry.pending_acks,
+      &outgoing,
+      started,
+      relay_hop_deadline,
+    )
+    .await;
+    let (reservation, frame) = match prepared {
+      Ok(pair) => pair,
+      Err(kind) => {
+        drop(relay);
+        point.open(&outgoing, "failed");
+        match kind {
+          ErrorKind::StreamInterrupted | ErrorKind::ShuttingDown => {
+            exhausted = AckStatus::Failed;
+            continue;
+          }
+          ErrorKind::Conflict if initial.is_some() => break AckStatus::Unsupported,
+          _ => break AckStatus::from_kind(kind),
+        }
+      }
     };
-    let Some(frame) = prepare_open(&entry.frames, body, relay_hop_deadline).await else {
-      continue;
-    };
-    if let Some(hop) = locked(forwarding)
-      .get_mut(trace_id)
-      .filter(|hop| Arc::ptr_eq(&hop.relay_lock, &owner))
     {
-      if !reservation.publish(upstream, frame) {
+      // Enqueue and bind the ACK owner under the same attribution lock.
+      let mut table = locked(forwarding);
+      let (upstream, source) = if let Some(new) = &initial {
+        if let Some(status) = registration_rejection(&table, new.capacity, trace_id) {
+          drop(table);
+          drop(relay);
+          point.open(&outgoing, "failed");
+          break status;
+        }
+        (new.upstream, new.source)
+      } else {
+        let Some(hop) = table
+          .get(trace_id)
+          .filter(|hop| Arc::ptr_eq(&hop.relay_lock, &owner))
+        else {
+          return;
+        };
+        (&hop.upstream, &hop.upstream_session)
+      };
+      if started.elapsed() >= relay_hop_deadline
+        || !entry.alive()
+        || !reservation.publish(upstream.clone(), frame)
+      {
+        drop(table);
+        drop(relay);
+        point.open(&outgoing, "failed");
+        exhausted = AckStatus::Failed;
         continue;
       }
-      hop.downstream = entry.frames.clone();
-      hop.downstream_acks = downstream_acks.clone();
-      // Stream ownership follows the attempt: the hop's attribution now
-      // binds to the new branch's session identity.
-      hop.downstream_session = downstream_session;
-      // The re-armed retry must consume its OWN attempt's pending entry:
-      // the live map is the new branch's, so a failure (or deadline) from
-      // this attempt removes exactly the entry it inserted, and never a
-      // superseded branch's already-consumed map. Enqueue and swap
-      // share the ACK attribution lock, so an immediate ACK sees the new owner.
-      retry.downstream_acks = downstream_acks.clone();
-      hop.phase = HopPhase::Discovering(retry);
+      let hop = ForwardingHop {
+        upstream: upstream.clone(),
+        downstream: entry.frames.clone(),
+        downstream_acks: entry.pending_acks.clone(),
+        upstream_session: source.clone(),
+        #[cfg(test)]
+        downstream_session: SessionIdentity::new(candidate.clone(), entry.session_id().clone()),
+        relay_lock: owner.clone(),
+        deadline: None,
+        phase: HopPhase::Discovering(retry),
+      };
+      table.insert(trace_id.clone(), hop);
       guard.owner = None;
-    } else {
-      return;
     }
-    // The re-dispatched branch gets its own full hop budget.
     arm_hop_deadline(
       forwarding,
       &owner,
-      &downstream_acks,
-      sessions,
+      &entry.pending_acks,
       trace_id,
-      relay_hop_deadline,
+      relay_hop_deadline.saturating_sub(started.elapsed()),
     );
-    debug!(
-      candidate = %candidate,
-      trace_id = %trace_id,
-      "forwarded route retried on the next branch"
+    drop(relay);
+    point.open(
+      &outgoing,
+      if initial.is_some() {
+        "forwarded"
+      } else {
+        "redispatched"
+      },
     );
     return;
+  };
+  guard.owner = None;
+  if let Some(new) = initial {
+    new.upstream.try_send_status(trace_id, status);
+  } else if let Some(hop) = take(forwarding, trace_id, &owner) {
+    hop.upstream.try_send_status(trace_id, status);
   }
 }
 
@@ -822,28 +868,28 @@ fn ack_from_current_downstream(
 /// stream's owner for its whole life) carries the later flow-control
 /// events (a mid-stream failure).
 fn relay_admitted_ack(upstream: &BoundedSender, ack: &AckFrame) {
-  if ack.status == AckStatus::Admitted {
-    // The admission itself was relayed when it resolved the waiter: a
-    // repeat from the same downstream reports nothing new upstream.
+  if matches!(ack.status, AckStatus::Admitted | AckStatus::NoBranch) {
+    // Admission is final. Never contradict it with a late NoBranch:
+    // the upstream might not have received the original ACK.
     return;
   }
-  if let Ok(body) = wire::encode_ack(ack) {
-    upstream.try_send(SessionFrame::new(PacketKind::Ack, body));
+  let queued = upstream.try_ack(ack);
+  if let Some(point) = upstream.point("relay", "out") {
+    point.ack(ack, if queued { "forwarded" } else { "failed" });
   }
 }
 
 /// The routing-plane handles one session read loop hands to the
 /// acknowledgement decision: the forwarding table, the session table, the
-/// origin's route records, the typed event hub, the durable trace sink,
-/// and the local identity. The bundle carries only what attribution and
-/// reporting need; the read loop builds it from its session context.
+/// origin's route records, the typed event hub, and the session endpoints.
+/// The read loop builds the bundle from its session context.
 pub(crate) struct SessionAckContext<'a> {
   pub(crate) forwarding: &'a ForwardingTable,
   pub(crate) sessions: &'a SessionTable,
   pub(crate) routes: &'a RouteTable,
   pub(crate) events: &'a EventHub,
-  pub(crate) trace: Option<&'a TraceSink>,
   pub(crate) local: &'a NodeId,
+  pub(crate) peer: &'a NodeId,
   pub(crate) relay_hop_deadline: Duration,
 }
 
@@ -852,25 +898,28 @@ pub(crate) struct SessionAckContext<'a> {
 /// attribution (late acknowledgements from superseded branches are
 /// dropped), discovering-hop branch re-dispatch, admitted marking,
 /// pending-admission resolution, and the terminal-failure flip of the
-/// route record plus its event and durable trace revision.
+/// route record plus its event.
 pub(crate) async fn on_session_ack(
   context: &SessionAckContext<'_>, ack: AckFrame, acks: &PendingAdmissions,
 ) {
+  let incoming =
+    |role, stage: &str| Point::new(context.local, context.peer, role, "in").ack(&ack, stage);
   // Attribution and phase transition must see the same registration.
+  // Retain the send result, never call the subscriber under this lock.
+  let mut relayed = None;
   let retry = {
     let mut table = locked(context.forwarding);
-    if acks.discard_ack(&ack.trace_id) {
-      return;
-    }
-    if !ack_from_current_downstream(&table, acks, &ack.trace_id) {
-      debug!(trace_id = %ack.trace_id, "late acknowledgement from a superseded branch dropped");
+    if acks.discard_ack(&ack.trace_id) || !ack_from_current_downstream(&table, acks, &ack.trace_id)
+    {
+      drop(table);
+      incoming("relay", "discarded");
       return;
     }
     match table.get_mut(&ack.trace_id) {
       Some(hop) if matches!(hop.phase, HopPhase::Admitted) => {
         // A local reply may reuse this trace after relay admission. Its
         // standing waiter owns the ACK before the admitted-hop fallback.
-        if !resolve_ack(&ack, acks) {
+        if !resolve_ack(&ack, acks, context.routes, &mut relayed) {
           let upstream = hop.upstream.clone();
           // Failure ends this relay, not a local route sharing its trace.
           // The origin cancels its body and will not send another End.
@@ -878,13 +927,25 @@ pub(crate) async fn on_session_ack(
             table.remove(&ack.trace_id);
           }
           drop(table);
+          incoming("relay", "received");
           return relay_admitted_ack(&upstream, &ack);
         }
         None
       }
-      Some(hop) if ack.status != AckStatus::Admitted => begin_retry(hop, &ack.trace_id, false),
+      Some(hop) if ack.status == AckStatus::NoBranch => begin_retry(hop, &ack.trace_id),
+      Some(hop) if ack.status != AckStatus::Admitted => {
+        // Refusals and unknown admission outcomes are final. Keep their
+        // wire status, and don't flip an unrelated local route on Failed.
+        if resolve_ack(&ack, acks, context.routes, &mut relayed) {
+          if let Some(timer) = hop.deadline.take() {
+            timer.abort();
+          }
+          table.remove(&ack.trace_id);
+        }
+        None
+      }
       hop => {
-        if resolve_ack(&ack, acks)
+        if resolve_ack(&ack, acks, context.routes, &mut relayed)
           && let Some(hop) = hop
         {
           mark_admitted(hop);
@@ -893,17 +954,34 @@ pub(crate) async fn on_session_ack(
       }
     }
   };
+  incoming(
+    if retry.is_some() || relayed.is_some() {
+      "relay"
+    } else {
+      "source"
+    },
+    "received",
+  );
+  if let Some((upstream, queued)) = relayed {
+    if let Some(point) = upstream.point("relay", "out") {
+      point.ack(&ack, if queued { "forwarded" } else { "failed" });
+    }
+    return;
+  }
   if let Some(retry) = retry {
-    redispatch(
+    info!(target: TARGET, trace_id = %ack.trace_id, node = %context.local, role = "relay", stage = "retry",
+      reason = "ack", peer = %context.peer, status = ?ack.status, "retrying failed branch");
+    dispatch_open(
       context.forwarding,
       &ack.trace_id,
       context.sessions,
       context.relay_hop_deadline,
       retry,
+      None,
     )
     .await;
   } else if ack.status == AckStatus::Failed {
-    flip_terminal_route(context, &ack);
+    flip_terminal_route(context, &ack, acks);
   }
 }
 
@@ -914,34 +992,33 @@ pub(crate) async fn on_session_ack(
 /// a recorded `Delivered`, and once recorded it refuses every later update,
 /// so when the report reaches this node the origin's record ends
 /// `Failed(StreamInterrupted)` under either ordering.
-fn flip_terminal_route(context: &SessionAckContext<'_>, ack: &AckFrame) {
-  // Take the durable identity from the record we actually changed.
-  // Internal traffic and destination rejections have no durable twin.
-  let Some(destination) = update_route(context.routes, &ack.trace_id, |record| {
+fn flip_terminal_route(context: &SessionAckContext<'_>, ack: &AckFrame, acks: &PendingAdmissions) {
+  let Some(Some(bytes)) = update_route(context.routes, &ack.trace_id, |record| {
+    if !record.admitted_by.matches(acks) {
+      return None;
+    }
     record.update(RouteState::Failed(ErrorKind::StreamInterrupted));
-    record.selected_node.clone().filter(|_| !record.internal)
+    Some(record.bytes_forwarded)
   }) else {
     return;
   };
+  info!(target: TARGET, trace_id = %ack.trace_id, node = %context.local, role = "source", peer = %context.peer,
+    stage = "terminal", phase = "downstream", result = "failed", error = ?ErrorKind::StreamInterrupted, bytes,
+    "downstream failure reported");
   context
     .events
     .emit(RouteChanged::new(RouteHandle::from_trace_id(
       ack.trace_id.clone(),
     )));
-  if let (Some(trace), Some(destination)) = (context.trace, destination) {
-    trace.revise_terminal_failure(
-      ack.trace_id.clone(),
-      context.local.clone(),
-      destination,
-      ErrorKind::StreamInterrupted,
-    );
-  }
 }
 
 /// Resolves one pending outbound admission. The admitting node is this
 /// session's authenticated peer, so the acknowledgement can name it for
 /// the synchronous sender's `DeliveryAck`.
-fn resolve_ack(ack: &AckFrame, acks: &PendingAdmissions) -> bool {
+fn resolve_ack(
+  ack: &AckFrame, acks: &PendingAdmissions, routes: &RouteTable,
+  relayed: &mut Option<(BoundedSender, bool)>,
+) -> bool {
   let Some(entry) = acks.take(&ack.trace_id) else {
     return false;
   };
@@ -950,22 +1027,23 @@ fn resolve_ack(ack: &AckFrame, acks: &PendingAdmissions) -> bool {
       // The single AckStatus->kind mapping lives on the wire type; `Admitted`
       // carries the admission time and every rejection its typed kind.
       let outcome = match ack.status.to_kind() {
-        None => Ok(from_millis(ack.admitted_at_millis)),
+        None => checked_from_millis(ack.admitted_at_millis).ok_or(ErrorKind::InvalidInput),
         Some(kind) => Err(kind),
       };
-      trace!(trace_id = %ack.trace_id, ?ack.status, "admission ack resolved");
+      // Bind before waking the pump: the next frame may be Failed while
+      // the route is still Routing. NoBranch never grants this authority.
+      if outcome.is_ok() {
+        update_route(routes, &ack.trace_id, |record| {
+          record.admitted_by = acks.source();
+        });
+      }
       let _ = notify.send(outcome);
     }
     PendingAck::Relay { upstream } => {
       // Relay the destination's acknowledgement to the previous hop with
       // its status preserved.
-      if let Ok(body) = wire::encode_ack(&AckFrame {
-        trace_id: ack.trace_id.clone(),
-        status: ack.status,
-        admitted_at_millis: ack.admitted_at_millis,
-      }) {
-        upstream.try_send(SessionFrame::new(PacketKind::Ack, body));
-      }
+      let queued = upstream.try_ack(ack);
+      *relayed = Some((upstream, queued));
     }
   }
   true
@@ -1000,17 +1078,23 @@ pub(crate) fn register(
 }
 
 /// Reserve capacity without exposing a frame to the downstream writer.
-async fn prepare_open(
-  frames: &BoundedSender, body: Vec<u8>, budget: Duration,
-) -> Option<PreparedFrame<'_>> {
+async fn prepare_open<'a>(
+  frames: &'a BoundedSender, pending: &'a PendingAdmissions, open: &'a OpenFrame,
+  started: tokio::time::Instant, budget: Duration,
+) -> Result<(RelayReservation<'a>, PreparedFrame<'a>), ErrorKind> {
+  let reservation = pending.reserve_relay(&open.trace_id)?;
+  let body = wire::encode_open(open).map_err(|error| error.kind())?;
   let send = frames.prepare_send(SessionFrame::new(PacketKind::Open, body));
-  tokio::time::timeout(budget, send).await.ok()?.ok()
+  let frame = tokio::time::timeout(budget.saturating_sub(started.elapsed()), send)
+    .await
+    .map_err(|_| ErrorKind::StreamInterrupted)?
+    .map_err(|error| error.kind())?;
+  Ok((reservation, frame))
 }
 
 /// Arms the explicit per-hop budget for one forwarded open: after
-/// `relay_hop_deadline` a still-pending relay entry expires, its
-/// attempt counts as failed, and the hop's branch search proceeds
-/// exactly as if the downstream had answered with a typed failure. A
+/// `relay_hop_deadline` a still-pending relay entry expires. Silence
+/// cannot rule out admission, so it ends discovery without replay. A
 /// faster outcome (acknowledged, failed, or session teardown) removes
 /// the entry first, so the task's removal finds nothing and exits. The
 /// timer is OWNED, not fire-and-forget: its abort handle is registered
@@ -1019,7 +1103,7 @@ async fn prepare_open(
 /// short-lived timer for the rest of the budget.
 fn arm_hop_deadline(
   forwarding: &ForwardingTable, owner: &RelayLock, downstream_acks: &PendingAdmissions,
-  sessions: &SessionTable, trace_id: &TraceId, relay_hop_deadline: Duration,
+  trace_id: &TraceId, relay_hop_deadline: Duration,
 ) {
   let mut guard = locked(forwarding);
   let Some(hop) = guard.get_mut(trace_id) else {
@@ -1034,11 +1118,11 @@ fn arm_hop_deadline(
   let table = Arc::clone(forwarding);
   let owner = owner.clone();
   let downstream_acks = downstream_acks.clone();
-  let sessions = Arc::clone(sessions);
   let trace_id = trace_id.clone();
+  let timeout = tokio::time::sleep(relay_hop_deadline);
   let timer = tokio::spawn(async move {
-    tokio::time::sleep(relay_hop_deadline).await;
-    let retry = {
+    timeout.await;
+    let expired = {
       let mut guard = locked(&table);
       let Some(hop) = guard.get_mut(&trace_id) else {
         return;
@@ -1047,11 +1131,19 @@ fn arm_hop_deadline(
       {
         return;
       }
-      begin_retry(hop, &trace_id, true)
+      if !matches!(hop.phase, HopPhase::Discovering(_)) || !downstream_acks.retire_relay(&trace_id)
+      {
+        return;
+      }
+      guard.remove(&trace_id)
     };
-    if let Some(retry) = retry {
-      debug!(trace_id = %trace_id, deadline = ?relay_hop_deadline, "relay hop deadline expired");
-      redispatch(&table, &trace_id, &sessions, relay_hop_deadline, retry).await;
+    if let Some(hop) = expired
+      && let HopPhase::Discovering(retry) = hop.phase
+    {
+      info!(target: TARGET, %trace_id, node = %retry.context.current(), role = "relay", stage = "terminal",
+        reason = "deadline", deadline = ?relay_hop_deadline, "relay hop deadline expired");
+      interrupt_open(&hop.downstream, &downstream_acks, &trace_id, "relay");
+      fail_upstream(&hop.upstream, &trace_id);
     }
   });
   hop.deadline = Some(timer.abort_handle());
@@ -1078,19 +1170,6 @@ fn reject_open(upstream: &BoundedSender, trace_id: &TraceId) {
 
 fn fail_upstream(upstream: &BoundedSender, trace_id: &TraceId) {
   upstream.try_send_status(trace_id, AckStatus::Failed);
-}
-
-fn fail_hop(
-  table: &ForwardingTable, trace_id: &TraceId, owner: &RelayLock, kind: ErrorKind,
-) -> bool {
-  warn!(kind = ?kind, trace_id = %trace_id, "forwarded route interrupted");
-  // The single ErrorKind->status mapping lives on the wire type.
-  let status = AckStatus::from_kind(kind);
-  let Some(hop) = take(table, trace_id, owner) else {
-    return true;
-  };
-  hop.upstream.try_send_status(trace_id, status);
-  true
 }
 
 #[cfg(test)]
@@ -1174,7 +1253,11 @@ mod tests {
     let source = identity(1, 1);
     let forwarding = new_table();
     // Only the final, valid envelope may reach the policy, which defers.
-    for (holder, budget, calls) in [(3, 1, 0), (1, 0, 0), (1, 1, 1)] {
+    for (holder, budget, calls, status) in [
+      (3, 1, 0, AckStatus::Unsupported),
+      (1, 0, 0, AckStatus::NoBranch),
+      (1, 1, 1, AckStatus::NoBranch),
+    ] {
       let (upstream, mut replies) = crate::session::stream::test_queue(1, usize::MAX);
       let open = super::OpenFrame {
         trace_id: trace(1),
@@ -1210,7 +1293,7 @@ mod tests {
       drop(upstream);
       let frame = replies.recv().await.unwrap();
       let ack = super::wire::decode_ack(&frame.body, crate::protocol::CONTROL_CBOR_LIMITS).unwrap();
-      assert_eq!(ack.status, AckStatus::Unsupported);
+      assert_eq!(ack.status, status);
       assert_eq!(ack.trace_id, trace(1));
     }
   }
@@ -1551,6 +1634,34 @@ mod tests {
     assert!(drain.recv().now_or_never().is_none());
   }
 
+  #[tokio::test]
+  async fn cancelled_end_and_cleanup_leave_one_interruption_for_teardown() {
+    let table = new_table();
+    let feeder = identity(9, 1);
+    let (upstream, _acks) = crate::session::stream::test_queue(8, usize::MAX);
+    let (downstream, mut writer) = crate::session::stream::test_queue(1, usize::MAX);
+    super::register(&table, trace(8), hop(upstream, downstream.clone())).unwrap();
+    assert!(relay_chunk(&table, &feeder, &chunk(8, 0, 1)).await);
+    let end = EndFrame {
+      trace_id: trace(8),
+      reason: EndReason::Completed,
+    };
+    assert!(relay_end(&table, &feeder, &end).now_or_never().is_none());
+    assert!(
+      super::close_for_session(&table, &feeder)
+        .now_or_never()
+        .is_none()
+    );
+    assert_eq!(writer.recv().await.unwrap().kind, PacketKind::Chunk);
+    super::close_for_session(&table, &feeder).await;
+    let frame = writer.recv().now_or_never().flatten().unwrap();
+    let end = super::wire::decode_end(&frame.body, crate::protocol::CONTROL_CBOR_LIMITS).unwrap();
+    assert_eq!(end.reason, EndReason::Interrupted);
+    assert_eq!(end.trace_id, trace(8));
+    assert!(!super::contains(&table, &trace(8)));
+    assert!(writer.recv().now_or_never().is_none());
+  }
+
   #[tokio::test(start_paused = true)]
   async fn downstream_teardown_wins_once_against_a_stalled_chunk_and_queued_end() {
     let table = new_table();
@@ -1716,11 +1827,12 @@ mod retry_tests {
     ForwardingHop {
       upstream,
       downstream,
-      downstream_acks: downstream_acks.clone(),
+      downstream_acks,
       upstream_session: identity(1, 1),
       downstream_session: identity(7, 1),
       relay_lock: Arc::new(tokio::sync::Mutex::new(())),
       phase: super::HopPhase::Discovering(Box::new(RetryState {
+        started: tokio::time::Instant::now(),
         open: crate::packet::wire::OpenFrame {
           trace_id: trace_id.clone(),
           source: node(1),
@@ -1731,29 +1843,163 @@ mod retry_tests {
         },
         context: crate::routing::RouteContext::new(trace_id, node(1), node(9), Vec::new(), 8),
         candidates,
-        downstream_acks,
       })),
       deadline: None,
     }
   }
 
-  async fn fail_attempt(table: &super::ForwardingTable, sessions: &SessionTable, budget: Duration) {
-    let retry = super::begin_retry(
-      super::locked(table).get_mut(&trace(99)).unwrap(),
-      &trace(99),
-      false,
-    )
-    .unwrap();
-    super::redispatch(table, &trace(99), sessions, budget, retry).await;
+  async fn answer_attempt(
+    table: &super::ForwardingTable, sessions: &SessionTable, budget: Duration,
+    status: super::AckStatus,
+  ) {
+    let hop = super::locked(table).get(&trace(99)).unwrap().clone();
+    let context = super::SessionAckContext {
+      forwarding: table,
+      sessions,
+      routes: &Default::default(),
+      events: &Default::default(),
+      local: &node(2),
+      peer: hop.downstream_session.peer(),
+      relay_hop_deadline: budget,
+    };
+    let ack = super::AckFrame {
+      trace_id: trace(99),
+      status,
+      admitted_at_millis: 0,
+    };
+    super::on_session_ack(&context, ack, &hop.downstream_acks).await;
   }
 
-  fn arm_attempt(table: &super::ForwardingTable, sessions: &SessionTable) {
+  async fn fail_attempt(table: &super::ForwardingTable, sessions: &SessionTable, budget: Duration) {
+    answer_attempt(table, sessions, budget, super::AckStatus::NoBranch).await;
+  }
+
+  #[tokio::test]
+  async fn only_the_admitting_first_hop_can_fail_an_origin_route_after_no_branch() {
+    use super::{AckFrame, AckStatus, PendingAck, PendingAdmissions, RouteState};
+
+    for state in [
+      RouteState::Routing,
+      RouteState::Streaming,
+      RouteState::Delivered,
+    ] {
+      let id = trace(99);
+      let routes = super::RouteTable::default();
+      crate::routing::insert_route(
+        &routes,
+        1,
+        crate::packet::RouteRecord::new(id.clone(), node(9)),
+      )
+      .unwrap();
+      let context = super::SessionAckContext {
+        forwarding: &new_table(),
+        sessions: &SessionTable::default(),
+        routes: &routes,
+        events: &Default::default(),
+        local: &node(1),
+        peer: &node(2),
+        relay_hop_deadline: Duration::from_secs(5),
+      };
+      let reserve = |acks: &PendingAdmissions| {
+        let (notify, result) = tokio::sync::oneshot::channel();
+        acks
+          .try_reserve_admission(
+            &id,
+            PendingAck::Wait {
+              notify,
+              queued_at: 0,
+            },
+          )
+          .unwrap();
+        result
+      };
+      let ack = |status| AckFrame {
+        trace_id: id.clone(),
+        status,
+        admitted_at_millis: 0,
+      };
+      let old = PendingAdmissions::new(1);
+      let first = reserve(&old);
+      super::on_session_ack(&context, ack(AckStatus::NoBranch), &old).await;
+      assert_eq!(
+        first.await.unwrap(),
+        Err(crate::ErrorKind::RouteUnavailable)
+      );
+
+      let live = PendingAdmissions::new(1);
+      let second = reserve(&live);
+      super::on_session_ack(&context, ack(AckStatus::Failed), &old).await;
+      assert_eq!(routes.lock().unwrap()[&id].state, RouteState::Routing);
+      let current = super::SessionAckContext {
+        peer: &node(3),
+        ..context
+      };
+      super::on_session_ack(&current, ack(AckStatus::Admitted), &live).await;
+      // Routing models a failure immediately after admission, before the pump
+      // wakes.
+      if state != RouteState::Routing {
+        super::update_route(&routes, &id, |record| record.update(state.clone()));
+      }
+      super::on_session_ack(&context, ack(AckStatus::Admitted), &old).await;
+      super::on_session_ack(&context, ack(AckStatus::Failed), &old).await;
+      let replacement = PendingAdmissions::new(1);
+      super::on_session_ack(&current, ack(AckStatus::Failed), &replacement).await;
+      assert_eq!(routes.lock().unwrap()[&id].state, state);
+      super::on_session_ack(&current, ack(AckStatus::Failed), &live).await;
+      assert!(second.await.unwrap().is_ok());
+      assert_eq!(
+        routes.lock().unwrap()[&id].state,
+        RouteState::Failed(crate::ErrorKind::StreamInterrupted)
+      );
+    }
+  }
+
+  #[tokio::test]
+  async fn refusal_and_uncertain_failure_pass_upstream_without_branch_search() {
+    use super::AckStatus;
+    for status in [
+      AckStatus::Unsupported,
+      AckStatus::Overloaded,
+      AckStatus::Failed,
+    ] {
+      let table = new_table();
+      let sessions = SessionTable::default();
+      let (alternative, mut alt_rx) = test_entry(entropy().as_ref());
+      sessions.lock().unwrap().insert(node(8), alternative);
+      let (upstream, mut replies) = test_queue(4, usize::MAX);
+      let pending = super::PendingAdmissions::new(1);
+      pending
+        .try_reserve_admission(
+          &trace(99),
+          super::PendingAck::Relay {
+            upstream: upstream.clone(),
+          },
+        )
+        .unwrap();
+      let hop = hop_with_retry(
+        upstream,
+        test_queue(4, usize::MAX).0,
+        pending.clone(),
+        vec![node(8)],
+      );
+      register(&table, trace(99), hop).unwrap();
+      arm_attempt(&table);
+      answer_attempt(&table, &sessions, Duration::from_secs(5), status).await;
+      assert!(pending.is_empty());
+      assert!(!super::contains(&table, &trace(99)));
+      assert!(alt_rx.recv().now_or_never().is_none());
+      let frame = replies.recv().now_or_never().flatten().unwrap();
+      let ack = super::wire::decode_ack(&frame.body, crate::protocol::CONTROL_CBOR_LIMITS).unwrap();
+      assert_eq!(ack.status, status);
+    }
+  }
+
+  fn arm_attempt(table: &super::ForwardingTable) {
     let hop = super::locked(table).get(&trace(99)).unwrap().clone();
     super::arm_hop_deadline(
       table,
       &hop.relay_lock,
       &hop.downstream_acks,
-      sessions,
       &trace(99),
       Duration::from_secs(5),
     );
@@ -1792,7 +2038,7 @@ mod retry_tests {
     };
     reserve(99);
     register(&table, trace(99), make_hop(pending.clone())).unwrap();
-    arm_attempt(&table, &SessionTable::default());
+    arm_attempt(&table);
     for seed in [4, 5] {
       reserve(seed);
       assert!(pending.retire_relay(&trace(seed)));
@@ -1814,7 +2060,7 @@ mod retry_tests {
     assert!(replies.recv().now_or_never().is_none());
   }
 
-  /// A failed downstream attempt re-dispatches the open to the hop's
+  /// A confirmed empty downstream branch re-dispatches the open to the hop's
   /// next untried candidate: the new session receives the open, the hop
   /// switches its downstream leg, and the failed session's pending entry
   /// is consumed.
@@ -1827,6 +2073,7 @@ mod retry_tests {
     // The next candidate holds a live session.
     let (good_entry, mut good_rx) = test_entry(entropy.as_ref());
     let good_id = node(7);
+    let good_acks = good_entry.pending_acks.clone();
     sessions.lock().unwrap().insert(good_id.clone(), good_entry);
 
     // The hop: currently on a failed branch whose pending map holds the
@@ -1866,16 +2113,7 @@ mod retry_tests {
       let guard = super::locked(&table);
       let hop = guard.get(&trace(99)).expect("hop stays registered");
       assert!(matches!(hop.phase, super::HopPhase::Discovering(_)));
-      // ...and the re-armed retry carries the NEW branch's map, so the
-      // next failure (or deadline) consumes exactly the live attempt's
-      // entry, and never the superseded branch's already-consumed map.
-      let super::HopPhase::Discovering(retry) = &hop.phase else {
-        panic!("retry stays armed");
-      };
-      assert!(
-        retry.downstream_acks.is_same_map(&hop.downstream_acks),
-        "the re-armed retry consumes its own attempt's pending map"
-      );
+      assert!(hop.downstream_acks.is_same_map(&good_acks));
       live_entry = hop.downstream_acks.contains(&trace(99));
     }
     assert!(
@@ -1918,7 +2156,7 @@ mod retry_tests {
     assert_eq!(frame.kind, crate::protocol::wire::PacketKind::Ack);
     let ack =
       crate::packet::wire::decode_ack(&frame.body, crate::protocol::CONTROL_CBOR_LIMITS).unwrap();
-    assert_eq!(ack.status, crate::packet::wire::AckStatus::Failed);
+    assert_eq!(ack.status, crate::packet::wire::AckStatus::NoBranch);
     assert!(!super::contains(&table, &trace(99)));
     // The failed attempt's pending entry was consumed on the way out.
     assert!(failed_acks.is_empty());
@@ -1966,11 +2204,8 @@ mod retry_tests {
     assert!(acks.recv().now_or_never().is_none());
   }
 
-  /// A silent downstream expires at the configured hop budget: the
-  /// pending entry is consumed and the branch search proceeds (the
-  /// next live candidate is re-dispatched) exactly as if the
-  /// downstream had answered with a typed failure. This is the bound
-  /// that keeps a k-hop attempt's latency at k hop budgets.
+  /// An ACK can be lost after admission. Expiry must retire the wire
+  /// slot and fail upstream, never try another live candidate.
   #[tokio::test(start_paused = true)]
   async fn a_silent_downstream_expires_at_the_hop_budget() {
     let table = new_table();
@@ -1982,7 +2217,7 @@ mod retry_tests {
     sessions.lock().unwrap().insert(node(7), good_entry);
 
     let (upstream_tx, mut upstream_rx) = test_queue(16, usize::MAX);
-    let (downstream_tx, _downstream_rx) = test_queue(16, usize::MAX);
+    let (downstream_tx, mut downstream_rx) = test_queue(16, usize::MAX);
     let acks: super::PendingAdmissions =
       super::PendingAdmissions::new(crate::session::stream::MAX_PENDING_ADMISSIONS);
     acks
@@ -2000,25 +2235,79 @@ mod retry_tests {
     )
     .unwrap();
 
-    arm_attempt(&table, &sessions);
+    arm_attempt(&table);
     tokio::time::advance(Duration::from_secs(5)).await;
-
-    // The expired branch was re-dispatched to the live candidate...
-    let frame = good_rx
+    let frame = upstream_rx.recv().await.unwrap();
+    let ack = super::wire::decode_ack(&frame.body, crate::protocol::CONTROL_CBOR_LIMITS).unwrap();
+    assert_eq!(ack.status, super::AckStatus::Failed);
+    let frame = downstream_rx
       .recv()
-      .await
-      .expect("redispatched open after the hop budget");
-    assert_eq!(frame.kind, crate::protocol::wire::PacketKind::Open);
-    // ...the expired relay no longer owns work, but its ACK is outstanding...
+      .now_or_never()
+      .flatten()
+      .expect("expire the silent leg");
+    let end = super::wire::decode_end(&frame.body, crate::protocol::CONTROL_CBOR_LIMITS).unwrap();
+    assert_eq!(end.reason, super::EndReason::Interrupted);
+    assert_eq!(end.trace_id, trace(99));
+    assert!(good_rx.recv().now_or_never().is_none());
+    assert!(!super::contains(&table, &trace(99)));
     assert!(acks.is_empty());
     assert!(acks.discard_ack(&trace(99)));
-    // ...and nothing failed upstream (the search continues silently).
-    assert!(upstream_rx.recv().now_or_never().is_none());
   }
 
   /// A minimal filler frame for saturating a downstream test queue.
   fn filler() -> crate::session::stream::SessionFrame {
     crate::session::stream::SessionFrame::new(crate::protocol::wire::PacketKind::Chunk, Vec::new())
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn initial_dispatch_skips_only_unpublished_legs_within_one_budget() {
+    let sessions = SessionTable::default();
+    let table = new_table();
+    let (mut parked, _) = test_entry(entropy().as_ref());
+    let (frames, mut blocked) = test_queue(1, usize::MAX);
+    frames.send(filler()).await.unwrap();
+    parked.frames = frames;
+    let pending = parked.pending_acks.clone();
+    let (live, mut writer) = test_entry(entropy().as_ref());
+    let live_acks = live.pending_acks.clone();
+    sessions.lock().unwrap().insert(node(7), parked);
+    sessions.lock().unwrap().insert(node(8), live);
+    let (upstream, mut replies) = test_queue(8, usize::MAX);
+    let hop = hop_with_retry(upstream.clone(), upstream.clone(), pending.clone(), vec![]);
+    let super::HopPhase::Discovering(retry) = hop.phase else {
+      unreachable!()
+    };
+    let missing = node(6);
+    let candidates = [node(8), node(7), missing.clone()];
+    let started = tokio::time::Instant::now();
+    let mut dispatch = Box::pin(super::relay_open(
+      &retry.context,
+      &missing,
+      &hop.upstream_session,
+      &retry.open,
+      &upstream,
+      &sessions,
+      &table,
+      1,
+      &candidates,
+      Duration::from_secs(5),
+    ));
+    assert!(dispatch.as_mut().now_or_never().is_none());
+    assert!(pending.contains(&trace(99)));
+    tokio::time::advance(Duration::from_secs(3)).await;
+    assert!(pending.drain().is_empty());
+    blocked.recv().await.unwrap();
+    dispatch.await;
+    assert!(blocked.recv().now_or_never().is_none());
+    let frame = writer.recv().now_or_never().flatten().unwrap();
+    assert_eq!(frame.kind, super::PacketKind::Open);
+    assert!(live_acks.holds_relay(&trace(99)));
+    assert!(replies.recv().now_or_never().is_none());
+    let frame = replies.recv().await.unwrap();
+    assert!((Duration::from_secs(5)..Duration::from_millis(5100)).contains(&started.elapsed()));
+    let ack = super::wire::decode_ack(&frame.body, crate::protocol::CONTROL_CBOR_LIMITS).unwrap();
+    assert_eq!(ack.status, super::AckStatus::Failed);
+    assert!(!live_acks.contains(&trace(99)));
   }
 
   #[tokio::test]
@@ -2252,12 +2541,11 @@ mod retry_tests {
   }
 
   /// A re-dispatch parked on a saturated candidate expires at the same
-  /// hop budget: the candidate counts as failed, the branch search
-  /// continues to exhaustion, exactly one typed failure goes upstream,
+  /// hop budget: search stops, exactly one typed failure goes upstream,
   /// and the abandoned candidate's queue never receives the open even
   /// after it drains.
   #[tokio::test(start_paused = true)]
-  async fn a_redispatch_parked_on_a_saturated_candidate_expires_and_moves_on() {
+  async fn a_redispatch_parked_on_a_saturated_candidate_expires_and_fails_upstream() {
     let sessions: SessionTable = Arc::new(std::sync::Mutex::new(Default::default()));
     let entropy = entropy();
     let (entry, mut downstream_rx) = test_entry(entropy.as_ref());
@@ -2325,8 +2613,7 @@ mod retry_tests {
   /// attempt's timer on the hop, and resolving the attempt (an admission
   /// acknowledgement or a typed failure) takes the handle off the hop
   /// and aborts the sleeping task long before its budget would elapse.
-  /// Only the expiry path keeps its own task alive (detached) to drive
-  /// the re-dispatch.
+  /// Only the expiry path finishes its own task to report the failure.
   #[tokio::test(start_paused = true)]
   async fn the_hop_deadline_timer_is_owned_and_cancelled_on_resolution() {
     let table = new_table();
@@ -2357,7 +2644,7 @@ mod retry_tests {
     assert!(owns_discovering(&table, &trace(99)));
 
     // Arming registers the attempt's timer on the hop.
-    arm_attempt(&table, &sessions);
+    arm_attempt(&table);
     let armed = super::locked(&table)
       .get(&trace(99))
       .unwrap()
@@ -2420,7 +2707,7 @@ mod retry_tests {
       ),
     )
     .unwrap();
-    arm_attempt(&table, &sessions);
+    arm_attempt(&table);
     let armed = super::locked(&table)
       .get(&trace(99))
       .unwrap()
@@ -2443,7 +2730,7 @@ mod retry_tests {
     let frame = upstream_rx.recv().await.unwrap();
     let ack =
       crate::packet::wire::decode_ack(&frame.body, crate::protocol::CONTROL_CBOR_LIMITS).unwrap();
-    assert_eq!(ack.status, crate::packet::wire::AckStatus::Failed);
+    assert_eq!(ack.status, crate::packet::wire::AckStatus::NoBranch);
   }
 
   /// Acknowledgement attribution: only the

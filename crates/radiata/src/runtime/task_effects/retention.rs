@@ -1,4 +1,4 @@
-use std::sync::{Arc, atomic::AtomicUsize};
+use std::sync::Arc;
 
 use super::{
   super::task_manager::{EffectOutcome, TaskClient, TaskEffect, TaskPayload, TaskSpec},
@@ -71,17 +71,7 @@ pub(crate) async fn admit_core_controller(tasks: &TaskClient, kind: TaskKind) ->
 async fn reconcile_core_controller(
   deps: Arc<OperationDeps>, kind: TaskKind,
 ) -> Result<EffectOutcome> {
-  let outcome = if kind == TaskKind::TRACE_RETENTION {
-    let limits = deps.planes().config.trace_metadata_limits();
-    super::super::retention::sweep_trace_records(
-      deps.planes().context.store(),
-      deps.planes().entropy.as_ref(),
-      trace_live_records(deps.as_ref())?,
-      limits.terminal(),
-      limits.retention(),
-    )
-    .await
-  } else if kind == TaskKind::RESOURCE_REMOVAL_RETENTION {
+  let outcome = if kind == TaskKind::RESOURCE_REMOVAL_RETENTION {
     super::super::retention::sweep_resource_removals(
       deps.planes().context.store(),
       deps.planes().config.resource_removal_retention(),
@@ -108,16 +98,4 @@ async fn reconcile_core_controller(
       Err(error)
     }
   }
-}
-
-/// The trace sink's live-record counter: the one the retention sweep
-/// decrements (the same counter the observability view reads). The sink
-/// is born with the packet context on every production incarnation.
-fn trace_live_records(deps: &OperationDeps) -> Result<&AtomicUsize> {
-  deps
-    .planes()
-    .packet
-    .trace_sink()
-    .map(|sink| sink.live_records().as_ref())
-    .ok_or_else(|| Error::internal("trace sink"))
 }

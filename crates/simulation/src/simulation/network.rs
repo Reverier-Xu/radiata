@@ -878,21 +878,15 @@ fn matrix_policy(
   )
 }
 
-fn forced_replay_seed() -> SimResult<u64> {
-  let value = env::var("RADIATA_SIM_SEED").map_err(|_| SimulationError::InvalidLimit)?;
-  let bytes = value.as_bytes();
-  if bytes.is_empty()
-    || bytes.len() > 20
-    || bytes.iter().any(|byte| !byte.is_ascii_digit())
-    || (bytes.len() > 1 && bytes[0] == b'0')
-  {
-    return Err(SimulationError::InvalidLimit);
-  }
-  let seed = value
-    .parse::<u64>()
-    .map_err(|_| SimulationError::InvalidLimit)?;
+fn forced_replay_seed() -> Result<u64, &'static str> {
+  const INVALID: &str = "replay configuration: RADIATA_SIM_SEED must be a canonical decimal u64";
+  let value = env::var("RADIATA_SIM_SEED").map_err(|error| match error {
+    env::VarError::NotPresent => "replay configuration: RADIATA_SIM_SEED is required",
+    env::VarError::NotUnicode(_) => INVALID,
+  })?;
+  let seed = value.parse::<u64>().map_err(|_| INVALID)?;
   if seed.to_string() != value {
-    return Err(SimulationError::InvalidLimit);
+    return Err(INVALID);
   }
   Ok(seed)
 }
@@ -1366,12 +1360,10 @@ mod tests {
 
   #[test]
   #[ignore = "run only by a materialized exact-seed failure replay"]
-  fn simulation_network_fault_matrix_replay_exact_seed() {
-    let seed = match forced_replay_seed() {
-      Ok(seed) => seed,
-      Err(_) => fail_matrix(0, MatrixFailure::Run, &[]),
-    };
+  fn simulation_network_fault_matrix_replay_exact_seed() -> Result<(), &'static str> {
+    let seed = forced_replay_seed()?;
     assert_fault_matrix(std::iter::once(seed), prior_gate_fingerprints(seed));
+    Ok(())
   }
 
   // The gate records the second seed of a collision. Rebuild its comparison

@@ -113,10 +113,7 @@ impl TransportListener for WssListener {
     let admission = self.admission;
     Box::pin(async move {
       let tcp = self.base.accept_tcp().await?;
-      // The hint is evaluated after the kernel accept: the served
-      // generation is the issuer's current one.
-      let hint = hint();
-      Connection::accept_tls_ws(tcp, config, rules, admission, hint.as_ref()).await
+      Connection::accept_tls_ws(tcp, config, rules, admission, hint).await
     })
   }
 
@@ -125,5 +122,40 @@ impl TransportListener for WssListener {
       self.base.close();
       Ok(())
     })
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::sync::Mutex;
+
+  use super::*;
+  use crate::{
+    identity::credential::MergeCredentialIssuer,
+    time::now,
+    transport::{connection::connect_tls_raw, testing::SeedEntropy, ws_upgrade},
+  };
+
+  #[tokio::test]
+  async fn wss_hint_reflects_rotation_before_upgrade_request() -> Result<()> {
+    let listener = WssTransport::new()
+      .bind(Endpoint::parse("wss://127.0.0.1:0")?)
+      .await?;
+    let endpoint = listener.local_endpoint();
+    let issuer = Mutex::new(MergeCredentialIssuer::new());
+    issuer.lock().unwrap().issue(&SeedEntropy(1), now())?;
+    let hint = || issuer.lock().unwrap().generation_id().map(MergeHint::new);
+    let old = hint();
+    let dial = async {
+      let tcp = tcp_io::dial(&endpoint, ProviderErrorContext::TransportConnect).await?;
+      let (tls, _) =
+        connect_tls_raw(tcp, tls_config::client_config()?, endpoint.server_name()?).await?;
+      issuer.lock().unwrap().rotate(&SeedEntropy(2), now())?;
+      ws_upgrade::connect(tls, endpoint.authority().unwrap()).await
+    };
+    let ((_client, published), _server) = tokio::try_join!(dial, listener.accept(&hint))?;
+    assert_ne!(old, hint());
+    assert_eq!(published, hint());
+    Ok(())
   }
 }

@@ -207,7 +207,7 @@ canonical_record! {
     decode [lenient remap "leave intent", header_err "leave intent schema"]
     fields {
       #[n(2)] former_node = former_node: String => node()
-      #[n(3)] former_key = former_key: ByteVec => key32("leave intent key")
+      #[n(3)] former_key = former_key: ByteVec => public_key("leave intent key")
       #[n(4)] former_handle = former_handle: ByteVec => handle()
       #[n(5)] replacement_node = replacement_node: String => node()
       #[n(6)] replacement_operation = replacement_operation: String => text(KeyOperationId)
@@ -270,13 +270,13 @@ canonical_record! {
     decode [strict remap "leave record", canonical "leave record canonical form", header_err "leave record schema"]
     fields {
       #[n(2)] node = node: String => node()
-      #[n(3)] public_key = public_key: ByteVec => key32("leave record key")
+      #[n(3)] public_key = public_key: ByteVec => public_key("leave record key")
       #[n(4)] timestamp_millis = timestamp_millis: i64 => stamp()
       #[n(5)] signature = signature: ByteVec => sig("leave record signature")
     }
     signed_body wire LeaveRecordBodyWire fn encode_signed_body {
       #[n(2)] node: &NodeId as node: String => node()
-      #[n(3)] public_key: &PublicKey as public_key: ByteVec => key32()
+      #[n(3)] public_key: &PublicKey as public_key: ByteVec => public_key()
       #[n(4)] timestamp_millis: i64 as timestamp_millis: i64 => stamp()
     }
   }
@@ -323,12 +323,12 @@ impl LeaveRecord {
     self.timestamp_millis
   }
 
-  /// Verifies the owner signature against the permanently retained binding.
-  #[cfg_attr(not(any(test, fuzzing)), allow(dead_code))]
-  pub(crate) fn verify(&self) -> Result<()> {
+  #[cfg(test)]
+  fn verify(&self) -> Result<()> {
     self.verify_with(&CryptoRegistry::builtin())
   }
 
+  /// Verifies the owner signature against the permanently retained binding.
   pub(crate) fn verify_with(&self, crypto: &CryptoRegistry) -> Result<()> {
     verify_strict(
       LEAVE_RECORD_DOMAIN,
@@ -1622,13 +1622,12 @@ mod tests {
 mod crash {
   //! Subprocess durability matrix for the leave transition.
   //!
-  //! The child drives a leave against the selected backend store and
-  //! aborts at one selected commit-path boundary of the intent commit or
-  //! the identity swap. The parent reopens the store (which runs the
-  //! leave resume) and proves the outcome equals exactly the untouched
-  //! control (the intent never committed) or the completed control
-  //! (replacement identity, wiped metadata, former-key tombstone, no
-  //! intent), never a mixed or partial phase.
+  //! The child drives a leave against redb and aborts at one commit-path
+  //! boundary of the intent, leave record, or identity swap.
+  //! The parent reopens the store to resume the leave and compares the
+  //! outcome with two controls: untouched (the intent never committed)
+  //! or completed (replacement identity, wiped metadata, former-key
+  //! tombstone, no intent). Mixed or partial states must never appear.
 
   use std::{sync::Arc, time::Duration};
 
@@ -1645,44 +1644,21 @@ mod crash {
       testing::{ScriptedKeys, SequenceEntropy},
     },
     provider::StorageFactory,
-    storage::{MetadataStore, test_util},
+    storage::{MetadataStore, redb, test_util},
   };
 
   const CRASH_DIR_ENV: &str = "RADIATA_LEAVE_CRASH_DIR";
   const CRASH_POINT_ENV: &str = "RADIATA_LEAVE_CRASH_POINT";
   const CRASH_PHASE_ENV: &str = "RADIATA_LEAVE_CRASH_PHASE";
-  const CRASH_BACKEND_ENV: &str = "RADIATA_LEAVE_CRASH_BACKEND";
-  #[cfg(feature = "redb")]
-  use crate::storage::redb::LAST_POINT as REDB_LAST_POINT;
 
-  /// The crash backends compiled into this test binary, with each commit
-  /// path's boundary count.
-  fn backends() -> Vec<(&'static str, u8)> {
-    vec![("redb", REDB_LAST_POINT)]
-  }
-
-  fn factory(backend: &str, directory: &std::path::Path) -> Arc<dyn StorageFactory> {
-    match backend {
-      "redb" => Arc::new(crate::storage::redb::RedbStoreFactory::new(
-        directory.join("store.redb"),
-      )),
-      _ => panic!("backend {backend} not compiled into this test binary"),
-    }
-  }
-
-  /// Arms the selected backend's compiled-in commit-path hook.
-  fn select_point(backend: &str, point: u8) {
-    match backend {
-      "redb" => crate::storage::redb::select_crash_point(point),
-      _ => panic!("backend {backend} not compiled into this test binary"),
-    }
+  fn factory(directory: &std::path::Path) -> Arc<dyn StorageFactory> {
+    Arc::new(redb::RedbStoreFactory::new(directory.join("store.redb")))
   }
 
   /// Providers whose deterministic handles are all resolvable: children
   /// create from 5000 and parents from 6000, and every provider
   /// pre-registers 5000..6008, so a reopen resolves any persisted handle
   /// without ever reusing one.
-  #[cfg(all(test, unix, feature = "redb"))]
   fn keyed_providers() -> (Arc<ScriptedKeys>, Arc<ScriptedKeys>) {
     let child_keys = ScriptedKeys::full_at(5_000);
     let parent_keys = ScriptedKeys::full_at(6_000);
@@ -1693,7 +1669,6 @@ mod crash {
     (child_keys, parent_keys)
   }
 
-  #[cfg(all(test, unix, feature = "redb"))]
   async fn open(
     factory: &Arc<dyn StorageFactory>,
   ) -> (
@@ -1707,7 +1682,6 @@ mod crash {
   /// Opens with the entropy sequence started far past every child draw:
   /// a resume must never regenerate a transaction id the crashed child
   /// already used (the store's used-id markers would fail it closed).
-  #[cfg(all(test, unix, feature = "redb"))]
   async fn open_with_entropy_offset(
     factory: &Arc<dyn StorageFactory>, entropy_offset: u128,
   ) -> (
@@ -1818,7 +1792,7 @@ mod crash {
     }
   }
 
-  fn run_child(dir: &TempDir, backend: &str, phase: &str, point: u8) {
+  fn run_child(dir: &TempDir, phase: &str, point: u8) {
     test_util::run_crash_child(
       "identity::leave::crash::leave_crash_child_entry",
       CRASH_DIR_ENV,
@@ -1826,10 +1800,7 @@ mod crash {
       dir.path(),
       point,
       "leave",
-      &[
-        (CRASH_PHASE_ENV, phase.to_owned()),
-        (CRASH_BACKEND_ENV, backend.to_owned()),
-      ],
+      &[(CRASH_PHASE_ENV, phase.to_owned())],
     );
   }
 
@@ -1842,14 +1813,13 @@ mod crash {
       .parse()
       .expect("numeric crash point");
     let phase = std::env::var(CRASH_PHASE_ENV).expect("crash phase");
-    let backend = std::env::var(CRASH_BACKEND_ENV).unwrap_or_else(|_| "json".to_owned());
-    let factory = factory(&backend, &directory);
+    let factory = factory(&directory);
     let (keys, entropy, context) = open(&factory).await;
     seed(context.store(), entropy.as_ref()).await;
     match phase.as_str() {
       // Arm before the leave-intent commit (phase A).
       "intent" => {
-        select_point(&backend, point);
+        redb::select_crash_point(point);
         let _ = execute(&context, &keys.as_provider(), entropy.as_ref()).await;
       }
       // Mirror the real live flow exactly: the record is journaled
@@ -1859,7 +1829,7 @@ mod crash {
         let journaled = super::journal_leave(&context, &keys.as_provider(), entropy.as_ref())
           .await
           .unwrap();
-        select_point(&backend, point);
+        redb::select_crash_point(point);
         let _ = run_leave(
           context.store(),
           &keys.as_provider(),
@@ -1873,7 +1843,7 @@ mod crash {
       // (the intent-to-record window the resume must repair).
       "record" => {
         let (stored, intent) = begin_intent(&context, entropy.as_ref()).await.unwrap();
-        select_point(&backend, point);
+        redb::select_crash_point(point);
         let record = super::sign_leave_record(&context, &keys.as_provider())
           .await
           .unwrap();
@@ -1886,75 +1856,73 @@ mod crash {
   }
 
   /// Every crash boundary of the leave transition resumes to exactly the
-  /// untouched or the completed control state, on every compiled backend.
+  /// untouched or the completed control state.
   #[tokio::test]
   async fn leave_crash_boundaries_resume_to_a_reconciled_phase() {
-    for (backend, last_point) in backends() {
-      // Untouched control: seeded, no leave.
-      let untouched_dir = TempDir::new().unwrap();
-      let untouched_factory = factory(backend, untouched_dir.path());
-      let (_keys, entropy, context) = open(&untouched_factory).await;
-      seed(context.store(), entropy.as_ref()).await;
-      drop(context);
-      let untouched = observe(&untouched_factory).await;
+    // Untouched control: seeded, no leave.
+    let untouched_dir = TempDir::new().unwrap();
+    let untouched_factory = factory(untouched_dir.path());
+    let (_keys, entropy, context) = open(&untouched_factory).await;
+    seed(context.store(), entropy.as_ref()).await;
+    drop(context);
+    let untouched = observe(&untouched_factory).await;
 
-      // Completed control: a full leave without faults.
-      let completed_dir = TempDir::new().unwrap();
-      let completed_factory = factory(backend, completed_dir.path());
-      let (keys, entropy, context) = open(&completed_factory).await;
-      seed(context.store(), entropy.as_ref()).await;
-      let (_former, _replacement) = execute(&context, &keys.as_provider(), entropy.as_ref())
-        .await
-        .unwrap();
-      drop(context);
-      let completed = observe(&completed_factory).await;
-      assert!(completed.intent.is_none());
-      assert!(completed.noise.iter().all(|present| !present));
-      assert_ne!(completed.identity, untouched.identity);
-      assert_eq!(
-        completed.leave_record.as_ref(),
-        Some(&untouched.identity),
-        "the completed control keeps the former node's leave record"
-      );
+    // Completed control: a full leave without faults.
+    let completed_dir = TempDir::new().unwrap();
+    let completed_factory = factory(completed_dir.path());
+    let (keys, entropy, context) = open(&completed_factory).await;
+    seed(context.store(), entropy.as_ref()).await;
+    let (_former, _replacement) = execute(&context, &keys.as_provider(), entropy.as_ref())
+      .await
+      .unwrap();
+    drop(context);
+    let completed = observe(&completed_factory).await;
+    assert!(completed.intent.is_none());
+    assert!(completed.noise.iter().all(|present| !present));
+    assert_ne!(completed.identity, untouched.identity);
+    assert_eq!(
+      completed.leave_record.as_ref(),
+      Some(&untouched.identity),
+      "the completed control keeps the former node's leave record"
+    );
 
-      for phase in ["intent", "swap", "record"] {
-        for point in 1..=last_point {
-          let dir = TempDir::new().unwrap();
-          let factory = factory(backend, dir.path());
-          run_child(&dir, backend, phase, point);
-          // The reopen runs the leave resume; the result is one control.
-          let observed = observe(&factory).await;
+    for phase in ["intent", "swap", "record"] {
+      for point in 1..=redb::LAST_POINT {
+        let dir = TempDir::new().unwrap();
+        let factory = factory(dir.path());
+        run_child(&dir, phase, point);
+        // The reopen runs the leave resume; the result is one control.
+        let observed = observe(&factory).await;
+        assert!(
+          observed.intent.is_none(),
+          "redb/{phase}/{point}: the resume must clear the leave intent"
+        );
+        let is_untouched =
+          observed.identity == untouched.identity && observed.noise == untouched.noise;
+        let is_completed =
+          observed.identity == completed.identity && observed.noise == completed.noise;
+        assert!(
+          is_untouched ^ is_completed,
+          "redb/{phase}/{point}: state must equal exactly one control, got identity={} noise={:?}",
+          observed.identity,
+          observed.noise,
+        );
+        // The swap and record phases commit the intent before the
+        // crash, so the resume always finishes the leave, and a finished
+        // leave always carries the former node's record, re-signed fresh
+        // by the resume when the crash hit the intent-to-record window.
+        if phase != "intent" {
           assert!(
-            observed.intent.is_none(),
-            "{backend}/{phase}/{point}: the resume must clear the leave intent"
+            is_completed,
+            "redb/{phase}/{point}: the committed intent must resume to completion"
           );
-          let is_untouched =
-            observed.identity == untouched.identity && observed.noise == untouched.noise;
-          let is_completed =
-            observed.identity == completed.identity && observed.noise == completed.noise;
-          assert!(
-            is_untouched ^ is_completed,
-            "{backend}/{phase}/{point}: state must equal exactly one control, got identity={} noise={:?}",
-            observed.identity,
-            observed.noise,
+        }
+        if is_completed {
+          assert_eq!(
+            observed.leave_record.as_ref(),
+            Some(&untouched.identity),
+            "redb/{phase}/{point}: a completed leave must carry the former node's record"
           );
-          // The swap and record phases commit the intent before the
-          // crash, so the resume always finishes the leave, and a finished
-          // leave always carries the former node's record, re-signed fresh
-          // by the resume when the crash hit the intent-to-record window.
-          if phase != "intent" {
-            assert!(
-              is_completed,
-              "{backend}/{phase}/{point}: the committed intent must resume to completion"
-            );
-          }
-          if is_completed {
-            assert_eq!(
-              observed.leave_record.as_ref(),
-              Some(&untouched.identity),
-              "{backend}/{phase}/{point}: a completed leave must carry the former node's record"
-            );
-          }
         }
       }
     }

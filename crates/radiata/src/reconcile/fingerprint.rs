@@ -18,7 +18,7 @@
 //! Layout: digests partition into `2^BUCKET_BITS` buckets by their top
 //! bits (content digests are uniformly distributed, so buckets stay
 //! balanced without rebalancing machinery), each bucket keeps its
-//! digest-sorted entries plus its aggregate, and a Fenwick tree over
+//! digest-sorted entries, and a Fenwick tree over
 //! the bucket aggregates answers a strict-prefix fingerprint in
 //! `O(log buckets)`. Every range fingerprint is then the difference of
 //! two prefixes (counts subtract, xors cancel), which is exact because
@@ -119,28 +119,10 @@ impl Fingerprint {
   pub(crate) const fn xor(&self) -> u64 {
     self.xor
   }
-
-  /// The aggregate is the empty set's.
-  pub(crate) const fn is_empty(&self) -> bool {
-    self.count == 0
-  }
 }
 
-/// One bucket: the digest-sorted entries below one top-bits prefix,
-/// with the bucket's aggregate maintained on every mutation.
-struct Bucket<V> {
-  fingerprint: Fingerprint,
-  entries: Vec<(u64, V)>,
-}
-
-impl<V> Bucket<V> {
-  fn new() -> Self {
-    Self {
-      fingerprint: Fingerprint::EMPTY,
-      entries: Vec::new(),
-    }
-  }
-}
+/// The digest-sorted entries below one top-bits prefix.
+type Bucket<V> = Vec<(u64, V)>;
 
 /// A digest-ordered map with maintained range aggregates: the derived
 /// local view a reconciliation lane negotiates over.
@@ -161,8 +143,6 @@ pub(crate) struct FingerprintIndex<V> {
   /// The whole-set aggregate, maintained directly (every mutation
   /// touches it once).
   root: Fingerprint,
-  /// The entry count.
-  len: usize,
 }
 
 impl<V> FingerprintIndex<V> {
@@ -174,18 +154,13 @@ impl<V> FingerprintIndex<V> {
       buckets: (0..BUCKETS).map(|_| Bucket::new()).collect(),
       fenwick,
       root: Fingerprint::EMPTY,
-      len: 0,
     }
   }
 
   /// The number of stored digests.
+  #[cfg(test)]
   pub(crate) fn len(&self) -> usize {
-    self.len
-  }
-
-  /// No digest is stored.
-  pub(crate) fn is_empty(&self) -> bool {
-    self.len == 0
+    self.root.count() as usize
   }
 
   /// The whole-set aggregate: the root fingerprint a session exchange
@@ -197,15 +172,16 @@ impl<V> FingerprintIndex<V> {
   /// The value stored under `digest`.
   pub(crate) fn get(&self, digest: u64) -> Option<&V> {
     let bucket = &self.buckets[bucket_of(digest)];
-    let position = bucket.entries.partition_point(|(held, _)| *held < digest);
-    match bucket.entries.get(position) {
+    let position = bucket.partition_point(|(held, _)| *held < digest);
+    match bucket.get(position) {
       Some((held, value)) if *held == digest => Some(value),
       _ => None,
     }
   }
 
   /// `digest` is stored.
-  pub(crate) fn contains(&self, digest: u64) -> bool {
+  #[cfg(test)]
+  fn contains(&self, digest: u64) -> bool {
     self.get(digest).is_some()
   }
 
@@ -216,20 +192,18 @@ impl<V> FingerprintIndex<V> {
   pub(crate) fn insert(&mut self, digest: u64, value: V) -> Option<V> {
     let singleton = Fingerprint::singleton(digest);
     let bucket = &mut self.buckets[bucket_of(digest)];
-    let position = bucket.entries.partition_point(|(held, _)| *held < digest);
-    match bucket.entries.get_mut(position) {
+    let position = bucket.partition_point(|(held, _)| *held < digest);
+    match bucket.get_mut(position) {
       Some((held, previous)) if *held == digest => {
         let previous = mem::replace(previous, value);
         // The digest set is unchanged: no aggregate moves.
         Some(previous)
       }
       _ => {
-        bucket.entries.insert(position, (digest, value));
-        bucket.fingerprint = bucket.fingerprint.combine(singleton);
+        bucket.insert(position, (digest, value));
         let fenwick_slot = bucket_of(digest) + 1;
         self.fenwick_update(fenwick_slot, singleton);
         self.root = self.root.combine(singleton);
-        self.len += 1;
         None
       }
     }
@@ -240,16 +214,14 @@ impl<V> FingerprintIndex<V> {
   pub(crate) fn remove(&mut self, digest: u64) -> Option<V> {
     let singleton = Fingerprint::singleton(digest);
     let bucket = &mut self.buckets[bucket_of(digest)];
-    let position = bucket.entries.partition_point(|(held, _)| *held < digest);
-    match bucket.entries.get(position) {
+    let position = bucket.partition_point(|(held, _)| *held < digest);
+    match bucket.get(position) {
       Some((held, _)) if *held == digest => {
-        let (removed, value) = bucket.entries.remove(position);
+        let (removed, value) = bucket.remove(position);
         debug_assert_eq!(removed, digest);
-        bucket.fingerprint = bucket.fingerprint.remove(singleton);
         let fenwick_slot = bucket_of(digest) + 1;
         self.fenwick_update(fenwick_slot, singleton.inverse());
         self.root = self.root.remove(singleton);
-        self.len -= 1;
         Some(value)
       }
       _ => None,
@@ -265,7 +237,7 @@ impl<V> FingerprintIndex<V> {
     let bucket = &self.buckets[index];
     // The bucket's entries are digest-sorted, so everything strictly
     // below `bound` is a prefix of the bucket.
-    for (held, _) in bucket.entries.iter().take_while(|(held, _)| *held < bound) {
+    for (held, _) in bucket.iter().take_while(|(held, _)| *held < bound) {
       aggregate = aggregate.combine(Fingerprint::singleton(*held));
     }
     aggregate
@@ -292,7 +264,7 @@ impl<V> FingerprintIndex<V> {
     };
     span
       .iter()
-      .flat_map(|bucket| bucket.entries.iter())
+      .flatten()
       .filter(move |(held, _)| *held >= start && *held < end)
       .map(|(held, value)| (*held, value))
   }
@@ -303,7 +275,7 @@ impl<V> FingerprintIndex<V> {
     self
       .buckets
       .iter()
-      .flat_map(|bucket| bucket.entries.iter())
+      .flatten()
       .map(|(held, value)| (*held, value))
   }
 

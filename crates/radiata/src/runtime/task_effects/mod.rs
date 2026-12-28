@@ -23,7 +23,6 @@ mod trigger;
 
 use std::{
   future::Future,
-  pin::Pin,
   sync::{
     Arc, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
@@ -264,28 +263,22 @@ impl OperationDeps {
   }
 }
 
-/// Spawns one kept session task into the node's tracked connection
-/// tasks: the recovery tick reaps finished handles and the shutdown path
-/// awaits the live ones inside its bounded cooperative window, aborting
-/// only the stragglers. Shared by the join effect and `dial_member`, so
-/// every kept outbound session pump (join, member connect, recovery,
-/// and maintenance dial alike) has the one ownership path.
+/// Register connection work under the same lock shutdown drains. Tokio
+/// never polls inline, so a poisoned registry drops the unstarted future
+/// and no spawned handle can escape tracking.
 pub(super) fn track_connection_task(
-  tasks: &ConnectionTasks, task: Pin<Box<dyn Future<Output = ()> + Send>>,
+  tasks: &ConnectionTasks, task: impl Future<Output = ()> + Send + 'static,
 ) {
-  let handle = tokio::spawn(task);
   if let Ok(mut tasks) = tasks.lock() {
-    tasks.push(handle);
+    tasks.push(tokio::spawn(task));
   } else {
-    // A poisoned registry cannot track the task, and a dropped handle
-    // only detaches: abort it so no connection task outlives the node.
-    handle.abort();
+    tracing::warn!("connection task registry poisoned; not starting task");
   }
 }
 
 /// The local descriptor's lazy-publication coordination: the endpoint set
 /// the descriptor was last successfully ensured against, plus the
-/// single-flight flag for the publication task the read views schedule.
+/// single-flight flag for the task shared by session admission and reads.
 /// Together they keep the lazy path's task population bounded: a
 /// steady-state member read spawns nothing (the stamp matches), and at
 /// most ONE publication task is ever alive.
@@ -331,11 +324,9 @@ impl DescriptorPublication {
 
 /// Lazily publishes this node's own signed descriptor (revision 1) so
 /// the public views always expose the local identity, with the published
-/// listener endpoints. Shared by the resource-write effects (a writer's
-/// descriptor anchors every record it signs), the listen effect's eager
-/// publication at the listener transition, and the read views' lazy
-/// kick ([`kick_self_descriptor_publication`]): every caller but the
-/// kick awaits it on its own lane, never the supervisor's select loop.
+/// listener endpoints. Resource writes and listener binds await publication
+/// on their own lanes. Outbound sessions and member reads schedule it via
+/// [`kick_self_descriptor_publication`], never blocking the supervisor.
 /// A successful ensure memoizes the endpoint set it settled against, so
 /// steady-state member reads stop scheduling ensure work entirely.
 pub(super) async fn ensure_self_descriptor(deps: &OperationDeps) -> Result<()> {
@@ -366,8 +357,9 @@ pub(super) async fn ensure_self_descriptor(deps: &OperationDeps) -> Result<()> {
 const DESCRIPTOR_PUBLICATION_RETRY: Duration = Duration::from_millis(100);
 
 /// Schedules the local descriptor's lazy publication OFF the supervisor's
-/// select loop: the member read views call this and do not await the
-/// ensure, so a first member read on a node that never bound a listener
+/// select loop. Successful outbound sessions schedule it so a listenerless
+/// member becomes visible even without a local read. Member views also
+/// schedule it, so a first member read on a node that never bound a listener
 /// never parks every control-plane operation behind the descriptor
 /// commit on slow storage. Bounded accounting: the endpoint-set stamp
 /// suppresses the kick in steady state, and the single-flight gate
@@ -427,7 +419,8 @@ pub(super) fn kick_self_descriptor_publication(deps: &Arc<OperationDeps>) {
       // backoff tick. The task's completion (the descriptor landing)
       // is itself the success signal.
       let mut announced = false;
-      loop {
+      // Leave or shutdown may race session admission before the first poll.
+      while !deps.planes().network_stopped() {
         match ensure_self_descriptor(&deps).await {
           Ok(()) => return,
           Err(error) if !announced => {

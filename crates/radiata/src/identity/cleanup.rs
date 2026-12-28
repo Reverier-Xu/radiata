@@ -97,14 +97,14 @@ canonical_record! {
     decode [strict remap "cleanup record", canonical "cleanup record canonical form", header_err "cleanup record schema"]
     fields {
       #[n(2)] subject = subject: String => node()
-      #[n(3)] subject_key = subject_key: ByteVec => key32("cleanup record key")
+      #[n(3)] subject_key = subject_key: ByteVec => public_key("cleanup record key")
       #[n(4)] issuer = issuer: String => node()
       #[n(5)] timestamp_millis = timestamp_millis: i64 => stamp()
       #[n(6)] signature = signature: ByteVec => sig("cleanup record signature")
     }
     signed_body wire CleanupRecordBodyWire fn encode_signed_body {
       #[n(2)] subject: &NodeId as subject: String => node()
-      #[n(3)] subject_key: &PublicKey as subject_key: ByteVec => key32()
+      #[n(3)] subject_key: &PublicKey as subject_key: ByteVec => public_key()
       #[n(4)] issuer: &NodeId as issuer: String => node()
       #[n(5)] timestamp_millis: i64 as timestamp_millis: i64 => stamp()
     }
@@ -151,12 +151,12 @@ impl CleanupRecord {
     &self.issuer
   }
 
-  /// Verifies the issuer signature against the retained issuer key.
-  #[cfg_attr(not(any(test, fuzzing)), allow(dead_code))]
-  pub(crate) fn verify(&self, issuer_key: &PublicKey) -> Result<()> {
+  #[cfg(test)]
+  fn verify(&self, issuer_key: &PublicKey) -> Result<()> {
     self.verify_with(issuer_key, &CryptoRegistry::builtin())
   }
 
+  /// Verifies the issuer signature against the retained issuer key.
   pub(crate) fn verify_with(&self, issuer_key: &PublicKey, crypto: &CryptoRegistry) -> Result<()> {
     verify_strict(
       CLEANUP_RECORD_DOMAIN,

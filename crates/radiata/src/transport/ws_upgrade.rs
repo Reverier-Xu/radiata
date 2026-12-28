@@ -60,7 +60,7 @@ fn config() -> WebSocketConfig {
 /// admit mergers, `hint` publishes the non-secret credential generation ID
 /// as a response header inside the TLS channel.
 pub(crate) async fn accept<Stream>(
-  stream: Stream, hint: Option<&MergeHint>,
+  stream: Stream, hint: impl FnOnce() -> Option<MergeHint> + Unpin,
 ) -> Result<WebSocketStream<Stream>>
 where
   Stream: AsyncRead + AsyncWrite + Unpin, {
@@ -112,10 +112,11 @@ fn parse_hint(
 // contract and not a result channel for secrets.
 #[allow(clippy::result_large_err)]
 fn check_path(
-  request: &Request, mut response: Response, hint: Option<&MergeHint>,
+  request: &Request, mut response: Response, hint: impl FnOnce() -> Option<MergeHint>,
 ) -> std::result::Result<Response, ErrorResponse> {
   if request.uri().path() == WS_PATH {
-    if let Some(hint) = hint {
+    // The client can delay its request across a rotation, even after TLS.
+    if let Some(hint) = hint() {
       // The hint value is canonical ASCII by construction; a failure to
       // encode it is an internal bug and rejects the upgrade outright, so
       // no partial hint is emitted.

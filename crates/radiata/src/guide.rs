@@ -400,21 +400,29 @@
 //! short of the destination: the node holding its last entry then plans
 //! the remainder from itself.
 //!
-//! The built-in [`DefaultNextHop`](crate::DefaultNextHop) plans over the
-//! node's learned topology: every routed delivery the node observes
-//! records its path with a success or failure, and the policy answers
-//! with the success-rate weighted shortest path from this node to the
-//! destination: the path that has been working, around the edges that
-//! have not. A learned path is simple by construction, which is what
-//! makes the walk loop-free: the plan is computed once at the origin and
-//! every hop follows it. While nothing has been learned for a
-//! destination, the policy falls back to the live peer a trace-keyed hash
-//! ranks first (a stable shuffle per delivery attempt), so multi-hop
-//! relay works out of the box: the relay that receives that single hop
-//! plans the rest from itself. Because a retry opens a fresh trace, each
-//! retry attempt takes a different fallback relay. Implement the trait to
-//! replace the default (a hub-and-spoke relay, a latency-aware plan, a
-//! shard-affine route):
+//! [`DefaultNextHop`](crate::DefaultNextHop) prefers a direct connection.
+//! Otherwise it minimizes the sum of link costs within the relay budget.
+//! Each hop has a base cost plus a smoothed, bucketed estimate of recent
+//! heartbeat round-trip time. The estimate includes queueing and is not
+//! a bandwidth measurement. With no fresh samples, equal-cost links
+//! reduce the choice to fewest hops. A recent failed first hop for this
+//! destination receives a temporary penalty, not a permanent exclusion.
+//!
+//! The optional `link-state` feature exchanges directed neighbour lists
+//! on authenticated sessions during sync rounds. Each origin replaces
+//! its own list on change and refreshes it periodically. Reports are
+//! hop-trusted like other relayed metadata, not proof of membership or
+//! reachability. They expire from memory and are not persisted. Use
+//! [`Topology::list`](crate::Topology::list) for current direct sessions
+//! and [`Topology::learned`](crate::Topology::learned) for this node's
+//! latest view, which may be incomplete during churn, under queue pressure,
+//! at capacity or when a neighbour did not negotiate the feature.
+//!
+//! Only the next hop of a computed route is used. Each relay chooses
+//! among its own live, unvisited neighbours. Without a known route,
+//! prefer a recent successful first hop or rank peers by a trace-keyed
+//! hash. A confirmed dead end can move the same trace to another peer
+//! before admission. Implement the trait to replace the default:
 //!
 //! ```
 //! use radiata::{BoxFuture, NextHopView, NodeId, Result, RouteNextHop};
@@ -586,7 +594,7 @@
 //! # }
 //! ```
 //!
-//! ## The delivery contract: best-effort, healed by caller retry
+//! ## The delivery contract: bounded discovery before admission
 //!
 //! Routed delivery is best-effort, and deliberately so: the library
 //! never promises a packet arrives exactly once, or that any single
@@ -597,21 +605,37 @@
 //! best-effort basis. If the upstream queue is full, that report can be
 //! lost. Use an application-level receipt when delivery must be confirmed.
 //!
-//! Before admission, a relay whose downstream branch fails runs a bounded
-//! branch search over its own remaining candidates before reporting
-//! the failure upstream, so a relay that walked into a dead end
-//! mid-route heals inside the library (each alternative branch plans its
-//! own remainder). The first hop has no such search: the origin plans one
-//! route and dispatches once, and on a sparse branching topology (where
-//! no policy can know which neighbor leads toward the destination before
-//! anything has been learned) a plan that walks into a dead-end subtree
-//! fails the stream right at the origin, with the typed delivery error
-//! surfacing to the sender. Caller-level retry is the supported recovery
-//! there: make critical business flows idempotent (a receiver must
-//! tolerate a duplicate delivery), re-send on a delivery failure, and let
-//! each retry's fresh trace plan afresh: the same branching that fails
-//! one attempt is what makes a handful of them deliver, and every
-//! attempt's outcome is what the learned topology plans over next time.
+//! With the built-in stream and node policies, the origin tries the
+//! preferred path first. If the first session dies before the open is
+//! queued, or a relay explicitly reports no route before admission, the
+//! origin can try the other live neighbours in turn, once each. They
+//! share one admission deadline, trace, destination and hop limit. A
+//! relay planning its own next hop can likewise try unvisited branches
+//! within its hop deadline. Exhaustion yields
+//! [`ErrorKind::RouteUnavailable`](crate::ErrorKind::RouteUnavailable).
+//! Neither caller-named paths nor plugin choices are replaced by this
+//! search.
+//!
+//! The pump starts reading the body only after admission. Refusal,
+//! overload, timeout or a lost acknowledgement does not trigger another
+//! open. A timeout or interruption can mean the destination already
+//! admitted the stream. If your application sends again, use an
+//! idempotent operation or reconcile the result first.
+//!
+//! ## Inspecting a route
+//!
+//! Capture the stream's `trace_id` before sending so failures can also be
+//! correlated. At `INFO`, the `radiata::route` tracing target reports
+//! routing decisions, admission and the local outcome without dumping
+//! application metadata values or body bytes. To inspect the data too,
+//! use e.g. `radiata=info,radiata::route=trace` with an `EnvFilter`.
+//!
+//! **`TRACE` includes complete, unredacted application data**, including
+//! at relays. Group `Chunk` events by trace, node, direction and attempt,
+//! then decode `data_hex` in sequence order. Do not concatenate copies
+//! observed at different hops. The host controls filtering, log access,
+//! retention and output backpressure. Missing events are not delivery
+//! receipts; the in-memory route view does not store the body.
 //!
 //! # 5. Receiving packets: `PacketConsumer`
 //!

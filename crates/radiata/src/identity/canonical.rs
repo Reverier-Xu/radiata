@@ -24,7 +24,7 @@
 /// Generates the wire struct, canonical `encode`, and canonical `decode`
 /// for one durable identity record, with an optional signed body variant.
 ///
-/// Invocation shape (all clauses shown; `vis`, `algorithm`, `construct`,
+/// Invocation shape (all clauses shown; `vis`, `construct`,
 /// and `signed_body` are optional; every field kind carries parentheses,
 /// empty for the argument-less kinds):
 ///
@@ -38,7 +38,7 @@
 ///         construct new,
 ///         fields {
 ///             #[n(2)] subject = subject: String => node()
-///             #[n(3)] subject_key = subject_key: ByteVec => key32("cleanup record key")
+///             #[n(3)] subject_key = subject_key: ByteVec => public_key("cleanup record key")
 ///         }
 ///         signed_body wire CleanupRecordBodyWire fn encode_signed_body {
 ///             #[n(2)] subject: &NodeId as subject: String => node()
@@ -55,8 +55,8 @@
 /// - `decode`: one of three flavors, preserving each family's exact error
 ///   contexts:
 ///   - `canonical $context, schema_err $e, version_err $e` - strict canonical
-///     decode keeping its own error context, then separate
-///     schema/version(/algorithm) checks (the identity journal records).
+///     decode keeping its own error context, then separate schema/version
+///     checks (the identity journal records).
 ///   - `strict remap $label, canonical $context, header_err $e` - strict
 ///     canonical decode with every decode failure remapped to `$label`, then
 ///     one combined schema/version check (the tombstone records).
@@ -80,7 +80,7 @@
 /// - `node`: encode `field.as_str().to_owned()`, decode `NodeId::parse`.
 /// - `text(T)`: encode `field.as_str().to_owned()`, decode `T::parse`.
 /// - `str`: encode `field.clone()`, decode passthrough.
-/// - `key32(ctx)`: encode the algorithm-tagged public key bytes, decode a
+/// - `public_key(ctx)`: encode the algorithm-tagged public key bytes, decode a
 ///   tagged `PublicKey` (the algorithm identifier is embedded in the byte
 ///   string).
 /// - `handle`: encode `field.expose_provider_handle().to_vec()`, decode
@@ -102,7 +102,7 @@ macro_rules! canonical_record {
     (@enc str ($($args:tt)*) $source:expr) => {
         $source.clone()
     };
-    (@enc key32 ($($args:tt)*) $source:expr) => {
+    (@enc public_key ($($args:tt)*) $source:expr) => {
         ::minicbor::bytes::ByteVec::from(
             crate::identity::value::encode_tagged_bytes($source.algorithm(), $source.as_bytes()),
         )
@@ -132,7 +132,7 @@ macro_rules! canonical_record {
     (@dec str ($($args:tt)*) $w:ident . $f:ident) => {
         $w.$f
     };
-    (@dec key32 ($label:expr) $w:ident . $f:ident) => {
+    (@dec public_key ($label:expr) $w:ident . $f:ident) => {
         crate::identity::value::decode_public_key($w.$f.as_slice())
             .map_err(|_| crate::Error::invalid_input($label))?
     };
@@ -179,7 +179,7 @@ macro_rules! canonical_record {
 
     // ---- header validation statements, one per flavor ----
     (@decode_checks $w:ident [canonical $context:expr, schema_err $serr:expr, version_err $verr:expr]
-        ($schema:expr) ($vty:ident, $version:expr) ($($algorithm:expr)?) ($($aerr:expr)?)
+        ($schema:expr) ($version:expr)
     ) => {
         if $w.schema != $schema {
             return Err(crate::Error::invalid_input($serr));
@@ -187,27 +187,18 @@ macro_rules! canonical_record {
         if $w.record_version != $version {
             return Err(crate::Error::invalid_input($verr));
         }
-        $(if $w.algorithm != $algorithm {
-            return Err(crate::Error::invalid_input($aerr));
-        })?
     };
     (@decode_checks $w:ident [strict remap $label:expr, canonical $context:expr, header_err $herr:expr]
-        ($schema:expr) ($vty:ident, $version:expr) ($($algorithm:expr)?) ($($aerr:expr)?)
+        ($schema:expr) ($version:expr)
     ) => {
-        if $w.schema != $schema
-            || $w.record_version != $version
-            $(|| $w.algorithm != $algorithm)?
-        {
+        if $w.schema != $schema || $w.record_version != $version {
             return Err(crate::Error::invalid_input($herr));
         }
     };
     (@decode_checks $w:ident [lenient remap $label:expr, header_err $herr:expr]
-        ($schema:expr) ($vty:ident, $version:expr) ($($algorithm:expr)?) ($($aerr:expr)?)
+        ($schema:expr) ($version:expr)
     ) => {
-        if $w.schema != $schema
-            || $w.record_version != $version
-            $(|| $w.algorithm != $algorithm)?
-        {
+        if $w.schema != $schema || $w.record_version != $version {
             return Err(crate::Error::invalid_input($herr));
         }
     };
@@ -273,7 +264,6 @@ macro_rules! canonical_record {
         wire $wire:ident for $record:ident $(vis [$($pv:tt)*])? {
             schema $schema:expr,
             version $vty:ident $version:expr,
-            $(algorithm #[$aidx:meta] ($aty:ty) $algorithm:expr, algorithm_err $aerr:expr,)?
             limits $limits:expr,
             decode [$($decode:tt)*]
             $(construct $ctor:ident,)?
@@ -289,8 +279,6 @@ macro_rules! canonical_record {
             schema: String,
             #[n(1)]
             record_version: $vty,
-            $(#[$aidx]
-            algorithm: $aty,)?
             $( $(#[$fattr])* $fname : $wty, )*
         }
 
@@ -300,7 +288,6 @@ macro_rules! canonical_record {
                     &$wire {
                         schema: $schema.to_owned(),
                         record_version: $version,
-                        $(algorithm: $algorithm.to_owned(),)?
                         $( $fname: canonical_record!(@enc $kind $kargs self.$typed), )*
                     },
                     $limits,
@@ -309,8 +296,7 @@ macro_rules! canonical_record {
 
             $($($pv)*)? fn decode(bytes: &[u8]) -> crate::Result<Self> {
                 let wire: $wire = canonical_record!(@decode_wire bytes [$($decode)*] $limits);
-                canonical_record!(@decode_checks wire [$($decode)*]
-                    ($schema) ($vty, $version) ($($algorithm)?) ($($aerr)?));
+                canonical_record!(@decode_checks wire [$($decode)*] ($schema) ($version));
                 canonical_record!(@tail $(construct $ctor,)?
                     [ $( $typed: canonical_record!(@dec $kind $kargs wire . $fname), )* ]
                     [ $( canonical_record!(@dec $kind $kargs wire . $fname), )* ]

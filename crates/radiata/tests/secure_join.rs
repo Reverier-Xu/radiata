@@ -1891,13 +1891,10 @@ async fn start_probe_node(
   init_tracing();
   let mut extensions = ExtensionRegistry::new();
   extensions
-    .register_feature(
-      FeatureDefinition::new(
-        FeatureTag::parse(PROBE_FEATURE).unwrap(),
-        radiata::Digest::from_bytes([0x5A; 32]),
-      )
-      .unwrap(),
-    )
+    .register_feature(FeatureDefinition::new(
+      FeatureTag::parse(PROBE_FEATURE).unwrap(),
+      radiata::Digest::from_bytes([0x5A; 32]),
+    ))
     .unwrap();
   extensions
     .register_protocol(

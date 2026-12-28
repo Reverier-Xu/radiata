@@ -136,9 +136,9 @@ impl NodeHandle {
     Sessions::new(&self.runtime)
   }
 
-  /// The public topology edges: `list` pages the edge set.
+  /// Local session edges (`list`) and all known adjacencies (`learned`).
   pub fn topology(&self) -> Topology {
-    Topology::new(&self.runtime)
+    Topology::new(&self.runtime, self.extensions.routing().graph())
   }
 
   /// The public trust observations: `list` pages the trust set.
@@ -671,6 +671,54 @@ fn validate_tagged_watch_options(options: &EventOptions) -> Result<()> {
 mod tests {
   use super::validate_typed_watch_options;
   use crate::{ErrorKind, EventOptions, MemberChanged, ResourceChanged, SubscriptionPredicate};
+
+  #[tokio::test]
+  async fn start_snapshots_crypto_registrations_per_node() -> crate::Result<()> {
+    use std::sync::Arc;
+
+    use crate::{ExtensionRegistry, NodeBuilder, adapters::memory_store, crypto::test_schemes};
+
+    let extensions = ExtensionRegistry::new();
+    let retained = extensions.crypto_registry();
+    let first = NodeBuilder::new(memory_store())
+      .extensions(extensions)
+      .start()
+      .await?;
+    let first_crypto = first.extensions.crypto_registry();
+    let initial = (
+      first_crypto.signature_algorithms()?,
+      first_crypto.kem_algorithms()?,
+    );
+    let (signature, kem) = test_schemes();
+    retained.register_signature_scheme(signature.clone())?;
+    retained.register_kem_scheme(kem.clone())?;
+
+    // The same implementations can still be installed through a second
+    // node's registry handle before that node starts.
+    let other = ExtensionRegistry::new();
+    let before_start = other.crypto_registry();
+    before_start.register_signature_scheme(retained.signature_scheme(signature.id())?)?;
+    before_start.register_kem_scheme(retained.kem_scheme(kem.id())?)?;
+    let second = NodeBuilder::new(memory_store())
+      .extensions(other)
+      .start()
+      .await?;
+    let second_crypto = second.extensions.crypto_registry();
+    assert!(Arc::ptr_eq(
+      &signature,
+      &second_crypto.signature_scheme(signature.id())?
+    ));
+    assert!(Arc::ptr_eq(&kem, &second_crypto.kem_scheme(kem.id())?));
+
+    let current = first.extensions.crypto_registry();
+    assert_eq!(
+      (current.signature_algorithms()?, current.kem_algorithms()?),
+      initial
+    );
+    first.shutdown().await?;
+    second.shutdown().await?;
+    Ok(())
+  }
 
   /// A predicate is only meaningful on a `ResourceChanged` subscription:
   /// any other event type fails closed, and the `ResourceChanged`

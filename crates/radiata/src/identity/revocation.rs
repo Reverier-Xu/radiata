@@ -142,13 +142,13 @@ canonical_record! {
     decode [strict remap "revocation record", canonical "revocation record canonical form", header_err "revocation record schema"]
     fields {
       #[n(2)] subject = subject: String => node()
-      #[n(3)] subject_key = subject_key: ByteVec => key32("revocation record key")
+      #[n(3)] subject_key = subject_key: ByteVec => public_key("revocation record key")
       #[n(4)] issuer = issuer: String => node()
       #[n(5)] signature = signature: ByteVec => sig("revocation record signature")
     }
     signed_body wire RevocationRecordBodyWire fn encode_signed_body {
       #[n(2)] subject: &NodeId as subject: String => node()
-      #[n(3)] subject_key: &PublicKey as subject_key: ByteVec => key32()
+      #[n(3)] subject_key: &PublicKey as subject_key: ByteVec => public_key()
       #[n(4)] issuer: &NodeId as issuer: String => node()
     }
   }
@@ -189,11 +189,6 @@ impl RevocationRecord {
 
   /// Verifies the issuer signature against `issuer_key` (the issuer's
   /// permanently retained binding).
-  #[allow(dead_code)]
-  pub(crate) fn verify(&self, issuer_key: &PublicKey) -> Result<()> {
-    self.verify_with(issuer_key, &CryptoRegistry::builtin())
-  }
-
   pub(crate) fn verify_with(&self, issuer_key: &PublicKey, crypto: &CryptoRegistry) -> Result<()> {
     verify_strict(
       REVOCATION_RECORD_DOMAIN,
@@ -547,17 +542,20 @@ pub(crate) async fn purge_revocation_record(
     }],
   )?;
   drop(snapshot);
-  match store.commit(transaction).await? {
-    CommitOutcome::Committed(_) => {
-      // The purge is still a write the tombstone lane must observe (its
-      // row set lost a member): the write epoch arms the cadence for a
-      // next-tick rescan.
-      store.note_local_write_tag(REVOCATION_NAMESPACE);
-      Ok(())
-    }
-    // Defensive: under the exclusion this is unreachable in-process.
-    _ => Err(Error::conflict("revocation purge")),
+  let verdict = store
+    .commit(transaction)
+    .await
+    .and_then(|outcome| crate::provider::commit_verdict(outcome, "revocation purge"));
+  // An indeterminate delete may already be visible. Arm a rescan without
+  // claiming success: a later purge of an absent row will not mark it dirty.
+  if verdict.is_ok()
+    || verdict
+      .as_ref()
+      .is_err_and(|error| error.kind() == crate::ErrorKind::CommitUnknown)
+  {
+    store.note_local_write_tag(REVOCATION_NAMESPACE);
   }
+  verdict.map(|_| ())
 }
 
 #[cfg(test)]
@@ -588,8 +586,7 @@ mod tests {
     scripted_public_key_from_seed([seed; 32])
   }
 
-  /// The fixed test issuer: a distinct node whose deterministic signing
-  /// key produces byte-identical records across crash-matrix runs.
+  /// The fixed test issuer, distinct from the subject.
   fn issuer() -> NodeId {
     NodeId::parse("node-000000000000000000091").unwrap()
   }
@@ -598,9 +595,7 @@ mod tests {
     ScriptedSigningKey::from_seed([0x2A; 32])
   }
 
-  /// Builds the exact issuer-signed tombstone the store-level revoke
-  /// commits (the signature is deterministic, so crash-matrix dry runs
-  /// and child processes construct byte-identical records).
+  /// Builds the issuer-signed tombstone the store-level revoke commits.
   fn signed_record(subject: &NodeId, subject_key: &PublicKey) -> RevocationRecord {
     let body = RevocationRecord::encode_signed_body(subject, subject_key, &issuer()).unwrap();
     let signature = issuer_signing().sign(&signature_message(REVOCATION_RECORD_DOMAIN, &body));
@@ -648,6 +643,70 @@ mod tests {
       store.commit(transaction).await.unwrap(),
       crate::CommitOutcome::Committed(_)
     ));
+  }
+
+  #[tokio::test]
+  async fn purge_revocation_record_distinguishes_unknown_from_rejection() {
+    use crate::{
+      ReconcileOutcome,
+      identity::testing::{CommitFault, FaultingFactory, RETENTION, fresh_reference},
+    };
+
+    for fault in [
+      CommitFault::PureConflict,
+      CommitFault::PureAborted,
+      CommitFault::UnknownApplied,
+      CommitFault::UnknownNotApplied,
+    ] {
+      let (reference, factory) = fresh_reference();
+      let store = MetadataStore::open(&factory, RETENTION).await.unwrap();
+      let record = signed_record(&subject(), &key(7));
+      trust(&store, record.subject(), record.subject_key()).await;
+      revoke_trusted_binding(&store, &SystemEntropy, &record)
+        .await
+        .unwrap();
+      drop(store);
+
+      let faults = FaultingFactory::new(&reference, vec![fault]);
+      let store = MetadataStore::open(&faults.as_factory(), RETENTION)
+        .await
+        .unwrap();
+      let epoch = store.register_epoch();
+      let error = super::purge_revocation_record(&store, &SystemEntropy, record.subject())
+        .await
+        .unwrap_err();
+      assert_eq!(faults.committed_ops().len(), 1);
+      let applied = fault == CommitFault::UnknownApplied;
+      if matches!(fault, CommitFault::PureConflict | CommitFault::PureAborted) {
+        assert_eq!(error.kind(), ErrorKind::Conflict);
+        assert_eq!(store.register_epoch(), epoch);
+      } else {
+        assert_eq!(error.kind(), ErrorKind::CommitUnknown);
+        let outcome = store.reconcile().await.unwrap();
+        let changes = store.dirty_namespaces_since(epoch);
+        assert!(changes.namespaces.contains(&super::namespace().unwrap()));
+        assert!(!changes.untracked);
+        if applied {
+          assert!(matches!(outcome, ReconcileOutcome::Committed(_)));
+        } else {
+          assert_eq!(outcome, ReconcileOutcome::Aborted);
+        }
+      }
+      assert_eq!(
+        is_revoked(&store, record.subject(), record.subject_key())
+          .await
+          .unwrap(),
+        !applied
+      );
+      super::purge_revocation_record(&store, &SystemEntropy, record.subject())
+        .await
+        .unwrap();
+      assert_eq!(faults.committed_ops().len(), if applied { 1 } else { 2 });
+      assert_eq!(
+        revoked_subject_key(&store, record.subject()).await.unwrap(),
+        None
+      );
+    }
   }
 
   /// The exact binding commits once; a repeated revoke is idempotent, an
@@ -946,7 +1005,7 @@ mod tests {
 ///
 /// Mirrors the resource crash lane: the parent seeds the trusted binding,
 /// the child revokes it under deterministic entropy while aborting inside
-/// the backend commit path, and the parent proves the store reopens to
+/// the redb commit path, and the parent proves the store reopens to
 /// exactly the old (trusted, not revoked) or the new (trusted and revoked
 /// under the exact key) state, never a partial revocation or a damaged
 /// binding, and that the child's transaction reconciles consistently.
@@ -965,7 +1024,7 @@ mod crash {
       testing::scripted_public_key_from_seed,
     },
     provider::StorageFactory,
-    storage::{MetadataStore, test_util},
+    storage::{MetadataStore, redb, test_util},
     transport::testing::SeedEntropy,
   };
 
@@ -986,15 +1045,7 @@ mod crash {
 
   const CRASH_DIR_ENV: &str = "RADIATA_REVOKE_CRASH_DIR";
   const CRASH_POINT_ENV: &str = "RADIATA_REVOKE_CRASH_POINT";
-  const CRASH_BACKEND_ENV: &str = "RADIATA_REVOKE_CRASH_BACKEND";
   const CHILD_ENTROPY_SEED: u8 = 11;
-  use crate::storage::redb::LAST_POINT as REDB_LAST_POINT;
-
-  /// The crash backends compiled into this test binary, with each commit
-  /// path's boundary count.
-  fn backends() -> Vec<(&'static str, u8)> {
-    vec![("redb", REDB_LAST_POINT)]
-  }
 
   fn subject() -> NodeId {
     NodeId::parse("node-000000000000000000051").unwrap()
@@ -1004,21 +1055,8 @@ mod crash {
     scripted_public_key_from_seed([7; 32])
   }
 
-  fn factory(backend: &str, directory: &std::path::Path) -> Arc<dyn StorageFactory> {
-    match backend {
-      "redb" => Arc::new(crate::storage::redb::RedbStoreFactory::new(
-        directory.join("store.redb"),
-      )),
-      _ => panic!("backend {backend} not compiled into this test binary"),
-    }
-  }
-
-  /// Arms the selected backend's compiled-in commit-path hook.
-  fn select_point(backend: &str, point: u8) {
-    match backend {
-      "redb" => crate::storage::redb::select_crash_point(point),
-      _ => panic!("backend {backend} not compiled into this test binary"),
-    }
+  fn factory(directory: &std::path::Path) -> Arc<dyn StorageFactory> {
+    Arc::new(redb::RedbStoreFactory::new(directory.join("store.redb")))
   }
 
   async fn open_store(factory: &Arc<dyn StorageFactory>) -> MetadataStore {
@@ -1059,9 +1097,9 @@ mod crash {
 
   /// Reproduces the child's exact pending-transaction identity from a
   /// crash-free dry run over the same seeded state and entropy.
-  async fn child_identity(backend: &str) -> CommitReceipt {
+  async fn child_identity() -> CommitReceipt {
     let dir = TempDir::new().unwrap();
-    let factory = factory(backend, dir.path());
+    let factory = factory(dir.path());
     seed(&factory).await;
     let store = open_store(&factory).await;
     match revoke_trusted_binding(
@@ -1077,7 +1115,7 @@ mod crash {
     }
   }
 
-  fn run_child(dir: &TempDir, backend: &str, point: u8) {
+  fn run_child(dir: &TempDir, point: u8) {
     test_util::run_crash_child(
       "identity::revocation::crash::revoke_crash_child_entry",
       CRASH_DIR_ENV,
@@ -1085,7 +1123,7 @@ mod crash {
       dir.path(),
       point,
       "revocation",
-      &[(CRASH_BACKEND_ENV, backend.to_owned())],
+      &[],
     );
   }
 
@@ -1097,9 +1135,8 @@ mod crash {
       .expect("crash point")
       .parse()
       .expect("numeric crash point");
-    let backend = std::env::var(CRASH_BACKEND_ENV).unwrap_or_else(|_| "json".to_owned());
-    select_point(&backend, point);
-    let factory = factory(&backend, &std::path::PathBuf::from(directory));
+    redb::select_crash_point(point);
+    let factory = factory(std::path::Path::new(&directory));
     // The parent seeded and released the store; retry the cross-process
     // release window before the scripted crash point (the same reopen
     // policy the matrix's parent side uses).
@@ -1119,76 +1156,73 @@ mod crash {
   /// Every crash boundary reopens to exactly the old or the new state:
   /// the trusted binding is always intact, and the revocation is either
   /// absent or the exact committed key, never partial or substituted.
-  /// The matrix runs against every compiled backend (JSON and redb).
   #[tokio::test]
   async fn revoke_crash_boundaries_recover_exact_old_or_new_state() {
-    for (backend, last_point) in backends() {
-      let identity = child_identity(backend).await;
-      let mut aborted_points = Vec::new();
-      let mut committed_points = Vec::new();
-      for point in 1..=last_point {
-        let dir = TempDir::new().unwrap();
-        let factory = factory(backend, dir.path());
-        seed(&factory).await;
-        run_child(&dir, backend, point);
+    let identity = child_identity().await;
+    let mut aborted_points = Vec::new();
+    let mut committed_points = Vec::new();
+    for point in 1..=redb::LAST_POINT {
+      let dir = TempDir::new().unwrap();
+      let factory = factory(dir.path());
+      seed(&factory).await;
+      run_child(&dir, point);
 
-        let reopened = open_store(&factory).await;
-        let observed = revoked_subject_key(&reopened, &subject()).await.unwrap();
-        let observed_old = observed.is_none();
-        let observed_new = observed == Some(key());
-        assert!(
-          observed_old ^ observed_new,
-          "{backend}/{point} must reopen to old-or-new, got {observed:?}"
-        );
-        // The trusted binding is never damaged by the revocation boundary.
-        let (namespace, store_key) = records::identity_binding_key(&subject()).unwrap();
-        let snapshot = reopened.snapshot().await.unwrap();
-        let binding = snapshot
-          .get(&namespace, &store_key)
-          .await
-          .unwrap()
-          .expect("the trusted binding survives every crash point");
-        let binding =
-          IdentityBinding::decode(&crate::storage::RowEnvelope::open(binding.as_bytes()).unwrap())
-            .unwrap();
-        assert_eq!(binding.public_key(), &key());
-        drop(snapshot);
-        drop(reopened);
+      let reopened = open_store(&factory).await;
+      let observed = revoked_subject_key(&reopened, &subject()).await.unwrap();
+      let observed_old = observed.is_none();
+      let observed_new = observed == Some(key());
+      assert!(
+        observed_old ^ observed_new,
+        "redb/{point} must reopen to old-or-new, got {observed:?}"
+      );
+      // The trusted binding is never damaged by the revocation boundary.
+      let (namespace, store_key) = records::identity_binding_key(&subject()).unwrap();
+      let snapshot = reopened.snapshot().await.unwrap();
+      let binding = snapshot
+        .get(&namespace, &store_key)
+        .await
+        .unwrap()
+        .expect("the trusted binding survives every crash point");
+      let binding =
+        IdentityBinding::decode(&crate::storage::RowEnvelope::open(binding.as_bytes()).unwrap())
+          .unwrap();
+      assert_eq!(binding.public_key(), &key());
+      drop(snapshot);
+      drop(reopened);
 
-        let provider = factory.open(test_util::crash_requirements()).await.unwrap();
-        match provider
-          .reconcile(identity.transaction(), identity.operation_digest())
-          .await
-          .unwrap()
-        {
-          ReconcileOutcome::Aborted => {
-            assert!(
-              observed_old,
-              "{backend}/{point} reconciled aborted but shows the revocation"
-            );
-            aborted_points.push(point);
-          }
-          ReconcileOutcome::Committed(_) => {
-            assert!(
-              observed_new,
-              "{backend}/{point} reconciled committed but shows no revocation"
-            );
-            committed_points.push(point);
-          }
-          other => panic!("{backend}/{point} must reconcile decisively, got {other:?}"),
-        }
-      }
-
-      assert_eq!(aborted_points.first().copied(), Some(1));
-      assert_eq!(committed_points.last().copied(), Some(last_point));
-      if let (Some(last_aborted), Some(first_committed)) =
-        (aborted_points.last(), committed_points.first())
+      let provider = factory.open(test_util::crash_requirements()).await.unwrap();
+      match provider
+        .reconcile(identity.transaction(), identity.operation_digest())
+        .await
+        .unwrap()
       {
-        assert!(
-          last_aborted < first_committed,
-          "crash boundary must be monotonic"
-        );
+        ReconcileOutcome::Aborted => {
+          assert!(
+            observed_old,
+            "redb/{point} reconciled aborted but shows the revocation"
+          );
+          aborted_points.push(point);
+        }
+        ReconcileOutcome::Committed(_) => {
+          assert!(
+            observed_new,
+            "redb/{point} reconciled committed but shows no revocation"
+          );
+          committed_points.push(point);
+        }
+        other => panic!("redb/{point} must reconcile decisively, got {other:?}"),
       }
+    }
+
+    assert_eq!(aborted_points.first().copied(), Some(1));
+    assert_eq!(committed_points.last().copied(), Some(redb::LAST_POINT));
+    if let (Some(last_aborted), Some(first_committed)) =
+      (aborted_points.last(), committed_points.first())
+    {
+      assert!(
+        last_aborted < first_committed,
+        "crash boundary must be monotonic"
+      );
     }
   }
 }

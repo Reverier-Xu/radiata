@@ -25,7 +25,7 @@ use crate::{
   Signature, SignatureAlgorithmId, StoreCapabilities, StoreKey, StoreNamespace, StoreOperation,
   StoreRequirements, StoreRevision, StoreTransaction, StoreValue, TransactionId,
   api::Entropy,
-  provider::{KeyProvider, Storage, StorageFactory, StoreSnapshot},
+  provider::{KeyProvider, Storage, StorageFactory, StoreScan, StoreSnapshot},
   storage::{
     RowEnvelope,
     contract::{ReferenceFactory, required_capabilities},
@@ -505,10 +505,13 @@ pub(crate) enum CommitFault {
 
 pub(crate) type CommitHook = Box<dyn FnOnce() + Send>;
 
+type ReadFault = Arc<Mutex<Option<(StoreNamespace, StoreKey)>>>;
+
 /// A fault-injecting storage factory over the reference contract that also
 /// records the exact operation list of every commit attempt.
 pub(crate) struct FaultingFactory {
   pub(crate) reference: Arc<ReferenceFactory>,
+  read_fault: ReadFault,
   script: Arc<Mutex<VecDeque<CommitFault>>>,
   reconcile_script: Arc<Mutex<VecDeque<ReconcileOutcome>>>,
   hooks: Arc<Mutex<VecDeque<Option<CommitHook>>>>,
@@ -527,11 +530,16 @@ impl FaultingFactory {
   pub(crate) fn new(reference: &Arc<ReferenceFactory>, script: Vec<CommitFault>) -> Arc<Self> {
     Arc::new(Self {
       reference: Arc::clone(reference),
+      read_fault: Arc::default(),
       script: Arc::new(Mutex::new(script.into())),
       reconcile_script: Arc::new(Mutex::new(VecDeque::new())),
       hooks: Arc::new(Mutex::new(VecDeque::new())),
       committed_ops: Arc::new(Mutex::new(Vec::new())),
     })
+  }
+
+  pub(crate) fn fail_next_get(&self, location: (StoreNamespace, StoreKey)) {
+    *self.read_fault.lock().unwrap() = Some(location);
   }
 
   pub(crate) fn push_reconcile_fault(&self, outcome: ReconcileOutcome) {
@@ -558,8 +566,41 @@ impl FaultingFactory {
   }
 }
 
+#[derive(Debug)]
+struct FaultingSnapshot {
+  reference: Box<dyn StoreSnapshot>,
+  read_fault: ReadFault,
+}
+
+impl StoreSnapshot for FaultingSnapshot {
+  fn revision(&self) -> &StoreRevision {
+    self.reference.revision()
+  }
+
+  fn get<'a>(
+    &'a self, namespace: &'a StoreNamespace, key: &'a StoreKey,
+  ) -> BoxFuture<'a, Result<Option<StoreValue>>> {
+    let mut fault = self.read_fault.lock().unwrap();
+    if fault
+      .as_ref()
+      .is_some_and(|(ns, k)| ns == namespace && k == key)
+    {
+      *fault = None;
+      return Box::pin(async { Err(Error::not_ready("injected read fault")) });
+    }
+    self.reference.get(namespace, key)
+  }
+
+  fn scan<'a>(
+    &'a self, namespace: &'a StoreNamespace, prefix: &'a [u8],
+  ) -> BoxFuture<'a, Result<Box<dyn StoreScan + 'a>>> {
+    self.reference.scan(namespace, prefix)
+  }
+}
+
 struct FaultingStorage {
   reference: Box<dyn Storage>,
+  read_fault: ReadFault,
   script: Arc<Mutex<VecDeque<CommitFault>>>,
   reconcile_script: Arc<Mutex<VecDeque<ReconcileOutcome>>>,
   hooks: Arc<Mutex<VecDeque<Option<CommitHook>>>>,
@@ -582,6 +623,7 @@ impl StorageFactory for FaultingFactory {
       let reference = self.reference.open(requirements).await?;
       Ok(Box::new(FaultingStorage {
         reference,
+        read_fault: Arc::clone(&self.read_fault),
         script: Arc::clone(&self.script),
         reconcile_script: Arc::clone(&self.reconcile_script),
         hooks: Arc::clone(&self.hooks),
@@ -597,7 +639,16 @@ impl Storage for FaultingStorage {
   }
 
   fn snapshot<'a>(&'a self) -> BoxFuture<'a, Result<Box<dyn StoreSnapshot>>> {
-    self.reference.snapshot()
+    Box::pin(async move {
+      let reference = self.reference.snapshot().await?;
+      if self.read_fault.lock().unwrap().is_none() {
+        return Ok(reference);
+      }
+      Ok(Box::new(FaultingSnapshot {
+        reference,
+        read_fault: Arc::clone(&self.read_fault),
+      }) as Box<dyn StoreSnapshot>)
+    })
   }
 
   fn commit<'a>(&'a self, transaction: StoreTransaction) -> BoxFuture<'a, Result<CommitOutcome>> {
@@ -698,11 +749,6 @@ pub(crate) async fn open_context(
 
 pub(crate) fn node(value: u128) -> NodeId {
   NodeId::parse(&format!("node-{value:021}")).unwrap()
-}
-
-#[allow(dead_code)]
-pub(crate) fn transaction(value: u128) -> TransactionId {
-  TransactionId::parse(&format!("txn-{value:021}")).unwrap()
 }
 
 pub(crate) fn namespace(tag: &str) -> StoreNamespace {

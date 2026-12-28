@@ -35,8 +35,9 @@ use sched::{Schedule, TaskId, Timestamp};
 use tokio::sync::{Notify, mpsc};
 
 use crate::{
-  CommitOutcome, Error, ProviderErrorContext, ProviderErrorKind, Result, StoreExpectation,
-  StoreKey, StoreNamespace, StoreOperation, StoreValue, SubscriptionPredicate, TransactionId,
+  CommitOutcome, Error, ProviderErrorContext, ProviderErrorKind, ResourceChanged, ResourceName,
+  ResourceVersion, Result, StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreValue,
+  SubscriptionPredicate, TransactionId,
   api::Entropy,
   extension_registry::ExtensionRegistry,
   protocol::{
@@ -68,13 +69,45 @@ pub enum TriggerSourceKind {
   Event,
 }
 
+/// The committed change that matched an event trigger, not a snapshot
+/// of the resource at task execution time. The predicate sees the new
+/// labels (the retained labels for a deletion), so changing labels out
+/// of the selected set does not itself fire that selector.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TriggerResource {
+  name: ResourceName,
+  version: ResourceVersion,
+}
+
+impl TriggerResource {
+  /// The affected name, also available for a removed resource.
+  pub const fn name(&self) -> &ResourceName {
+    &self.name
+  }
+
+  /// The matched version. [`ResourceVersion::is_removal`] distinguishes
+  /// a deletion from a put, even after recreation under the same name.
+  pub const fn version(&self) -> &ResourceVersion {
+    &self.version
+  }
+
+  pub(crate) fn from_event(event: &ResourceChanged) -> Self {
+    Self {
+      name: event.resource().clone(),
+      version: event.version().clone(),
+    }
+  }
+}
+
 /// One trigger fired and admitted its target: emitted after the target
 /// task's admission succeeded, once per admitted run (a coalesced or
 /// skipped overlap never emits). Transient like every node event.
+/// Admission does not imply the task succeeded.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TriggerFired {
   trigger: String,
-  source: TriggerSourceKind,
+  task: crate::TaskId,
+  resource_change: Option<Arc<TriggerResource>>,
 }
 
 impl TriggerFired {
@@ -85,11 +118,29 @@ impl TriggerFired {
 
   /// What fired it.
   pub const fn source(&self) -> TriggerSourceKind {
-    self.source
+    if self.resource_change.is_some() {
+      TriggerSourceKind::Event
+    } else {
+      TriggerSourceKind::Time
+    }
   }
 
-  pub(crate) const fn new(trigger: String, source: TriggerSourceKind) -> Self {
-    Self { trigger, source }
+  /// The admitted local task. Use [`crate::Tasks::wait`] for its result.
+  pub const fn task(&self) -> &crate::TaskId {
+    &self.task
+  }
+
+  /// The same change delivered to the task, or `None` for a time trigger.
+  pub fn resource_change(&self) -> Option<&TriggerResource> {
+    self.resource_change.as_deref()
+  }
+
+  pub(crate) fn new(fire: TriggerFire, task: crate::TaskId) -> Self {
+    Self {
+      trigger: fire.trigger,
+      task,
+      resource_change: fire.resource_change,
+    }
   }
 }
 
@@ -140,11 +191,11 @@ pub(crate) enum TriggerSource {
 }
 
 /// One trigger fire enqueued for dispatch: the trigger that fired, the
-/// source kind that fired it, and the target task kind to admit.
+/// matching change (absent for time triggers), and the target to admit.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct TriggerFire {
   pub(crate) trigger: String,
-  pub(crate) source: TriggerSourceKind,
+  pub(crate) resource_change: Option<Arc<TriggerResource>>,
   pub(crate) target: QualifiedTag,
 }
 
@@ -768,7 +819,7 @@ impl TriggerState {
           if fires
             .try_send(TriggerFire {
               trigger: name.clone(),
-              source: TriggerSourceKind::Time,
+              resource_change: None,
               target: target.clone(),
             })
             .is_err()
@@ -1243,15 +1294,23 @@ mod tests {
     evaluate_pass(&store, &state).await.expect("pass");
 
     let now = timestamp_now();
-    let next = state.next_fire(now).expect("a pending window");
+    let missed = state.next_fire(now).expect("a pending window");
+    // A delayed dispatch across multiple windows skips the whole backlog.
+    let resumed = Timestamp::from_millisecond(missed.as_millisecond() + 3_000).unwrap();
+    assert!(state.fire_due(missed, resumed).is_empty());
+    assert!(rx.is_empty());
+    let next = state.next_fire(resumed).expect("next valid window");
+    assert_eq!(next.as_millisecond(), resumed.as_millisecond() + 1_000);
     // The dispatch round starts at the window it waited for (the engine
     // captures the dispatch start after sleeping); the callback enqueues
     // synchronously and returns an empty future.
     drop(state.fire_due(next, next));
     let fire = rx.try_recv().expect("the fire is enqueued");
     assert_eq!(fire.trigger, "every-second");
-    assert_eq!(fire.source, crate::TriggerSourceKind::Time);
+    assert!(fire.resource_change.is_none());
     assert_eq!(fire.target, target());
+    assert!(state.fire_due(next, next).is_empty());
+    assert!(rx.is_empty(), "only one admission request per window");
 
     remove_trigger_row(&store, &entropy, "every-second")
       .await

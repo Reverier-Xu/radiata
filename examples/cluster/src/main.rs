@@ -35,10 +35,25 @@ impl radiata::LoadBalancingPolicy for FirstMatch {
   }
 }
 
-/// Counts probe streams after their bodies have been consumed.
-#[derive(Debug)]
+/// Counts one stream at clean EOF, never on admission or an interrupted body.
+/// The probe discards the bytes and sends no application receipt.
+#[derive(Debug, Default)]
 struct ProbeConsumer {
-  delivered: Arc<std::sync::atomic::AtomicUsize>,
+  streams_consumed: std::sync::atomic::AtomicUsize,
+}
+
+impl ProbeConsumer {
+  fn register(extensions: &mut radiata::ExtensionRegistry) -> radiata::Result<Arc<Self>> {
+    let probe = Arc::new(Self::default());
+    extensions.register_protocol(
+      ProtocolDefinition::new(
+        ProtocolTag::parse(http::PROBE_PROTOCOL)?,
+        radiata::FeatureTag::SESSION_CORE,
+      ),
+      probe.clone(),
+    )?;
+    Ok(probe)
+  }
 }
 
 impl radiata::PacketConsumer for ProbeConsumer {
@@ -52,7 +67,7 @@ impl radiata::PacketConsumer for ProbeConsumer {
         let _ = chunk?;
       }
       self
-        .delivered
+        .streams_consumed
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
       Ok(())
     })
@@ -92,20 +107,8 @@ async fn main() {
 
   // The probe consumer must be registered before the node starts:
   // ExtensionRegistry is frozen at build time by design.
-  let probe_delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-  let probe = ProbeConsumer {
-    delivered: Arc::clone(&probe_delivered),
-  };
   let mut extensions = radiata::ExtensionRegistry::new();
-  extensions
-    .register_protocol(
-      ProtocolDefinition::new(
-        ProtocolTag::parse(http::PROBE_PROTOCOL).expect("static probe protocol tag"),
-        radiata::FeatureTag::SESSION_CORE,
-      ),
-      Arc::new(probe),
-    )
-    .expect("register probe protocol");
+  let probe = ProbeConsumer::register(&mut extensions).expect("register probe protocol");
   extensions
     .register_load_balancer(
       radiata::QualifiedTag::parse(http::FIRST_MATCH_BALANCER).unwrap(),
@@ -150,7 +153,7 @@ async fn main() {
   let state = Arc::new(http::AppState {
     node,
     node_id,
-    probe_delivered,
+    probe,
     started: std::time::Instant::now(),
   });
 

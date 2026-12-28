@@ -28,7 +28,7 @@ use tokio::{sync::mpsc, task::JoinSet};
 
 use super::task_effects::OperationDeps;
 use crate::{
-  CustomTaskSpec, LabelSet, NodeHandle, ResourceChanged, TaskId, TriggerFired, TriggerSourceKind,
+  CustomTaskSpec, NodeHandle, ResourceChanged, TaskId, TriggerFired, TriggerResource,
   node::{EventOptions, EventReceive},
   task::TaskTable,
   trigger::{self, TriggerFire},
@@ -137,6 +137,14 @@ async fn dispatch_event(
   deps: &Arc<OperationDeps>, tasks: &super::task_manager::TaskClient, handle: &NodeHandle,
   in_flight: &mut InFlight, event: &ResourceChanged,
 ) {
+  tracing::trace!(
+    node = %deps.planes().context.identity().node(),
+    resource = %event.resource(),
+    version = ?event.version(),
+    origin = ?event.origin(),
+    "trigger engine observed resource change"
+  );
+  let mut change = None;
   for (name, trigger) in deps.triggers().event_rows() {
     if trigger
       .predicate
@@ -149,11 +157,21 @@ async fn dispatch_event(
         in_flight,
         TriggerFire {
           trigger: name,
-          source: TriggerSourceKind::Event,
+          resource_change: Some(Arc::clone(
+            change.get_or_insert_with(|| Arc::new(TriggerResource::from_event(event))),
+          )),
           target: trigger.target,
         },
       )
       .await;
+    } else {
+      tracing::trace!(
+        node = %deps.planes().context.identity().node(),
+        trigger = %name,
+        resource = %event.resource(),
+        version = ?event.version(),
+        "resource change did not match trigger"
+      );
     }
   }
 }
@@ -168,25 +186,40 @@ async fn dispatch_fire(
 ) {
   if overlaps(in_flight, &fire.trigger, &tasks.observer.table) {
     tracing::debug!(
+      node = %deps.planes().context.identity().node(),
       trigger = %fire.trigger,
+      resource_change = ?fire.resource_change,
       "trigger fire skipped: the target is already in flight"
     );
     return;
   }
   match handle
     .tasks()
-    .submit(CustomTaskSpec::new(fire.target.clone(), LabelSet::new()))
+    .submit(CustomTaskSpec::triggered(
+      fire.target.clone(),
+      fire.resource_change.clone(),
+    ))
     .await
   {
     Ok(task) => {
       in_flight.insert(fire.trigger.clone(), task.id().clone());
+      tracing::debug!(
+        node = %deps.planes().context.identity().node(),
+        trigger = %fire.trigger,
+        resource_change = ?fire.resource_change,
+        task = %task.id(),
+        "trigger target admitted"
+      );
       deps
         .events()
-        .emit(TriggerFired::new(fire.trigger, fire.source));
+        .emit(TriggerFired::new(fire, task.id().clone()));
     }
     Err(error) => {
       tracing::warn!(
+        node = %deps.planes().context.identity().node(),
         trigger = %fire.trigger,
+        target = %fire.target,
+        resource_change = ?fire.resource_change,
         kind = ?error.kind(),
         "trigger target admission failed"
       );

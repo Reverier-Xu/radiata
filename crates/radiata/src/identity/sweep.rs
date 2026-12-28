@@ -336,13 +336,22 @@ async fn collect_row(
   drop(snapshot);
   let transaction =
     store.prepare_core_verb_transaction(TransactionId::generate(entropy)?, revision, operations)?;
-  if let CommitOutcome::Committed(_) = store.commit(transaction).await? {
-    if retired_binding {
-      store.note_local_write_tag(IDENTITY_BINDING_NAMESPACE);
-    }
-    return Ok(true);
+  let verdict = match store.commit(transaction).await {
+    Ok(CommitOutcome::Conflict | CommitOutcome::Aborted) => return Ok(false),
+    Ok(outcome) => crate::provider::commit_verdict(outcome, "checkpoint collection"),
+    Err(error) => Err(error),
+  };
+  // A possibly retired binding needs a trust rescan even if the next
+  // sweep finds no tombstone. Only a confirmed commit counts as collected.
+  if retired_binding
+    && (verdict.is_ok()
+      || verdict
+        .as_ref()
+        .is_err_and(|error| error.kind() == crate::ErrorKind::CommitUnknown))
+  {
+    store.note_local_write_tag(IDENTITY_BINDING_NAMESPACE);
   }
-  Ok(false)
+  verdict.map(|_| true)
 }
 
 /// The declared binding retirement for one collected row: the
@@ -709,6 +718,73 @@ mod tests {
       !is_cleaned(store, &collected).await.unwrap(),
       "the declared row is collected"
     );
+  }
+
+  #[tokio::test]
+  async fn collect_checkpoint_watermark_distinguishes_unknown_from_rejection() {
+    use crate::{
+      ErrorKind, ReconcileOutcome,
+      identity::testing::{CommitFault, FaultingFactory, RETENTION},
+    };
+
+    for fault in [
+      CommitFault::PureConflict,
+      CommitFault::PureAborted,
+      CommitFault::UnknownApplied,
+      CommitFault::UnknownNotApplied,
+    ] {
+      let (reference, factory) = fresh_reference();
+      let keys = ScriptedKeys::full();
+      let entropy = Arc::new(SequenceEntropy::default());
+      let context = open_context(&factory, &keys, &entropy).await.unwrap();
+      let entropy = entropy.as_ref();
+      ensure_self_binding(&context, entropy).await.unwrap();
+      let subject = node(9_540);
+      let key = scripted_public_key(9_541);
+      adopt_binding(context.store(), entropy, &subject, &key)
+        .await
+        .unwrap();
+      let tombstone = stamped_tombstone(&context, &keys, &subject, &key, 1_000).await;
+      persist_cleanup_record(context.store(), entropy, &tombstone)
+        .await
+        .unwrap();
+      drop(context);
+
+      let faults = FaultingFactory::new(&reference, vec![fault]);
+      let store = MetadataStore::open(&faults.as_factory(), RETENTION)
+        .await
+        .unwrap();
+      let epoch = store.register_epoch();
+      let result = collect_checkpoint_watermark(&store, entropy, 5_000).await;
+      assert_eq!(faults.committed_ops().len(), 1);
+      let applied = fault == CommitFault::UnknownApplied;
+      if matches!(fault, CommitFault::PureConflict | CommitFault::PureAborted) {
+        assert_eq!(result.unwrap(), 0);
+        assert_eq!(store.register_epoch(), epoch);
+      } else {
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::CommitUnknown);
+        let outcome = store.reconcile().await.unwrap();
+        let changes = store.dirty_namespaces_since(epoch);
+        let bindings = families::namespace(IDENTITY_BINDING_NAMESPACE).unwrap();
+        assert!(changes.namespaces.contains(&bindings));
+        assert!(!changes.untracked);
+        if applied {
+          assert!(matches!(outcome, ReconcileOutcome::Committed(_)));
+        } else {
+          assert_eq!(outcome, ReconcileOutcome::Aborted);
+        }
+      }
+      assert_eq!(is_cleaned(&store, &subject).await.unwrap(), !applied);
+      let bindings = crate::identity::trust::store::trusted_bindings(&store)
+        .await
+        .unwrap();
+      assert_eq!(bindings.get(&subject), (!applied).then_some(&key));
+      let collected = collect_checkpoint_watermark(&store, entropy, 5_000)
+        .await
+        .unwrap();
+      assert_eq!(collected, usize::from(!applied));
+      assert_eq!(faults.committed_ops().len(), 1 + collected);
+    }
   }
 
   #[tokio::test]

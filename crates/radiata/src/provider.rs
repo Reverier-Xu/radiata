@@ -807,8 +807,8 @@ pub trait StorageFactory: fmt::Debug + Send + Sync + 'static {
 ///   conditional expectation including `ForgetReceipt`'s digest expectation
 ///   ([`CommitOutcome::Conflict`] on the first miss). Only then do the changes
 ///   apply atomically, the revision advances by exactly one, and the receipt
-///   persists under the transaction's own identity, so a retry of the same id
-///   and digest replays to the same receipt.
+///   persists under the transaction's own identity. While that receipt is
+///   retained, a retry of the same id and digest replays to the same receipt.
 /// - **Unknown outcomes.** An adapter that cannot decide whether a commit
 ///   applied (a crash or an indeterminate backend answer) must return
 ///   [`CommitOutcome::Unknown`] carrying the exact transaction identity it was
@@ -827,8 +827,10 @@ pub trait StorageFactory: fmt::Debug + Send + Sync + 'static {
 ///   exactly three ways: [`ReconcileOutcome::Committed`] when a receipt exists
 ///   for the id with the exact digest, [`ReconcileOutcome::DigestConflict`]
 ///   when the id exists with a different digest, and
-///   [`ReconcileOutcome::Aborted`] when no receipt exists (the transaction
-///   never applied; a fresh prepare may retry it).
+///   [`ReconcileOutcome::Aborted`] when no receipt exists. After
+///   [`StoreOperation::ForgetReceipt`], even a committed transaction can return
+///   `Aborted`. Receipt absence alone does not prove the transaction never
+///   applied or that retrying it is safe.
 pub trait Storage: fmt::Debug + Send + Sync + 'static {
   fn capabilities(&self) -> StoreCapabilities;
 

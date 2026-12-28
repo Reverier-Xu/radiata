@@ -170,10 +170,17 @@ impl ExtensionRegistry {
     Ok(self)
   }
 
-  /// The node-local crypto registry shared by identity, handshake, and
-  /// record verification.
+  /// A shared handle to the crypto registrations. [`crate::NodeBuilder::start`]
+  /// snapshots both algorithm maps after installing defaults and before
+  /// validating the identity algorithm. Later registrations through a
+  /// retained handle do not affect the running node.
   pub fn crypto_registry(&self) -> CryptoRegistry {
     self.crypto.clone()
+  }
+
+  pub(crate) fn snapshot_crypto(&mut self) -> Result<()> {
+    self.crypto = self.crypto.snapshot()?;
+    Ok(())
   }
 
   /// Registers one caller-defined feature: the definition's
@@ -672,7 +679,7 @@ mod tests {
     let parsed = FeatureTag::parse(session.as_str()).unwrap();
     assert_eq!(session, parsed);
     assert!(registry.feature_digest(&session).is_some());
-    let builtin = FeatureDefinition::new(session, Digest::from_bytes([7; 32])).unwrap();
+    let builtin = FeatureDefinition::new(session, Digest::from_bytes([7; 32]));
     let refused = registry.register_feature(builtin).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::InvalidInput);
   }

@@ -73,7 +73,6 @@ pub(crate) fn families() -> impl Iterator<Item = &'static MetadataFamily> {
     crate::membership::FAMILIES,
     crate::resource::store::FAMILIES,
     crate::resource::feed::FAMILIES,
-    crate::routing::trace::FAMILIES,
     crate::trigger::FAMILIES,
     crate::storage::pending::FAMILIES,
     crate::storage::receipt::FAMILIES,
@@ -125,8 +124,6 @@ mod catalog {
     Node,
     /// Generic named resource registers.
     Resource,
-    /// Bounded route-trace metadata.
-    Route,
     /// Storage-internal pending transactions and receipts.
     Receipt,
     /// The store's logical schema version.
@@ -187,7 +184,7 @@ mod catalog {
   #[derive(Clone, Copy, Debug, Eq, PartialEq)]
   pub(crate) enum FamilyCleanup {
     /// Wiped whole by a leave's domain wipe (the member-visible families
-    /// of the old identity, node descriptors, resources, and traces).
+    /// of the old identity, node descriptors, and resources).
     LeaveWipe,
     /// Collected by the checkpoint GC watermark sweep once the record's
     /// signed removal stamp passes the watermark (the leave and cleanup
@@ -414,7 +411,6 @@ mod catalog {
       membership::NODE_DESCRIPTOR_NAMESPACE,
       protocol::tag::CATEGORY_METADATA,
       resource::{feed::RESOURCE_CHANGE_FEED_NAMESPACE, store::RESOURCE_RECORD_NAMESPACE},
-      routing::trace::TRACE_NAMESPACE,
       storage::{
         families::*, migration::SCHEMA_NAMESPACE, pending::PENDING_NAMESPACE,
         receipt::INTERNAL_NAMESPACE,
@@ -448,7 +444,6 @@ mod catalog {
         MetadataDomain::Custody,
         MetadataDomain::Node,
         MetadataDomain::Resource,
-        MetadataDomain::Route,
         MetadataDomain::Receipt,
         MetadataDomain::Schema,
       ] {
@@ -582,53 +577,37 @@ mod catalog {
     /// contest the helpers can enforce.
     #[test]
     fn family_policies_resolve_and_declare_the_enforced_contests() {
-      for tag in [
-        LOCAL_IDENTITY_NAMESPACE,
-        IDENTITY_BINDING_NAMESPACE,
-        CREDENTIAL_USE_NAMESPACE,
-        MERGE_GRANT_NAMESPACE,
-        REVOCATION_NAMESPACE,
-        LEAVE_NAMESPACE,
-        CLEANUP_NAMESPACE,
-        CHECKPOINT_NAMESPACE,
-        KEY_CREATION_INTENT_NAMESPACE,
-        KEY_DELETION_INTENT_NAMESPACE,
-        KEY_DELETED_NAMESPACE,
-        KEY_SEED_NAMESPACE,
-        NODE_DESCRIPTOR_NAMESPACE,
-        RESOURCE_RECORD_NAMESPACE,
-        RESOURCE_CHANGE_FEED_NAMESPACE,
-        TRACE_NAMESPACE,
-        TRIGGER_NAMESPACE,
-        PENDING_NAMESPACE,
-        INTERNAL_NAMESPACE,
-        SCHEMA_NAMESPACE,
-      ] {
+      use FamilyContest::{CanonicalWinner, GuardedSingleRecord, MonotoneMax};
+
+      let expected = [
+        (LOCAL_IDENTITY_NAMESPACE, GuardedSingleRecord),
+        (IDENTITY_BINDING_NAMESPACE, GuardedSingleRecord),
+        (CREDENTIAL_USE_NAMESPACE, GuardedSingleRecord),
+        (MERGE_GRANT_NAMESPACE, GuardedSingleRecord),
+        (REVOCATION_NAMESPACE, CanonicalWinner),
+        (LEAVE_NAMESPACE, GuardedSingleRecord),
+        (CLEANUP_NAMESPACE, CanonicalWinner),
+        (CHECKPOINT_NAMESPACE, MonotoneMax),
+        (KEY_CREATION_INTENT_NAMESPACE, GuardedSingleRecord),
+        (KEY_DELETION_INTENT_NAMESPACE, GuardedSingleRecord),
+        (KEY_DELETED_NAMESPACE, GuardedSingleRecord),
+        (KEY_SEED_NAMESPACE, GuardedSingleRecord),
+        (NODE_DESCRIPTOR_NAMESPACE, MonotoneMax),
+        (RESOURCE_RECORD_NAMESPACE, MonotoneMax),
+        (RESOURCE_CHANGE_FEED_NAMESPACE, MonotoneMax),
+        (TRIGGER_NAMESPACE, GuardedSingleRecord),
+        (PENDING_NAMESPACE, GuardedSingleRecord),
+        (INTERNAL_NAMESPACE, GuardedSingleRecord),
+        (SCHEMA_NAMESPACE, GuardedSingleRecord),
+      ];
+      assert_eq!(expected.len(), families().count());
+      for (tag, contest) in expected {
         let namespace = StoreNamespace::new(QualifiedTag::parse(tag).unwrap());
-        let policy = family_policy(&namespace).unwrap();
-        assert_eq!(policy, family_policy(&namespace).unwrap(), "{tag}");
-        // The canonical-winner contest is exactly the convergent
-        // terminal-record families; the guarded contest covers every
-        // single-record install; everything else is the checkpoint's and
-        // the registers' monotone maxima.
-        match policy.contest() {
-          FamilyContest::CanonicalWinner => {
-            assert!(
-              tag == CLEANUP_NAMESPACE || tag == REVOCATION_NAMESPACE,
-              "unexpected canonical-winner family {tag}"
-            );
-          }
-          FamilyContest::MonotoneMax => {
-            assert!(
-              tag == CHECKPOINT_NAMESPACE
-                || tag == NODE_DESCRIPTOR_NAMESPACE
-                || tag == RESOURCE_RECORD_NAMESPACE
-                || tag == RESOURCE_CHANGE_FEED_NAMESPACE,
-              "unexpected monotone-max family {tag}"
-            );
-          }
-          FamilyContest::GuardedSingleRecord => {}
-        }
+        assert_eq!(
+          family_policy(&namespace).unwrap().contest(),
+          contest,
+          "{tag}"
+        );
       }
       let absent = format!("{}-not-a-family", LOCAL_IDENTITY_NAMESPACE);
       let absent_namespace = StoreNamespace::new(QualifiedTag::parse(&absent).unwrap());

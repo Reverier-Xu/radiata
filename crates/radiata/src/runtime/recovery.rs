@@ -18,6 +18,7 @@ use tracing::debug;
 use super::{
   dial::dial_member,
   supervisor::{Supervisor, TickState},
+  task_effects::{kick_self_descriptor_publication, track_connection_task},
 };
 use crate::{
   DialObservation, Endpoint, Error, MemberStatus, NodeId, Result, SessionChanged, StoreRevision,
@@ -177,7 +178,6 @@ async fn recovery_pass(state: &TickState) {
   if let Err(error) = state.recovery_tick().await {
     tracing::warn!(kind = ?error.kind(), "recovery tick failed");
   }
-  state.trace_retention_sweep().await;
   state.resource_removal_sweep().await;
   state.receipt_retention_sweep().await;
   state.collected_tombstone_sweep().await;
@@ -620,6 +620,7 @@ pub(super) fn spawn_member_dial(
     }
   };
   let permit = DialPermit::acquire(pending);
+  let operations = Arc::clone(&state.operations);
   let driver = state.driver().clone();
   let sessions = state.sessions().clone();
   let packet = state.packet().clone();
@@ -632,8 +633,12 @@ pub(super) fn spawn_member_dial(
   // from. Strictly observational: the dial path itself never branches
   // on it.
   let selector = state.endpoint_selector().clone();
-  let dial = tokio::spawn(async move {
+  track_connection_task(state.connection_tasks(), async move {
     let _slot = permit;
+    // Shutdown can win between tick dispatch and this task's first poll.
+    if shutdown.has_changed().unwrap_or(true) {
+      return;
+    }
     let started = Instant::now();
     let result = dial_member(
       transport,
@@ -657,16 +662,11 @@ pub(super) fn spawn_member_dial(
     );
     if let Err(error) = result {
       report(&peer, &error);
+    } else {
+      // A restart can interrupt the original join's publication.
+      kick_self_descriptor_publication(&operations);
     }
   });
-  // The dial's JoinHandle joins the tracked connection-task set the
-  // recovery tick reaps (finished handles) and the shutdown path drains
-  // inside its bounded cooperative window, aborting only the stragglers:
-  // an in-flight dial is owned and torn down with
-  // the node.
-  if let Ok(mut handles) = state.connection_tasks().lock() {
-    handles.push(dial);
-  }
 }
 
 /// The recovery plane's failure diagnostics for the shared dial
@@ -736,7 +736,9 @@ mod tests {
 
   use tokio::sync::watch;
 
-  use super::{DialPermit, recovery_pass, run_recovery_worker_with_schedule};
+  use super::{
+    DialClass, DialPermit, recovery_pass, run_recovery_worker_with_schedule, spawn_member_dial,
+  };
   use crate::{
     BoxFuture, Endpoint, NodeConfig,
     membership::recovery::{RecoveryController, RecoveryPolicy},
@@ -745,8 +747,8 @@ mod tests {
       StoreRequirements, StoreSnapshot, StoreTransaction,
     },
     runtime::supervisor::test_support::{
-      insert_live_session, install_member, member_id, member_key, refusing_peer, silent_peer,
-      supervisor_over,
+      insert_live_session, install_member, member_id, member_key, reference_and_config,
+      refusing_peer, silent_peer, supervisor_over,
     },
   };
 
@@ -1203,6 +1205,54 @@ mod tests {
     .await
     .unwrap();
     (client, connection_tasks, attempts)
+  }
+
+  #[tokio::test]
+  async fn untrackable_member_dial_releases_its_slot_without_spawning() {
+    let (factory, config) = reference_and_config();
+    let (supervisor, ..) = supervisor_over(factory, config).await;
+    let ticks = supervisor.tick_state().unwrap();
+    let registry = Arc::clone(ticks.connection_tasks());
+    std::thread::spawn(move || {
+      let _guard = registry.lock().unwrap();
+      panic!("poison the connection tasks");
+    })
+    .join()
+    .unwrap_err();
+
+    spawn_member_dial(
+      &ticks,
+      Arc::clone(&ticks.recovery_pending),
+      member_id(101),
+      endpoint(443),
+      DialClass::Recovery,
+      |_, _| panic!("untracked dial ran"),
+    );
+    // No yield: even an aborted spawned task would still hold its permit.
+    assert_eq!(ticks.recovery_pending.load(Ordering::Relaxed), 0);
+  }
+
+  #[tokio::test]
+  async fn shutdown_between_member_dial_dispatch_and_first_poll_prevents_connect() {
+    let (factory, config) = reference_and_config();
+    let (supervisor, ..) = supervisor_over(factory, config).await;
+    let ticks = supervisor.tick_state().unwrap();
+    let (port, accepted, holder) = silent_peer().await;
+    spawn_member_dial(
+      &ticks,
+      Arc::clone(&ticks.recovery_pending),
+      member_id(101),
+      Endpoint::parse(&format!("wss://127.0.0.1:{port}")).unwrap(),
+      DialClass::Recovery,
+      |_, _| panic!("dial ran after shutdown"),
+    );
+    assert_eq!(ticks.recovery_pending.load(Ordering::Relaxed), 1);
+    ticks.operations.planes().shutdown.send(()).unwrap();
+    let dial = ticks.connection_tasks().lock().unwrap().pop().unwrap();
+    dial.await.unwrap();
+    assert_eq!(ticks.recovery_pending.load(Ordering::Relaxed), 0);
+    assert_eq!(accepted.load(Ordering::Relaxed), 0);
+    holder.abort();
   }
 
   /// A recovery dial is a spawned task whose

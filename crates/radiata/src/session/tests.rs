@@ -131,17 +131,18 @@ async fn listen(
   let driver = node.driver.clone();
   let task = tokio::spawn(async move {
     let (tcp, _) = listener.accept().await.unwrap();
-    let hint = if with_hint {
-      driver.merge_hint().unwrap()
-    } else {
-      None
-    };
     let mut connection = Connection::accept_tls_ws(
       tcp,
       config,
       connection_frame_rules().unwrap(),
       TransportAdmission::PeerAddressed,
-      hint.as_ref(),
+      || {
+        if with_hint {
+          driver.merge_hint().unwrap()
+        } else {
+          None
+        }
+      },
     )
     .await
     .unwrap();
@@ -450,8 +451,8 @@ async fn session_member_reconnect_preserves_exact_feature_selection() {
 
 // ---- restricted-offer feature intersection evidence ----
 
-/// The prior offer: the four built-ins other than routed delivery, with
-/// the mandatory session features required.
+/// The prior offer omits routed delivery and link state, with only the
+/// mandatory session features required.
 fn prior_offer() -> FeatureOffer {
   prior_family_offer(None)
 }

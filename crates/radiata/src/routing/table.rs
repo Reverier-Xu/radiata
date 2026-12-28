@@ -1,7 +1,6 @@
 //! The node-local route table: bounded in-memory trace
 //! metadata only: identity, selected node, progress, terminal state.
-//! Never payload bytes, no durability claim; the durable twin lives in
-//! [`crate::routing::trace`].
+//! Never payload bytes, no durability claim.
 
 use std::{
   collections::BTreeMap,
@@ -10,7 +9,7 @@ use std::{
 
 use crate::{
   Error, ErrorKind, Result, TraceId,
-  packet::{RouteRecord, RouteState},
+  packet::{RouteRecord, RouteState, RouteStatusView},
 };
 
 /// The shared node-local route table: bounded in-memory trace metadata
@@ -18,6 +17,24 @@ use crate::{
 /// bytes, no durability claim). Routing-domain state: session framing
 /// only borrows it while demultiplexing frames.
 pub(crate) type RouteTable = Arc<Mutex<BTreeMap<TraceId, RouteRecord>>>;
+
+fn is_terminal(record: &RouteRecord) -> bool {
+  matches!(record.state, RouteState::Delivered | RouteState::Failed(_))
+}
+
+/// After the last writer exits, fail only records left without an owner.
+/// Return the transitions so observers run outside the table lock.
+pub(crate) fn shutdown_routes(routes: &RouteTable) -> Vec<RouteStatusView> {
+  let mut table = routes
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  let mut changed = Vec::new();
+  for record in table.values_mut().filter(|record| !is_terminal(record)) {
+    record.update(RouteState::Failed(ErrorKind::ShuttingDown));
+    changed.push(record.view());
+  }
+  changed
+}
 
 /// Inserts one route record under the configured capacity, evicting the
 /// oldest terminal record when full. Active records are never evicted.
@@ -50,7 +67,7 @@ fn insert_locked(
   } else if table.len() >= capacity {
     let oldest = table
       .iter()
-      .filter(|(_, entry)| matches!(entry.state, RouteState::Delivered | RouteState::Failed(_)))
+      .filter(|(_, entry)| is_terminal(entry))
       .min_by_key(|(_, entry)| entry.updated_at)
       .map(|(trace_id, _)| trace_id.clone());
     match oldest {
@@ -76,6 +93,19 @@ pub(crate) fn update_route<T>(
     return None;
   }
   Some(update(record))
+}
+
+/// A rejected inbound reply can share a trace with our outbound stream.
+/// Only record the rejection if no route already owns that trace, including
+/// a delivered one. Check and insert under the same lock.
+pub(crate) fn record_unsupported_open(routes: &RouteTable, capacity: usize, trace_id: &TraceId) {
+  if let Ok(mut table) = routes.lock()
+    && !table.contains_key(trace_id)
+  {
+    let mut record = RouteRecord::failing(trace_id.clone());
+    record.update(RouteState::Failed(ErrorKind::Unsupported));
+    let _ = insert_locked(&mut table, capacity, record);
+  }
 }
 
 /// Records one bounded terminal route failure: an already-tracked route

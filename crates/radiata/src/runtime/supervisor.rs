@@ -44,7 +44,6 @@ use crate::{
   routing::{
     RouteTable,
     outbound::{PumpTracking, run_outbound},
-    trace::{TraceSink, terminate_stale},
   },
   runtime::{Control, LeaveSignal, LifecycleSnapshot, RuntimeClient},
   session::{
@@ -391,21 +390,20 @@ pub(crate) async fn spawn_runtime(
     clock: Arc::new(HostWallClock),
     operations: Arc::clone(&operations),
     leave_signal,
-  })?;
+  });
   dependencies.task_manager = Some(task_manager);
   dependencies.tasks = Some(task_client.clone());
-  let task_client_for_engine = task_client.clone();
   let client = RuntimeClient::new(
     control_tx,
-    state_rx.clone(),
-    routes.clone(),
+    state_rx,
+    routes,
     packet_tx.clone(),
     Some(task_client.clone()),
   );
   // The trigger dispatch engine: one long-lived task over the fire queue
   // and the live change stream, exiting on the incarnation's shutdown
   // signal. Its reconciler contexts ride an ordinary public node handle
-  // over the internal engine client: no node-command sender, so holding
+  // over the internal engine client: a weak node-command sender, so holding
   // it never delays the last-handle-drop shutdown detection. The handle
   // joins the tracked task set the shutdown path drains and awaits, so
   // the engine's captures (the operation planes, the store) release
@@ -416,12 +414,7 @@ pub(crate) async fn spawn_runtime(
     operations,
     task_client,
     NodeHandle::new(
-      RuntimeClient::internal_engine_client(
-        state_rx,
-        routes,
-        packet_tx.clone(),
-        task_client_for_engine,
-      ),
+      client.internal_engine_client(),
       dependencies.entropy.clone(),
       dependencies.extensions.clone(),
       dependencies.events.clone(),
@@ -527,7 +520,6 @@ async fn supervise(
       return;
     }
   };
-  terminate_stale_traces(&supervisor).await;
   match spawn_tick_workers(&supervisor) {
     Ok(workers) => supervisor.tick_workers = workers,
     Err(error) => {
@@ -584,26 +576,9 @@ fn announce_running(lifecycle: &mut LifecyclePublisher, ready: oneshot::Sender<(
   ready.send(()).is_ok()
 }
 
-/// Terminates any trace record still non-terminal from a previous
-/// incarnation: a restart never continues a body, so a record the previous
-/// process left open terminates explicitly here. A failure is diagnosed and
-/// startup continues: a stale record must never keep a node from running.
-async fn terminate_stale_traces(supervisor: &Supervisor) {
-  if let Some(context) = supervisor.dependencies.context.as_ref()
-    && let Err(error) = terminate_stale(
-      context.store(),
-      supervisor.dependencies.entropy.as_ref(),
-      &HostWallClock,
-    )
-    .await
-  {
-    tracing::warn!(kind = ?error.kind(), "stale trace termination failed");
-  }
-}
-
 /// Spawns the periodic planes OFF the select loop:
 /// one long-lived recovery-observation worker (recovery tick plus the
-/// four retention sweeps), one degree-maintenance worker, and one
+/// three retention sweeps), one degree-maintenance worker, and one
 /// trigger-evaluation worker, each owning its own `sched` cadence, so
 /// slow storage or a slow policy never parks control-plane reads and
 /// packet admission behind a tick. Bounded accounting: exactly three
@@ -658,7 +633,6 @@ async fn run_control_loop(
   // command channel from being polled forever.
   let mut packet_permit: Option<OwnedSemaphorePermit> = None;
   let (pump_tx, mut pump_rx) = mpsc::channel::<PumpHandoff>(PUMP_HANDOFF_CAPACITY);
-  let mut pump_open = true;
   let mut packets_open = true;
   // The leave plane's signal: the success tears down with the
   // active-leave reason, and a failure after the leave's teardown began
@@ -712,13 +686,7 @@ async fn run_control_loop(
           packet_permit = Some(permit);
         }
       }
-      handoff = pump_rx.recv(), if pump_open => {
-        let Some(handoff) = handoff else {
-          pump_open = false;
-          continue;
-        };
-        pump_outbound(supervisor, tasks, handoff);
-      }
+      Some(handoff) = pump_rx.recv() => pump_outbound(supervisor, tasks, handoff),
       finished = tasks.join_next(), if !tasks.is_empty() => reap_packet_task(finished),
       signal = leave_signal.recv(), if leave_signals_open => {
         match signal {
@@ -840,9 +808,7 @@ fn admit_packet(
   };
   let admission = admission.clone();
   let pump = pump_tx.clone();
-  // The packet context is cloned per admission for the local delivery leg;
-  // the trace sink it carries holds the identity context only weakly, so
-  // the clone never outlives the shutdown path's storage drain.
+  // The packet context is cloned per admission for the local delivery leg.
   let packet = Arc::clone(&supervisor.packet);
   tasks.spawn(async move {
     // The permit is the admission slot and lives as long as the resolution
@@ -899,20 +865,7 @@ fn pump_outbound(supervisor: &Supervisor, tasks: &mut JoinSet<()>, handoff: Pump
     request,
     route,
   } = handoff;
-  // Core-internal control traffic stays out of the durable trace store
-  // (its volume is a runtime implementation detail, not caller evidence),
-  // so the pump holds no sink for it, and the record flag carries the same
-  // exclusion to the read loop's late-failure revision path.
-  let trace = if request.internal {
-    None
-  } else {
-    Some(supervisor.trace_sink.clone())
-  };
-  let tracking = PumpTracking {
-    routes,
-    events,
-    trace,
-  };
+  let tracking = PumpTracking { routes, events };
   tasks.spawn(run_outbound(leg, local, request, Some(tracking), route));
 }
 
@@ -956,11 +909,6 @@ pub(super) struct Supervisor {
   // aborted and awaited by `into_dependencies`, a fixed two-handle
   // population, never one task per tick.
   pub(super) tick_workers: Vec<tokio::task::JoinHandle<()>>,
-  pub(super) trace_sink: TraceSink,
-  // Approximate live durable trace-record population, shared with the
-  // sink (incremented per successful persistence) and decremented by the
-  // retention sweep's removals; zero means sweeps can stay skipped.
-  pub(super) trace_records: Arc<AtomicUsize>,
 }
 
 /// The periodic planes' shared state: everything the recovery-observation
@@ -989,10 +937,6 @@ pub(super) struct TickState {
   /// exits cooperatively; the abort in `into_dependencies` is the
   /// backstop for a mid-tick stall.
   pub(super) shutdown: watch::Receiver<()>,
-  /// The approximate live durable trace-record population the trace
-  /// retention sweep decrements (the same counter the observability
-  /// view reads).
-  pub(super) trace_records: Arc<AtomicUsize>,
   /// In-flight recovery dials: bounds the isolated node's dial fan-out
   /// (the counter bounds in-flight dials, not lifetime volume).
   pub(super) recovery_pending: Arc<AtomicUsize>,
@@ -1093,24 +1037,12 @@ fn session_packet_context(
   context: &Arc<LocalIdentityContext>, dependencies: &RuntimeDependencies,
   packet_tx: mpsc::Sender<OutboundRequest>, policy: SessionPolicy,
   authorization: AuthorizationBoundary,
-) -> Result<SessionPacketContext> {
+) -> SessionPacketContext {
   // The effective route policy tag was resolved in the registration
   // channel (the node builder) and ships with the dependencies.
   let route_policy = dependencies.route_policy.clone();
-  let trace_metadata_active = dependencies.config.trace_metadata_limits().active();
-  // The durable trace sink is born with the packet context it serves (one
-  // construction site): the origin pump's terminal facts and the read
-  // loop's late-failure revisions share one bounded queue and one
-  // live-record counter with the retention sweep and the observability
-  // view.
-  let trace_records = Arc::new(AtomicUsize::new(0));
-  let trace_sink = TraceSink::new(
-    Arc::clone(context),
-    dependencies.entropy.clone(),
-    Arc::new(HostWallClock),
-    Arc::clone(&trace_records),
-  );
-  Ok(SessionPacketContext::new(
+  let route_capacity = dependencies.config.route_capacity();
+  SessionPacketContext::new(
     context.identity().node().clone(),
     dependencies.extensions.clone(),
     policy,
@@ -1122,17 +1054,13 @@ fn session_packet_context(
     RoutingPlaneContext::new(
       route_policy,
       dependencies.routes.clone(),
-      Some(trace_sink),
-      // One configured bound for both in-memory route populations: the
-      // forwarding table and the terminal route records share the trace
-      // metadata budget the route table derives its capacity from.
-      trace_metadata_active,
-      trace_metadata_active,
+      route_capacity,
+      route_capacity,
       dependencies.config.relay_hop_deadline(),
     ),
     CONTROL_CBOR_LIMITS,
     authorization,
-  ))
+  )
 }
 
 /// Builds the node-shared operation handles: the session driver (one
@@ -1155,7 +1083,7 @@ pub(super) fn operation_deps(
     packet_tx,
     policy,
     authorization,
-  )?);
+  ));
   let driver = SessionDriver::new(
     Arc::clone(&context),
     context.keys().clone(),
@@ -1197,16 +1125,7 @@ impl Supervisor {
     let packet = Arc::clone(&planes.packet);
     let exclusion_cache = Arc::clone(&planes.exclusion_cache);
     let published_endpoints = Arc::clone(&planes.published_endpoints);
-    let route_capacity = dependencies.config.trace_metadata_limits().active();
-    // The durable trace sink was constructed with the packet context (one
-    // construction site) and is read back here: the origin pump's terminal
-    // facts, the read loop's late-failure revisions, the retention sweep,
-    // and the observability view all share the one bounded instance and
-    // its live-record counter.
-    let Some(trace_sink) = packet.trace_sink().cloned() else {
-      return Err(Box::new((Error::internal("trace sink"), dependencies)));
-    };
-    let trace_records = trace_sink.live_records().clone();
+    let route_capacity = dependencies.config.route_capacity();
     let sync_context = Arc::clone(&context);
     // The membership sync protocol was registered by `spawn_runtime`
     // before the runtime was marked ready.
@@ -1221,6 +1140,7 @@ impl Supervisor {
       dependencies.events.clone(),
       dependencies.member_revision.clone(),
       dependencies.reconcile.clone(),
+      Arc::clone(&packet),
     ));
     let recovery = Arc::clone(&operations.planes().recovery);
     Ok(Self {
@@ -1231,8 +1151,6 @@ impl Supervisor {
       exclusion_cache,
       sync_driver,
       tick_workers: Vec::new(),
-      trace_sink,
-      trace_records,
     })
   }
 
@@ -1252,7 +1170,6 @@ impl Supervisor {
       operations,
       extensions: Arc::clone(&self.dependencies.extensions),
       events: Arc::clone(&self.dependencies.events),
-      trace_records: Arc::clone(&self.trace_records),
       tasks: self.dependencies.tasks.clone(),
       recovery_pending: Arc::new(AtomicUsize::new(0)),
       maintenance_pending: Arc::new(AtomicUsize::new(0)),
@@ -1886,7 +1803,6 @@ mod admission_loop_tests {
       protocol: crate::ProtocolTag::parse("radiata.woooo.tech/protocols/admission-probe").unwrap(),
       metadata: crate::StreamMetadata::new(),
       body: Box::pin(StaticBody::new(Arc::from(&b"probe"[..]))),
-      internal: false,
       ack_notify,
     };
     (request, ack)
@@ -1898,6 +1814,7 @@ mod admission_loop_tests {
     control: mpsc::Sender<Control>,
     packet: mpsc::Sender<OutboundRequest>,
     routes: crate::routing::RouteTable,
+    events: Arc<crate::node::EventHub>,
     sessions: crate::session::stream::SessionTable,
     entropy: Arc<dyn crate::api::Entropy>,
     calls: Arc<AtomicUsize>,
@@ -1935,6 +1852,7 @@ mod admission_loop_tests {
     )
     .await;
     let routes = dependencies.routes.clone();
+    let events = Arc::clone(&dependencies.events);
     // The signal's sender is the one the leave effect itself holds, so the
     // test drives the loop's arm through the production channel.
     let leave = dependencies
@@ -1963,6 +1881,7 @@ mod admission_loop_tests {
       control: control_tx,
       packet: packet_tx,
       routes,
+      events,
       sessions,
       entropy,
       calls,
@@ -2106,6 +2025,72 @@ mod admission_loop_tests {
     // (c) Shutdown still completes: the wedged admission task is part of
     // the control loop's task set and is torn down with it.
     pending.shutdown().await;
+  }
+
+  #[tokio::test]
+  async fn shutdown_finishes_only_abandoned_handoffs_and_interrupted_pumps() {
+    use futures_util::StreamExt;
+
+    use crate::{
+      ErrorKind, EventOptions, EventReceive, RouteChanged, RouteState,
+      packet::RouteRecord,
+      routing::{forward::PendingAck, insert_route},
+    };
+
+    let pending = start_pending_policy_loop().await;
+    let routes = pending.routes.clone();
+    let peer = test_support::member_id(11);
+    let (entry, mut frames) = crate::session::stream::test_entry(pending.entropy.as_ref());
+    let acks = entry.pending_acks.clone();
+    pending.sessions.lock().unwrap().insert(peer.clone(), entry);
+    let (mut request, ack) = probe_request(trace(1), StreamTarget::Exact(peer.clone()));
+    request.body = Box::pin(request.body.chain(futures_util::stream::pending()));
+    pending.packet.send(request).await.unwrap();
+    tokio::time::timeout(PROBE_BOX, async {
+      frames.recv().await.unwrap(); // Open
+      let Some(PendingAck::Wait { notify, .. }) = acks.take(&trace(1)) else {
+        panic!("missing admission waiter");
+      };
+      notify.send(Ok(std::time::UNIX_EPOCH)).unwrap();
+      assert!(ack.await.unwrap().is_ok());
+      frames.recv().await.unwrap(); // One chunk; the body then parks forever.
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+      routes.lock().unwrap()[&trace(1)].state,
+      RouteState::Streaming
+    );
+
+    // A handoff dropped with the receiver leaves just its Routing record.
+    insert_route(&routes, 8, RouteRecord::new(trace(2), peer.clone())).unwrap();
+    let failed = RouteState::Failed(ErrorKind::StreamInterrupted);
+    for (id, state) in [(3, RouteState::Delivered), (4, failed.clone())] {
+      let mut record = RouteRecord::new(trace(id), peer.clone());
+      record.update(state);
+      insert_route(&routes, 8, record).unwrap();
+    }
+    let events = pending.events.clone();
+    let mut changes = events.subscribe::<RouteChanged>(EventOptions::new());
+    pending.shutdown().await;
+
+    let table = routes.lock().unwrap();
+    for id in [1, 2] {
+      assert_eq!(
+        table[&trace(id)].state,
+        RouteState::Failed(ErrorKind::ShuttingDown)
+      );
+      assert_eq!(table[&trace(id)].selected_node.as_ref(), Some(&peer));
+    }
+    assert_eq!(table[&trace(1)].bytes_forwarded, 5);
+    assert_eq!(table[&trace(3)].state, RouteState::Delivered);
+    assert_eq!(table[&trace(4)].state, failed);
+    let mut changed = Vec::new();
+    while let EventReceive::Item(change) = changes.try_recv().unwrap() {
+      changed.push(change.handle().trace_id().clone());
+    }
+    changed.sort();
+    assert_eq!(changed, [trace(1), trace(2)]);
   }
 
   /// The permit bound is real, not cosmetic: once `ADMISSION_CONCURRENCY`

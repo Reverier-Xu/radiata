@@ -566,7 +566,7 @@ canonical_record! {
     decode [canonical "identity record canonical form", schema_err "identity record schema", version_err "identity record version"]
     fields {
       #[n(2)] node = node_id: String => node()
-      #[n(3)] public_key = public_key: ByteVec => key32("identity public key")
+      #[n(3)] public_key = public_key: ByteVec => public_key("identity public key")
       #[n(4)] operation = key_operation_id: String => text(KeyOperationId)
       #[n(5)] handle = key_handle: ByteVec => handle()
     }
@@ -884,7 +884,7 @@ canonical_record! {
     decode [canonical "identity record canonical form", schema_err "identity record schema", version_err "identity record version"]
     fields {
       #[n(2)] node = node_id: String => node()
-      #[n(3)] public_key = public_key: ByteVec => key32("identity public key")
+      #[n(3)] public_key = public_key: ByteVec => public_key("identity public key")
     }
   }
 }
@@ -920,7 +920,7 @@ canonical_record! {
       #[n(3)] generation = generation_id: String => text(GenerationId)
       #[n(4)] merge = merge_id: String => text(MergeId)
       #[n(5)] subject = subject_id: String => node()
-      #[n(6)] subject_key = subject_key: ByteVec => key32("identity public key")
+      #[n(6)] subject_key = subject_key: ByteVec => public_key("identity public key")
     }
   }
 }
@@ -978,7 +978,7 @@ canonical_record! {
     fields {
       #[n(2)] merge = merge_id: String => text(MergeId)
       #[n(3)] subject = subject_id: String => node()
-      #[n(4)] subject_key = subject_key: ByteVec => key32("identity public key")
+      #[n(4)] subject_key = subject_key: ByteVec => public_key("identity public key")
       #[n(5)] issuer = issuer_id: String => node()
       #[n(6)] generation = generation_id: String => text(GenerationId)
       #[n(7)] signature = signature: ByteVec => sig("identity signature")
@@ -986,7 +986,7 @@ canonical_record! {
     signed_body wire MergeGrantBodyWire fn encode_signed_body {
       #[n(2)] merge: &MergeId as merge_id: String => text(MergeId)
       #[n(3)] subject: &NodeId as subject_id: String => node()
-      #[n(4)] subject_key: &PublicKey as subject_key: ByteVec => key32("identity public key")
+      #[n(4)] subject_key: &PublicKey as subject_key: ByteVec => public_key()
       #[n(5)] issuer: &NodeId as issuer_id: String => node()
       #[n(6)] generation: &GenerationId as generation_id: String => text(GenerationId)
     }
@@ -1049,7 +1049,7 @@ impl MergeGrant {
     )
   }
 
-  #[cfg_attr(not(any(test, fuzzing)), allow(dead_code))]
+  #[cfg(any(test, fuzzing))]
   pub(crate) fn verify(&self, issuer_key: &PublicKey) -> Result<()> {
     self.verify_with(issuer_key, &CryptoRegistry::builtin())
   }

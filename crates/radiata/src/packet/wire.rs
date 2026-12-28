@@ -35,6 +35,10 @@ pub(crate) enum AckStatus {
   /// interruption); no admission claim is made either way. A peer that
   /// does not recognize this code fails closed on it.
   Failed,
+  /// A relay found no route, before dispatch or after explicit negatives
+  /// on every dispatched branch. Only this status permits another Open.
+  /// Like Failed, it is a closed discriminator: older peers fail closed.
+  NoBranch,
 }
 
 impl AckStatus {
@@ -49,15 +53,15 @@ impl AckStatus {
     }
   }
 
-  /// The inverse of [`AckStatus::from_kind`]: the typed failure the origin
-  /// observes for a rejected or interrupted open. `Admitted` is success and
-  /// carries no kind.
+  /// A generic error never produces `NoBranch` via `from_kind`: only
+  /// routing can certify that the open did not reach admission.
   pub(crate) fn to_kind(self) -> Option<ErrorKind> {
     match self {
       Self::Admitted => None,
       Self::Unsupported => Some(ErrorKind::Unsupported),
       Self::Overloaded => Some(ErrorKind::Overloaded),
       Self::Failed => Some(ErrorKind::StreamInterrupted),
+      Self::NoBranch => Some(ErrorKind::RouteUnavailable),
     }
   }
 
@@ -67,6 +71,7 @@ impl AckStatus {
       Self::Unsupported => 1,
       Self::Overloaded => 2,
       Self::Failed => 3,
+      Self::NoBranch => 4,
     }
   }
 
@@ -76,6 +81,7 @@ impl AckStatus {
       1 => Some(Self::Unsupported),
       2 => Some(Self::Overloaded),
       3 => Some(Self::Failed),
+      4 => Some(Self::NoBranch),
       _ => None,
     }
   }
@@ -369,11 +375,14 @@ pub(crate) fn encode_ack(frame: &AckFrame) -> Result<Vec<u8>> {
   )
 }
 
-/// Decodes one packet-ack frame body. Unknown outcome codes fail closed.
+/// Decodes one packet-ack frame body. Unknown outcomes and admission
+/// times outside the host clock's range fail closed.
 pub(crate) fn decode_ack(body: &[u8], limits: CborLimits) -> Result<AckFrame> {
   let wire: AckWire = decode_canonical_strict(body, limits, "packet frame canonical")?;
   let status =
     AckStatus::from_code(wire.outcome).ok_or_else(|| Error::invalid_input("packet ack outcome"))?;
+  crate::time::checked_from_millis(wire.admitted_at_millis)
+    .ok_or_else(|| Error::invalid_input("packet ack admission time"))?;
   Ok(AckFrame {
     trace_id: wire.trace_id.parse()?,
     status,
@@ -519,6 +528,8 @@ mod tests {
       AckStatus::Admitted,
       AckStatus::Unsupported,
       AckStatus::Overloaded,
+      AckStatus::Failed,
+      AckStatus::NoBranch,
     ] {
       let ack = AckFrame {
         trace_id: trace_id.clone(),
@@ -543,6 +554,44 @@ mod tests {
     let body = encode_canonical(&wire, CONTROL_CBOR_LIMITS).unwrap();
     let error = decode_end(&body, PACKET_CBOR_LIMITS).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidInput);
+  }
+
+  #[test]
+  fn ack_decoding_rejects_times_outside_signed_wire_range() {
+    let (trace_id, ..) = ids();
+    for millis in [i128::from(i64::MIN) - 1, i128::from(i64::MAX) + 1] {
+      let time = minicbor::data::Int::try_from(millis).unwrap();
+      let wire = (trace_id.to_string(), AckStatus::Admitted.code(), time);
+      let body = encode_canonical(&wire, CONTROL_CBOR_LIMITS).unwrap();
+      let error = decode_ack(&body, PACKET_CBOR_LIMITS).unwrap_err();
+      assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+  }
+
+  #[test]
+  fn ack_decoding_requires_a_host_representable_admission_time() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let (trace_id, ..) = ids();
+    for millis in [i64::MIN, -1, 0, 1, i64::MAX] {
+      let wire = super::AckWire {
+        trace_id: trace_id.to_string(),
+        outcome: AckStatus::Admitted.code(),
+        admitted_at_millis: millis,
+      };
+      let body = encode_canonical(&wire, CONTROL_CBOR_LIMITS).unwrap();
+      let decoded = decode_ack(&body, PACKET_CBOR_LIMITS);
+      let offset = Duration::from_millis(millis.unsigned_abs());
+      let instant = if millis < 0 {
+        UNIX_EPOCH.checked_sub(offset)
+      } else {
+        UNIX_EPOCH.checked_add(offset)
+      };
+      match instant {
+        Some(_) => assert_eq!(decoded.unwrap().admitted_at_millis, millis),
+        None => assert_eq!(decoded.unwrap_err().kind(), ErrorKind::InvalidInput),
+      }
+    }
   }
 
   #[test]

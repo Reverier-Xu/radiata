@@ -33,16 +33,10 @@ use crate::{Error, Result};
 /// the fewest round trips the item cap allows.
 pub(crate) const PAGE_MAX_ITEMS: usize = 64;
 
-/// The page shape policy (single source): capacity is a typed resource
-/// exhaustion and an empty page cannot carry a continuation cursor.
-pub(crate) fn check_page_shape(
-  count: usize, max: usize, cursor: &Option<Vec<u8>>, context: &'static str,
-) -> Result<()> {
+/// Reject an oversized apply batch rather than truncating it.
+pub(crate) fn check_page_shape(count: usize, max: usize, context: &'static str) -> Result<()> {
   if count > max {
     return Err(Error::resource_exhausted(context));
-  }
-  if count == 0 && cursor.is_some() {
-    return Err(Error::invalid_input(context));
   }
   Ok(())
 }

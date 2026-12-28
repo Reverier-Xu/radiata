@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use crate::{
-  NodeId, ResourceChanged, ResourceLabels, ResourceOrigin, Result, StoreKey,
+  NodeId, ResourceChanged, ResourceOrigin, Result, StoreKey,
   api::BoxFuture,
   audit::resource_pass_settled,
   paging::PAGE_MAX_ITEMS,
@@ -112,30 +112,24 @@ impl Lane for ResourcesLane {
           record.name().as_str().as_bytes()
         });
       for chunk in decoded.chunks(PAGE_MAX_ITEMS) {
-        let records = chunk.iter().map(|(_, record)| record.clone()).collect();
-        let page = page::ResourcePage::new(records, None)?;
-        let outcome = page::sync::apply_page(store, lane.entropy.as_ref(), &page).await?;
+        let records = chunk.iter().map(|(_, record)| record);
+        let installed = page::sync::apply_page(store, lane.entropy.as_ref(), records).await?;
         // Only installed winners are news. The store scan already owns
         // duplicates, and a losing tuple must not propagate as a winner.
         for (index, record) in chunk {
-          if !outcome.installed.contains(record) {
+          if !installed.contains(record) {
             refused.push(rows[*index].clone());
           }
         }
-        tracing::debug!(
-          applied = outcome.installed.len(),
-          "reconcile resource rows applied"
-        );
+        tracing::debug!(applied = installed.len(), "reconcile resource rows applied");
         // Each committed record is a peer-converged resource change:
         // report it through the same event local writes emit, tagged
         // `Remote` so a hook can tell the two apart. The removal flag
         // follows the winning record.
-        for record in &outcome.installed {
+        for record in &installed {
           lane.events.emit(ResourceChanged::new(
-            record.name().clone(),
-            ResourceLabels::from_record(record),
+            super::select::resource_view(record),
             ResourceOrigin::Remote,
-            record.removed(),
           ));
         }
       }

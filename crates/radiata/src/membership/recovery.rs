@@ -873,9 +873,8 @@ pub(crate) mod simulation {
     pub(crate) state: RecoveryState,
   }
 
-  /// Runs one seeded scenario and returns the exact decision trace. The
-  /// seed selects the deterministic order of the *unreachable* members
-  /// only; reachable members are never dialed.
+  /// The seed supplies the backoff jitter word. The controller chooses
+  /// targets in its usual sorted candidate order.
   pub(crate) fn run_seed(seed: u64, scenario: &RecoveryScenario) -> Vec<RecoveryDecision> {
     let mut controller = RecoveryController::new(RecoveryPolicy::new(64, 1, 60));
     let mut trace = Vec::new();
@@ -889,14 +888,8 @@ pub(crate) mod simulation {
         .collect();
       controller.observe(&scenario.online, &reachable);
       if controller.state() == RecoveryState::Recovering && controller.due(*now) {
-        // The candidate order is a pure function of the seed and the
-        // current unreachable set, so replays are exact.
-        let unreachable: Vec<NodeId> = scenario.online.difference(&reachable).cloned().collect();
-        let offset = (seed % unreachable.len().max(1) as u64) as usize;
-        let mut ordered = unreachable.clone();
-        ordered.sort();
-        ordered.rotate_left(offset);
-        let step = controller.next_step(*now, &ordered.into_iter().collect(), &WordEntropy(seed));
+        let unreachable = scenario.online.difference(&reachable).cloned().collect();
+        let step = controller.next_step(*now, &unreachable, &WordEntropy(seed));
         trace.push(RecoveryDecision {
           at_seconds: *now,
           targets: step.targets,
@@ -930,17 +923,22 @@ pub(crate) mod simulation {
       let scenario = RecoveryScenario {
         online: online(),
         steps: vec![
-          (0, vec![]),        // fully isolated: dial
-          (2, vec![]),        // still isolated: next backoff step
-          (5, vec![1, 2, 3]), // any one route: quiesce
-          (8, vec![]),        // isolated again: re-arm
+          (1, vec![]),  // fully isolated: dial
+          (3, vec![]),  // next wait is four seconds +/- one
+          (6, vec![]),  // only the shortest wait is due
+          (8, vec![1]), // any one route: quiesce
+          (10, vec![]), // isolated again: re-arm
         ],
       };
       let first = run_seed(7, &scenario);
       let second = run_seed(7, &scenario);
       assert_eq!(first, second, "same seed replays exactly");
 
-      assert!(!first.is_empty(), "recovery emitted bounded attempts");
+      let times = |trace: &[super::RecoveryDecision]| {
+        trace.iter().map(|step| step.at_seconds).collect::<Vec<_>>()
+      };
+      assert_eq!(times(&first), [1, 3, 6, 10]);
+      assert_eq!(times(&run_seed(u64::MAX, &scenario)), [1, 3, 10]);
       for decision in &first {
         assert!(!decision.targets.is_empty(), "bounded fan-out targets");
         assert!(

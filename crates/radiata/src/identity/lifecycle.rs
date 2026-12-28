@@ -177,18 +177,7 @@ fn expect_exact_self_binding(bytes: &[u8], identity: &LocalIdentity) -> Result<(
   Ok(())
 }
 
-/// Opens or creates the local node identity with exact crash recovery.
-///
-/// `keys` is the caller's custody injection; `None` assembles the default
-/// [`MetadataKeyStore`](crate::keys::metadata::MetadataKeyStore) over the
-/// opened store's own storage handle, so identity and its key share one durable
-/// root. Either way the provider must report the configured signature
-/// algorithm, reconciliation,
-/// and deletion capabilities before any key operation runs. `entropy`
-/// supplies every generated node, operation, and transaction ID.
-/// `receipt_retention` is forwarded to the metadata store's
-/// receipt-retention policy.
-#[cfg_attr(not(any(test, fuzzing)), allow(dead_code))]
+#[cfg(any(test, fuzzing))]
 pub(crate) async fn open_local_identity(
   factory: &Arc<dyn StorageFactory>, keys: Option<&Arc<dyn KeyProvider>>, entropy: &dyn Entropy,
   receipt_retention: Duration,
@@ -204,6 +193,17 @@ pub(crate) async fn open_local_identity(
   .await
 }
 
+/// Opens or creates the local node identity with exact crash recovery.
+///
+/// `keys` is the caller's custody injection; `None` assembles the default
+/// [`MetadataKeyStore`](crate::keys::metadata::MetadataKeyStore) over the
+/// opened store's own storage handle, so identity and its key share one durable
+/// root. Either way the provider must report the configured signature
+/// algorithm, reconciliation,
+/// and deletion capabilities before any key operation runs. `entropy`
+/// supplies every generated node, operation, and transaction ID.
+/// `receipt_retention` is forwarded to the metadata store's
+/// receipt-retention policy.
 pub(crate) async fn open_local_identity_with_crypto(
   factory: &Arc<dyn StorageFactory>, keys: Option<&Arc<dyn KeyProvider>>, entropy: &dyn Entropy,
   receipt_retention: Duration, crypto: CryptoRegistry, signature_algorithm: SignatureAlgorithmId,

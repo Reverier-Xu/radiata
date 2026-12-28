@@ -3,7 +3,7 @@
 //! chunks, and an end frame.
 //!
 //! Module boundary: the pump owns routing-domain sequencing (the route
-//! envelope, the in-memory route record, the durable terminal trace) and
+//! envelope and the in-memory route record) and
 //! attaches to the delivery leg it pumps through (see
 //! `crate::session::inbound::DeliveryLeg`), the leg's bounded frame queue
 //! and its pending-admission map, the outbound counterpart of the relay
@@ -19,16 +19,15 @@
 //! end frame onto its session", never "the peer consumed the stream".
 //! A downstream death, when its report reaches this node,
 //! deterministically ends the record `Failed(StreamInterrupted)` under
-//! either ordering. The durable route-trace twin mirrors that contract:
-//! only an applied transition publishes an event and durable write.
+//! either ordering. Only an applied transition publishes an event.
 //! A late failure also releases the streaming pump, even when its caller
 //! never produces another chunk.
 
 use std::{future, sync::Arc};
 
 use minicbor::bytes::ByteVec;
-use tokio::sync::oneshot;
-use tracing::{debug, instrument, trace};
+use tokio::{sync::oneshot, time::Instant};
+use tracing::{debug, info, instrument};
 
 use super::{
   PlannedRoute, RouteContext, RouteOutcome,
@@ -41,18 +40,16 @@ use crate::{
   packet::{
     AckOutcome, BodyStream, MAX_CHUNK_BYTES, OutboundRequest, RouteRecord, RouteState, RoutedAck,
     RoutedAckOutcome, StreamTarget,
+    observe::{Point, TARGET},
     wire::{ChunkFrame, EndReason, OpenFrame},
   },
-  routing::trace::{TraceRecord, TraceSink},
   session::{DeliveryLeg, stream::clock_seconds},
 };
 
-/// Present only for dispatches admitted through the route table. Internal
-/// traffic can be tracked without a durable trace sink.
+/// Present only for dispatches admitted through the route table.
 pub(crate) struct PumpTracking {
   pub(crate) routes: RouteTable,
   pub(crate) events: Arc<EventHub>,
-  pub(crate) trace: Option<TraceSink>,
 }
 
 /// Registers one outbound open's admission slot in the leg's pending
@@ -72,6 +69,58 @@ fn register_admission(
   )
 }
 
+/// Cancellation, including a timeout while queueing, must release the
+/// current attempt's waiter before the pump can leave the leg.
+struct AdmissionWait<'a> {
+  leg: &'a mut DeliveryLeg,
+  trace_id: &'a TraceId,
+  ack: oneshot::Receiver<AckOutcome>,
+  queued: bool,
+}
+
+impl Drop for AdmissionWait<'_> {
+  fn drop(&mut self) {
+    if !self.ack.is_terminated()
+      && self
+        .leg
+        .withdraw_pending(self.trace_id, &mut self.ack, self.queued)
+      && self.queued
+      && let DeliveryLeg::Session(entry) = self.leg
+    {
+      super::forward::interrupt_open(&entry.frames, &entry.pending_acks, self.trace_id, "source");
+    }
+  }
+}
+
+/// Keep failures before enqueue separate from the ACK result. The same
+/// interruption after enqueue is ambiguous and must never lead to replay.
+async fn open_once(
+  leg: &mut DeliveryLeg, trace_id: &TraceId, open: OpenFrame,
+) -> Result<AckOutcome, (ErrorKind, &'static str)> {
+  if !leg.alive() {
+    return Err((ErrorKind::StreamInterrupted, "session"));
+  }
+  let (tx, ack) = oneshot::channel();
+  register_admission(leg, trace_id, tx).map_err(|kind| (kind, "register"))?;
+  let mut wait = AdmissionWait {
+    leg,
+    trace_id,
+    ack,
+    queued: false,
+  };
+  wait
+    .leg
+    .deliver_open(open)
+    .await
+    .map_err(|kind| (kind, "open"))?;
+  wait.queued = true;
+  Ok(
+    (&mut wait.ack)
+      .await
+      .unwrap_or(Err(ErrorKind::StreamInterrupted)),
+  )
+}
+
 /// Streams one admitted body as ordered bounded chunks through the
 /// delivery leg, advancing the route record's forwarded-bytes counter.
 /// Caller chunks larger than the wire's chunk bound are re-chunked into
@@ -81,6 +130,7 @@ fn register_admission(
 /// mid-stream.
 async fn pump_chunks(
   leg: &DeliveryLeg, tracking: Option<&PumpTracking>, trace_id: &TraceId, mut body: BodyStream,
+  point: Point<'_>, queued: &mut u64,
 ) -> Result<(), ErrorKind> {
   let mut sequence = 0_u64;
   loop {
@@ -92,15 +142,21 @@ async fn pump_chunks(
             sequence,
             bytes: ByteVec::from(slice.to_vec()),
           };
-          sequence = sequence.saturating_add(1);
-          leg.deliver_chunk(chunk).await?;
+          if let Err(kind) = leg.deliver_chunk(chunk).await {
+            point.chunk(trace_id, sequence, slice, "failed");
+            return Err(kind);
+          }
+          // Publish progress before a subscriber can stall this pump while
+          // a downstream failure freezes the route's byte count.
+          *queued = queued.saturating_add(slice.len() as u64);
           if let Some(tracking) = tracking {
             update_route(&tracking.routes, trace_id, |record| {
               record.forward(slice.len() as u64);
             });
           }
+          point.chunk(trace_id, sequence, slice, "queued");
+          sequence = sequence.saturating_add(1);
         }
-        trace!(sequence, bytes = bytes.len(), "packet chunk queued");
       }
       None => return Ok(()),
       Some(Err(error)) => return Err(error.kind()),
@@ -133,7 +189,7 @@ async fn pump_chunks(
 ))]
 pub(crate) async fn run_outbound(
   mut leg: DeliveryLeg, local: NodeId, request: OutboundRequest, tracking: Option<PumpTracking>,
-  route: Option<PlannedRoute>,
+  mut route: Option<PlannedRoute>,
 ) {
   // The supervisor resolves selector targets before spawning the pump; a
   // matching-node request that reaches this point is an internal error.
@@ -148,112 +204,131 @@ pub(crate) async fn run_outbound(
     }
   };
   let trace_id = request.trace_id.clone();
-  let source = local.clone();
-  // Fire-and-forget persistence of one durable terminal fact per packet;
-  // the data plane never waits on metadata storage and intermediate
-  // progress stays an in-memory observation.
-  //
-  // The learned topology is a separate observation: it weighs the planned
-  // path by whether the route carried the stream, so only a failure that
-  // happened after this node handed the open frame to its first hop
-  // charges the path's edges. A pre-queue exit (a dead session, a
-  // saturated pending map, an envelope or encode error, a closed frame
-  // queue) never left this node, and a caller body-stream error is the
-  // caller's payload failing: neither says anything
-  // about the path, so neither records a graph outcome.
+  let source = local;
+  let started = Instant::now();
+  let budget = leg.admission_deadline();
+  let mut next_hop = route
+    .as_ref()
+    .and_then(|plan| plan.path.first())
+    .unwrap_or(&destination)
+    .clone();
+  let mut queued = 0_u64;
+  // Local feedback is scoped to the first hop for this destination. A
+  // pre-queue error or a caller body error says nothing about that hop.
   macro_rules! terminal {
-    ($kind:expr) => {{
-      record_route_terminal(
-        tracking.as_ref(),
-        &trace_id,
-        &source,
-        &destination,
-        RouteState::Failed($kind),
-      );
+    ($kind:expr, $phase:expr) => {{
+      let applied = record_route_terminal(tracking.as_ref(), &trace_id, RouteState::Failed($kind));
+      if applied || tracking.is_none() {
+        info!(target: TARGET, %trace_id, node = %source, role = "source", %destination, %next_hop,
+          attempt = %next_hop, stage = "terminal", phase = $phase, result = "failed", error = ?$kind,
+          bytes = queued, elapsed_ms = started.elapsed().as_millis() as u64, "outbound failed");
+      }
     }};
   }
-  // The routed failure: the open frame was queued and the route itself
-  // failed, so the planned path's edges carry the failure.
-  macro_rules! terminal_routed {
-    ($kind:expr) => {{
-      terminal!($kind);
-      record_route_outcome(&route, &destination, &source, RouteOutcome::Failed);
-    }};
-  }
-  trace!(routed = route.is_some(), "pumping outbound packet");
-  let (ack_tx, ack_rx) = oneshot::channel();
-  if !leg.alive() {
-    debug!("packet rejected: session not alive");
-    request.reject(ErrorKind::StreamInterrupted);
-    terminal!(ErrorKind::StreamInterrupted);
-    return;
-  }
-  match register_admission(&leg, &trace_id, ack_tx) {
-    Ok(()) => {}
-    Err(ErrorKind::Overloaded) => {
-      request.reject(ErrorKind::Overloaded);
-      terminal!(ErrorKind::Overloaded);
-      return;
-    }
-    Err(kind) => {
-      request.reject(kind);
-      terminal!(kind);
-      return;
-    }
-  }
-
-  // A routed delivery carries the route envelope: the origin's planned
-  // path, which every hop follows. A direct delivery carries no envelope.
-  let route_state = match route.as_ref() {
-    Some(planned) => {
-      let envelope = RouteContext::new(
-        trace_id.clone(),
-        local.clone(),
-        destination.clone(),
-        planned.path.clone(),
-        request.max_hops,
-      );
-      match envelope.dispatch() {
-        Ok((_, dispatched)) => Some(dispatched.into_hop_state()),
-        Err(error) => {
-          leg.withdraw_pending(&trace_id);
-          request.reject(error.kind());
-          terminal!(error.kind());
+  let outcome = {
+    // One timer covers queueing and waiting across all first hops. Check
+    // it before polling another Open, including when both are ready.
+    let deadline = tokio::time::sleep(budget);
+    tokio::pin!(deadline);
+    // The graph ranks the first hop. Leave the suffix to the next relay,
+    // and charge only the edge we actually chose, not a guessed remainder.
+    let mut fallback = route.as_mut().and_then(|plan| {
+      let sessions = plan.fallback.take()?;
+      plan.path.truncate(1);
+      Some(sessions)
+    });
+    let explore = fallback.is_some();
+    let mut alternatives = Vec::new();
+    loop {
+      let planned = route.as_ref().filter(|plan| !plan.path.is_empty());
+      let reason = match &leg {
+        DeliveryLeg::Local(_) => "local",
+        DeliveryLeg::Session(_) if planned.is_some() => "planned",
+        DeliveryLeg::Session(_) => "direct",
+      };
+      info!(target: TARGET, %trace_id, node = %source, role = "source", %source, %destination,
+      protocol = %request.protocol, %next_hop, attempt = %next_hop, stage = "selected", reason,
+      planned_path = ?planned.map(|plan| &plan.path), "outbound leg selected");
+      let route_state = match planned {
+        Some(planned) => {
+          let envelope = RouteContext::new(
+            trace_id.clone(),
+            source.clone(),
+            destination.clone(),
+            planned.path.clone(),
+            request.max_hops,
+          );
+          match envelope.dispatch() {
+            Ok((_, dispatched)) => Some(dispatched.into_hop_state()),
+            Err(error) => {
+              request.reject(error.kind());
+              terminal!(error.kind(), "dispatch");
+              return;
+            }
+          }
+        }
+        None => None,
+      };
+      let open = OpenFrame {
+        trace_id: trace_id.clone(),
+        source: source.clone(),
+        destination: destination.clone(),
+        protocol: request.protocol.clone(),
+        metadata: request.metadata.clone(),
+        route: route_state,
+      };
+      let attempt = tokio::select! {
+        biased;
+        _ = &mut deadline => {
+          request.reject(ErrorKind::StreamInterrupted);
+          terminal!(ErrorKind::StreamInterrupted, "admission_timeout");
           return;
         }
+        attempt = open_once(&mut leg, &trace_id, open) => attempt,
+      };
+      let reason = match attempt {
+        Err((ErrorKind::StreamInterrupted, _)) if explore => "not_queued",
+        Err((kind, phase)) => {
+          request.reject(kind);
+          terminal!(kind, phase);
+          return;
+        }
+        // Only NoBranch maps to RouteUnavailable on a session's ACK channel.
+        Ok(Err(ErrorKind::RouteUnavailable)) if explore && next_hop != destination => {
+          record_route_outcome(&route, &destination, RouteOutcome::Failed);
+          "no_branch"
+        }
+        Ok(ack) => break ack,
+      };
+      // Snapshot the ordered session table only once. Each remaining peer
+      // gets one attempt, with the original trace, destination and depth.
+      if let Some(sessions) = fallback.take() {
+        let Ok(entries) = sessions.lock() else {
+          request.reject(ErrorKind::Internal);
+          terminal!(ErrorKind::Internal, "fallback");
+          return;
+        };
+        alternatives = entries
+          .iter()
+          .rev()
+          .filter(|(peer, entry)| **peer != next_hop && entry.alive())
+          .map(|(peer, entry)| (peer.clone(), entry.clone()))
+          .collect();
       }
-    }
-    None => None,
-  };
-  let open = OpenFrame {
-    trace_id: trace_id.clone(),
-    source: local,
-    destination: destination.clone(),
-    protocol: request.protocol.clone(),
-    metadata: request.metadata.clone(),
-    route: route_state,
-  };
-  if let Err(kind) = leg.deliver_open(open).await {
-    leg.withdraw_pending(&trace_id);
-    request.reject(kind);
-    terminal!(kind);
-    return;
-  }
-  trace!("packet open queued");
-
-  // Wait for the destination's current-process admission before streaming
-  // body chunks; a dead session resolves the wait with StreamInterrupted.
-  // The wait is bounded by the admission deadline: a peer that accepts
-  // the open but never acknowledges it fails the stream typed, and this is
-  // the only bound left when session liveness is disabled.
-  let deadline = leg.admission_deadline();
-  let outcome: AckOutcome = match tokio::time::timeout(deadline, ack_rx).await {
-    Ok(outcome) => outcome.unwrap_or(Err(ErrorKind::StreamInterrupted)),
-    Err(_elapsed) => {
-      leg.withdraw_pending(&trace_id);
-      request.reject(ErrorKind::StreamInterrupted);
-      terminal!(ErrorKind::StreamInterrupted);
-      return;
+      let (Some((peer, entry)), Some(plan)) = (alternatives.pop(), route.as_mut()) else {
+        request.reject(ErrorKind::RouteUnavailable);
+        terminal!(ErrorKind::RouteUnavailable, "exhausted");
+        return;
+      };
+      info!(target: TARGET, %trace_id, node = %source, role = "source", %destination,
+      stage = "retry", reason, previous_hop = %next_hop, next_hop = %peer, attempt = %peer,
+      elapsed_ms = started.elapsed().as_millis() as u64, "changing first hop before admission");
+      plan.path.clear();
+      if peer != destination {
+        plan.path.push(peer.clone());
+      }
+      next_hop = peer;
+      leg = DeliveryLeg::Session(entry);
     }
   };
   let failure = outcome.as_ref().err().copied();
@@ -262,24 +337,44 @@ pub(crate) async fn run_outbound(
     admitted_at,
   });
   let _ = request.ack_notify.send(routed_ack);
-  debug!(
-    admitted = failure.is_none(),
-    "packet admission acknowledged"
-  );
+  info!(target: TARGET, %trace_id, node = %source, role = "source", %destination, %next_hop,
+    attempt = %next_hop, stage = "admission", admitted = failure.is_none(), error = ?failure,
+    elapsed_ms = started.elapsed().as_millis() as u64, "admission resolved");
   if let Some(kind) = failure {
-    terminal_routed!(kind);
+    terminal!(kind, "admission");
+    // An unsupported protocol or a full destination is not a bad path.
+    if matches!(
+      kind,
+      ErrorKind::StreamInterrupted | ErrorKind::RouteUnavailable
+    ) {
+      record_route_outcome(&route, &destination, RouteOutcome::Failed);
+    }
     return;
   }
   // Arm only after admission has released its pending slot. A failure
   // that already landed refuses the transition; a later one closes the
   // channel even if the caller never wakes its body stream again.
+  let point = match &leg {
+    DeliveryLeg::Local(_) => Point::local(&source),
+    DeliveryLeg::Session(_) => Point::new(&source, &next_hop, "source", "out"),
+  };
   let stream = async {
-    let result = pump_chunks(&leg, tracking.as_ref(), &trace_id, request.body).await;
+    let result = pump_chunks(
+      &leg,
+      tracking.as_ref(),
+      &trace_id,
+      request.body,
+      point,
+      &mut queued,
+    )
+    .await;
     let reason = match result {
       Ok(()) => EndReason::Completed,
       Err(_) => EndReason::Interrupted,
     };
-    (result, leg.deliver_end(&trace_id, reason).await)
+    let ended = leg.deliver_end(&trace_id, reason).await;
+    point.end(&trace_id, reason, if ended { "queued" } else { "failed" });
+    (result, ended)
   };
   let (result, ended) = match &tracking {
     Some(tracking) => {
@@ -302,7 +397,7 @@ pub(crate) async fn run_outbound(
   };
   if let Err(kind) = result {
     debug!(?kind, ended, "outbound body failed");
-    terminal!(kind);
+    terminal!(kind, "body");
     return;
   }
   if !ended {
@@ -310,50 +405,40 @@ pub(crate) async fn run_outbound(
     // observe a clean completion: the local terminal answer is the typed
     // interruption of this stream, and the route failed after its open was
     // queued.
-    terminal_routed!(ErrorKind::StreamInterrupted);
+    terminal!(ErrorKind::StreamInterrupted, "end");
+    record_route_outcome(&route, &destination, RouteOutcome::Failed);
     return;
   }
-  if record_route_terminal(
-    tracking.as_ref(),
-    &trace_id,
-    &source,
-    &destination,
-    RouteState::Delivered,
-  ) {
-    record_route_outcome(&route, &destination, &source, RouteOutcome::Delivered);
-    debug!(trace_id = %trace_id, "packet stream finished");
+  let applied = record_route_terminal(tracking.as_ref(), &trace_id, RouteState::Delivered);
+  if applied {
+    record_route_outcome(&route, &destination, RouteOutcome::Delivered);
+  }
+  if applied || tracking.is_none() {
+    info!(target: TARGET, %trace_id, node = %source, role = "source", %destination, %next_hop,
+      attempt = %next_hop, stage = "terminal", result = "queued", bytes = queued,
+      elapsed_ms = started.elapsed().as_millis() as u64, "outbound enqueued");
   }
 }
 
-/// Records one attempt's terminal outcome in the learned topology: the
-/// planned path either carried the stream or it did not, and the graph
-/// weighs the next plan by that evidence. A direct delivery (no route)
-/// teaches nothing, and the caller records nothing for a failure that
-/// never reached the path (see the `terminal!` macro).
-fn record_route_outcome(
-  route: &Option<PlannedRoute>, destination: &NodeId, origin: &NodeId, outcome: RouteOutcome,
-) {
-  if let Some(planned) = route {
-    planned
-      .graph
-      .record(destination, origin, &planned.path, outcome);
+/// Only the chosen first hop is observed here. Downstream adjacency
+/// comes from link-state reports, not from a guessed suffix.
+fn record_route_outcome(route: &Option<PlannedRoute>, destination: &NodeId, outcome: RouteOutcome) {
+  if let Some(planned) = route
+    && let Some(first) = planned.path.first()
+  {
+    planned.graph.record(destination, first, outcome);
   }
 }
 
 /// Publish a pump terminal only if the table accepted it. A stale pump
 /// owns no side effects, even if its failed record has since been evicted.
 fn record_route_terminal(
-  tracking: Option<&PumpTracking>, trace_id: &TraceId, source: &NodeId, destination: &NodeId,
-  state: RouteState,
+  tracking: Option<&PumpTracking>, trace_id: &TraceId, state: RouteState,
 ) -> bool {
   let Some(tracking) = tracking else {
     return false;
   };
-  if update_route(&tracking.routes, trace_id, |record| {
-    record.update(state.clone())
-  })
-  .is_none()
-  {
+  if update_route(&tracking.routes, trace_id, |record| record.update(state)).is_none() {
     return false;
   }
   tracking
@@ -361,16 +446,6 @@ fn record_route_terminal(
     .emit(RouteChanged::new(RouteHandle::from_trace_id(
       trace_id.clone(),
     )));
-  if let Some(trace) = &tracking.trace {
-    let updated = TraceRecord::new(
-      trace_id.clone(),
-      source.clone(),
-      destination.clone(),
-      trace.clock_now(),
-    )
-    .with_transition(state, trace.clock_now());
-    trace.record_terminal(updated);
-  }
   true
 }
 
@@ -413,7 +488,7 @@ async fn arm_admission(entry: &crate::session::stream::SessionEntry, trace_id: &
 }
 
 #[cfg(test)]
-mod pump_tail_durable_tests {
+mod pump_tail_tests {
   use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
   use super::*;
@@ -436,27 +511,10 @@ mod pump_tail_durable_tests {
       .unwrap()
   }
 
-  /// Waits until the sink's bounded persistence queue drains, then
-  /// returns the durable rows (wall-clock deadline bounded).
-  async fn drained_records(
-    sink: &crate::routing::trace::TraceSink,
-  ) -> Vec<crate::routing::trace::TraceRecord> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while sink.queued() != 0 {
-      assert!(
-        std::time::Instant::now() < deadline,
-        "the admitted queue never drained"
-      );
-      tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    sink.persisted_records().await
-  }
-
   /// A tail already running when failure wins can still reach its
   /// terminal decision, even after capacity pressure evicts the record.
-  #[tokio::test]
-  async fn failed_and_evicted_routes_refuse_both_pump_terminals_without_side_effects() {
-    let sink = TraceSink::test_sink().await;
+  #[test]
+  fn failed_and_evicted_routes_refuse_both_pump_terminals_without_side_effects() {
     let events = Arc::new(EventHub::new());
     let mut changes = events.subscribe::<RouteChanged>(crate::EventOptions::new());
     let routes = RouteTable::default();
@@ -467,10 +525,9 @@ mod pump_tail_durable_tests {
     let tracking = PumpTracking {
       routes: routes.clone(),
       events,
-      trace: Some(sink.clone()),
     };
     let finish = |state| {
-      record_route_terminal(Some(&tracking), &trace_id, &node(1), &node(2), state);
+      record_route_terminal(Some(&tracking), &trace_id, state);
     };
     finish(RouteState::Failed(ErrorKind::InvalidInput));
     finish(RouteState::Delivered);
@@ -482,7 +539,6 @@ mod pump_tail_durable_tests {
       changes.try_recv().unwrap(),
       crate::EventReceive::Empty
     ));
-    assert!(drained_records(&sink).await.is_empty());
   }
 
   /// The failure report can beat the pump out of the admission wait.
@@ -508,7 +564,6 @@ mod pump_tail_durable_tests {
       protocol: crate::ProtocolTag::parse("radiata.woooo.tech/protocols/test-echo").unwrap(),
       metadata: crate::StreamMetadata::new(),
       body: Box::pin(StaticBody::new(Arc::from(&b"tail"[..]))),
-      internal: false,
       ack_notify: ack_tx,
     };
     let events = Arc::new(crate::node::EventHub::new());
@@ -522,11 +577,7 @@ mod pump_tail_durable_tests {
         DeliveryLeg::Session(entry),
         node(1),
         request,
-        Some(PumpTracking {
-          routes,
-          events,
-          trace: None,
-        }),
+        Some(PumpTracking { routes, events }),
         None,
       ),
     )
@@ -538,11 +589,8 @@ mod pump_tail_durable_tests {
     assert!(frames.recv().await.is_none(), "no body after failure");
   }
 
-  /// The normal tail is untouched: an admitted, unfailed route still
-  /// records its durable `Delivered` terminal (enqueue evidence).
   #[tokio::test]
-  async fn unrefused_tail_still_persists_the_durable_delivered() {
-    let sink = crate::routing::trace::TraceSink::test_sink().await;
+  async fn unrefused_tail_records_delivered() {
     let trace_id = trace(32);
     let routes: RouteTable = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
     crate::routing::insert_route(&routes, 8, RouteRecord::new(trace_id.clone(), node(2))).unwrap();
@@ -559,7 +607,6 @@ mod pump_tail_durable_tests {
       protocol: crate::ProtocolTag::parse("radiata.woooo.tech/protocols/test-echo").unwrap(),
       metadata: crate::StreamMetadata::new(),
       body: Box::pin(StaticBody::new(Arc::from(&b"ok"[..]))),
-      internal: false,
       ack_notify: ack_tx,
     };
     let events = Arc::new(crate::node::EventHub::new());
@@ -576,7 +623,6 @@ mod pump_tail_durable_tests {
         Some(PumpTracking {
           routes: routes.clone(),
           events,
-          trace: Some(sink.clone()),
         }),
         None,
       ),
@@ -586,9 +632,6 @@ mod pump_tail_durable_tests {
     armed.await.unwrap();
 
     assert_eq!(state_of(&routes, &trace_id), RouteState::Delivered);
-    let records = drained_records(&sink).await;
-    assert_eq!(records.len(), 1, "the durable Delivered twin persists");
-    assert_eq!(records[0].trace_id(), &trace_id);
   }
 }
 
@@ -637,7 +680,6 @@ mod body_failure_tests {
       protocol: crate::ProtocolTag::parse("radiata.woooo.tech/protocols/test-echo").unwrap(),
       metadata: crate::StreamMetadata::new(),
       body: Box::pin(body),
-      internal: false,
       ack_notify: ack_tx,
     };
     let arm_entry = entry.clone();
@@ -653,7 +695,6 @@ mod body_failure_tests {
         Some(PumpTracking {
           routes: routes.clone(),
           events: Arc::default(),
-          trace: None,
         }),
         None,
       ),
@@ -712,7 +753,6 @@ mod body_failure_tests {
       protocol: crate::ProtocolTag::parse("radiata.woooo.tech/protocols/test-echo").unwrap(),
       metadata: crate::StreamMetadata::new(),
       body: Box::pin(crate::packet::StaticBody::new(Arc::from(&b"ok"[..]))),
-      internal: false,
       ack_notify: ack_tx,
     };
     let arm_entry = entry.clone();
@@ -728,7 +768,6 @@ mod body_failure_tests {
         Some(PumpTracking {
           routes: routes.clone(),
           events: Arc::default(),
-          trace: None,
         }),
         None,
       ),
@@ -783,9 +822,239 @@ mod learned_topology_tests {
       protocol: crate::ProtocolTag::parse("radiata.woooo.tech/protocols/test-echo").unwrap(),
       metadata: crate::StreamMetadata::new(),
       body: Box::pin(StaticBody::new(Arc::from(&b"learn"[..]))),
-      internal: false,
       ack_notify,
     }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn only_a_confirmed_dead_end_can_change_first_hop_within_one_budget() {
+    use futures_util::FutureExt as _;
+
+    use crate::{
+      identity::testing::SequenceEntropy,
+      packet::wire::decode_open,
+      protocol::CONTROL_CBOR_LIMITS,
+      session::stream::{test_admission_deadline, test_entry},
+    };
+
+    for first_ack in [
+      None,
+      Some(ErrorKind::StreamInterrupted),
+      Some(ErrorKind::Overloaded),
+      Some(ErrorKind::Unsupported),
+      Some(ErrorKind::RouteUnavailable),
+    ] {
+      let entropy = SequenceEntropy::default();
+      let (first, mut first_rx) = test_entry(&entropy);
+      let (second, mut second_rx) = test_entry(&entropy);
+      let (last, mut last_rx) = test_entry(&entropy);
+      let id = trace(67);
+      let destination = node(9);
+      let graph = Arc::new(crate::routing::TopologyGraph::new());
+      let planned = PlannedRoute {
+        path: vec![node(2), destination.clone()],
+        graph: graph.clone(),
+        fallback: Some(Arc::new(std::sync::Mutex::new(BTreeMap::from([
+          (node(2), first.clone()),
+          (node(3), second.clone()),
+          (node(4), last.clone()),
+        ])))),
+      };
+      let (notify, mut result) = oneshot::channel();
+      let mut req = request(id.clone(), &destination);
+      req.ack_notify = notify;
+      req.body = Box::pin(futures_util::stream::poll_fn(|_| {
+        panic!("body polled before admission")
+      }));
+      let started = Instant::now();
+      let mut pump = Box::pin(run_outbound(
+        DeliveryLeg::Session(first.clone()),
+        node(1),
+        req,
+        None,
+        Some(planned),
+      ));
+      assert!(futures_util::poll!(&mut pump).is_pending());
+      let frame = first_rx.recv().now_or_never().flatten().unwrap();
+      let open = decode_open(&frame.body, CONTROL_CBOR_LIMITS).unwrap();
+      assert_eq!(open.trace_id, id);
+      // A learned A-B-D path must not pin B to a stale suffix: B can
+      // now reach D only through another relay.
+      assert!(open.route.unwrap().path.is_empty());
+      if let Some(kind) = first_ack {
+        tokio::time::advance(test_admission_deadline() - Duration::from_secs(1)).await;
+        arm_admission_with(&first, &id, Err(kind)).await;
+      }
+      if first_ack == Some(ErrorKind::RouteUnavailable) {
+        assert!(futures_util::poll!(&mut pump).is_pending());
+        assert!(result.try_recv().is_err());
+        let frame = second_rx.recv().now_or_never().flatten().unwrap();
+        let open = decode_open(&frame.body, CONTROL_CBOR_LIMITS).unwrap();
+        assert_eq!(open.trace_id, id);
+        assert_eq!(open.destination, destination);
+        let route = open.route.unwrap();
+        assert!(route.path.is_empty());
+        assert_eq!(route.remaining_hops, 4);
+        assert_eq!(
+          graph.observed(&destination, &node(2)),
+          Some(RouteOutcome::Failed)
+        );
+      }
+      pump.await;
+      let expected = match first_ack {
+        None | Some(ErrorKind::RouteUnavailable) => {
+          assert_eq!(started.elapsed(), test_admission_deadline());
+          ErrorKind::StreamInterrupted
+        }
+        Some(kind) => kind,
+      };
+      assert_eq!(result.try_recv().unwrap().err(), Some(expected));
+      assert!(first.pending_acks.is_empty() && second.pending_acks.is_empty());
+      // An open without an ACK can already have an admitted consumer.
+      // Release it within the same budget, on the outstanding leg only.
+      let expired = match first_ack {
+        None => Some((&first, &mut first_rx)),
+        Some(ErrorKind::RouteUnavailable) => Some((&second, &mut second_rx)),
+        _ => None,
+      };
+      if let Some((entry, rx)) = expired {
+        let frame = rx
+          .recv()
+          .now_or_never()
+          .flatten()
+          .expect("interrupt the unacknowledged consumer");
+        let end = crate::packet::wire::decode_end(&frame.body, CONTROL_CBOR_LIMITS).unwrap();
+        assert_eq!(end.trace_id, id);
+        assert_eq!(end.reason, EndReason::Interrupted);
+
+        // A delayed NoBranch must not reach a new same-trace waiter.
+        let leg = DeliveryLeg::Session(entry.clone());
+        let (tx, _) = oneshot::channel();
+        assert_eq!(register_admission(&leg, &id, tx), Err(ErrorKind::Conflict));
+        assert!(entry.pending_acks.discard_ack(&id));
+        assert!(entry.pending_acks.reserve_relay(&id).is_ok());
+      }
+      assert!(first.pending_acks.reserve_relay(&id).is_ok());
+      assert!(first_rx.recv().now_or_never().is_none());
+      assert!(second_rx.recv().now_or_never().is_none());
+      assert!(last_rx.recv().now_or_never().is_none());
+    }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn a_dead_direct_queue_can_reroute_before_enqueue_without_charging_the_graph() {
+    use futures_util::FutureExt as _;
+
+    use crate::{identity::testing::SequenceEntropy, session::stream::test_entry};
+    let entropy = SequenceEntropy::default();
+    let (direct, closed) = test_entry(&entropy);
+    drop(closed);
+    let (relay, mut wire) = test_entry(&entropy);
+    let id = trace(69);
+    let graph = Arc::new(crate::routing::TopologyGraph::new());
+    let planned = PlannedRoute {
+      path: Vec::new(),
+      graph: graph.clone(),
+      fallback: Some(Arc::new(std::sync::Mutex::new(BTreeMap::from([(
+        node(2),
+        relay.clone(),
+      )])))),
+    };
+    let routes = RouteTable::default();
+    crate::routing::insert_route(&routes, 8, RouteRecord::new(id.clone(), node(9))).unwrap();
+    let mut pump = Box::pin(run_outbound(
+      DeliveryLeg::Session(direct.clone()),
+      node(1),
+      request(id.clone(), &node(9)),
+      Some(PumpTracking {
+        routes,
+        events: Arc::default(),
+      }),
+      Some(planned),
+    ));
+    assert!(futures_util::poll!(&mut pump).is_pending());
+    assert!(direct.pending_acks.is_empty());
+    assert!(direct.pending_acks.reserve_relay(&id).is_ok());
+    let frame = wire.recv().now_or_never().flatten().unwrap();
+    let open =
+      crate::packet::wire::decode_open(&frame.body, crate::protocol::CONTROL_CBOR_LIMITS).unwrap();
+    assert_eq!(open.trace_id, id);
+    assert!(open.route.is_some());
+    arm_admission(&relay, &id).await;
+    pump.await;
+    assert_eq!(graph.observed(&node(9), &node(9)), None);
+    assert_eq!(
+      graph.observed(&node(9), &node(2)),
+      Some(RouteOutcome::Delivered)
+    );
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn direct_open_has_no_envelope_and_cancellation_releases_only_its_waiter() {
+    use futures_util::FutureExt as _;
+
+    use crate::{identity::testing::SequenceEntropy, session::stream::test_entry};
+    let entropy = SequenceEntropy::default();
+    let (entry, mut rx) = test_entry(&entropy);
+    let id = trace(68);
+    let graph = Arc::new(crate::routing::TopologyGraph::new());
+    let planned = PlannedRoute {
+      path: vec![],
+      graph: graph.clone(),
+      fallback: Some(Default::default()),
+    };
+    let mut pump = Box::pin(run_outbound(
+      DeliveryLeg::Session(entry.clone()),
+      node(1),
+      request(id.clone(), &node(9)),
+      None,
+      Some(planned),
+    ));
+    assert!(futures_util::poll!(&mut pump).is_pending());
+    let frame = rx.recv().now_or_never().flatten().unwrap();
+    let open =
+      crate::packet::wire::decode_open(&frame.body, crate::protocol::CONTROL_CBOR_LIMITS).unwrap();
+    assert!(open.route.is_none());
+    assert!(entry.pending_acks.contains(&id));
+    drop(pump);
+    let frame = rx
+      .recv()
+      .now_or_never()
+      .flatten()
+      .expect("cancel the open on drop");
+    let end =
+      crate::packet::wire::decode_end(&frame.body, crate::protocol::CONTROL_CBOR_LIMITS).unwrap();
+    assert_eq!(end.reason, EndReason::Interrupted);
+    assert!(entry.pending_acks.is_empty());
+    assert!(entry.pending_acks.discard_ack(&id));
+    assert_eq!(graph.observed(&node(9), &node(9)), None);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn dropping_a_resolved_open_does_not_interrupt_a_replacement_waiter() {
+    use futures_util::FutureExt as _;
+
+    use crate::{identity::testing::SequenceEntropy, session::stream::test_entry};
+    let (entry, mut rx) = test_entry(&SequenceEntropy::default());
+    let id = trace(70);
+    let leg = DeliveryLeg::Session(entry.clone());
+    let mut pump = Box::pin(run_outbound(
+      DeliveryLeg::Session(entry.clone()),
+      node(1),
+      request(id.clone(), &node(9)),
+      None,
+      None,
+    ));
+    assert!(futures_util::poll!(&mut pump).is_pending());
+    rx.recv().now_or_never().flatten().expect("queued Open");
+    arm_admission_with(&entry, &id, Err(ErrorKind::RouteUnavailable)).await;
+    let (tx, ack) = oneshot::channel();
+    register_admission(&leg, &id, tx).unwrap();
+    drop(pump);
+    assert!(rx.recv().now_or_never().is_none());
+    assert!(!entry.pending_acks.discard_ack(&id));
+    arm_admission(&entry, &id).await;
+    assert!(ack.await.unwrap().is_ok());
   }
 
   /// A peer that accepts the open but never acknowledges it must not park
@@ -821,7 +1090,6 @@ mod learned_topology_tests {
       Some(PumpTracking {
         routes: routes.clone(),
         events: Arc::default(),
-        trace: None,
       }),
       None,
     )
@@ -854,9 +1122,7 @@ mod learned_topology_tests {
     );
   }
 
-  /// The pump feeds the learned topology: a delivered attempt lowers the
-  /// cost of every edge of the path it walked, and a failed attempt raises
-  /// it, so the default policy plans over what actually happened.
+  /// A local outcome changes first-hop preference, never remote edges.
   #[tokio::test]
   async fn the_pump_records_the_attempt_outcome_in_the_learned_topology() {
     let graph = Arc::new(crate::routing::TopologyGraph::new());
@@ -878,6 +1144,7 @@ mod learned_topology_tests {
     let arm_trace = trace_id.clone();
     let armed = tokio::spawn(async move { arm_admission(&arm_entry, &arm_trace).await });
     let planned = crate::routing::PlannedRoute {
+      fallback: None,
       path: path.clone(),
       graph: Arc::clone(&graph),
     };
@@ -890,7 +1157,6 @@ mod learned_topology_tests {
         Some(PumpTracking {
           routes,
           events: Arc::default(),
-          trace: None,
         }),
         Some(planned),
       ),
@@ -899,18 +1165,12 @@ mod learned_topology_tests {
     .expect("the pump finishes within the deadline");
     armed.await.unwrap();
     assert_eq!(
-      graph.edge_weight(&destination, &node(1), &node(2)),
-      Some(0.5),
-      "one success halves the first edge's cost"
+      graph.observed(&destination, &node(2)),
+      Some(RouteOutcome::Delivered)
     );
-    assert_eq!(
-      graph.edge_weight(&destination, &node(2), &destination),
-      Some(0.5),
-      "the path's last edge is observed too"
-    );
+    assert!(graph.edges().unwrap().is_empty(), "no invented links");
 
-    // A failed attempt (the destination refused admission after the open
-    // frame was queued): the same edges grow more expensive.
+    // Losing the session after dispatch penalizes this choice.
     let trace_id = trace(62);
     let routes: RouteTable = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
     crate::routing::insert_route(
@@ -927,6 +1187,7 @@ mod learned_topology_tests {
       arm_admission_with(&arm_entry, &arm_trace, Err(ErrorKind::StreamInterrupted)).await
     });
     let planned = crate::routing::PlannedRoute {
+      fallback: None,
       path: path.clone(),
       graph: Arc::clone(&graph),
     };
@@ -939,7 +1200,6 @@ mod learned_topology_tests {
         Some(PumpTracking {
           routes,
           events: Arc::default(),
-          trace: None,
         }),
         Some(planned),
       ),
@@ -948,9 +1208,8 @@ mod learned_topology_tests {
     .expect("the pump finishes within the deadline");
     armed.await.unwrap();
     assert_eq!(
-      graph.edge_weight(&destination, &node(1), &node(2)),
-      Some(1.0),
-      "the failure raises the first edge's cost from 0.5 back to 1.0"
+      graph.observed(&destination, &node(2)),
+      Some(RouteOutcome::Failed)
     );
   }
 
@@ -984,6 +1243,7 @@ mod learned_topology_tests {
       Err(crate::Error::internal("body source")),
     ]));
     let planned = crate::routing::PlannedRoute {
+      fallback: None,
       path: path.clone(),
       graph: Arc::clone(&graph),
     };
@@ -996,7 +1256,6 @@ mod learned_topology_tests {
         Some(PumpTracking {
           routes,
           events: Arc::default(),
-          trace: None,
         }),
         Some(planned),
       ),
@@ -1005,15 +1264,11 @@ mod learned_topology_tests {
     .expect("the pump finishes within the deadline");
     armed.await.unwrap();
     assert_eq!(
-      graph.edge_weight(&destination, &node(1), &node(2)),
+      graph.observed(&destination, &node(2)),
       None,
       "a caller body error must not charge the first edge"
     );
-    assert_eq!(
-      graph.edge_weight(&destination, &node(2), &destination),
-      None,
-      "a caller body error must not charge the last edge"
-    );
+    assert!(graph.edges().unwrap().is_empty());
 
     // A dead first-hop session: the open frame never left this node, so
     // the planned path was never attempted.
@@ -1029,6 +1284,7 @@ mod learned_topology_tests {
       crate::session::stream::test_entry(&crate::identity::testing::SequenceEntropy::default());
     drop(receiver);
     let planned = crate::routing::PlannedRoute {
+      fallback: None,
       path,
       graph: Arc::clone(&graph),
     };
@@ -1041,7 +1297,6 @@ mod learned_topology_tests {
         Some(PumpTracking {
           routes,
           events: Arc::default(),
-          trace: None,
         }),
         Some(planned),
       ),
@@ -1049,7 +1304,7 @@ mod learned_topology_tests {
     .await
     .expect("the pump finishes within the deadline");
     assert_eq!(
-      graph.edge_weight(&destination, &node(1), &node(2)),
+      graph.observed(&destination, &node(2)),
       None,
       "a pre-queue exit must not charge the planned path"
     );

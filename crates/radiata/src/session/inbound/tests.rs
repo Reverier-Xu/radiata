@@ -21,13 +21,11 @@ fn trace(seed: u32) -> TraceId {
 /// share: the session-owned defaults (the bounded queue policy, the
 /// routing-only runtime client, the sequence entropy, the empty tracked
 /// task vec) and the caller's overrides: the registry under test, the
-/// injected clock, the route table, and the durable trace sink. The
-/// routing plane keeps the built-in default next-hop policy tag and the
-/// capacities the production context derives from the trace metadata
-/// budget.
+/// injected clock, and the route table. The routing plane uses the
+/// built-in default next-hop policy and bounded route capacities.
 fn test_context(
   registry: crate::ExtensionRegistry, clock: Arc<dyn crate::time::WallClock>,
-  routes: crate::routing::RouteTable, trace_sink: Option<crate::routing::trace::TraceSink>,
+  routes: crate::routing::RouteTable,
 ) -> SessionPacketContext {
   let entropy: Arc<dyn crate::api::Entropy> = Arc::new(SequenceEntropy::default());
   SessionPacketContext::new(
@@ -52,7 +50,6 @@ fn test_context(
     crate::session::stream::RoutingPlaneContext::new(
       crate::routing::DefaultNextHop::tag().unwrap(),
       routes,
-      trace_sink,
       8,
       16,
       Duration::from_secs(5),
@@ -68,7 +65,7 @@ mod admission_tests {
   use super::{node, trace};
   use crate::{
     ProtocolTag, QualifiedTag, StreamMetadata,
-    routing::{RouteTable, table::record_terminal_failure},
+    routing::{RouteTable, table::record_unsupported_open},
     session::inbound::opening_context_digest,
   };
 
@@ -174,7 +171,7 @@ mod admission_tests {
   async fn rejections_stay_within_the_route_capacity() {
     let routes: RouteTable = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
     for seed in 1..=4 {
-      record_terminal_failure(&routes, 3, &trace(seed), crate::ErrorKind::Unsupported);
+      record_unsupported_open(&routes, 3, &trace(seed));
     }
 
     let table = routes.lock().unwrap();
@@ -183,7 +180,10 @@ mod admission_tests {
       !table.contains_key(&trace(1)),
       "the oldest rejection is evicted once the table is full"
     );
-    assert!(table.contains_key(&trace(4)));
+    assert_eq!(
+      table[&trace(4)].state,
+      crate::RouteState::Failed(crate::ErrorKind::Unsupported)
+    );
   }
 }
 
@@ -258,7 +258,50 @@ mod read_loop_liveness_tests {
   fn context(clock: Arc<dyn crate::time::WallClock>) -> SessionPacketContext {
     let mut registry = crate::ExtensionRegistry::new();
     registry.register_default().unwrap();
-    test_context(registry, clock, Arc::new(Mutex::new(BTreeMap::new())), None)
+    test_context(registry, clock, Arc::new(Mutex::new(BTreeMap::new())))
+  }
+
+  #[tokio::test]
+  async fn cancelling_run_session_drops_a_blocked_writer_with_live_senders() {
+    use futures_util::FutureExt as _;
+    use tokio::io::AsyncReadExt as _;
+
+    use crate::{
+      protocol::wire::PacketKind,
+      session::{
+        driver::EstablishedSession,
+        stream::{DialClass, DialDirection, SessionFrame, run_session, test_connection},
+      },
+    };
+
+    let context = Arc::new(context(Arc::new(crate::time::HostWallClock)));
+    let (connection, mut peer) = test_connection().await;
+    let (_shutdown, shutdown) = tokio::sync::watch::channel(());
+    let mut session = Box::pin(run_session(
+      connection,
+      EstablishedSession::test_session(node(2)),
+      context.clone(),
+      context.sessions.clone(),
+      shutdown,
+      DialDirection::Incoming,
+      crate::Endpoint::parse("wss://127.0.0.1:9").unwrap(),
+      None,
+      DialClass::Caller,
+    ));
+    assert!(futures_util::poll!(&mut session).is_pending());
+    let frames = context.sessions.lock().unwrap()[&node(2)].frames.clone();
+    assert!(frames.try_send(SessionFrame::new(PacketKind::Chunk, vec![7; 4096])));
+    assert!(futures_util::poll!(&mut session).is_pending());
+    assert_eq!(frames.queued_messages(), 0);
+    drop(session);
+    assert!(!frames.try_send(SessionFrame::new(PacketKind::Chunk, vec![7])));
+    let mut received = Vec::new();
+    peer
+      .read_to_end(&mut received)
+      .now_or_never()
+      .unwrap()
+      .unwrap();
+    assert!(received.len() < 4096);
   }
 
   /// A frame-silent peer that answers keepalive pings must stay alive:
@@ -357,7 +400,6 @@ mod ack_attribution_tests {
       registry,
       Arc::new(crate::time::HostWallClock),
       Arc::new(Mutex::new(std::collections::BTreeMap::new())),
-      None,
     )
   }
 
@@ -392,12 +434,13 @@ mod ack_attribution_tests {
     ForwardingHop {
       upstream,
       downstream,
-      downstream_acks: downstream_acks.clone(),
+      downstream_acks,
       upstream_session: other_session(3, 1),
       downstream_session,
       relay_lock: Arc::new(tokio::sync::Mutex::new(())),
       deadline: None,
       phase: HopPhase::Discovering(Box::new(RetryState {
+        started: tokio::time::Instant::now(),
         open: OpenFrame {
           trace_id: trace_id.clone(),
           source: node(3),
@@ -408,7 +451,6 @@ mod ack_attribution_tests {
         },
         context: RouteContext::new(trace_id, node(3), node(9), Vec::new(), 8),
         candidates: Vec::new(),
-        downstream_acks,
       })),
     }
   }
@@ -424,6 +466,58 @@ mod ack_attribution_tests {
     let mut hop = hop_on(upstream, downstream, downstream_acks, downstream_session);
     hop.phase = HopPhase::Admitted;
     hop
+  }
+
+  #[tokio::test]
+  async fn cancelled_backpressured_relay_reports_the_received_chunk_before_waiting() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tracing_subscriber::prelude::*;
+
+    use crate::{
+      packet::wire::ChunkFrame,
+      routing::forward::relay_chunk,
+      session::stream::{BoundedSender, SessionFrame},
+    };
+
+    struct Probe(Arc<tokio::sync::Mutex<()>>, Arc<AtomicUsize>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Probe {
+      fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() == crate::packet::observe::TARGET
+          && event.metadata().fields().field("data_hex").is_some()
+        {
+          assert!(self.0.try_lock().is_ok(), "subscriber under relay lock");
+          self.1.fetch_add(1, Ordering::SeqCst);
+        }
+      }
+    }
+
+    let table = crate::routing::forward::new_table();
+    let (upstream, _up) = BoundedSender::channel(1, 4096, Some((node(1), node(3))));
+    let (downstream, _down) = BoundedSender::channel(1, 4096, Some((node(1), node(2))));
+    assert!(downstream.try_send(SessionFrame::new(PacketKind::Chunk, vec![0])));
+    let hop = admitted_hop_on(
+      upstream,
+      downstream,
+      PendingAdmissions::new(1),
+      other_session(2, 1),
+    );
+    let source = hop.upstream_session.clone();
+    let count = Arc::new(AtomicUsize::new(0));
+    let subscriber =
+      tracing_subscriber::registry().with(Probe(hop.relay_lock.clone(), count.clone()));
+    let _guard = tracing::subscriber::set_default(subscriber);
+    register(&table, trace(9), hop).unwrap();
+    let frame = ChunkFrame {
+      trace_id: trace(9),
+      sequence: 0,
+      bytes: vec![0xFF].into(),
+    };
+    let mut relay = Box::pin(relay_chunk(&table, &source, &frame));
+    assert!(futures_util::poll!(&mut relay).is_pending());
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    drop(relay);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
   }
 
   /// Reads one acknowledgement frame from a fresh session frame source and
@@ -804,248 +898,34 @@ mod ack_attribution_tests {
     assert!(upstream_rx.recv().now_or_never().is_none());
     assert!(frames_rx.recv().now_or_never().is_none());
   }
-}
 
-#[cfg(test)]
-mod durable_mirror_tests {
-  use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
-    time::Duration,
-  };
+  #[tokio::test]
+  async fn late_failure_from_the_admitting_session_overrides_streaming_and_delivered() {
+    use crate::{ErrorKind, RouteState, packet::RouteRecord};
 
-  use futures_util::future::BoxFuture;
+    for state in [RouteState::Streaming, RouteState::Delivered] {
+      let context = context();
+      let routes = &context.routing.routes;
+      let pending = PendingAdmissions::new(crate::session::stream::MAX_PENDING_ADMISSIONS);
+      let trace_id = trace(41);
+      let mut record = RouteRecord::new(trace_id.clone(), node(9));
+      record.update(state);
+      record.admitted_by = pending.source();
+      crate::routing::insert_route(routes, 8, record).unwrap();
 
-  use super::{node, test_context, trace};
-  use crate::{
-    ErrorKind, RouteState, TraceId,
-    packet::{
-      RouteRecord,
-      wire::{AckFrame, AckStatus},
-    },
-    routing::{
-      forward::SessionIdentity,
-      trace::{TraceRecord, TraceSink},
-    },
-    session::{
-      inbound::{FrameSource, SessionGrant, read_loop},
-      pending::PendingAdmissions,
-      stream::{SessionPacketContext, test_queue},
-    },
-    transport::{Received, connection::Message},
-  };
-
-  /// A frame source yielding one acknowledgement message, then ending
-  /// the session orderly (the read loop processes the ack before its
-  /// final receive).
-  struct AckSource {
-    body: Vec<u8>,
-  }
-
-  impl FrameSource for AckSource {
-    fn receive_event(&mut self) -> BoxFuture<'_, crate::Result<Option<Received>>> {
-      let body = std::mem::take(&mut self.body);
-      Box::pin(async move {
-        if body.is_empty() {
-          Ok(None)
-        } else {
-          Ok(Some(Received::Message(Message {
-            schema_id: crate::protocol::wire::BASE_SCHEMA_ID,
-            kind_id: crate::protocol::wire::PacketKind::Ack.kind_id(),
-            flags: 0,
-            body,
-          })))
-        }
+      let body = crate::packet::wire::encode_ack(&AckFrame {
+        trace_id: trace_id.clone(),
+        status: AckStatus::Failed,
+        admitted_at_millis: 0,
       })
-    }
-  }
+      .unwrap();
+      deliver_ack(&grant(), &context, &pending, body).await;
 
-  /// A packet context carrying a real durable trace sink and the given
-  /// in-memory route table, so the read loop's late-failure handling can
-  /// be observed on both planes at once.
-  fn context_with(sink: TraceSink, routes: crate::routing::RouteTable) -> SessionPacketContext {
-    let mut registry = crate::ExtensionRegistry::new();
-    registry.register_default().unwrap();
-    test_context(
-      registry,
-      Arc::new(crate::time::HostWallClock),
-      routes,
-      Some(sink),
-    )
-  }
-
-  /// Feeds one failed acknowledgement through the read loop and returns
-  /// the durable rows once the sink's bounded queue drained (wall-clock
-  /// deadline bounded).
-  async fn deliver_failed_ack(
-    sink: &TraceSink, routes: &crate::routing::RouteTable, trace_id: &TraceId,
-  ) -> Vec<TraceRecord> {
-    let context = context_with(sink.clone(), routes.clone());
-    let grant = SessionGrant::for_session(
-      &crate::session::driver::EstablishedSession::test_session(node(2)),
-      SessionIdentity::new(
-        node(2),
-        crate::SessionId::parse("session-000000000000000000002").unwrap(),
-      ),
-    );
-    let body = crate::packet::wire::encode_ack(&AckFrame {
-      trace_id: trace_id.clone(),
-      status: AckStatus::Failed,
-      admitted_at_millis: 0,
-    })
-    .unwrap();
-    let mut source = AckSource { body };
-    let (frames, _frames_rx) = test_queue(8, 1 << 20);
-    let pending_acks = PendingAdmissions::new(crate::session::stream::MAX_PENDING_ADMISSIONS);
-    let last_activity = Arc::new(std::sync::atomic::AtomicU64::new(1));
-
-    tokio::time::timeout(
-      Duration::from_secs(10),
-      read_loop(
-        &mut source,
-        &grant,
-        &context,
-        &frames,
-        &pending_acks,
-        &last_activity,
-      ),
-    )
-    .await
-    .expect("the acknowledgement source ends the read loop orderly");
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while sink.queued() != 0 {
-      assert!(
-        std::time::Instant::now() < deadline,
-        "the admitted queue never drained"
+      assert_eq!(
+        routes.lock().unwrap()[&trace_id].state,
+        RouteState::Failed(ErrorKind::StreamInterrupted)
       );
-      tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    sink.persisted_records().await
-  }
-
-  /// Internal control traffic is excluded from durable trace persistence
-  /// on every path: its pump holds no sink, and a late failure flips the
-  /// in-memory record without writing any durable revision.
-  #[tokio::test]
-  async fn internal_traffic_flips_in_memory_but_never_reaches_the_durable_twin() {
-    let sink = TraceSink::test_sink().await;
-    let trace_id = trace(43);
-    let routes: crate::routing::RouteTable = Arc::new(Mutex::new(BTreeMap::new()));
-    crate::routing::insert_route(
-      &routes,
-      8,
-      RouteRecord::new(trace_id.clone(), node(9)).with_internal(true),
-    )
-    .unwrap();
-    crate::routing::table::update_route(&routes, &trace_id, |record| {
-      record.update(RouteState::Streaming);
-    });
-
-    let records = deliver_failed_ack(&sink, &routes, &trace_id).await;
-
-    // The in-memory flip still happens (routing correctness is identical
-    // for internal traffic).
-    assert_eq!(
-      routes.lock().unwrap()[&trace_id].state,
-      RouteState::Failed(ErrorKind::StreamInterrupted)
-    );
-    // The durable twin stays untouched: no row, no revision.
-    assert!(
-      records.is_empty(),
-      "internal traffic must never persist a durable trace row"
-    );
-  }
-
-  /// The durable twin's mirror of the in-memory flip: a late failed
-  /// acknowledgement that flips the origin's in-memory record to
-  /// `Failed(StreamInterrupted)` also revises the durable terminal that already
-  /// recorded `Delivered` (the realistic ordering, since the failure report
-  /// trails the pump tail), so the durable trace ends failed exactly like the
-  /// in-memory record, and `Delivered` never holds for the whole retention
-  /// window.
-  #[tokio::test]
-  async fn late_failure_revises_the_durable_delivered_twin() {
-    let sink = TraceSink::test_sink().await;
-    let trace_id = trace(41);
-    let routes: crate::routing::RouteTable = Arc::new(Mutex::new(BTreeMap::new()));
-    crate::routing::insert_route(&routes, 8, RouteRecord::new(trace_id.clone(), node(9))).unwrap();
-    // Both planes already carry the pump tail's `Delivered` outcome.
-    crate::routing::table::update_route(&routes, &trace_id, |record| {
-      record.update(RouteState::Delivered);
-    });
-    sink
-      .record(
-        TraceRecord::new(trace_id.clone(), node(1), node(9), sink.clock_now())
-          .with_transition(RouteState::Delivered, sink.clock_now()),
-      )
-      .await;
-
-    let records = deliver_failed_ack(&sink, &routes, &trace_id).await;
-
-    // The in-memory record ends failed (the terminal contract).
-    assert_eq!(
-      routes.lock().unwrap()[&trace_id].state,
-      RouteState::Failed(ErrorKind::StreamInterrupted)
-    );
-    // The durable twin converged with it: revised in place, identity
-    // preserved, terminal answer the same explicit failure.
-    assert_eq!(records.len(), 1, "one revised row, not two");
-    assert_eq!(records[0].trace_id(), &trace_id);
-    assert_eq!(records[0].source(), &node(1));
-    assert_eq!(records[0].destination(), &node(9));
-    assert_eq!(
-      records[0].phase(),
-      &RouteState::Failed(ErrorKind::StreamInterrupted)
-    );
-  }
-
-  /// The other ordering: when the failure report lands before the pump
-  /// tail's durable write (the write still in flight), the revision
-  /// writes the fresh durable terminal itself, so the durable twin ends
-  /// failed even though no durable row existed at the moment of the
-  /// flip.
-  #[tokio::test]
-  async fn late_failure_writes_the_twin_when_no_durable_row_landed_yet() {
-    let sink = TraceSink::test_sink().await;
-    let trace_id = trace(42);
-    let routes: crate::routing::RouteTable = Arc::new(Mutex::new(BTreeMap::new()));
-    crate::routing::insert_route(&routes, 8, RouteRecord::new(trace_id.clone(), node(9))).unwrap();
-    // Still streaming: no durable terminal row exists yet.
-    crate::routing::table::update_route(&routes, &trace_id, |record| {
-      record.update(RouteState::Streaming);
-    });
-    assert!(sink.persisted_records().await.is_empty());
-
-    let records = deliver_failed_ack(&sink, &routes, &trace_id).await;
-
-    assert_eq!(
-      routes.lock().unwrap()[&trace_id].state,
-      RouteState::Failed(ErrorKind::StreamInterrupted)
-    );
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].trace_id(), &trace_id);
-    assert_eq!(records[0].source(), &node(1));
-    assert_eq!(records[0].destination(), &node(9));
-    assert_eq!(
-      records[0].phase(),
-      &RouteState::Failed(ErrorKind::StreamInterrupted)
-    );
-  }
-
-  /// Containment: the revision fires only for a record this node's route
-  /// table actually flipped. A failed acknowledgement for an untracked
-  /// trace (this node is a relay hop, or the record was evicted) leaves
-  /// the durable store untouched: no fabricated origin-side identity,
-  /// no `StreamInterrupted` row for a route this node never pumped.
-  #[tokio::test]
-  async fn untracked_failure_leaves_the_durable_twin_untouched() {
-    let sink = TraceSink::test_sink().await;
-    let routes: crate::routing::RouteTable = Arc::new(Mutex::new(BTreeMap::new()));
-
-    let records = deliver_failed_ack(&sink, &routes, &trace(43)).await;
-
-    assert!(records.is_empty(), "no durable row may be fabricated");
   }
 }
 
@@ -1300,8 +1180,145 @@ mod slow_consumer_tests {
       registry,
       Arc::new(crate::time::HostWallClock),
       Arc::new(Mutex::new(std::collections::BTreeMap::new())),
-      None,
     )
+  }
+
+  #[tokio::test]
+  async fn rejected_early_reply_does_not_interrupt_or_revise_the_outbound_route() {
+    use crate::{
+      RouteState,
+      packet::RouteRecord,
+      routing::{insert_route, table::update_route},
+      session::inbound::handle_open,
+    };
+
+    let context = context(ExtensionRegistry::new());
+    let routes = &context.routing.routes;
+    let mut record = RouteRecord::new(trace(1), node(2));
+    let mut stopped = record.start_streaming();
+    record.forward(42);
+    insert_route(routes, 1, record).unwrap();
+    let grant = grant();
+    let mut incoming = std::collections::HashMap::new();
+    let (frames, mut replies) = test_queue(1, 4096);
+    let open = open_frame(1);
+    for state in [RouteState::Streaming, RouteState::Delivered] {
+      let before = routes.lock().unwrap()[&trace(1)].view();
+      assert_eq!(before.state(), &state);
+      assert!(handle_open(&open.body, &grant, &context, &frames, &mut incoming).await);
+      let reply = replies.recv().await.unwrap();
+      let ack = crate::packet::wire::decode_ack(&reply.body, CONTROL_CBOR_LIMITS).unwrap();
+      assert_eq!(ack.status, AckStatus::Unsupported);
+      assert_eq!(routes.lock().unwrap()[&trace(1)].view(), before);
+      if state == RouteState::Streaming {
+        assert!(futures_util::poll!(&mut stopped).is_pending());
+        update_route(routes, &trace(1), |record| {
+          record.update(RouteState::Delivered)
+        })
+        .unwrap();
+      }
+    }
+  }
+
+  #[tokio::test]
+  async fn retired_grant_refuses_buffered_opens_before_admission() {
+    use crate::session::inbound::handle_open;
+
+    let context = session_for(Arc::new(DrainingConsumer::new(None)));
+    let replaced = grant();
+    replaced
+      .alive
+      .store(false, std::sync::atomic::Ordering::SeqCst);
+    let signalled = grant();
+    signalled.retire.send(()).unwrap();
+    let mut incoming = std::collections::HashMap::new();
+    let (frames, _replies) = test_queue(1, 4096);
+    let open = open_frame(1);
+    for retired in [replaced, signalled] {
+      assert!(!handle_open(&open.body, &retired, &context, &frames, &mut incoming).await);
+    }
+    assert!(incoming.is_empty());
+    assert_eq!(context.live_consumers.in_use(), 0);
+    assert_eq!(frames.queued_messages(), 0);
+    assert!(handle_open(&open.body, &grant(), &context, &frames, &mut incoming).await);
+    assert_eq!(context.live_consumers.in_use(), 1);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn lost_ack_interrupts_the_admitted_consumer_without_reopening_or_closing_the_session() {
+    use futures_util::FutureExt as _;
+
+    use crate::{
+      packet::{OutboundRequest, StreamTarget},
+      routing::{PlannedRoute, TopologyGraph, outbound::run_outbound},
+      session::{
+        DeliveryLeg,
+        inbound::{handle_end, handle_open},
+        stream::{test_admission_deadline, test_entry},
+      },
+    };
+    let consumer = Arc::new(DrainingConsumer::new(None));
+    let context = session_for(consumer.clone());
+    let grant = grant();
+    let mut incoming = std::collections::HashMap::new();
+    let (frames, mut replies) = test_queue(2, usize::MAX);
+    let (entry, mut wire) = test_entry(&crate::api::SystemEntropy);
+    let (other, mut alternate) = test_entry(&crate::api::SystemEntropy);
+    let plan = PlannedRoute {
+      path: Vec::new(),
+      graph: Arc::new(TopologyGraph::new()),
+      fallback: Some(Arc::new(Mutex::new(std::collections::BTreeMap::from([(
+        node(3),
+        other.clone(),
+      )])))),
+    };
+    let (ack_notify, result) = tokio::sync::oneshot::channel();
+    let request = OutboundRequest {
+      trace_id: trace(1),
+      target: StreamTarget::Exact(node(1)),
+      routing_policy: crate::RoutingPolicy::DIRECT,
+      load_balancer: None,
+      max_hops: 2,
+      protocol: ProtocolTag::parse(PROTOCOL).unwrap(),
+      metadata: crate::StreamMetadata::new(),
+      ack_notify,
+      body: Box::pin(futures_util::stream::poll_fn(|_| {
+        panic!("polled before ACK")
+      })),
+    };
+    let mut pump = Box::pin(run_outbound(
+      DeliveryLeg::Session(entry.clone()),
+      node(2),
+      request,
+      None,
+      Some(plan),
+    ));
+    assert!(futures_util::poll!(&mut pump).is_pending());
+    let open = wire.recv().await.unwrap();
+    assert!(handle_open(&open.body, &grant, &context, &frames, &mut incoming).await);
+    let lost = replies.recv().await.unwrap();
+    let ack = crate::packet::wire::decode_ack(&lost.body, CONTROL_CBOR_LIMITS).unwrap();
+    assert_eq!(ack.status, AckStatus::Admitted);
+    assert_eq!(context.live_consumers.in_use(), 1);
+    tokio::time::advance(test_admission_deadline()).await;
+    pump.await;
+    assert_eq!(
+      result.await.unwrap().err(),
+      Some(crate::ErrorKind::StreamInterrupted)
+    );
+    let end = wire.recv().now_or_never().flatten().unwrap();
+    assert_eq!(end.kind, PacketKind::End);
+    assert!(handle_end(&end.body, grant.identity(), &context, &mut incoming).await);
+    assert!(incoming.is_empty());
+    assert_eq!(
+      consumer.body_of(&trace(1)).await,
+      (vec![], Some(crate::ErrorKind::StreamInterrupted))
+    );
+    assert_eq!(context.live_consumers.in_use(), 0);
+    assert!(entry.pending_acks.is_empty());
+    assert!(entry.alive());
+    assert!(alternate.recv().now_or_never().is_none());
+    assert!(wire.recv().now_or_never().is_none());
   }
 
   #[tokio::test]
@@ -1382,6 +1399,77 @@ mod slow_consumer_tests {
     assert_eq!(consumer.body_of(&trace(9)).await, (vec![7; 8], None));
     assert!(forward::contains(&context.routing.forwarding, &trace(9)));
     assert!(drain.recv().now_or_never().is_none());
+  }
+
+  #[tokio::test]
+  async fn cancelling_a_full_consumer_window_traces_the_pending_chunk_once() {
+    use tracing_subscriber::prelude::*;
+
+    use crate::session::stream::BoundedSender;
+
+    struct Probe(Arc<Mutex<Vec<String>>>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Probe {
+      fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() == crate::packet::observe::TARGET {
+          event.record(
+            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+              if field.name() == "data_hex" {
+                self.0.lock().unwrap().push(format!("{value:?}"));
+              }
+            },
+          );
+        }
+      }
+    }
+
+    let chunks = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::registry().with(Probe(chunks.clone()));
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let context = Arc::new(session_for(Arc::new(DrainingConsumer::new(Some(trace(1))))));
+    let mut messages = std::collections::VecDeque::from([open_frame(1)]);
+    for sequence in 0..INCOMING_STREAM_CHUNKS as u64 {
+      messages.push_back(chunk_frame(1, sequence));
+    }
+    messages.push_back(chunk_frame_with(
+      1,
+      INCOMING_STREAM_CHUNKS as u64,
+      &[0, 255],
+    ));
+    let mut source = FramesSource { messages };
+    let (frames, _acks) = BoundedSender::channel(1, 4096, Some((node(1), node(2))));
+    let grant = grant();
+    let pending = PendingAdmissions::new(1);
+    let activity = Arc::default();
+    let mut reader = Box::pin(read_loop(
+      &mut source,
+      &grant,
+      &context,
+      &frames,
+      &pending,
+      &activity,
+    ));
+    assert!(futures_util::poll!(&mut reader).is_pending());
+    drop(reader);
+    assert_eq!(chunks.lock().unwrap().len(), INCOMING_STREAM_CHUNKS + 1);
+    assert_eq!(chunks.lock().unwrap().last().unwrap(), "00ff");
+
+    let mut leg = LocalLeg::new(&context, trace(1));
+    let open = crate::packet::wire::decode_open(&open_frame(1).body, CONTROL_CBOR_LIMITS).unwrap();
+    leg.deliver_open(open).await.unwrap();
+    let window = (INCOMING_STREAM_CHUNKS + INCOMING_STREAM_TERMINAL_SLOTS) as u64;
+    let chunk = |sequence| ChunkFrame {
+      trace_id: trace(1),
+      sequence,
+      bytes: vec![255, 0].into(),
+    };
+    for sequence in 0..window {
+      leg.deliver_chunk(chunk(sequence)).await.unwrap();
+    }
+    let mut send = Box::pin(leg.deliver_chunk(chunk(window)));
+    assert!(futures_util::poll!(&mut send).is_pending());
+    drop(send);
+    assert_eq!(chunks.lock().unwrap().len(), INCOMING_STREAM_CHUNKS + 2);
+    assert_eq!(chunks.lock().unwrap().last().unwrap(), "ff00");
   }
 
   /// Regression: the local leg's terminal must reach a consumer whose
@@ -1976,7 +2064,6 @@ mod consumer_lifecycle_tests {
         registry,
         Arc::new(crate::time::HostWallClock),
         Arc::new(Mutex::new(std::collections::BTreeMap::new())),
-        None,
       )
       .with_live_consumer_budget(budget),
     )

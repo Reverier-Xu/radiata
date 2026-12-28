@@ -5,12 +5,12 @@
 //! streaming, and resource metadata writes under provider pressure; then
 //! churn stops and every runtime responsibility must return to its
 //! declared finite baseline: sessions at the star topology, queues and
-//! pending transactions empty, tasks stable, trace records bounded, and
-//! no descriptor-table growth in open files. Every attempt appends one
-//! secret-safe ledger record; the verify lane and CI schedules retain the
-//! lineage.
+//! pending transactions empty, tasks stable, and
+//! bounded growth in open files. Only successful attempts append a
+//! secret-safe ledger record.
 
 use std::{
+  collections::{BTreeMap, BTreeSet},
   sync::{Arc, Mutex},
   time::{Duration, Instant},
 };
@@ -65,7 +65,9 @@ struct Node {
 
 #[derive(Debug, Default)]
 struct Collector {
-  packets: std::sync::Mutex<usize>,
+  packets: Mutex<usize>,
+  // Only the isolation run expects every distinct tick at its target.
+  pending: Mutex<BTreeSet<Vec<u8>>>,
 }
 
 impl radiata::PacketConsumer for Collector {
@@ -74,11 +76,14 @@ impl radiata::PacketConsumer for Collector {
   ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
     Box::pin(async move {
       let mut body = packet.body();
-      while std::future::poll_fn(|cx| body.as_mut().poll_next(cx))
+      let mut received = Vec::new();
+      while let Some(chunk) = std::future::poll_fn(|cx| body.as_mut().poll_next(cx))
         .await
         .transpose()?
-        .is_some()
-      {}
+      {
+        received.extend_from_slice(&chunk);
+      }
+      self.pending.lock().unwrap().remove(&received);
       *self.packets.lock().unwrap() += 1;
       Ok(())
     })
@@ -145,13 +150,19 @@ impl Node {
   fn id(&self) -> &NodeId {
     self.id.as_ref().unwrap()
   }
-}
 
-/// One typed workload failure, retained in the attempt ledger.
-#[derive(Debug)]
-struct WorkloadFailure {
-  operation: &'static str,
-  kind: String,
+  async fn sessions(&self) -> BTreeMap<NodeId, radiata::SessionId> {
+    self
+      .handle
+      .sessions()
+      .list(radiata::PageSpec::first(3).unwrap())
+      .await
+      .unwrap()
+      .items()
+      .iter()
+      .map(|session| (session.peer().clone(), session.id().clone()))
+      .collect()
+  }
 }
 
 #[derive(Default)]
@@ -161,7 +172,7 @@ struct WorkloadStats {
   resources_written: usize,
   reconnects: usize,
   credential_rotations: usize,
-  failures: Vec<WorkloadFailure>,
+  packet_failures: Vec<radiata::ErrorKind>,
 }
 
 fn counter(snapshot: &radiata::ObservabilitySnapshot, tag: &str) -> u64 {
@@ -215,22 +226,28 @@ fn previous_attempt_digest(path: &std::path::Path) -> String {
     .ok()
     .and_then(|text| {
       text
-        .lines()
-        .rev()
-        .map(str::trim_end)
-        .find(|line| !line.is_empty())
-        .map(str::to_owned)
+        .split_inclusive('\n')
+        .next_back()
+        .map(radiata_test_support::ledger::line_digest)
     })
-    .map(|line| radiata_test_support::ledger::line_digest(&line))
     .unwrap_or_default()
+}
+
+#[test]
+fn previous_attempt_digest_preserves_trailing_spaces() {
+  let directory = tempfile::tempdir().unwrap();
+  let path = directory.path().join("soak.ndjson");
+  std::fs::write(&path, "{}\n{}  \r\n").unwrap();
+  assert_eq!(
+    previous_attempt_digest(&path),
+    radiata_test_support::ledger::line_digest("{}  ")
+  );
 }
 
 /// Writes one attempt record to the ledger path: an NDJSON line with the
 /// lineage link and retry classification, counters, typed failure kinds,
-/// and the baseline proof. No node ids, paths, or addresses: counts and
-/// kinds only. Every appended attempt ran its full configured budget, so
-/// the classification is always `complete`; a product failure retains
-/// its failed line, and a later rerun can never supersede it.
+/// and the baseline proof. Only append after the workload and baseline
+/// checks pass; failures here are tolerated disruptions during churn.
 fn append_ledger(
   path: &std::path::Path, commit: &str, duration: Duration, stats: &WorkloadStats,
   baseline: &[(&str, u64)],
@@ -238,14 +255,9 @@ fn append_ledger(
   use std::fmt::Write as _;
   let predecessor = previous_attempt_digest(path);
   let failures = stats
-    .failures
+    .packet_failures
     .iter()
-    .map(|failure| {
-      format!(
-        "{{\"operation\":\"{}\",\"kind\":\"{}\"}}",
-        failure.operation, failure.kind
-      )
-    })
+    .map(|kind| format!("{{\"operation\":\"packet\",\"kind\":\"{kind:?}\"}}"))
     .collect::<Vec<_>>()
     .join(",");
   let baseline = baseline
@@ -290,11 +302,15 @@ fn append_ledger(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "soak; run via scripts/verify-soak.sh"]
 async fn soak_churn_then_baseline_return() {
-  let duration_secs: u64 = std::env::var("RADIATA_SOAK_DURATION_SECS")
-    .ok()
-    .and_then(|value| value.parse().ok())
-    .unwrap_or(60);
+  let duration_secs = std::env::var_os("RADIATA_SOAK_DURATION_SECS").map_or(60, |value| {
+    value
+      .to_str()
+      .and_then(|value| value.parse::<std::num::NonZeroU64>().ok())
+      .expect("RADIATA_SOAK_DURATION_SECS must be a positive integer")
+      .get()
+  });
   let duration = Duration::from_secs(duration_secs);
+  let churn = std::env::var_os("RADIATA_SOAK_NO_CHURN").is_none();
   let ledger =
     std::env::var("RADIATA_SOAK_LEDGER").unwrap_or_else(|_| "target/soak-ledger.ndjson".to_owned());
   let commit = std::env::var("RADIATA_SOAK_COMMIT").unwrap_or_else(|_| "unknown".to_owned());
@@ -319,6 +335,8 @@ async fn soak_churn_then_baseline_return() {
     member.listen().await;
   }
   wait_sessions(&[&issuer], 3).await;
+  let initial_sessions = issuer.sessions().await;
+  assert_eq!(initial_sessions.len(), members.len());
   let files_at_start = open_files();
 
   let mut stats = WorkloadStats::default();
@@ -326,36 +344,46 @@ async fn soak_churn_then_baseline_return() {
   let policy = StreamPolicy::new(radiata::RoutingPolicy::DIRECT, 8).unwrap();
   let started = Instant::now();
   let mut tick = 0_u64;
-  let mut last_resource: Option<(ResourceName, radiata::ResourceVersion)> = None;
+  let mut last_resource = None;
 
   while started.elapsed() < duration {
     let member = &members[(tick as usize) % members.len()];
 
     // Packet streaming issuer -> member.
-    let packet = issuer.handle.open_stream(
-      StreamTarget::Exact(member.id().clone()),
-      protocol.clone(),
-      policy.clone(),
-      StreamMetadata::new(),
-    );
-    match packet {
-      Ok(packet) => {
-        let body = Arc::from(format!("tick-{tick}").as_bytes());
-        match packet.send_sync(soak_body(body)).await {
-          Ok(_) => stats.packets_sent += 1,
-          Err(error) => stats.failures.push(WorkloadFailure {
-            operation: "packet",
-            kind: format!("{:?}", error.kind()),
-          }),
-        }
+    let packet = issuer
+      .handle
+      .open_stream(
+        StreamTarget::Exact(member.id().clone()),
+        protocol.clone(),
+        policy.clone(),
+        StreamMetadata::new(),
+      )
+      .unwrap();
+    let body = format!("tick-{tick}").into_bytes();
+    if !churn {
+      member
+        .collector
+        .pending
+        .lock()
+        .unwrap()
+        .insert(body.clone());
+    }
+    // Only disruption of a packet during intentional churn is tolerated.
+    match packet.send_sync(soak_body(body.into())).await {
+      Ok(_) => stats.packets_sent += 1,
+      Err(error)
+        if churn
+          && matches!(
+            error.kind(),
+            radiata::ErrorKind::RouteUnavailable | radiata::ErrorKind::StreamInterrupted
+          ) =>
+      {
+        stats.packet_failures.push(error.kind());
       }
-      Err(error) => stats.failures.push(WorkloadFailure {
-        operation: "packet-create",
-        kind: format!("{:?}", error.kind()),
-      }),
+      Err(error) => panic!("packet send failed: {error:?}"),
     }
 
-    // Resource metadata write, then remove the previous candidate.
+    // Each tick writes a fresh name and sometimes deletes it immediately.
     let name = ResourceName::parse(&format!("{ISSUER_RESOURCE_PREFIX}-{tick:04}")).unwrap();
     let write = ResourceWrite::new(
       name.clone(),
@@ -364,110 +392,105 @@ async fn soak_churn_then_baseline_return() {
         ResourceUri::parse("file:///soak/placeholder").unwrap(),
       ),
     );
-    match issuer.handle.resources().put(write).await {
-      Ok(task) => match task.wait().await {
-        Ok(view) => {
-          stats.resources_written += 1;
-          last_resource = Some((name, view.accepted().version().clone()));
-        }
-        Err(error) => stats.failures.push(WorkloadFailure {
-          operation: "resource-put",
-          kind: format!("{:?}", error.kind()),
-        }),
-      },
-      Err(error) => stats.failures.push(WorkloadFailure {
-        operation: "resource-put",
-        kind: format!("{:?}", error.kind()),
-      }),
-    }
-    if tick.is_multiple_of(8)
-      && let Some((previous, version)) = last_resource.take()
-    {
-      match issuer.handle.resources().delete(previous, version).await {
-        Ok(task) => {
-          if let Err(error) = task.wait().await {
-            stats.failures.push(WorkloadFailure {
-              operation: "resource-remove",
-              kind: format!("{:?}", error.kind()),
-            });
-          }
-        }
-        Err(error) => stats.failures.push(WorkloadFailure {
-          operation: "resource-remove",
-          kind: format!("{:?}", error.kind()),
-        }),
-      }
-    }
+    let resources = issuer.handle.resources();
+    let put = resources.put(write).await.unwrap().wait().await.unwrap();
+    assert!(put.is_current_winner());
+    stats.resources_written += 1;
+    let expected = if tick.is_multiple_of(8) {
+      let delete = resources
+        .delete(name.clone(), put.accepted().version().clone())
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+      assert!(delete.is_current_winner());
+      None
+    } else {
+      Some(put.accepted().clone())
+    };
+    last_resource = Some((name, expected));
 
     // Session churn: every sixteen ticks, disconnect and reconnect one
     // member (disable with RADIATA_SOAK_NO_CHURN for isolation);
     // every sixty-four ticks, rotate the admission credential.
-    if tick.is_multiple_of(16) && std::env::var("RADIATA_SOAK_NO_CHURN").is_err() {
+    if churn && tick.is_multiple_of(16) {
       let churned = &members[(tick as usize / 16) % members.len()];
-      let disconnected = match issuer.handle.disconnect(churned.id().clone()).await {
-        Ok(task) => task.wait().await,
-        Err(error) => Err(error),
-      };
-      if let Err(error) = disconnected {
-        stats.failures.push(WorkloadFailure {
-          operation: "disconnect",
-          kind: format!("{:?}", error.kind()),
-        });
-      }
-      let reconnected = match issuer
+      // Disconnect is idempotent. Count only observed live -> down -> live
+      // transitions.
+      let connected = issuer.sessions().await.contains_key(churned.id());
+      issuer
+        .handle
+        .disconnect(churned.id().clone())
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+      let disconnected = !issuer.sessions().await.contains_key(churned.id());
+      issuer
         .handle
         .connect(churned.endpoint().clone(), churned.id().clone())
         .await
-      {
-        Ok(task) => task.wait().await,
-        Err(error) => Err(error),
-      };
-      match reconnected {
-        Ok(_) => stats.reconnects += 1,
-        Err(error) => stats.failures.push(WorkloadFailure {
-          operation: "reconnect",
-          kind: format!("{:?}", error.kind()),
-        }),
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+      if connected && disconnected && issuer.sessions().await.contains_key(churned.id()) {
+        stats.reconnects += 1;
       }
     }
     if tick.is_multiple_of(64) {
-      match issuer.handle.credentials().rotate().await {
-        Ok(_) => stats.credential_rotations += 1,
-        Err(error) => stats.failures.push(WorkloadFailure {
-          operation: "rotate",
-          kind: format!("{:?}", error.kind()),
-        }),
-      }
+      issuer
+        .handle
+        .credentials()
+        .rotate()
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+      stats.credential_rotations += 1;
     }
 
     tick += 1;
     tokio::time::sleep(WORKLOAD_TICK).await;
   }
-  stats.packets_received = members
-    .iter()
-    .map(|member| *member.collector.packets.lock().unwrap())
-    .sum();
-
-  // Churn stops: reconnect every member, then wait for the star topology.
-  for member in &members {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-      let reconnected = match issuer
-        .handle
-        .connect(member.endpoint().clone(), member.id().clone())
-        .await
-      {
-        Ok(task) => task.wait().await,
-        Err(error) => Err(error),
-      };
-      match reconnected {
-        Ok(_) => break,
-        Err(error) => {
-          assert!(
-            Instant::now() < deadline,
-            "reconnect after churn never succeeded: {error:?}"
-          );
-          tokio::time::sleep(Duration::from_millis(100)).await;
+  assert!(stats.packets_sent > 0, "no successful sends");
+  assert!(stats.resources_written > 0, "no resource writes");
+  assert!(stats.credential_rotations > 0, "no completed rotations");
+  assert_eq!(stats.reconnects > 0, churn, "unexpected churn coverage");
+  if !churn {
+    let deadline = Instant::now() + BASELINE_TIMEOUT;
+    while members
+      .iter()
+      .any(|member| !member.collector.pending.lock().unwrap().is_empty())
+    {
+      assert!(Instant::now() < deadline, "isolated run lost packets");
+      tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+  } else {
+    // Only the churn run may repair the star topology.
+    for member in &members {
+      let deadline = Instant::now() + Duration::from_secs(30);
+      loop {
+        let reconnected = match issuer
+          .handle
+          .connect(member.endpoint().clone(), member.id().clone())
+          .await
+        {
+          Ok(task) => task.wait().await,
+          Err(error) => Err(error),
+        };
+        match reconnected {
+          Ok(_) => break,
+          Err(error) => {
+            assert!(
+              Instant::now() < deadline,
+              "reconnect after churn never succeeded: {error:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+          }
         }
       }
     }
@@ -554,7 +577,7 @@ async fn soak_churn_then_baseline_return() {
     tokio::time::sleep(Duration::from_millis(50)).await;
   };
 
-  // Queues, streams, routes, and transactions return to their baselines.
+  // Sessions, queues, and transactions return to their baselines.
   baseline.push((
     "sessions",
     counter(&issuer_snapshot, radiata::ObservabilitySnapshot::SESSIONS),
@@ -573,13 +596,6 @@ async fn soak_churn_then_baseline_return() {
     })
     .sum();
   baseline.push(("pending_transactions", pending));
-  baseline.push((
-    "trace_records",
-    counter(
-      &issuer_snapshot,
-      radiata::ObservabilitySnapshot::TRACE_RECORDS,
-    ),
-  ));
   let files_at_end = open_files();
   baseline.push(("open_files_end", files_at_end as u64));
   baseline.push(("open_files_start", files_at_start as u64));
@@ -620,27 +636,29 @@ async fn soak_churn_then_baseline_return() {
     "open files grew: {files_at_start} -> {files_at_end}"
   );
 
-  // The metadata store stays readable and the last written resource is
-  // observable.
-  assert!(
-    issuer
-      .handle
-      .resources()
-      .get(
-        ResourceName::parse(&format!(
-          "{ISSUER_RESOURCE_PREFIX}-{:04}",
-          tick.saturating_sub(1)
-        ))
-        .unwrap(),
-      )
-      .await
-      .is_ok()
-  );
+  if !churn {
+    assert_eq!(
+      issuer.sessions().await,
+      initial_sessions,
+      "isolated sessions changed"
+    );
+  }
+  let (name, expected) = last_resource.unwrap();
+  assert_eq!(issuer.handle.resources().get(name).await.unwrap(), expected);
 
   for member in &members {
     member.handle.shutdown().await.unwrap();
   }
   issuer.handle.shutdown().await.unwrap();
+
+  stats.packets_received = members
+    .iter()
+    .map(|member| *member.collector.packets.lock().unwrap())
+    .sum();
+  assert!(stats.packets_received > 0, "no completed receives");
+  if !churn {
+    assert_eq!(stats.packets_received, stats.packets_sent);
+  }
 
   append_ledger(
     std::path::Path::new(&ledger),

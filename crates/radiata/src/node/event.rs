@@ -706,7 +706,7 @@ mod tests {
 
   fn change(name_text: &str, owner: &str) -> crate::ResourceChanged {
     use crate::{LabelKey, LabelValue, ResourceLabels, ResourceName, ResourceUri};
-    crate::ResourceChanged::new(
+    let view = crate::ResourceView::new(
       ResourceName::parse(name_text).unwrap(),
       ResourceLabels::new(
         LabelValue::parse("document").unwrap(),
@@ -717,9 +717,14 @@ mod tests {
         LabelValue::parse(owner).unwrap(),
       )
       .unwrap(),
-      crate::ResourceOrigin::Local,
-      false,
-    )
+      crate::ResourceVersion::from_parts(
+        std::time::SystemTime::UNIX_EPOCH,
+        crate::NodeId::parse("node-000000000000000000001").unwrap(),
+        false,
+        crate::Digest::from_bytes([1; 32]),
+      ),
+    );
+    crate::ResourceChanged::new(view, crate::ResourceOrigin::Local)
   }
 
   /// The live-watch contract, at the hub: a subscriber carrying a

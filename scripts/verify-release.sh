@@ -12,7 +12,7 @@
 #   2. public API surface anchors
 #                          excluded implementation types via cargo-public-api
 #                          and a nightly rustdoc
-#   3. evidence validator   sealed ledger negatives
+#   3. evidence validator   soak record schema and predecessor digest
 #   4. fuzz corpus replay   every reviewed corpus through the adapters
 #   5. churn soak           bounded churn plus baseline return
 #

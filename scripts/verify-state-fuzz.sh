@@ -24,7 +24,7 @@ BUDGET_SECONDS=300
 
 # Ordered replay lane: every retained state-machine
 # corpus entry replays exactly once in filename order through the
-# invariants: single-subject generation binding and replay rejection
+# invariants: subject-scoped generation use and idempotent replay
 # (admission), digest/dependency/conflict/required refusal
 # (feature_selection), and authenticated holder, one route, budget drain,
 # and duplicate-free chains (routing).

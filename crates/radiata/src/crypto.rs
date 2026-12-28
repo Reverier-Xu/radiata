@@ -476,6 +476,23 @@ impl CryptoRegistry {
     }
   }
 
+  pub(crate) fn snapshot(&self) -> Result<Self> {
+    // Hold both guards in register_default's lock order so the two maps
+    // describe a single point in time. Only the implementations are shared.
+    let signatures = self
+      .signatures
+      .read()
+      .map_err(|_| Error::poisoned("crypto registry"))?;
+    let kems = self
+      .kems
+      .read()
+      .map_err(|_| Error::poisoned("crypto registry"))?;
+    Ok(Self {
+      signatures: Arc::new(RwLock::new(signatures.clone())),
+      kems: Arc::new(RwLock::new(kems.clone())),
+    })
+  }
+
   /// Installs missing builtin schemes without replacing existing registrations.
   pub fn register_default(&self) -> Result<()> {
     let mut signatures = self
@@ -587,6 +604,9 @@ impl CryptoRegistry {
 }
 
 #[cfg(test)]
+pub(crate) use tests::test_schemes;
+
+#[cfg(test)]
 mod tests {
   use std::sync::Arc;
 
@@ -692,6 +712,49 @@ mod tests {
       assert!(SignatureAlgorithmId::parse(value).is_err(), "{value}");
     }
     assert!(SignatureAlgorithmId::parse("radiata.woooo.tech/crypto/ml-dsa-65").is_ok());
+  }
+
+  pub(crate) fn test_schemes() -> (Arc<dyn super::SignatureScheme>, Arc<dyn super::KemScheme>) {
+    let signature = SignatureAlgorithmId::parse("testing.example/crypto/signature").unwrap();
+    let kem = KemAlgorithmId::parse("testing.example/crypto/kem").unwrap();
+    (Arc::new(TestScheme::new(signature)), Arc::new(TestKem(kem)))
+  }
+
+  #[derive(Debug)]
+  struct TestKem(KemAlgorithmId);
+
+  impl super::KemScheme for TestKem {
+    fn id(&self) -> &KemAlgorithmId {
+      &self.0
+    }
+
+    fn encapsulation_key_len(&self) -> usize {
+      1
+    }
+
+    fn ciphertext_len(&self) -> usize {
+      1
+    }
+
+    fn shared_secret_len(&self) -> usize {
+      1
+    }
+
+    fn generate_keypair(&self) -> crate::Result<super::KemKeyPair> {
+      Err(crate::Error::unsupported("test KEM"))
+    }
+
+    fn encapsulate(
+      &self, _key: &super::KemPublicKey,
+    ) -> crate::Result<(super::KemCiphertext, super::SharedSecret)> {
+      Err(crate::Error::unsupported("test KEM"))
+    }
+
+    fn decapsulate(
+      &self, _key: &super::KemSecretKey, _ciphertext: &super::KemCiphertext,
+    ) -> crate::Result<super::SharedSecret> {
+      Err(crate::Error::unsupported("test KEM"))
+    }
   }
 
   #[derive(Debug)]

@@ -9,15 +9,9 @@
 //! current record. Departure is not expressed here: a leaving node is
 //! recorded by its signed leave and cleanup tombstones.
 //!
-//! The two write paths heal, the read path refuses. An undecodable stored
-//! descriptor is non-evidence for [`store::store_descriptor`] and
-//! [`store::apply_descriptor_batch`]: the verified incoming descriptor
-//! installs over it through the normal exact-CAS Put.
-//! [`store::read_descriptor`] reports it as an error, because the
-//! register's content is genuinely unknown there. The accepted residual of
-//! healing: a corrupt descriptor row is replaced by the verified incoming
-//! descriptor, so a row written by a newer record version this binary
-//! cannot read is discarded.
+//! Both write paths repair corrupt descriptors through an exact-CAS Put,
+//! but refuse to overwrite unsupported descriptor versions. The read path
+//! reports either failure because the register's content is unknown.
 
 use std::time::SystemTime;
 
@@ -220,12 +214,13 @@ page_view!(
   MemberView
 );
 
-/// One public topology edge: a directed session between two members.
+/// One directed adjacency observed locally or reported by its source.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TopologyEdgeView {
   source: NodeId,
   destination: NodeId,
   connected: bool,
+  cost: u16,
   observed_at: SystemTime,
 }
 
@@ -238,8 +233,14 @@ impl TopologyEdgeView {
     &self.destination
   }
 
+  /// Local session liveness, or the source's last report for a learned edge.
   pub fn connected(&self) -> bool {
     self.connected
+  }
+
+  /// Positive relative link cost, not a latency measurement in milliseconds.
+  pub fn cost(&self) -> u16 {
+    self.cost
   }
 
   pub fn observed_at(&self) -> SystemTime {
@@ -247,12 +248,13 @@ impl TopologyEdgeView {
   }
 
   pub(crate) fn new(
-    source: NodeId, destination: NodeId, connected: bool, observed_at: SystemTime,
+    source: NodeId, destination: NodeId, connected: bool, cost: u16, observed_at: SystemTime,
   ) -> Self {
     Self {
       source,
       destination,
       connected,
+      cost,
       observed_at,
     }
   }
@@ -425,11 +427,9 @@ pub(crate) fn descriptor_namespace() -> Result<StoreNamespace> {
   families::namespace(NODE_DESCRIPTOR_NAMESPACE)
 }
 
-/// One owner-marked node descriptor.
-///
-/// The record carries the owning node's capability labels (record
-/// version 2); version 1 records omit labels and decode to an empty label
-/// set.
+const DESCRIPTOR_RECORD_VERSION: u16 = 2;
+
+/// One owner-marked node descriptor with capability labels.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct NodeDescriptor {
   node: NodeId,
@@ -458,8 +458,7 @@ struct DescriptorWire {
   #[n(6)]
   version: u16,
   /// Canonical capability labels: key/value pairs sorted by key text,
-  /// unique keys. Present from record version 2 on; version 1 records
-  /// end at `version` and always decode to an empty label set.
+  /// unique keys.
   #[n(7)]
   labels: Vec<(String, String)>,
 }
@@ -512,9 +511,7 @@ impl NodeDescriptor {
   fn wire(&self) -> DescriptorWire {
     DescriptorWire {
       schema: NODE_DESCRIPTOR_SCHEMA.to_owned(),
-      // Version 2 records carry capability labels; version 1 records omit
-      // labels and decode to an empty label set.
-      record_version: 2,
+      record_version: DESCRIPTOR_RECORD_VERSION,
       node: self.node.as_str().to_owned(),
       public_key: ByteVec::from(crate::identity::value::encode_tagged_bytes(
         self.public_key.algorithm(),
@@ -534,26 +531,6 @@ impl NodeDescriptor {
       version: self.version,
     }
   }
-}
-
-/// A record-version-1 descriptor wire shape with no capability-label map.
-#[derive(Encode, Decode)]
-#[cbor(array)]
-struct PreviousDescriptorWire {
-  #[n(0)]
-  schema: String,
-  #[n(1)]
-  record_version: u16,
-  #[n(2)]
-  node: String,
-  #[n(3)]
-  public_key: ByteVec,
-  #[n(4)]
-  endpoints: Vec<String>,
-  #[n(5)]
-  revision: u64,
-  #[n(6)]
-  version: u16,
 }
 
 /// The digest of one descriptor's canonical encoding, for public views.
@@ -683,7 +660,7 @@ pub(crate) mod store {
     api::Entropy,
     identity::records::identity_binding_key,
     provider::{commit_verdict, snapshot_expectation},
-    storage::{MetadataStore, RowEnvelope, RowVersion, incumbent},
+    storage::{MetadataStore, RowEnvelope, RowVersion},
   };
 
   fn descriptor_key(node: &NodeId) -> StoreKey {
@@ -704,25 +681,22 @@ pub(crate) mod store {
     Ok(Some(page::decode_stored_row(value.as_bytes())?))
   }
 
-  /// Reads one stored descriptor row as an optional incumbent for a
-  /// write. An undecodable row is non-evidence, so it reads as absent and
-  /// the verified incoming descriptor installs over it through the normal
-  /// exact-CAS Put (the expectation is the corrupt value's digest, so a
-  /// concurrent change conflicts and the retry re-decodes). Both write
-  /// paths resolve their incumbent here, so they cannot disagree about a
-  /// corrupt row, and the consequence warning lives here once.
-  fn decode_stored_descriptor(value: &StoreValue, node: &NodeId) -> Option<NodeDescriptor> {
-    // `decode_stored_row` is total on success, so `None` means exactly
-    // one thing: the stored row did not decode.
-    let descriptor =
-      incumbent::decode_or_absent(value.as_bytes(), page::decode_stored_row, node.as_str());
-    if descriptor.is_none() {
-      tracing::warn!(
-        node = %node,
-        "stored node descriptor is undecodable; the incoming descriptor will replace it, so a row written by a newer record version is discarded"
-      );
+  /// Unknown versions are not corruption: neither write path may repair
+  /// them by replacing a record whose revision it cannot interpret.
+  fn decode_stored_descriptor(
+    value: Option<StoreValue>, node: &NodeId,
+  ) -> Result<Option<NodeDescriptor>> {
+    let Some(value) = value else {
+      return Ok(None);
+    };
+    match page::decode_stored_row(value.as_bytes()) {
+      Ok(descriptor) => Ok(Some(descriptor)),
+      Err(error) if error.kind() == crate::ErrorKind::UnsupportedSchema => Err(error),
+      Err(error) => {
+        tracing::warn!(node = %node, %error, "corrupt stored descriptor; treating it as absent");
+        Ok(None)
+      }
     }
-    descriptor
   }
 
   /// Stores one descriptor over the running node's metadata store. A
@@ -734,11 +708,8 @@ pub(crate) mod store {
   /// exists (the member updated its labels before its first descriptor
   /// page arrived here).
   ///
-  /// A stored row this binary cannot decode is non-evidence, exactly as
-  /// it is for the page batch: the verified incoming descriptor installs
-  /// over it, so a register whose stored bytes this binary cannot read
-  /// stays writable. The overwrite stays atomic: the CAS expectation is the
-  /// raw stored value's digest.
+  /// Corrupt rows are repaired against the raw value's digest; unsupported
+  /// versions are refused, just as for the page batch.
   pub(crate) async fn store_descriptor(
     store: &MetadataStore, entropy: &dyn Entropy, descriptor: &NodeDescriptor,
   ) -> Result<()> {
@@ -746,11 +717,8 @@ pub(crate) mod store {
     let namespace = super::descriptor_namespace()?;
     let key = descriptor_key(descriptor.node());
     let snapshot = store.snapshot().await?;
-    let existing = snapshot
-      .get(&namespace, &key)
-      .await?
-      .as_ref()
-      .and_then(|value| decode_stored_descriptor(value, descriptor.node()));
+    let existing =
+      decode_stored_descriptor(snapshot.get(&namespace, &key).await?, descriptor.node())?;
     // The adopted-binding probe only matters for a skipped-revision
     // first install (see `descriptor_skip_reason`).
     let adopted = if existing.is_none() && descriptor.revision() > 1 {
@@ -913,16 +881,11 @@ pub(crate) mod store {
       if current.revision() < descriptor_revision {
         return Err(error);
       }
-      // The paired notification belongs to this call's own write only: the
-      // stored record must be exactly the descriptor attempted here. A
-      // concurrent writer's different record (endpoint set, labels, or a
-      // higher revision from another flow) already fired its own
-      // notification, so notifying from the losing call would bump the
-      // member revision twice for one install. An identical record written
-      // concurrently is indistinguishable from this call's own landed write,
-      // and its content is exactly what this call wanted, so that bump
-      // stands.
-      if current != descriptor {
+      // A conflict proves *this* write did not land, even when the winner
+      // installed byte-identical content. Only that winner owns the event
+      // and revision bump. For an uncertain outcome retain the exact-record
+      // check before attributing the install to this call.
+      if error.kind() == crate::ErrorKind::Conflict || current != descriptor {
         return Ok(false);
       }
     }
@@ -932,27 +895,26 @@ pub(crate) mod store {
   /// The same-key page-order contest over one descriptor batch: per
   /// node, only a strictly greater revision displaces the incumbent and
   /// the first among equals stays: the exact ordering the single-record
-  /// apply produces. Single-sourced here so the
-  /// register's page batch and the reconcile plane's row apply cannot
-  /// drift apart. Returns the winner positions in first-seen order and
+  /// apply produces. Returns the winner positions in first-seen order and
   /// the loser positions in decision order (an arriving stale-or-equal
   /// row refuses at arrival; a displaced incumbent refuses when
   /// displaced).
-  pub(crate) fn contest_descriptors(descriptors: &[&NodeDescriptor]) -> (Vec<usize>, Vec<usize>) {
-    let mut winners: Vec<usize> = Vec::with_capacity(descriptors.len());
+  pub(crate) fn contest_descriptors<'a>(
+    descriptors: impl ExactSizeIterator<Item = &'a NodeDescriptor>,
+  ) -> (Vec<usize>, Vec<usize>) {
+    let mut winners = Vec::with_capacity(descriptors.len());
     let mut losers = Vec::new();
-    let mut index_by_node: HashMap<&str, usize> = HashMap::with_capacity(descriptors.len());
-    for (position, descriptor) in descriptors.iter().enumerate() {
-      match index_by_node.get(descriptor.node().as_str()) {
-        Some(&index) if descriptors[winners[index]].revision() >= descriptor.revision() => {
-          losers.push(position);
+    let mut by_node: HashMap<&NodeId, (usize, u64)> = HashMap::with_capacity(descriptors.len());
+    for (position, descriptor) in descriptors.enumerate() {
+      match by_node.get_mut(descriptor.node()) {
+        Some((index, revision)) if descriptor.revision() > *revision => {
+          losers.push(winners[*index]);
+          winners[*index] = position;
+          *revision = descriptor.revision();
         }
-        Some(&index) => {
-          losers.push(winners[index]);
-          winners[index] = position;
-        }
+        Some(_) => losers.push(position),
         None => {
-          index_by_node.insert(descriptor.node().as_str(), winners.len());
+          by_node.insert(descriptor.node(), (winners.len(), descriptor.revision()));
           winners.push(position);
         }
       }
@@ -980,30 +942,19 @@ pub(crate) mod store {
   ) -> Result<(Vec<NodeId>, Vec<NodeId>)> {
     let _permit = store.write_permit().await;
     let namespace = super::descriptor_namespace()?;
-    // Page-order contest for repeated nodes: the highest revision wins,
-    // first among equals, exactly the ordering the single-record apply
-    // produces, and the transaction's keys stay distinct.
-    let page_rows: Vec<&NodeDescriptor> = page.descriptors().iter().collect();
-    // The page invariant is one row per node (`MembershipPage::new`), so
-    // the batch needs no page-order contest: the reconciliation plane
-    // dedups wire rows with the shared contest before it builds a page.
-    let contenders = page_rows;
     let mut attempt = 0_u8;
     loop {
       let snapshot = store.snapshot().await?;
       let mut operations = Vec::new();
       let mut applied = Vec::new();
       let mut skipped = Vec::new();
-      for descriptor in contenders.iter().copied() {
+      for descriptor in page.descriptors() {
         let key = descriptor_key(descriptor.node());
         // A corrupt stored descriptor reads as absent, so the verified
         // incoming descriptor installs over it (see
         // `decode_stored_descriptor`).
-        let existing = snapshot
-          .get(&namespace, &key)
-          .await?
-          .as_ref()
-          .and_then(|value| decode_stored_descriptor(value, descriptor.node()));
+        let existing =
+          decode_stored_descriptor(snapshot.get(&namespace, &key).await?, descriptor.node())?;
         // The adopted-binding probe only matters for a skipped-revision
         // first install (see `descriptor_skip_reason`).
         let adopted = if existing.is_none() && descriptor.revision() > 1 {
@@ -1230,16 +1181,15 @@ mod tests {
       descriptor(5, 3, vec!["three.example"]),
       descriptor(5, 3, vec!["three-equal.example"]),
     ];
-    let refs: Vec<&NodeDescriptor> = rows.iter().collect();
-    let (winners, losers) = store::contest_descriptors(&refs);
+    let (winners, losers) = store::contest_descriptors(rows.iter());
     assert_eq!(winners, vec![4, 1, 5], "winners in first-seen node order");
     assert_eq!(losers, vec![0, 3, 2, 6], "losers in decision order");
     assert_eq!(
-      refs[winners[0]].endpoints()[0].host(),
+      rows[winners[0]].endpoints()[0].host(),
       Some("one-final.example")
     );
     assert_eq!(
-      refs[winners[2]].endpoints()[0].host(),
+      rows[winners[2]].endpoints()[0].host(),
       Some("three.example")
     );
   }
@@ -1322,7 +1272,7 @@ mod tests {
     store.commit(transaction).await.unwrap();
 
     let incoming = descriptor(2, 1, vec!["one.example"]);
-    let page = crate::membership::page::MembershipPage::new(vec![incoming.clone()], None).unwrap();
+    let page = crate::membership::page::MembershipPage::new(vec![incoming.clone()]).unwrap();
     let (applied, skipped) =
       store::apply_descriptor_batch(&store, &crate::api::SystemEntropy, &page)
         .await

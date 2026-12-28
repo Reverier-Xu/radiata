@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, sync::atomic::Ordering, time::SystemTime};
+use std::{collections::BTreeMap, time::SystemTime};
 
 use tokio::task::JoinSet;
 
@@ -6,10 +6,8 @@ use super::{super::supervisor::Supervisor, ObservabilityCounts};
 use crate::{Error, QualifiedTag, Result, storage::pending::pending_transaction_count, time::now};
 
 /// The bounded observability snapshot of one node: counters keyed by
-/// well-known tags covering sessions,
-/// listeners, background tasks, queue totals, open routes, retained trace
-/// metadata plus its dropped-record counter, pending transactions, and
-/// metadata-store availability,
+/// well-known tags covering sessions, listeners, background tasks, queue
+/// totals, open routes, pending transactions, and metadata-store availability,
 /// captured at the local host wall clock. Counters and flags only; the
 /// snapshot carries no identity, address, path, selector, body, or
 /// credential material and never enumerates a whole population.
@@ -33,12 +31,6 @@ impl ObservabilitySnapshot {
   pub const QUEUED_SESSION_BYTES: &str = "radiata.woooo.tech/status/queued-session-bytes";
   /// Well-known counter tag: open outbound routes.
   pub const OPEN_ROUTES: &str = "radiata.woooo.tech/status/open-routes";
-  /// Well-known counter tag: retained trace metadata records.
-  pub const TRACE_RECORDS: &str = "radiata.woooo.tech/status/trace-records";
-  /// Well-known counter tag: terminal trace records dropped because the
-  /// persistence queue was full or the node tore down mid-flight
-  /// (best-effort lane, never a data loss).
-  pub const TRACE_RECORDS_DROPPED: &str = "radiata.woooo.tech/status/trace-records-dropped";
   /// Well-known counter tag: pending metadata transactions.
   pub const PENDING_TRANSACTIONS: &str = "radiata.woooo.tech/status/pending-transactions";
   /// Well-known counter tag: metadata store availability (1 = available).
@@ -57,7 +49,7 @@ impl ObservabilitySnapshot {
   /// Builds the snapshot from the runtime collectors; every well-known
   /// tag is present exactly once, in canonical order.
   pub(crate) fn new(captured_at: SystemTime, counts: ObservabilityCounts) -> Result<Self> {
-    let counters: [(&str, u64); 10] = [
+    let counters: [(&str, u64); 8] = [
       (Self::SESSIONS, count(counts.sessions)?),
       (Self::LISTENERS, count(counts.listeners)?),
       (Self::BACKGROUND_TASKS, count(counts.background_tasks)?),
@@ -67,11 +59,6 @@ impl ObservabilitySnapshot {
       ),
       (Self::QUEUED_SESSION_BYTES, counts.queued_session_bytes),
       (Self::OPEN_ROUTES, count(counts.open_routes)?),
-      (Self::TRACE_RECORDS, count(counts.trace_records)?),
-      (
-        Self::TRACE_RECORDS_DROPPED,
-        count(counts.trace_records_dropped)?,
-      ),
       (
         Self::PENDING_TRANSACTIONS,
         count(counts.pending_transactions)?,
@@ -102,8 +89,8 @@ fn count(value: usize) -> Result<u64> {
 
 impl Supervisor {
   /// The bounded observability snapshot:
-  /// session/listener/task counters, queue totals, route and trace
-  /// counters, the pending-transaction count, and metadata-store
+  /// session/listener/task counters, queue totals, open routes,
+  /// the pending-transaction count, and metadata-store
   /// availability, captured at the local host wall clock. Counters and
   /// flags only; the snapshot never enumerates a whole population and
   /// carries no identity, address, path, selector, body, or credential
@@ -120,10 +107,12 @@ impl Supervisor {
         .sessions
         .lock()
         .map_err(|_| Error::poisoned("session table"))?;
+      let live = table.values().filter(|entry| entry.alive()).count();
+      // Retired entries may still hold queue reservations until drained.
       let messages = table.values().map(|entry| entry.queued_messages()).sum();
       let bytes = table.values().map(|entry| entry.queued_bytes()).sum();
       let audit: usize = table.values().map(|entry| entry.queue_audit_delta()).sum();
-      (table.len(), messages, bytes, audit)
+      (live, messages, bytes, audit)
     };
     let open_routes = {
       let routes = self
@@ -143,8 +132,6 @@ impl Supervisor {
       + connection_tasks
       + self.packet.live_consumers.in_use()
       + usize::from(self.sync_driver.is_some());
-    let trace_records = self.trace_records.load(Ordering::Relaxed);
-    let trace_records_dropped = self.trace_sink.dropped();
     let pending_transactions = pending_transaction_count(context.store()).await?;
     let storage_available = !context.store().is_blocked()?;
     if queued_messages > 0 || audit_delta != queued_messages {
@@ -169,8 +156,6 @@ impl Supervisor {
         queued_session_messages: queued_messages,
         queued_session_bytes: queued_bytes,
         open_routes,
-        trace_records,
-        trace_records_dropped,
         pending_transactions,
         storage_available,
       },
@@ -187,8 +172,44 @@ mod tests {
   use super::ObservabilitySnapshot;
   use crate::{
     ErrorKind, NodeConfig, QualifiedTag,
-    runtime::supervisor::test_support::{reference_and_config, supervisor_over},
+    protocol::wire::PacketKind,
+    runtime::supervisor::test_support::{
+      insert_live_session, member_id, reference_and_config, supervisor_over,
+    },
+    session::stream::{DialClass, SessionFrame, retire, test_queue},
   };
+
+  #[tokio::test]
+  async fn retired_sessions_stop_counting_but_their_queued_frames_count_until_drained() {
+    let (factory, config) = reference_and_config();
+    let (mut supervisor, entropy, sessions) = supervisor_over(factory, config).await;
+    for peer in [member_id(101), member_id(102)] {
+      insert_live_session(&sessions, peer, entropy.as_ref(), DialClass::Caller);
+    }
+    let (frames, mut receiver) = test_queue(8, 4096);
+    frames.try_send(SessionFrame::new(PacketKind::Chunk, vec![1, 2, 3]));
+    let bytes = frames.queued_bytes();
+    assert!(bytes > 0);
+    {
+      let mut table = sessions.lock().unwrap();
+      let entry = table.get_mut(&member_id(101)).unwrap();
+      entry.frames = frames;
+      retire(entry);
+    }
+
+    let live = QualifiedTag::parse(ObservabilitySnapshot::SESSIONS).unwrap();
+    let messages = QualifiedTag::parse(ObservabilitySnapshot::QUEUED_SESSION_MESSAGES).unwrap();
+    let queued = QualifiedTag::parse(ObservabilitySnapshot::QUEUED_SESSION_BYTES).unwrap();
+    let tasks = JoinSet::new();
+    let snapshot = supervisor.observability_snapshot(&tasks).await.unwrap();
+    assert_eq!(snapshot.counter(&live), Some(1));
+    assert_eq!(snapshot.counter(&messages), Some(1));
+    assert_eq!(snapshot.counter(&queued), Some(bytes));
+    receiver.recv().await.unwrap();
+    let drained = supervisor.observability_snapshot(&tasks).await.unwrap();
+    assert_eq!(drained.counter(&messages), Some(0));
+    assert_eq!(drained.counter(&queued), Some(0));
+  }
 
   #[tokio::test]
   async fn background_tasks_count_live_consumers_but_not_unreaped_completions() {

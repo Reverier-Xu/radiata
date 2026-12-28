@@ -5,8 +5,9 @@
 //! outbound-dial chain, and a partition) and routed packet streams measure
 //! what the next-hop policy can do when it sees only local live peers
 //! (`NextHopView::peers`) and the core provides no network-wide
-//! reachability knowledge. Forwarding already explores branches on failure;
-//! this file measures how far that goes.
+//! reachability knowledge. The measuring wrapper is a caller policy, so
+//! its decisions are authoritative: this does not measure the built-in
+//! policy's alternative first-hop search.
 //!
 //! Two lanes run against every cell:
 //!
@@ -27,8 +28,8 @@
 //! decisions included, the final destination short-circuit hop excluded, so
 //! a delivered branchless walk observes exactly `hops - 1` decisions).
 //! Failure cells classify the typed kinds the origin observes and the
-//! recovery that exists (forwarder branch search, caller fresh-trace
-//! retries) or does not (budget exhaustion below path length, unreachable
+//! recovery that exists (caller fresh-trace retries) or does not
+//! (budget exhaustion below path length, unreachable
 //! destinations, the direct-only convenience reply).
 //!
 //! Two tests share this harness: `sparse_routing_structural_invariants`
@@ -1320,9 +1321,9 @@ async fn measure_shape(
           );
         } else {
           invariants.check(
-            !attempt.delivered && attempt.kind == Some(ErrorKind::StreamInterrupted),
+            !attempt.delivered && attempt.kind == Some(ErrorKind::RouteUnavailable),
             format!(
-              "{}:{}->{} budget {}: sub-length budget must fail typed StreamInterrupted, got \
+              "{}:{}->{} budget {}: sub-length budget must fail typed RouteUnavailable, got \
                delivered={} ({:?})",
               shape.name, pair.origin, pair.destination, budget, attempt.delivered, attempt.kind
             ),
@@ -1523,9 +1524,9 @@ async fn run_failure_cells(
   }
   for attempt in &p1.attempts {
     invariants.check(
-      !attempt.delivered && attempt.kind == Some(ErrorKind::Unsupported),
+      !attempt.delivered && attempt.kind == Some(ErrorKind::RouteUnavailable),
       format!(
-        "partition 0->7 must fail typed Unsupported, got {:?}",
+        "partition 0->7 must fail typed RouteUnavailable, got {:?}",
         attempt.kind
       ),
     );
@@ -1544,8 +1545,8 @@ async fn run_failure_cells(
   p1.report();
 
   // P2: origin in the large component, destination in the isolated pair.
-  // The forwarder branch search sweeps the whole component before the
-  // generic failure surfaces at the origin.
+  // The line ends in a confirmed dead end. Its NoBranch is preserved
+  // across every relay, not converted to a transport interruption.
   let mut p2 = Cell {
     shape: "partition8",
     origin: 2,
@@ -1561,9 +1562,9 @@ async fn run_failure_cells(
   }
   for attempt in &p2.attempts {
     invariants.check(
-      !attempt.delivered && attempt.kind == Some(ErrorKind::StreamInterrupted),
+      !attempt.delivered && attempt.kind == Some(ErrorKind::RouteUnavailable),
       format!(
-        "partition 2->0 must fail typed StreamInterrupted, got {:?}",
+        "partition 2->0 must fail typed RouteUnavailable, got {:?}",
         attempt.kind
       ),
     );
@@ -1659,9 +1660,9 @@ async fn run_failure_cells(
   }
   for attempt in &b1.attempts {
     invariants.check(
-      !attempt.delivered && attempt.kind == Some(ErrorKind::StreamInterrupted),
+      !attempt.delivered && attempt.kind == Some(ErrorKind::RouteUnavailable),
       format!(
-        "chain 0->7 budget 3 must fail typed StreamInterrupted, got {:?}",
+        "chain 0->7 budget 3 must fail typed RouteUnavailable, got {:?}",
         attempt.kind
       ),
     );

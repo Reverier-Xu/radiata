@@ -236,10 +236,11 @@ pub(crate) fn node_offer(
 
 #[cfg(test)]
 pub(crate) mod fixtures {
-  use super::{super::feature::FeatureRegistry, FeatureOffer, FeatureTag};
+  use super::{
+    super::feature::{BUILTIN_FEATURE_LABELS, FeatureRegistry},
+    FeatureOffer, FeatureTag,
+  };
   use crate::Digest;
-
-  pub(crate) const BUILTIN_FEATURES: [&str; 5] = crate::protocol::feature::BUILTIN_FEATURE_LABELS;
 
   pub(crate) fn feature(name: &str) -> FeatureTag {
     FeatureTag::parse(&format!("radiata.woooo.tech/features/{name}")).unwrap()
@@ -259,7 +260,6 @@ pub(crate) mod fixtures {
       extension_tag(name),
       Digest::from_bytes([fingerprint_byte; 32]),
     )
-    .unwrap()
   }
 
   fn supported(registry: &FeatureRegistry, names: &[&str]) -> Vec<(FeatureTag, Digest)> {
@@ -277,7 +277,7 @@ pub(crate) mod fixtures {
   /// request chain required.
   pub(crate) fn initiator_offer(registry: &FeatureRegistry) -> FeatureOffer {
     FeatureOffer::new(
-      supported(registry, &BUILTIN_FEATURES),
+      supported(registry, &BUILTIN_FEATURE_LABELS),
       vec![
         feature("auth-signature-session"),
         feature("session-core"),
@@ -288,17 +288,12 @@ pub(crate) mod fixtures {
     .unwrap()
   }
 
-  /// The fixed responder baseline offer: all built-ins supported and
-  /// required.
+  /// The responder baseline additionally requires routed delivery.
   pub(crate) fn responder_offer(registry: &FeatureRegistry) -> FeatureOffer {
-    FeatureOffer::new(
-      supported(registry, &BUILTIN_FEATURES),
-      BUILTIN_FEATURES
-        .iter()
-        .map(|name| FeatureTag::parse(name).unwrap())
-        .collect(),
-    )
-    .unwrap()
+    let initiator = initiator_offer(registry);
+    let mut required = initiator.required;
+    required.push(feature("routed-delivery"));
+    FeatureOffer::new(initiator.supported, required).unwrap()
   }
 }
 
@@ -415,8 +410,7 @@ mod tests {
 
     // Renamed supported label (kept sorted) drops a required label.
     let mut mutated = initiator.clone();
-    mutated.supported[0].0 = fixtures::feature("routed-delivery");
-    mutated.supported.remove(3);
+    mutated.supported[0].0 = fixtures::extension_tag("renamed");
     mutated
       .supported
       .sort_by(|first, second| first.0.as_str().cmp(second.0.as_str()));

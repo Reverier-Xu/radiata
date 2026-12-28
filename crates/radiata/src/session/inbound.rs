@@ -15,13 +15,13 @@ use std::{
   collections::HashMap,
   sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
   },
   time::Duration,
 };
 
-use tokio::sync::mpsc;
-use tracing::{debug, trace, warn};
+use tokio::sync::{mpsc, watch};
+use tracing::{debug, info, trace, warn};
 
 use super::{
   driver::EstablishedSession,
@@ -32,6 +32,7 @@ use crate::{
   identity::signature::body_digest,
   packet::{
     IncomingStream, PacketReplyContext, StreamItem, channel_body,
+    observe::{Point, TARGET},
     wire::{self, AckFrame, AckStatus, ChunkFrame, EndFrame, EndReason, OpenFrame},
   },
   protocol::wire::{self as protocol_wire, PacketKind},
@@ -39,7 +40,7 @@ use crate::{
     RouteProgress,
     forward::{self, PendingAck, SessionIdentity},
     receive_open_envelope,
-    table::record_terminal_failure,
+    table::record_unsupported_open,
   },
   session::pending::PendingAdmissions,
   time::{WallClock, from_millis, to_millis},
@@ -65,13 +66,20 @@ const INCOMING_STREAM_TERMINAL_SLOTS: usize = 1;
 pub(super) struct SessionGrant {
   identity: SessionIdentity,
   selected_features: Vec<FeatureTag>,
+  pub(super) alive: Arc<AtomicBool>,
+  pub(super) retire: watch::Sender<()>,
+  pub(super) retirement: watch::Receiver<()>,
 }
 
 impl SessionGrant {
-  pub(super) const fn new(identity: SessionIdentity, selected_features: Vec<FeatureTag>) -> Self {
+  pub(super) fn new(identity: SessionIdentity, selected_features: Vec<FeatureTag>) -> Self {
+    let (retire, retirement) = watch::channel(());
     Self {
       identity,
       selected_features,
+      alive: Arc::new(AtomicBool::new(true)),
+      retire,
+      retirement,
     }
   }
 
@@ -104,6 +112,7 @@ impl SessionGrant {
 struct AdmittedStream {
   stream: mpsc::Sender<StreamItem>,
   next_sequence: u64,
+  queued_bytes: u64,
   context: Digest,
   admitted_at_millis: i64,
 }
@@ -126,6 +135,26 @@ impl FrameSource for ConnectionReader {
   }
 }
 
+/// The session driver can cancel the reader at any await. Only streams
+/// still in this bounded table have not already reported their terminal.
+struct IncomingStreams<'a> {
+  node: &'a NodeId,
+  peer: &'a NodeId,
+  streams: HashMap<TraceId, AdmittedStream>,
+}
+
+impl Drop for IncomingStreams<'_> {
+  fn drop(&mut self) {
+    for (trace_id, stream) in self.streams.drain() {
+      let bytes = stream.queued_bytes;
+      drop(stream);
+      info!(target: TARGET, %trace_id, node = %self.node, role = "destination", peer = %self.peer,
+        stage = "terminal", phase = "session", result = "failed", bytes,
+        error = ?ErrorKind::StreamInterrupted, "incoming session closed before end");
+    }
+  }
+}
+
 /// Serves incoming packet frames until the connection closes or a frame
 /// violates the wire contract. Admitted consumers belong to the node,
 /// so cancelling this loop only closes their remaining body senders.
@@ -133,11 +162,16 @@ pub(super) async fn read_loop(
   source: &mut impl FrameSource, grant: &SessionGrant, context: &SessionPacketContext,
   frames: &BoundedSender, pending_acks: &PendingAdmissions, last_activity: &Arc<AtomicU64>,
 ) {
-  let mut incoming: HashMap<TraceId, AdmittedStream> = HashMap::new();
+  let mut incoming = IncomingStreams {
+    node: context.local(),
+    peer: grant.peer(),
+    streams: HashMap::new(),
+  };
   loop {
     let message = match source.receive_event().await {
       Ok(Some(Received::Message(message))) => message,
       Ok(Some(Received::Pong)) => {
+        frames.rtt().on_pong();
         // A peer pong is a keepalive response: stamp the session's
         // activity mark from the injected clock so the liveness observer
         // sees one time source. This wake is what lets a frame-silent but
@@ -166,19 +200,38 @@ pub(super) async fn read_loop(
     };
     trace!(kind = ?kind, "session frame received");
     let open_session = match kind {
-      PacketKind::Open => handle_open(&message.body, grant, context, frames, &mut incoming).await,
+      PacketKind::Open => {
+        handle_open(&message.body, grant, context, frames, &mut incoming.streams).await
+      }
       PacketKind::Chunk => {
         handle_chunk(
           &message.body,
           grant.identity(),
           context,
-          &mut incoming,
+          &mut incoming.streams,
           frames,
         )
         .await
       }
-      PacketKind::End => handle_end(&message.body, grant.identity(), context, &mut incoming).await,
-      PacketKind::Ack => handle_ack(&message.body, context, pending_acks).await,
+      PacketKind::End => {
+        handle_end(
+          &message.body,
+          grant.identity(),
+          context,
+          &mut incoming.streams,
+        )
+        .await
+      }
+      PacketKind::Ack => handle_ack(&message.body, context, grant.peer(), pending_acks).await,
+      PacketKind::Topology => {
+        crate::routing::links::negotiated(grant.selected_features())
+          && context
+            .registry
+            .routing()
+            .graph()
+            .receive(context.local(), grant.peer(), &message.body)
+            .is_ok()
+      }
     };
     if !open_session {
       break;
@@ -203,6 +256,19 @@ async fn handle_open(
     return false;
   };
   let routed = open.destination != *context.local() && open.route.is_some();
+  Point::new(
+    context.local(),
+    grant.peer(),
+    if routed { "relay" } else { "destination" },
+    "in",
+  )
+  .open(&open, "received");
+  // Buffered frames can keep this reader ready across retirement without
+  // yielding to the session's select. Replacement marks the entry dead
+  // before draining it; pending-ACK exhaustion signals retirement directly.
+  if !grant.alive.load(Ordering::SeqCst) || grant.retirement.has_changed().unwrap_or(true) {
+    return false;
+  }
   if routed {
     forward::open(
       &context.local().clone(),
@@ -268,10 +334,10 @@ async fn handle_end(
     warn!("malformed packet end frame");
     return false;
   };
-  trace!(trace_id = %end.trace_id, reason = ?end.reason, "incoming stream ended");
   if forward::relay_end(&context.routing.forwarding, source, &end).await {
     return true;
   }
+  let point = Point::new(context.local(), source.peer(), "destination", "in");
   if let Some(admitted) = incoming.remove(&end.trace_id) {
     let terminal = terminal_item(end.reason);
     // The terminal is queued without waiting for the consumer: a
@@ -282,7 +348,17 @@ async fn handle_end(
     // consumer; a failure means the consumer is gone, and dropping
     // the sender still ends the body prefix with exactly one typed
     // `StreamInterrupted`.
-    if admitted.stream.try_send(terminal).is_err() {
+    let queued = admitted.stream.try_send(terminal).is_ok();
+    point.end(
+      &end.trace_id,
+      end.reason,
+      if queued { "queued" } else { "failed" },
+    );
+    let complete = queued && end.reason == EndReason::Completed;
+    info!(target: TARGET, trace_id = %end.trace_id, node = %context.local(), role = "destination",
+      peer = %source.peer(), stage = "terminal", bytes = admitted.queued_bytes,
+      result = if complete { "queued" } else { "failed" }, error = ?(!complete).then_some(ErrorKind::StreamInterrupted), "consumer queue ended");
+    if !queued {
       warn!(
         trace_id = %end.trace_id,
         "incoming consumer did not drain its terminal; stream interrupted"
@@ -292,6 +368,7 @@ async fn handle_end(
     // A lost consumer means its session task aborted mid-stream:
     // surface it loudly, because silence here looks like a lost
     // packet downstream.
+    point.end(&end.trace_id, end.reason, "unknown");
     warn!(trace_id = %end.trace_id, "end frame for unknown incoming stream");
   }
   true
@@ -301,7 +378,7 @@ async fn handle_end(
 /// lives in [`forward::on_session_ack`]; this shell decodes the frame and
 /// closes the session on a malformed one.
 async fn handle_ack(
-  body: &[u8], context: &SessionPacketContext, pending_acks: &PendingAdmissions,
+  body: &[u8], context: &SessionPacketContext, peer: &NodeId, pending_acks: &PendingAdmissions,
 ) -> FrameVerdict {
   let Ok(ack) = wire::decode_ack(body, context.parser_limits()) else {
     warn!("malformed packet ack frame");
@@ -313,8 +390,8 @@ async fn handle_ack(
       sessions: &context.sessions,
       routes: &context.routing.routes,
       events: &context.events,
-      trace: context.routing.trace.as_ref(),
       local: &context.local,
+      peer,
       relay_hop_deadline: context.routing.relay_hop_deadline(),
     },
     ack,
@@ -398,17 +475,21 @@ async fn admit_open(
   debug!(
     trace_id = %ack.trace_id,
     protocol = %ack_protocol,
+    consumer_budget = context.live_consumers.limit(),
     ?ack.status,
     "packet admission outcome"
   );
-  let body = wire::encode_ack(&ack)?;
-  frames
-    .send(SessionFrame {
-      kind: PacketKind::Ack,
-      body,
-    })
-    .await
-    .map_err(|_| Error::stream_interrupted("packet session"))
+  let sent = async {
+    let body = wire::encode_ack(&ack)?;
+    frames
+      .send(SessionFrame::new(PacketKind::Ack, body))
+      .await
+      .map_err(|_| Error::stream_interrupted("packet session"))
+  }
+  .await;
+  Point::new(&local, grant.peer(), "destination", "out")
+    .ack(&ack, if sent.is_ok() { "queued" } else { "failed" });
+  sent
 }
 
 /// The one admission body shared by the inbound open path and local
@@ -463,11 +544,6 @@ fn admit_stream(
         // budget bounds the running consumer population, which the
         // per-session table cannot see.
         let Some(permit) = context.live_consumers.reserve() else {
-          debug!(
-            trace_id = %trace_id,
-            budget = context.live_consumers.limit(),
-            "node consumer lifecycle budget exhausted; open refused"
-          );
           break 'rejected AckStatus::Overloaded;
         };
         let admitted_at_millis = clock_millis(context.clock.as_ref());
@@ -477,6 +553,7 @@ fn admit_stream(
           AdmittedStream {
             stream,
             next_sequence: 0,
+            queued_bytes: 0,
             context: context_digest,
             admitted_at_millis,
           },
@@ -492,7 +569,6 @@ fn admit_stream(
         );
         let consumer = Arc::clone(&registration.consumer);
         let consumer_trace = trace_id.clone();
-        debug!(trace_id = %consumer_trace, "incoming consumer spawned");
         // Reap at admission, not on every body frame. The same set owns
         // local and remote consumers, even after their producers exit.
         let mut consumers = context
@@ -530,11 +606,10 @@ fn admit_stream(
       // The rejection is recorded as bounded terminal route metadata
       // within the node's configured route-record capacity.
       _ => {
-        record_terminal_failure(
+        record_unsupported_open(
           &context.routing.routes,
           context.routing.route_capacity(),
           &trace_id,
-          ErrorKind::Unsupported,
         );
         AckStatus::Unsupported
       }
@@ -596,6 +671,8 @@ impl LocalLeg {
   /// pending waiter resolves on the spot with the admission outcome, the
   /// local counterpart of a destination's acknowledgement frame.
   async fn deliver_open(&mut self, open: OpenFrame) -> Result<(), ErrorKind> {
+    let point = Point::local(self.packet.local());
+    point.open(&open, "received");
     let admission = {
       let mut incoming = self
         .plane
@@ -610,12 +687,25 @@ impl LocalLeg {
       )
       .map_err(|error| error.kind())?
     };
-    if let Some(PendingAck::Wait { notify, .. }) = self.plane.pending_acks.take(&self.trace_id) {
-      let _ = notify.send(match admission.status.to_kind() {
-        Some(kind) => Err(kind),
-        None => Ok(from_millis(admission.admitted_at_millis)),
-      });
-    }
+    let sent =
+      if let Some(PendingAck::Wait { notify, .. }) = self.plane.pending_acks.take(&self.trace_id) {
+        notify
+          .send(match admission.status.to_kind() {
+            Some(kind) => Err(kind),
+            None => Ok(from_millis(admission.admitted_at_millis)),
+          })
+          .is_ok()
+      } else {
+        false
+      };
+    point.ack(
+      &AckFrame {
+        trace_id: self.trace_id.clone(),
+        status: admission.status,
+        admitted_at_millis: admission.admitted_at_millis,
+      },
+      if sent { "resolved" } else { "failed" },
+    );
     Ok(())
   }
 
@@ -639,12 +729,17 @@ impl LocalLeg {
         .ok_or(ErrorKind::StreamInterrupted)?
     };
     let patience = self.packet.policy.stream_drain_patience;
-    match tokio::time::timeout(
+    let mut pending = PendingChunk {
+      point: Some(Point::local(self.packet.local())),
+      chunk: &chunk,
+    };
+    let sent = tokio::time::timeout(
       patience,
       stream.send(StreamItem::Chunk(Arc::from(chunk.bytes.as_slice()))),
     )
-    .await
-    {
+    .await;
+    pending.point = None;
+    match sent {
       Ok(Ok(())) => Ok(()),
       Ok(Err(_)) => Err(ErrorKind::StreamInterrupted),
       Err(_elapsed) => Err(ErrorKind::Overloaded),
@@ -695,6 +790,26 @@ impl Drop for LocalLeg {
   }
 }
 
+/// Normal completion reports the queue outcome at the caller. Cancellation
+/// while waiting for the consumer must still report the chunk exactly once.
+struct PendingChunk<'a> {
+  point: Option<Point<'a>>,
+  chunk: &'a ChunkFrame,
+}
+
+impl Drop for PendingChunk<'_> {
+  fn drop(&mut self) {
+    if let Some(point) = self.point {
+      point.chunk(
+        &self.chunk.trace_id,
+        self.chunk.sequence,
+        &self.chunk.bytes,
+        "cancelled",
+      );
+    }
+  }
+}
+
 /// Delivers one chunk to its admitted stream in strict sequence order.
 /// Returns `false` on a sequence violation (fail closed).
 ///
@@ -722,20 +837,20 @@ async fn deliver_chunk_local(
   chunk: ChunkFrame, incoming: &mut HashMap<TraceId, AdmittedStream>, frames: &BoundedSender,
   patience: Duration,
 ) -> bool {
+  let observe = |stage: &str| {
+    if let Some(point) = frames.point("destination", "in") {
+      point.chunk(&chunk.trace_id, chunk.sequence, &chunk.bytes, stage);
+    }
+  };
   let Some(admitted) = incoming.get_mut(&chunk.trace_id) else {
-    // Unknown or already-terminated stream: drop the chunk.
+    observe("unknown");
     return true;
   };
   if admitted.next_sequence != chunk.sequence {
+    observe("invalid_sequence");
     return false;
   }
   admitted.next_sequence = admitted.next_sequence.saturating_add(1);
-  trace!(
-    trace_id = %chunk.trace_id,
-    sequence = chunk.sequence,
-    bytes = chunk.bytes.len(),
-    "incoming chunk forwarded"
-  );
   let bytes: Arc<[u8]> = Arc::from(chunk.bytes.as_slice());
   // The chunk window is the flow-control bound: a chunk never takes the
   // reserved terminal slot. The read loop is the channel's only sender, so
@@ -751,14 +866,19 @@ async fn deliver_chunk_local(
     // keeps in reserve. Reserving both is what keeps the policy honest:
     // waiting for one slot alone would spend the terminal reservation and
     // turn a live consumer's burst into a false overload.
-    match tokio::time::timeout(
+    let mut pending = PendingChunk {
+      point: frames.point("destination", "in"),
+      chunk: &chunk,
+    };
+    let reserved = tokio::time::timeout(
       patience,
       admitted
         .stream
         .reserve_many(INCOMING_STREAM_TERMINAL_SLOTS + 1),
     )
-    .await
-    {
+    .await;
+    pending.point = None;
+    match reserved {
       Ok(Ok(mut permits)) => {
         // The iterator holds the reserved slots; the chunk takes one and
         // dropping the iterator returns the terminal reservation.
@@ -774,7 +894,13 @@ async fn deliver_chunk_local(
     }
   };
   match delivered {
-    Ok(()) => true,
+    Ok(()) => {
+      admitted.queued_bytes = admitted
+        .queued_bytes
+        .saturating_add(chunk.bytes.len() as u64);
+      observe("queued");
+      true
+    }
     Err(error) => {
       // The consumer is gone (closed) or stayed stalled through its grace
       // (full). Either way this stream ends here, explicitly: dropping the
@@ -786,8 +912,14 @@ async fn deliver_chunk_local(
         overloaded = full,
         "incoming stream terminated instead of stalling the session reader"
       );
+      observe("failed");
+      if let Some((node, peer)) = frames.endpoints() {
+        info!(target: TARGET, trace_id = %chunk.trace_id, %node, role = "destination", %peer,
+          stage = "terminal", phase = "consumer_queue", result = "failed", bytes = admitted.queued_bytes,
+          error = ?if full { ErrorKind::Overloaded } else { ErrorKind::StreamInterrupted }, "chunk rejected");
+      }
       incoming.remove(&chunk.trace_id);
-      frames.try_send_status(&chunk.trace_id, AckStatus::Failed);
+      frames.send_status_for(&chunk.trace_id, AckStatus::Failed, "destination");
       true
     }
   }
@@ -883,15 +1015,24 @@ impl DeliveryLeg {
   pub(crate) async fn deliver_open(&mut self, open: OpenFrame) -> Result<(), ErrorKind> {
     match self {
       Self::Session(entry) => {
-        let body = wire::encode_open(&open).map_err(|error| error.kind())?;
-        entry
-          .frames
-          .send(SessionFrame {
-            kind: PacketKind::Open,
-            body,
-          })
-          .await
-          .map_err(|_| ErrorKind::StreamInterrupted)
+        let sent = async {
+          let body = wire::encode_open(&open).map_err(|error| error.kind())?;
+          entry
+            .frames
+            .send(SessionFrame::new(PacketKind::Open, body))
+            .await
+            .map_err(|error| match error.kind() {
+              // A closed queue proves the Open was never enqueued. Do not
+              // conflate local capacity or internal errors with a dead leg.
+              ErrorKind::ShuttingDown => ErrorKind::StreamInterrupted,
+              kind => kind,
+            })
+        }
+        .await;
+        if let Some(point) = entry.frames.point("source", "out") {
+          point.open(&open, if sent.is_ok() { "queued" } else { "failed" });
+        }
+        sent
       }
       Self::Local(leg) => leg.deliver_open(open).await,
     }
@@ -944,9 +1085,15 @@ impl DeliveryLeg {
     }
   }
 
-  /// Removes a pending admission that never reached the leg.
-  pub(crate) fn withdraw_pending(&self, trace_id: &TraceId) {
-    self.pending_acks().withdraw(trace_id);
+  /// Only a queued session Open can leave a wire ACK outstanding.
+  /// Returns false if another attempt already owns the trace.
+  pub(crate) fn withdraw_pending(
+    &self, trace_id: &TraceId, ack: &mut tokio::sync::oneshot::Receiver<crate::packet::AckOutcome>,
+    queued: bool,
+  ) -> bool {
+    self
+      .pending_acks()
+      .withdraw(trace_id, ack, queued && matches!(self, Self::Session(_)))
   }
 }
 
