@@ -2,10 +2,9 @@
 //! namespace, its row projection, and its per-record adoption apply.
 //!
 //! The lane carries one row per issuer binding, keyed by the node id. The
-//! apply is the per-record adoption policy: transient contention skips one
-//! binding (the derived-view repair retries it), while a revoked subject
-//! or a substituted key is refused evidence the receive boundary keeps out
-//! of the engines.
+//! durable store is authoritative: a binding collected with a terminal
+//! record must not be restored from an engine cache. Uncommitted rows stay
+//! out of local fingerprints so a later exchange can deliver them again.
 
 use crate::{
   ErrorKind, NodeId, Result,
@@ -43,6 +42,10 @@ impl Lane for TrustLane {
     LaneId::Trust
   }
 
+  fn store_authoritative(&self) -> bool {
+    true
+  }
+
   fn scan<'a>(&self, snapshot: &'a dyn StoreSnapshot) -> BoxFuture<'a, Result<LaneRows>> {
     Box::pin(async move {
       scan_namespaces(snapshot, &Self::NAMESPACES, |_key, value| {
@@ -63,11 +66,6 @@ impl Lane for TrustLane {
   ) -> BoxFuture<'a, Result<LaneOutcome>> {
     Box::pin(async move {
       let store = lane.identity.store();
-      // The same row-level policy as the descriptors lane: a corrupt or
-      // misattributed binding row skips; adoption failures keep the
-      // snapshot-accept semantics (transient contention skips one binding,
-      // the repair retries it, and everything else, key substitution above
-      // all, fails closed and propagates).
       let (decoded, mut refused) = decode_identified(
         rows,
         "binding",
@@ -75,15 +73,8 @@ impl Lane for TrustLane {
         |binding| binding.node().as_str().as_bytes(),
       );
       for (binding_row, binding) in &decoded {
-        // The per-record adoption policy, row-scoped: transient
-        // contention skips one binding (the repair retries it); a
-        // revoked subject (revocation tombstones out-rank late binding
-        // rows: the delayed-content mirror order) and a substituted key
-        // are refused evidence: the row stays out of the store and the
-        // batch continues (skipping IS the correct outcome; these fire on
-        // honest input, so an abort here would wedge the repair on every
-        // re-delivery). Everything else, provider faults above all, is a
-        // real write fault and propagates.
+        // Contention or refusal of one row must not block the rest of
+        // the batch. A provider fault still propagates to the caller.
         if let Err(error) = trust_store::adopt_binding(
           store,
           lane.entropy.as_ref(),
@@ -101,14 +92,7 @@ impl Lane for TrustLane {
               kind = ?error.kind(),
               "reconcile binding row refused by policy; skipping"
             );
-            // Revoked and substituted-key rows are refused evidence
-            // whose outcome no retry changes: they join the refused
-            // list so the receive boundary keeps them out of the
-            // engines. Contention and not-ready are transient: the row
-            // stays a repair candidate.
-            if matches!(error.kind(), ErrorKind::Revoked | ErrorKind::NotTrusted) {
-              refused.push(rows[*binding_row].clone());
-            }
+            refused.push(rows[*binding_row].clone());
             continue;
           }
           return Err(error);

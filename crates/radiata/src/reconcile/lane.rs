@@ -45,7 +45,7 @@ pub(crate) struct SweptBasis {
 }
 
 /// Rows to exclude from engine admission, including deterministic
-/// refusals and redundant writes to a store-authoritative lane.
+/// refusals and writes not confirmed by a store-authoritative lane.
 pub(crate) struct LaneOutcome {
   pub(crate) refused: LaneRows,
 }
@@ -392,9 +392,15 @@ mod tests {
         .reclaimed(false, &key, &content, &basis, Some(stamp))
     );
 
-    // The append-only lanes never reclaim a row.
-    for lane in [LaneId::Descriptors, LaneId::Trust] {
-      assert!(!lane.policy().reclaimed(false, b"key", &fresh, &basis, None));
-    }
+    // The checkpoint can collect a binding alongside its terminal row,
+    // without leaving a separate marker in the trust namespace.
+    let trust = LaneId::Trust.policy();
+    assert!(trust.reclaimed(false, b"key", &fresh, &basis, None));
+    assert!(!trust.reclaimed(true, b"key", &fresh, &basis, None));
+    assert!(
+      !LaneId::Descriptors
+        .policy()
+        .reclaimed(false, b"key", &fresh, &basis, None)
+    );
   }
 }

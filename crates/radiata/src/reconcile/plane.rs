@@ -2588,6 +2588,142 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn collected_identity_stays_absent_after_tick() {
+    use crate::identity::{leave::persist_leave_record, sweep::collect_checkpoint_watermark};
+
+    let context = context_with_bindings(&[101, 102]).await;
+    let store = context.store();
+    let (_, factory) = fresh_reference();
+    let keys = ScriptedKeys::full_at(11_200);
+    let other = open_context(
+      &factory,
+      &keys,
+      &Arc::new(SequenceEntropy::starting_at(500)),
+    )
+    .await
+    .unwrap();
+    let leave = sign_leave_record(&other, &keys.as_provider())
+      .await
+      .unwrap();
+    let subject = other.identity().node();
+    adopt_binding(
+      store,
+      &SystemEntropy,
+      subject,
+      other.identity().public_key(),
+    )
+    .await
+    .unwrap();
+    let shared = plane_shared(&context).await;
+    let (peer, runtime) = live_peer(&shared);
+    let plane = super::ReconcilePlane { shared };
+    let cached = || {
+      engine_rows(&plane.shared, &peer, LaneId::Trust)
+        .iter()
+        .any(|(key, _)| key == subject.as_str().as_bytes())
+    };
+    plane.tick(&runtime).await.unwrap();
+    assert!(cached());
+    persist_leave_record(store, &SystemEntropy, &leave)
+      .await
+      .unwrap();
+    assert_eq!(
+      collect_checkpoint_watermark(store, &SystemEntropy, leave.timestamp_millis())
+        .await
+        .unwrap(),
+      1
+    );
+    assert!(!trusted_bindings(store).await.unwrap().contains_key(subject));
+    for _ in 0..3 {
+      plane.tick(&runtime).await.unwrap();
+      assert!(!trusted_bindings(store).await.unwrap().contains_key(subject));
+      assert!(!cached());
+      assert!(
+        !plane
+          .shared
+          .lock()
+          .unwrap()
+          .repair_pending
+          .contains(&LaneId::Trust)
+      );
+    }
+
+    // A genuine delivery for a new key must still be adopted.
+    let replacement = IdentityBinding::new(subject.clone(), key(103));
+    plane
+      .deliver(
+        &runtime,
+        &peer,
+        Message::Rows {
+          lane: LaneId::Trust,
+          rows: vec![wire::Row {
+            key: subject.as_str().as_bytes().to_vec(),
+            content: replacement.encode().unwrap(),
+          }],
+        },
+      )
+      .await
+      .unwrap();
+    plane.tick(&runtime).await.unwrap();
+    assert_eq!(
+      trusted_bindings(store).await.unwrap().get(subject),
+      Some(&key(103))
+    );
+    assert!(cached());
+  }
+
+  #[tokio::test]
+  async fn uncommitted_bindings_stay_out_of_fingerprints_until_redelivery() {
+    use crate::identity::testing::{CommitFault, FaultingFactory};
+    let (reference, factory) = fresh_reference();
+    let keys = ScriptedKeys::full_at(9_100);
+    let entropy = Arc::new(SequenceEntropy::default());
+    drop(open_context(&factory, &keys, &entropy).await.unwrap());
+    let faults = FaultingFactory::new(&reference, vec![CommitFault::PureConflict]);
+    let context = Arc::new(
+      open_context(&faults.as_factory(), &keys, &entropy)
+        .await
+        .unwrap(),
+    );
+    let shared = plane_shared(&context).await;
+    let (peer, runtime) = live_peer(&shared);
+    let plane = super::ReconcilePlane { shared };
+    plane.tick(&runtime).await.unwrap();
+    let rows = || Message::Rows {
+      lane: LaneId::Trust,
+      rows: [103, 104]
+        .map(|n| wire::Row {
+          key: node(n).as_str().as_bytes().to_vec(),
+          content: IdentityBinding::new(node(n), key(n)).encode().unwrap(),
+        })
+        .to_vec(),
+    };
+    plane.deliver(&runtime, &peer, rows()).await.unwrap();
+    let cached = |n| {
+      engine_rows(&plane.shared, &peer, LaneId::Trust)
+        .iter()
+        .any(|(id, _)| id == node(n).as_str().as_bytes())
+    };
+    assert!(!cached(103));
+    assert!(cached(104));
+    assert!(
+      !trusted_bindings(context.store())
+        .await
+        .unwrap()
+        .contains_key(&node(103))
+    );
+    plane.deliver(&runtime, &peer, rows()).await.unwrap();
+    assert!(cached(103));
+    assert_eq!(
+      trusted_bindings(context.store())
+        .await
+        .unwrap()
+        .get(&node(103)),
+      Some(&key(103))
+    );
+  }
+
+  #[tokio::test]
   async fn cancelled_repair_retries_and_success_keeps_new_scan_requests() {
     let context = context_with_bindings(&[101, 102]).await;
     let shared = plane_shared(&context).await;
@@ -2595,21 +2731,23 @@ mod tests {
     let plane = super::ReconcilePlane { shared };
     plane.tick(&runtime).await.unwrap();
     let store = context.store();
-    let binding = IdentityBinding::new(node(103), key(103));
+    // Use a derived-view lane: store-authoritative lanes never repair
+    // absent data from the cache, even when a scan is cancelled.
+    let descriptor = NodeDescriptor::new(node(103), key(103), vec![], 1, 1);
     {
       let mut state = plane.shared.lock().unwrap();
       state
         .peers
         .get_mut(&peer)
         .unwrap()
-        .engine(LaneId::Trust)
-        .insert_row_quiet(node(103).as_str().as_bytes(), &binding.encode().unwrap())
+        .engine(LaneId::Descriptors)
+        .insert_row_quiet(node(103).as_str().as_bytes(), &descriptor.encode().unwrap())
         .unwrap();
-      state.force_rescan.insert(LaneId::Trust);
+      state.force_rescan.insert(LaneId::Descriptors);
     }
     // Force both passes to suspend after scanning, while adoption waits
     // for the store writer. Cancel the first and finish the second.
-    let permit = store.write_permit().await;
+    let permit = store.write_permit().await.unwrap();
     tokio::select! {
       biased;
       _ = plane.tick(&runtime) => panic!("repair did not wait for the permit"),
@@ -2617,8 +2755,8 @@ mod tests {
     }
     {
       let state = plane.shared.lock().unwrap();
-      assert!(state.repair_pending.contains(&LaneId::Trust));
-      assert!(state.force_rescan.contains(&LaneId::Trust));
+      assert!(state.repair_pending.contains(&LaneId::Descriptors));
+      assert!(state.force_rescan.contains(&LaneId::Descriptors));
     }
     let retry = plane.tick(&runtime);
     tokio::pin!(retry);
@@ -2627,13 +2765,18 @@ mod tests {
       _ = &mut retry => panic!("repair was not retried"),
       _ = std::future::ready(()) => {}
     }
-    let new_work = BTreeSet::from([LaneId::Trust, LaneId::Resources]);
+    let new_work = BTreeSet::from([LaneId::Descriptors, LaneId::Resources]);
     plane.shared.lock().unwrap().force_rescan.extend(&new_work);
     drop(permit);
     retry.await.unwrap();
     assert_eq!(
-      trusted_bindings(store).await.unwrap().get(&node(103)),
-      Some(&key(103))
+      read_descriptor(store, &node(103))
+        .await
+        .unwrap()
+        .unwrap()
+        .encode()
+        .unwrap(),
+      descriptor.encode().unwrap()
     );
     assert_eq!(plane.shared.lock().unwrap().force_rescan, new_work);
     plane.tick(&runtime).await.unwrap();
