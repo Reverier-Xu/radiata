@@ -493,9 +493,9 @@ mod tests {
     for name in inventory(CATEGORY_ROUTE_POLICIES) {
       let tag = QualifiedTag::parse(name).unwrap();
       assert!(
-        registry.next_hop_policy(&tag).unwrap().is_some()
-          || registry.routing_policy(&tag).unwrap().is_some()
-          || registry.has_load_balancer(&tag).unwrap(),
+        registry.routing().next_hop_policy(&tag).is_some()
+          || registry.routing().routing_policy(&tag).is_some()
+          || registry.load_balancer(&tag).is_some(),
         "unregistered builtin policy {name}"
       );
     }

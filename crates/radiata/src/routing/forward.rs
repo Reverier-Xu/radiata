@@ -32,10 +32,9 @@ use tokio::sync::oneshot;
 use tracing::{debug, trace, warn};
 
 use super::{
-  RouteContext, RouteProgress, RoutingRegistry, resolve_plan,
+  RouteContext, RoutingRegistry, resolve_plan,
   table::{RouteTable, update_route},
   trace::TraceSink,
-  validate_planned_path,
 };
 use crate::{
   Error, ErrorKind, NodeId, QualifiedTag, Result, RouteChanged, RouteHandle, SessionId, TraceId,
@@ -226,6 +225,15 @@ pub(crate) async fn open(
     open.destination.clone(),
     open.route.clone(),
   );
+  match envelope.needs_forwarding(local, peer) {
+    Ok(true) => {}
+    other => {
+      // Arrival belongs to local admission, never to the forwarder.
+      debug!(local = %local, validation = ?other, "routed open failed envelope validation");
+      reject_open(upstream, &open.trace_id);
+      return true;
+    }
+  }
   // A poisoned table lock yields an empty set: `open` reports boolean
   // handling and surfaces the empty set as a typed route rejection
   // downstream.
@@ -244,27 +252,23 @@ pub(crate) async fn open(
   // The plan runs only when the carried path is exhausted: the unlearned
   // fallback, and the alternative branch of a re-dispatch. A carried path
   // is followed without consulting any policy.
-  let mut planned = if envelope.path().is_empty() {
-    Some(
-      plan_path(
-        registry,
-        route_policy,
-        &open.trace_id,
-        &open.destination,
-        local,
-        &candidates,
-        envelope.remaining_hops(),
-      )
-      .await,
+  let planned = if envelope.path().is_empty() {
+    plan_path(
+      registry,
+      route_policy,
+      &open.trace_id,
+      &open.destination,
+      local,
+      &candidates,
+      envelope.remaining_hops(),
     )
+    .await
+    .map(Some)
   } else {
-    None
+    Ok(None)
   };
-  match envelope.receive(local, peer, |_| match planned.take() {
-    Some(result) => result,
-    None => Err(Error::route_unavailable("route policy")),
-  }) {
-    Ok(RouteProgress::Continue { context, next_hop }) => {
+  match planned.and_then(|path| envelope.forward(local, path)) {
+    Ok((next_hop, context)) => {
       relay_open(
         &context,
         &next_hop,
@@ -278,16 +282,13 @@ pub(crate) async fn open(
         relay_hop_deadline,
       )
       .await;
-      true
     }
-    other => {
-      debug!(local = %local, validation = ?other, "routed open failed envelope validation");
-      // Arrival is impossible here (the caller filtered on destination),
-      // and every validation failure fails closed before any forwarding.
+    Err(error) => {
+      debug!(local = %local, ?error, "routed open failed path validation");
       reject_open(upstream, &open.trace_id);
-      true
     }
   }
+  true
 }
 
 /// A trace alone cannot route a body frame: a different session can have
@@ -465,7 +466,7 @@ async fn relay_open(
   // the check under the publication lock below can admit the route.
   let rejection = registration_rejection(&locked(forwarding), forwarding_capacity, &open.trace_id);
   if let Some(status) = rejection {
-    return send_status(upstream, &open.trace_id, status);
+    return upstream.try_send_status(&open.trace_id, status);
   }
   let downstream = match sessions.lock() {
     Ok(guard) => guard
@@ -494,8 +495,7 @@ async fn relay_open(
     match downstream_acks.reserve_relay(&open.trace_id) {
       Ok(reservation) => reservation,
       Err(ErrorKind::Overloaded) => {
-        send_status(upstream, &open.trace_id, AckStatus::Overloaded);
-        return;
+        return upstream.try_send_status(&open.trace_id, AckStatus::Overloaded);
       }
       Err(ErrorKind::StreamInterrupted) => return fail_upstream(upstream, &open.trace_id),
       Err(_) => return reject_open(upstream, &open.trace_id),
@@ -554,7 +554,7 @@ async fn relay_open(
     let mut table = locked(forwarding);
     if let Some(status) = registration_rejection(&table, forwarding_capacity, &open.trace_id) {
       drop(table);
-      return send_status(upstream, &open.trace_id, status);
+      return upstream.try_send_status(&open.trace_id, status);
     }
     if !reservation.publish(upstream.clone(), frame) {
       drop(table);
@@ -753,8 +753,8 @@ async fn redispatch(
 /// Plans this hop's route when the carried path is exhausted: a connected
 /// destination is one hop, otherwise the registered route policy plans the
 /// path (the built-in policy answers from the learned topology, or with
-/// one trace-keyed relay hop while nothing has been learned). The plan is
-/// validated at this boundary before it is carried.
+/// one trace-keyed relay hop while nothing has been learned). Check the
+/// first hop's liveness here; `RouteContext::forward` checks path shape.
 async fn plan_path(
   registry: &RoutingRegistry, route_policy: &QualifiedTag, trace: &TraceId, destination: &NodeId,
   local: &NodeId, peers: &[NodeId], remaining_hops: u32,
@@ -774,8 +774,7 @@ async fn plan_path(
   )
   .await?
   .ok_or_else(|| Error::route_unavailable("route policy"))?;
-  validate_planned_path(&path, remaining_hops)?;
-  if !path.first().is_some_and(|first| peers.contains(first)) {
+  if path.first().is_some_and(|first| !peers.contains(first)) {
     // A plan that leaves along a node without a live session cannot carry
     // the frame; policies returning such paths fail closed here.
     return Err(Error::route_unavailable("route hop"));
@@ -1074,11 +1073,11 @@ fn loop_free_candidates(
 }
 
 fn reject_open(upstream: &BoundedSender, trace_id: &TraceId) {
-  send_status(upstream, trace_id, AckStatus::Unsupported);
+  upstream.try_send_status(trace_id, AckStatus::Unsupported);
 }
 
 fn fail_upstream(upstream: &BoundedSender, trace_id: &TraceId) {
-  send_status(upstream, trace_id, AckStatus::Failed);
+  upstream.try_send_status(trace_id, AckStatus::Failed);
 }
 
 fn fail_hop(
@@ -1090,12 +1089,8 @@ fn fail_hop(
   let Some(hop) = take(table, trace_id, owner) else {
     return true;
   };
-  send_status(&hop.upstream, trace_id, status);
+  hop.upstream.try_send_status(trace_id, status);
   true
-}
-
-fn send_status(upstream: &BoundedSender, trace_id: &TraceId, status: AckStatus) {
-  upstream.try_send_status(trace_id, status);
 }
 
 #[cfg(test)]
@@ -1149,6 +1144,75 @@ mod tests {
       node(peer),
       crate::SessionId::parse(&format!("session-{incarnation:021}")).unwrap(),
     )
+  }
+
+  #[tokio::test]
+  async fn open_checks_holder_and_budget_before_calling_route_policy() {
+    use std::sync::{
+      Arc,
+      atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Debug, Default)]
+    struct CountingPolicy(AtomicUsize);
+
+    impl crate::RouteNextHop for CountingPolicy {
+      fn plan<'a>(
+        &'a self, _: crate::NextHopView<'a>,
+      ) -> crate::BoxFuture<'a, crate::Result<Option<Vec<NodeId>>>> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async { Ok(None) })
+      }
+    }
+
+    let policy = Arc::new(CountingPolicy::default());
+    let tag = crate::QualifiedTag::parse("example.com/route-policies/count").unwrap();
+    let mut registry = super::RoutingRegistry::new();
+    registry
+      .register_next_hop(tag.clone(), policy.clone())
+      .unwrap();
+    let source = identity(1, 1);
+    let forwarding = new_table();
+    // Only the final, valid envelope may reach the policy, which defers.
+    for (holder, budget, calls) in [(3, 1, 0), (1, 0, 0), (1, 1, 1)] {
+      let (upstream, mut replies) = crate::session::stream::test_queue(1, usize::MAX);
+      let open = super::OpenFrame {
+        trace_id: trace(1),
+        source: node(1),
+        destination: node(9),
+        protocol: crate::ProtocolTag::parse("radiata.woooo.tech/protocols/test-echo").unwrap(),
+        metadata: crate::StreamMetadata::new(),
+        route: Some(crate::routing::HopState {
+          current: node(holder),
+          visited: Vec::new(),
+          remaining_hops: budget,
+          path: Vec::new(),
+        }),
+      };
+      assert!(
+        super::open(
+          &node(2),
+          source.peer(),
+          &source,
+          open,
+          &upstream,
+          &super::SessionTable::default(),
+          &forwarding,
+          &registry,
+          &tag,
+          1,
+          std::time::Duration::from_secs(1),
+        )
+        .await
+      );
+      assert_eq!(policy.0.load(Ordering::Relaxed), calls);
+      assert!(!super::contains(&forwarding, &trace(1)));
+      drop(upstream);
+      let frame = replies.recv().await.unwrap();
+      let ack = super::wire::decode_ack(&frame.body, crate::protocol::CONTROL_CBOR_LIMITS).unwrap();
+      assert_eq!(ack.status, AckStatus::Unsupported);
+      assert_eq!(ack.trace_id, trace(1));
+    }
   }
 
   /// One plain (pure relay) hop between the given frame senders, owned by

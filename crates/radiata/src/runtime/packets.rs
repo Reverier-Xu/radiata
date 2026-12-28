@@ -152,16 +152,15 @@ impl PacketAdmission {
     }
     // The stream's routing policy resolves here, before the node-level
     // route policy plans a path: an unregistered tag fails typed at
-    // admission. A poisoned registry lock is an internal fault, not a
-    // routing refusal, so it propagates.
-    let stream_policy = match self.extensions.routing_policy(request.routing_policy.tag()) {
-      Ok(Some(policy)) => policy,
-      Ok(None) => {
-        self.record_route_failure(&trace_id, ErrorKind::InvalidInput);
-        request.reject(ErrorKind::InvalidInput);
-        return Ok(None);
-      }
-      Err(error) => return Err(error),
+    // admission.
+    let Some(stream_policy) = self
+      .extensions
+      .routing()
+      .routing_policy(request.routing_policy.tag())
+    else {
+      self.record_route_failure(&trace_id, ErrorKind::InvalidInput);
+      request.reject(ErrorKind::InvalidInput);
+      return Ok(None);
     };
     self
       .events
@@ -228,7 +227,12 @@ impl PacketAdmission {
           }));
         }
         None => match self
-          .select_route(&trace_id, &destination, stream_policy, request.max_hops)
+          .select_route(
+            &trace_id,
+            &destination,
+            stream_policy.as_ref(),
+            request.max_hops,
+          )
           .await
         {
           Ok(Some(path)) => path,
@@ -350,21 +354,11 @@ impl PacketAdmission {
   /// at the destination, and starting at a live peer. `Ok(None)` means no
   /// eligible plan exists and the caller fails the route explicitly.
   async fn select_route(
-    &self, trace: &TraceId, destination: &NodeId, stream_policy: Arc<dyn RouteNextHop>,
-    max_hops: u32,
+    &self, trace: &TraceId, destination: &NodeId, stream_policy: &dyn RouteNextHop, max_hops: u32,
   ) -> Result<Option<Vec<NodeId>>> {
     let local = self.local.clone();
     let peers = alive_peers(&self.sessions)?;
-    let path = match plan_of(
-      stream_policy.as_ref(),
-      trace,
-      destination,
-      &local,
-      &peers,
-      max_hops,
-    )
-    .await?
-    {
+    let path = match plan_of(stream_policy, trace, destination, &local, &peers, max_hops).await? {
       Some(path) => path,
       // The stream's policy deferred: the node-level route policy keeps
       // planning (the direct policy's lane: no tag is special-cased).
@@ -409,7 +403,7 @@ impl PacketAdmission {
     };
     let policy = self
       .extensions
-      .load_balancer(load_balancer)?
+      .load_balancer(load_balancer)
       .ok_or_else(|| Error::invalid_input("packet load balancer"))?;
     let snapshot = context.store().snapshot().await?;
     let reader = StoreCandidateReader::new(snapshot);

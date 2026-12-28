@@ -15,7 +15,7 @@
 use std::{
   collections::BTreeMap,
   fmt,
-  sync::{Arc, Mutex, RwLock},
+  sync::{Arc, RwLock},
 };
 
 use crate::{
@@ -76,7 +76,8 @@ pub(crate) struct ProtocolRegistration {
 /// the runtime at startup through
 /// `ExtensionRegistry::register_core_protocol`.
 pub struct ExtensionRegistry {
-  features: Mutex<BTreeMap<FeatureTag, FeatureDefinition>>,
+  features: BTreeMap<FeatureTag, FeatureDefinition>,
+  // Only core protocol consumers are installed after the registry is shared.
   protocols: RwLock<BTreeMap<ProtocolTag, Arc<ProtocolRegistration>>>,
   /// The transport map: its own registry owns selector resolution,
   /// builtin defaults, and caller registrations.
@@ -84,8 +85,8 @@ pub struct ExtensionRegistry {
   /// The routing map: its own registry owns the next-hop and stream
   /// routing policies, including the core defaults.
   routing: RoutingRegistry,
-  load_balancers: RwLock<BTreeMap<QualifiedTag, Arc<dyn LoadBalancingPolicy>>>,
-  endpoint_policies: RwLock<BTreeMap<QualifiedTag, Arc<dyn EndpointSelectionPolicy>>>,
+  load_balancers: BTreeMap<QualifiedTag, Arc<dyn LoadBalancingPolicy>>,
+  endpoint_policies: BTreeMap<QualifiedTag, Arc<dyn EndpointSelectionPolicy>>,
   resource_hooks: BTreeMap<QualifiedTag, Arc<dyn ResourceHook>>,
   action_hooks: BTreeMap<QualifiedTag, Arc<dyn ActionHook>>,
   task_reconcilers: BTreeMap<QualifiedTag, TaskReconcilerRegistration>,
@@ -100,12 +101,12 @@ impl Default for ExtensionRegistry {
   /// it by default.
   fn default() -> Self {
     Self {
-      features: Mutex::new(BTreeMap::new()),
+      features: BTreeMap::new(),
       protocols: RwLock::new(BTreeMap::new()),
       transports: TransportRegistry::new(),
       routing: RoutingRegistry::new(),
-      load_balancers: RwLock::new(BTreeMap::new()),
-      endpoint_policies: RwLock::new(BTreeMap::new()),
+      load_balancers: BTreeMap::new(),
+      endpoint_policies: BTreeMap::new(),
       resource_hooks: BTreeMap::new(),
       action_hooks: BTreeMap::new(),
       task_reconcilers: BTreeMap::new(),
@@ -130,18 +131,16 @@ impl ExtensionRegistry {
     self.crypto.register_default()?;
     self
       .load_balancers
-      .get_mut()
-      .map_err(|_| Error::poisoned("extension registry"))?
       .entry(DefaultLoadBalancer::tag()?)
       .or_insert_with(|| Arc::new(DefaultLoadBalancer));
     for definition in builtin_definitions()? {
-      self.register_core_feature(definition)?;
+      self
+        .features
+        .entry(definition.tag().clone())
+        .or_insert(definition);
     }
     self.register_builtin_task_policies();
-    let policies = self
-      .endpoint_policies
-      .get_mut()
-      .map_err(|_| Error::poisoned("extension registry"))?;
+    let policies = &mut self.endpoint_policies;
     policies
       .entry(PublishedOrderPolicy::tag()?)
       .or_insert_with(|| Arc::new(PublishedOrderPolicy));
@@ -177,18 +176,6 @@ impl ExtensionRegistry {
     self.crypto.clone()
   }
 
-  /// Registers one core (runtime-owned) feature definition. Crate-private:
-  /// the default path owns the builtin definitions, and a caller
-  /// registration under the built-in domain stays refused.
-  pub(crate) fn register_core_feature(&mut self, value: FeatureDefinition) -> Result<()> {
-    let mut features = self
-      .features
-      .lock()
-      .map_err(|_| Error::poisoned("extension registry"))?;
-    features.entry(value.tag().clone()).or_insert(value);
-    Ok(())
-  }
-
   /// Registers one caller-defined feature: the definition's
   /// contract fingerprint joins the node's negotiation registry, so its
   /// exact digest is offered and intersected at handshake time. A
@@ -199,18 +186,12 @@ impl ExtensionRegistry {
       value.tag().domain(),
       "feature definition reserved namespace",
     )?;
-    {
-      let mut features = self
-        .features
-        .lock()
-        .map_err(|_| Error::poisoned("extension registry"))?;
-      insert_once(
-        &mut features,
-        value.tag().clone(),
-        value,
-        "feature registration",
-      )?;
-    }
+    insert_once(
+      &mut self.features,
+      value.tag().clone(),
+      value,
+      "feature registration",
+    )?;
     Ok(self)
   }
 
@@ -218,23 +199,14 @@ impl ExtensionRegistry {
   /// builtin definitions installed by [`ExtensionRegistry::register_default`]
   /// and every caller registration.
   pub(crate) fn feature_definitions(&self) -> Vec<FeatureDefinition> {
-    self
-      .features
-      .lock()
-      .map(|features| features.values().cloned().collect())
-      .unwrap_or_default()
+    self.features.values().cloned().collect()
   }
 
   /// The exact negotiation digest of one feature tag (the digest offered
   /// and intersected at handshake time): the registered definition, with
   /// no hidden builtin fallback.
   pub(crate) fn feature_digest(&self, tag: &FeatureTag) -> Option<Digest> {
-    self
-      .features
-      .lock()
-      .ok()
-      .and_then(|features| features.get(tag).cloned())
-      .and_then(|definition| definition.definition_digest().ok())
+    self.features.get(tag)?.definition_digest().ok()
   }
 
   /// Registers one caller-defined transport under its addressing scheme
@@ -290,41 +262,17 @@ impl ExtensionRegistry {
     &mut self, tag: QualifiedTag, value: Arc<dyn LoadBalancingPolicy>,
   ) -> Result<&mut Self> {
     require_caller_domain(tag.domain(), "load balancer tag")?;
-    {
-      let mut balancers = self
-        .load_balancers
-        .write()
-        .map_err(|_| Error::poisoned("extension registry"))?;
-      insert_once(&mut balancers, tag, value, "load balancer registration")?;
-    }
+    insert_once(
+      &mut self.load_balancers,
+      tag,
+      value,
+      "load balancer registration",
+    )?;
     Ok(self)
   }
 
-  /// The registered load-balancing policy for one tag, when present. A
-  /// poisoned registry lock surfaces as the typed registry error.
-  pub(crate) fn load_balancer(
-    &self, tag: &QualifiedTag,
-  ) -> Result<Option<Arc<dyn LoadBalancingPolicy>>> {
-    Ok(
-      self
-        .load_balancers
-        .read()
-        .map_err(|_| Error::poisoned("extension registry"))?
-        .get(tag)
-        .cloned(),
-    )
-  }
-
-  /// Whether the load-balancer tag is registered locally. A poisoned
-  /// registry lock surfaces as the typed registry error.
-  pub(crate) fn has_load_balancer(&self, tag: &QualifiedTag) -> Result<bool> {
-    Ok(
-      self
-        .load_balancers
-        .read()
-        .map_err(|_| Error::poisoned("extension registry"))?
-        .contains_key(tag),
-    )
+  pub(crate) fn load_balancer(&self, tag: &QualifiedTag) -> Option<&Arc<dyn LoadBalancingPolicy>> {
+    self.load_balancers.get(tag)
   }
 
   /// Registers one next-hop routing policy under a canonical tag. The
@@ -342,17 +290,6 @@ impl ExtensionRegistry {
     Ok(self)
   }
 
-  /// The registered next-hop policy for one tag, when present. A
-  /// poisoned registry lock surfaces as the typed registry error.
-  /// Test-only: production resolution goes
-  /// through [`Self::routing`].
-  #[cfg(test)]
-  pub(crate) fn next_hop_policy(
-    &self, tag: &QualifiedTag,
-  ) -> Result<Option<Arc<dyn RouteNextHop>>> {
-    self.routing.next_hop_policy(tag)
-  }
-
   /// Registers one stream-level routing policy under the stream's
   /// [`crate::RoutingPolicy`] tag: the registered [`crate::RouteNextHop`]
   /// implementation plans the route for every stream carrying that
@@ -368,14 +305,6 @@ impl ExtensionRegistry {
     Ok(self)
   }
 
-  /// The registered routing policy for one stream tag, when present. The
-  /// admission plane resolves a stream's [`crate::RoutingPolicy`] here
-  /// before the node-level route policy plans the route. A poisoned
-  /// registry lock surfaces as the typed registry error.
-  pub(crate) fn routing_policy(&self, tag: &QualifiedTag) -> Result<Option<Arc<dyn RouteNextHop>>> {
-    self.routing.routing_policy(tag)
-  }
-
   /// The node's effective next-hop route policy tag: the caller's
   /// selection when configured, else the built-in default policy's tag.
   /// The builder resolves this once in the registration channel, right
@@ -387,7 +316,7 @@ impl ExtensionRegistry {
   ) -> Result<QualifiedTag> {
     match configured {
       Some(tag) => {
-        if self.routing().next_hop_policy(tag)?.is_none() {
+        if self.routing().next_hop_policy(tag).is_none() {
           return Err(Error::invalid_input(format!(
             "unregistered next-hop policy {tag}"
           )));
@@ -396,7 +325,7 @@ impl ExtensionRegistry {
       }
       None => {
         let tag = DefaultNextHop::tag()?;
-        if self.routing().next_hop_policy(&tag)?.is_none() {
+        if self.routing().next_hop_policy(&tag).is_none() {
           return Err(Error::internal(format!(
             "default next-hop policy {} missing from the registry",
             DefaultNextHop::TAG
@@ -419,29 +348,13 @@ impl ExtensionRegistry {
     &mut self, tag: QualifiedTag, value: Arc<dyn EndpointSelectionPolicy>,
   ) -> Result<&mut Self> {
     require_caller_domain(tag.domain(), "endpoint policy tag")?;
-    {
-      let mut policies = self
-        .endpoint_policies
-        .write()
-        .map_err(|_| Error::poisoned("extension registry"))?;
-      insert_once(&mut policies, tag, value, "endpoint policy registration")?;
-    }
+    insert_once(
+      &mut self.endpoint_policies,
+      tag,
+      value,
+      "endpoint policy registration",
+    )?;
     Ok(self)
-  }
-
-  /// The registered endpoint-selection policy for one tag, when present.
-  /// A poisoned registry lock surfaces as the typed registry error.
-  pub(crate) fn endpoint_policy(
-    &self, tag: &QualifiedTag,
-  ) -> Result<Option<Arc<dyn EndpointSelectionPolicy>>> {
-    Ok(
-      self
-        .endpoint_policies
-        .read()
-        .map_err(|_| Error::poisoned("extension registry"))?
-        .get(tag)
-        .cloned(),
-    )
   }
 
   /// The node's effective endpoint-selection policy: the caller's
@@ -458,34 +371,22 @@ impl ExtensionRegistry {
     &self, configured: Option<&QualifiedTag>, preference: Option<&[TransportName]>,
   ) -> Result<Arc<dyn EndpointSelectionPolicy>> {
     let preference_tag = PreferenceOrderPolicy::tag()?;
-    match configured {
-      Some(tag) => {
-        if preference.is_some() && *tag != preference_tag {
-          return Err(Error::invalid_input("endpoint preference list"));
-        }
-        if *tag == preference_tag {
-          return Ok(Arc::new(PreferenceOrderPolicy::new(
-            preference.unwrap_or(&[]).to_vec(),
-          )));
-        }
-        self.endpoint_policy(tag)?.ok_or_else(|| {
-          Error::internal(format!(
-            "endpoint selection policy {tag} missing from the registry"
-          ))
-        })
+    let tag = match (configured, preference) {
+      (Some(tag), Some(_)) if *tag != preference_tag => {
+        return Err(Error::invalid_input("endpoint preference list"));
       }
-      None => match preference {
-        Some(list) => Ok(Arc::new(PreferenceOrderPolicy::new(list.to_vec()))),
-        None => {
-          let tag = PublishedOrderPolicy::tag()?;
-          self.endpoint_policy(&tag)?.ok_or_else(|| {
-            Error::internal(format!(
-              "default endpoint selection policy {} missing from the registry",
-              PublishedOrderPolicy::TAG
-            ))
-          })
-        }
-      },
+      (Some(tag), _) => tag,
+      (None, Some(_)) => &preference_tag,
+      (None, None) => &PublishedOrderPolicy::tag()?,
+    };
+    let policy = self.endpoint_policies.get(tag).ok_or_else(|| {
+      Error::internal(format!(
+        "endpoint selection policy {tag} missing from the registry"
+      ))
+    })?;
+    match preference {
+      Some(list) => Ok(Arc::new(PreferenceOrderPolicy::new(list.to_vec()))),
+      None => Ok(Arc::clone(policy)),
     }
   }
 
@@ -682,22 +583,8 @@ impl fmt::Debug for ExtensionRegistry {
     );
     builder.field("transports", &self.transports.len());
     builder
-      .field(
-        "load_balancers",
-        &self
-          .load_balancers
-          .read()
-          .map(|balancers| balancers.len())
-          .unwrap_or(0),
-      )
-      .field(
-        "endpoint_policies",
-        &self
-          .endpoint_policies
-          .read()
-          .map(|policies| policies.len())
-          .unwrap_or(0),
-      )
+      .field("load_balancers", &self.load_balancers.len())
+      .field("endpoint_policies", &self.endpoint_policies.len())
       .field("next_hops", &self.routing.next_hop_count())
       .field("routing_policies", &self.routing.routing_policy_count())
       .field("resource_hooks", &self.resource_hooks.len())
@@ -841,7 +728,7 @@ mod tests {
     registry
       .register_load_balancer(balancer_tag.clone(), Arc::new(NoopLoadBalancer))
       .unwrap();
-    let expected_balancer = registry.load_balancer(&balancer_tag).unwrap().unwrap();
+    let expected_balancer = registry.load_balancer(&balancer_tag).unwrap().clone();
 
     let hop_tag = crate::QualifiedTag::parse("example.com/next-hops/hop").unwrap();
     registry
@@ -850,7 +737,11 @@ mod tests {
         Arc::new(crate::routing::DefaultNextHop::default()),
       )
       .unwrap();
-    let expected_hop = registry.next_hop_policy(&hop_tag).unwrap().unwrap();
+    let expected_hop = registry
+      .routing()
+      .next_hop_policy(&hop_tag)
+      .unwrap()
+      .clone();
 
     let registry = std::sync::Arc::new(registry);
 
@@ -873,10 +764,10 @@ mod tests {
           let registration = registry.protocol(&alpha_tag).unwrap().unwrap();
           assert!(Arc::ptr_eq(&registration, &expected_registration));
           assert!(registry.has_protocol(&alpha_tag).unwrap());
-          let balancer = registry.load_balancer(&balancer_tag).unwrap().unwrap();
-          assert!(Arc::ptr_eq(&balancer, &expected_balancer));
-          let hop = registry.next_hop_policy(&hop_tag).unwrap().unwrap();
-          assert!(Arc::ptr_eq(&hop, &expected_hop));
+          let balancer = registry.load_balancer(&balancer_tag).unwrap();
+          assert!(Arc::ptr_eq(balancer, &expected_balancer));
+          let hop = registry.routing().next_hop_policy(&hop_tag).unwrap();
+          assert!(Arc::ptr_eq(hop, &expected_hop));
         }
       }));
     }
@@ -1109,16 +1000,16 @@ mod tests {
     let mut registry = ExtensionRegistry::new();
     assert!(
       registry
+        .routing()
         .routing_policy(crate::RoutingPolicy::DIRECT.tag())
-        .unwrap()
         .is_none(),
       "a fresh registry holds no hidden direct policy"
     );
     registry.register_default().unwrap();
     assert!(
       registry
+        .routing()
         .routing_policy(crate::RoutingPolicy::DIRECT.tag())
-        .unwrap()
         .is_some(),
       "the default path installs the direct policy"
     );
@@ -1138,7 +1029,7 @@ mod tests {
         Arc::new(crate::routing::DefaultNextHop::default()),
       )
       .unwrap();
-    assert!(registry.routing_policy(&caller).unwrap().is_some());
+    assert!(registry.routing().routing_policy(&caller).is_some());
     let duplicate = registry
       .register_routing_policy(caller, Arc::new(crate::routing::DefaultNextHop::default()))
       .unwrap_err();
@@ -1151,15 +1042,15 @@ mod tests {
     let mut registry = ExtensionRegistry::new();
     let tag = crate::routing::DefaultNextHop::tag().unwrap();
     assert!(
-      registry.next_hop_policy(&tag).unwrap().is_none(),
+      registry.routing().next_hop_policy(&tag).is_none(),
       "a fresh registry holds no hidden default next-hop policy"
     );
     registry.register_default().unwrap();
-    let installed = registry.next_hop_policy(&tag).unwrap().unwrap();
+    let installed = registry.routing().next_hop_policy(&tag).unwrap().clone();
     registry.register_default().unwrap();
     assert!(Arc::ptr_eq(
       &installed,
-      &registry.next_hop_policy(&tag).unwrap().unwrap()
+      registry.routing().next_hop_policy(&tag).unwrap()
     ));
   }
 
@@ -1212,7 +1103,7 @@ mod tests {
       PreferenceOrderPolicy::tag().unwrap(),
       OutcomeWeightedPolicy::tag().unwrap(),
     ] {
-      assert!(registry.endpoint_policy(&tag).unwrap().is_some());
+      assert!(registry.endpoint_policies.contains_key(&tag));
     }
 
     // The built-in domain is reserved on the caller seam.
@@ -1233,11 +1124,11 @@ mod tests {
       .register_endpoint_policy(caller.clone(), Arc::new(PublishedOrderPolicy))
       .unwrap_err();
     assert_eq!(duplicate.kind(), ErrorKind::Conflict);
-    let installed = registry.endpoint_policy(&caller).unwrap().unwrap();
+    let installed = registry.endpoint_policies[&caller].clone();
     registry.register_default().unwrap();
     assert!(Arc::ptr_eq(
       &installed,
-      &registry.endpoint_policy(&caller).unwrap().unwrap()
+      &registry.endpoint_policies[&caller]
     ));
   }
 
@@ -1271,6 +1162,16 @@ mod tests {
 
     // A registry without the default pass fails closed on every path.
     let bare = ExtensionRegistry::new();
+    let preference_tag = PreferenceOrderPolicy::tag().unwrap();
+    for (tag, list) in [(Some(&preference_tag), None), (None, Some([].as_slice()))] {
+      assert_eq!(
+        bare
+          .effective_endpoint_policy(tag, list)
+          .unwrap_err()
+          .kind(),
+        ErrorKind::Internal
+      );
+    }
     let error = bare.effective_endpoint_policy(None, None).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Internal);
     let unknown = crate::QualifiedTag::parse("example.com/endpoint-policies/pinned").unwrap();

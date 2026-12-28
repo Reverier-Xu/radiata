@@ -119,6 +119,8 @@ impl TopologyGraph {
       return;
     };
     let now = now();
+    // Expire before refreshing last_seen, including edges on this path.
+    state.edges.retain(|_, stats| !stats.expired(now));
     let mut previous = origin.clone();
     for hop in path {
       let stats = state
@@ -136,7 +138,7 @@ impl TopologyGraph {
       stats.last_seen = now;
       previous = hop.clone();
     }
-    prune(&mut state, now);
+    enforce_capacity(&mut state);
   }
 
   /// The cheapest known path from `origin` to `destination` over the
@@ -280,10 +282,8 @@ impl Debug for TopologyGraph {
   }
 }
 
-/// Drops expired observations, then the least recently observed edges
-/// beyond the entry cap.
-fn prune(state: &mut GraphState, now: SystemTime) {
-  state.edges.retain(|_, stats| !stats.expired(now));
+/// Drops the least recently observed edges beyond the entry cap.
+fn enforce_capacity(state: &mut GraphState) {
   while state.edges.len() > TOPOLOGY_MAX_ENTRIES {
     let oldest = state
       .edges
@@ -441,9 +441,13 @@ mod tests {
       None,
       "an expired observation must not steer the plan"
     );
-    // The next recorded observation prunes the expired row.
-    graph.record(&node(9), &node(1), &path(&[3, 9]), RouteOutcome::Delivered);
-    assert_eq!(graph.len(), 2, "the expired row left, the fresh one stayed");
+    // Reobserving the same edge must not revive its old successes.
+    graph.record(&node(9), &node(1), &path(&[2, 9]), RouteOutcome::Failed);
+    assert_eq!(graph.len(), 2);
+    assert_eq!(
+      graph.state.lock().unwrap().edges[&(node(9), node(1), node(2))].successes,
+      0
+    );
 
     // Overflow the cap: the population stays at the cap.
     for index in 0..TOPOLOGY_MAX_ENTRIES + 16 {

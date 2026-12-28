@@ -69,7 +69,7 @@ impl NodeHandle {
       }
       (StreamTarget::MatchingNodes(_), Some(tag)) => {
         // Every referenced policy tag must resolve in the registry.
-        if !self.extensions.has_load_balancer(tag)? {
+        if self.extensions.load_balancer(tag).is_none() {
           return Err(Error::invalid_input("packet load balancer"));
         }
       }
@@ -349,12 +349,10 @@ impl NodeHandle {
   /// Issues a convergent issuer-signed cleanup tombstone for one
   /// decommissioned node. Cleanup is an *operational* removal; revocation
   /// is permanent. Once the cleanup checkpoint GC has collected the
-  /// tombstone, the subject's retired binding goes with it,
-  /// and the same node id can only return through a fresh binding issued
-  /// via the join flow (the operator's OTP rebind); its old key is never
-  /// admitted again. The caller is still responsible for not cleaning a
-  /// node that is merely offline. Returns the admitted [`Task`], whose
-  /// `wait` resolves once the tombstone is persisted.
+  /// tombstone, it also retires the pinned binding. Re-admit the node
+  /// through a fresh join. Do not clean a merely offline node: once the
+  /// evidence is collected, stale replicas can restore old bindings.
+  /// `wait` resolves after local persistence, not cluster-wide convergence.
   ///
   /// Admission-time failures are the pure shape checks only (a stopped
   /// node); the frozen-store refusal and the self-subject refusal are
@@ -365,8 +363,10 @@ impl NodeHandle {
 
   /// Starts a new cleanup checkpoint GC epoch at the current wall
   /// clock. Max-wins: a stored checkpoint with a higher
-  /// watermark survives. The library enforces the convergence
-  /// precondition itself: the issue is refused with
+  /// watermark survives. Issue only after all remaining nodes are online,
+  /// have converged, and their clocks agree within one second. The caller
+  /// must establish this: live sessions alone do not prove convergence.
+  /// As a connectivity check, the issue is refused with
   /// [`crate::ErrorKind::NotReady`] while any known member other than
   /// self whose removal record is not terminal (left or cleaned) lacks a
   /// live authenticated session, because tombstones that member has not

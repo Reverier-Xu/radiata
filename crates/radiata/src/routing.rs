@@ -38,7 +38,7 @@ use std::{
   fmt,
   hash::{DefaultHasher, Hash, Hasher},
   mem,
-  sync::{Arc, OnceLock, RwLock},
+  sync::{Arc, OnceLock},
 };
 
 use crate::{
@@ -714,10 +714,9 @@ impl RouteContext {
     }
   }
 
-  /// The origin's dispatch of one planned envelope: the first hop of the
-  /// plan and the envelope that hop receives (the plan's tail, with the
-  /// origin as the claimed holder). The origin's own send is not a relay,
-  /// so it consumes no budget; every later hop does.
+  /// Splits off the first hop, leaving the plan's tail in the envelope.
+  /// The origin dispatches directly; relays advance the holder and charge
+  /// the hop budget before dispatch.
   pub(crate) fn dispatch(self) -> Result<(NodeId, Self)> {
     let mut hops = self.hop.path.into_iter();
     let next_hop = hops
@@ -737,16 +736,21 @@ impl RouteContext {
     ))
   }
 
-  /// Validates this envelope at the receiving node `local` against its
-  /// session-authenticated `peer`, then produces the checked progress
-  /// decision. Every rejection happens before any forwarding work:
-  ///
-  /// - the authenticated session peer must be the claimed current holder, so
-  ///   endpoint substitutions fail closed (`NotTrusted`);
-  /// - arrival requires the local node to be the destination;
-  /// - forwarding requires budget left (`ResourceExhausted`), and the next hop
-  ///   is the head of the remaining path.
-  ///
+  /// Authenticate the holder before arrival, and check the budget before
+  /// either the synchronous receiver or the async forwarder can plan.
+  fn needs_forwarding(&self, local: &NodeId, peer: &NodeId) -> Result<bool> {
+    if self.hop.current != *peer {
+      return Err(Error::not_trusted("route holder"));
+    }
+    if self.destination == *local {
+      return Ok(false);
+    }
+    if self.hop.remaining_hops == 0 {
+      return Err(Error::resource_exhausted("route hops"));
+    }
+    Ok(true)
+  }
+
   /// The path is followed without per-hop re-validation: it was planned
   /// (or named and validated) once at the origin, and its construction is
   /// what makes the walk loop-free. The `plan` closure runs only when the
@@ -755,49 +759,27 @@ impl RouteContext {
   /// and core re-validates what it returns (`InvalidInput` unless it is
   /// non-empty and duplicate-free, `ResourceExhausted` beyond the budget).
   pub(crate) fn receive(
-    mut self, local: &NodeId, peer: &NodeId, plan: impl FnOnce(&Self) -> Result<Vec<NodeId>>,
+    self, local: &NodeId, peer: &NodeId, plan: impl FnOnce(&Self) -> Result<Vec<NodeId>>,
   ) -> Result<RouteProgress> {
-    // The authenticated session peer must be the claimed current holder,
-    // so endpoint substitutions fail closed (`NotTrusted`).
-    if self.hop.current != *peer {
-      return Err(Error::not_trusted("route holder"));
-    }
-    if self.destination == *local {
+    if !self.needs_forwarding(local, peer)? {
       return Ok(RouteProgress::Arrive);
     }
-    // Forwarding work is bounded by the caller-selected hop budget; an
-    // exhausted budget ends the route explicitly.
-    if self.hop.remaining_hops == 0 {
-      return Err(Error::resource_exhausted("route hops"));
-    }
-    let path = if self.hop.path.is_empty() {
-      let planned = plan(&self)?;
-      validate_planned_path(&planned, self.hop.remaining_hops)?;
-      planned
-    } else {
-      mem::take(&mut self.hop.path)
-    };
-    let mut hops = path.into_iter();
-    let next_hop = hops
-      .next()
-      .ok_or_else(|| Error::invalid_input("route path"))?;
-    let remaining: Vec<NodeId> = hops.collect();
-    Ok(RouteProgress::Continue {
-      next_hop,
-      context: self.forward(local, remaining),
-    })
+    let planned = self.path().is_empty().then(|| plan(&self)).transpose()?;
+    let (next_hop, context) = self.forward(local, planned)?;
+    Ok(RouteProgress::Continue { next_hop, context })
   }
 
-  /// Marks this envelope as having been forwarded by `local`: the previous
-  /// holder joins the visited chain, `local` becomes the current holder,
-  /// the remaining path loses its head, and the budget decreases once.
-  /// Called only through [`Self::receive`]'s checked continuation.
-  fn forward(mut self, local: &NodeId, remaining: Vec<NodeId>) -> Self {
+  /// After `needs_forwarding` succeeds, validate any newly planned path
+  /// and advance the holder and budget exactly once.
+  fn forward(mut self, local: &NodeId, planned: Option<Vec<NodeId>>) -> Result<(NodeId, Self)> {
+    if let Some(path) = planned {
+      validate_planned_path(&path, self.hop.remaining_hops)?;
+      self.hop.path = path;
+    }
     let previous = mem::replace(&mut self.hop.current, local.clone());
     self.hop.visited.push(previous);
-    self.hop.path = remaining;
-    self.hop.remaining_hops = self.hop.remaining_hops.saturating_sub(1);
-    self
+    self.hop.remaining_hops -= 1;
+    self.dispatch()
   }
 }
 
@@ -1107,8 +1089,8 @@ impl RouteNextHop for DirectRouting {
 /// policies explicitly (the direct stream policy and the default next-hop
 /// policy). Caller registrations under the built-in domain are refused.
 pub(crate) struct RoutingRegistry {
-  next_hops: RwLock<BTreeMap<QualifiedTag, Arc<dyn RouteNextHop>>>,
-  routing_policies: RwLock<BTreeMap<QualifiedTag, Arc<dyn RouteNextHop>>>,
+  next_hops: BTreeMap<QualifiedTag, Arc<dyn RouteNextHop>>,
+  routing_policies: BTreeMap<QualifiedTag, Arc<dyn RouteNextHop>>,
   /// The node-local learned topology: the routing plane records every
   /// observed route outcome here and the built-in policy plans over it.
   graph: Arc<TopologyGraph>,
@@ -1119,8 +1101,8 @@ impl RoutingRegistry {
   /// (explicitly, or through [`Self::register_default`]).
   pub(crate) fn new() -> Self {
     Self {
-      next_hops: RwLock::new(BTreeMap::new()),
-      routing_policies: RwLock::new(BTreeMap::new()),
+      next_hops: BTreeMap::new(),
+      routing_policies: BTreeMap::new(),
       graph: Arc::new(TopologyGraph::new()),
     }
   }
@@ -1129,14 +1111,10 @@ impl RoutingRegistry {
   pub(crate) fn register_default(&mut self) -> Result<&mut Self> {
     self
       .routing_policies
-      .get_mut()
-      .map_err(|_| Error::poisoned("extension registry"))?
       .entry(RoutingPolicy::DIRECT.tag().clone())
       .or_insert_with(|| Arc::new(DirectRouting));
     self
       .next_hops
-      .get_mut()
-      .map_err(|_| Error::poisoned("extension registry"))?
       .entry(DefaultNextHop::tag()?)
       .or_insert_with(|| Arc::new(DefaultNextHop::with_graph(Arc::clone(&self.graph))));
     Ok(self)
@@ -1152,13 +1130,7 @@ impl RoutingRegistry {
   pub(crate) fn register_next_hop(
     &mut self, tag: QualifiedTag, value: Arc<dyn RouteNextHop>,
   ) -> Result<&mut Self> {
-    {
-      let mut policies = self
-        .next_hops
-        .write()
-        .map_err(|_| Error::poisoned("extension registry"))?;
-      insert_once(&mut policies, tag, value, "next-hop registration")?;
-    }
+    insert_once(&mut self.next_hops, tag, value, "next-hop registration")?;
     Ok(self)
   }
 
@@ -1170,58 +1142,29 @@ impl RoutingRegistry {
     &mut self, tag: QualifiedTag, value: Arc<dyn RouteNextHop>,
   ) -> Result<&mut Self> {
     require_caller_domain(tag.domain(), "routing policy tag")?;
-    {
-      let mut policies = self
-        .routing_policies
-        .write()
-        .map_err(|_| Error::poisoned("extension registry"))?;
-      insert_once(&mut policies, tag, value, "routing policy registration")?;
-    }
+    insert_once(
+      &mut self.routing_policies,
+      tag,
+      value,
+      "routing policy registration",
+    )?;
     Ok(self)
   }
 
-  /// The registered next-hop policy for one tag, when present. A
-  /// poisoned registry lock surfaces as the typed registry error.
-  pub(crate) fn next_hop_policy(
-    &self, tag: &QualifiedTag,
-  ) -> Result<Option<Arc<dyn RouteNextHop>>> {
-    Ok(
-      self
-        .next_hops
-        .read()
-        .map_err(|_| Error::poisoned("extension registry"))?
-        .get(tag)
-        .cloned(),
-    )
+  pub(crate) fn next_hop_policy(&self, tag: &QualifiedTag) -> Option<&Arc<dyn RouteNextHop>> {
+    self.next_hops.get(tag)
   }
 
-  /// The registered stream routing policy for one tag, when present. A
-  /// poisoned registry lock surfaces as the typed registry error.
-  pub(crate) fn routing_policy(&self, tag: &QualifiedTag) -> Result<Option<Arc<dyn RouteNextHop>>> {
-    Ok(
-      self
-        .routing_policies
-        .read()
-        .map_err(|_| Error::poisoned("extension registry"))?
-        .get(tag)
-        .cloned(),
-    )
+  pub(crate) fn routing_policy(&self, tag: &QualifiedTag) -> Option<&Arc<dyn RouteNextHop>> {
+    self.routing_policies.get(tag)
   }
 
   pub(crate) fn next_hop_count(&self) -> usize {
-    self
-      .next_hops
-      .read()
-      .map(|policies| policies.len())
-      .unwrap_or(0)
+    self.next_hops.len()
   }
 
   pub(crate) fn routing_policy_count(&self) -> usize {
-    self
-      .routing_policies
-      .read()
-      .map(|policies| policies.len())
-      .unwrap_or(0)
+    self.routing_policies.len()
   }
 }
 
@@ -1253,7 +1196,7 @@ pub(crate) async fn resolve_plan(
   registry: &RoutingRegistry, tag: &QualifiedTag, trace: &TraceId, destination: &NodeId,
   local: &NodeId, peers: &[NodeId], remaining_hops: u32,
 ) -> Result<Option<Vec<NodeId>>> {
-  let Some(policy) = registry.next_hop_policy(tag)? else {
+  let Some(policy) = registry.next_hop_policy(tag) else {
     return Ok(None);
   };
   plan_of(
@@ -1754,7 +1697,7 @@ mod tests {
     let mut registry = crate::ExtensionRegistry::new();
     let tag = crate::QualifiedTag::parse("example.com/policies/first")?;
     registry.register_load_balancer(tag.clone(), Arc::new(FirstCandidate))?;
-    assert!(registry.has_load_balancer(&tag)?);
+    assert!(registry.load_balancer(&tag).is_some());
     // A duplicate tag registration conflicts.
     assert_eq!(
       registry
@@ -1768,7 +1711,6 @@ mod tests {
     let selector = Selector::parse("radiata.woooo.tech/labels/gpu=yes").unwrap();
     let policy = registry
       .load_balancer(&crate::QualifiedTag::parse("example.com/policies/first")?)
-      .unwrap()
       .unwrap();
     let selected = policy.select(&selector, &reader).await?;
     assert_eq!(selected, node(2));
@@ -1782,14 +1724,11 @@ mod tests {
   async fn register_default_installs_the_first_match_load_balancer() -> Result<()> {
     let mut registry = crate::ExtensionRegistry::new();
     let tag = crate::QualifiedTag::parse(DefaultLoadBalancer::TAG)?;
-    assert!(!registry.has_load_balancer(&tag)?);
+    assert!(registry.load_balancer(&tag).is_none());
     registry.register_default()?;
-    let policy = registry.load_balancer(&tag)?.unwrap();
+    let policy = registry.load_balancer(&tag).unwrap().clone();
     registry.register_default()?;
-    assert!(Arc::ptr_eq(
-      &policy,
-      &registry.load_balancer(&tag)?.unwrap()
-    ));
+    assert!(Arc::ptr_eq(&policy, registry.load_balancer(&tag).unwrap()));
 
     let reader = candidate_reader().await;
     let selector = Selector::parse("radiata.woooo.tech/labels/gpu=yes").unwrap();
