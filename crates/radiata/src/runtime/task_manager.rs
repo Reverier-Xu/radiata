@@ -828,10 +828,12 @@ async fn run_manager(
             // observation (already scheduled) is the task's last, and
             // nothing outlives the task on the manager's side.
             //
-            // The leave exclusivity slot clears with the leave task's
-            // terminal report, success or failure: a failed leave is the
-            // caller's to re-admit.
-            if leave_task.as_ref() == Some(&id) {
+            // Only a failure before teardown can be retried. Keep the
+            // slot through the gap before the supervisor handles shutdown.
+            if leave_task.as_ref() == Some(&id)
+              && leave_signal.is_none()
+              && !shared.operations.planes().network_stopped()
+            {
               leave_task = None;
             }
             if let Some(signal) = leave_signal {
@@ -988,8 +990,7 @@ fn admit_inner(
   // signal until its terminal report, so a second leave (concurrent, or
   // a retry inside the window between the first leave's terminal
   // publication and that report) is refused and never replaces the
-  // first. The slot clears on the first leave's terminal report, so a
-  // failed leave is still re-admittable.
+  // first. Only a failure before network teardown releases the slot.
   if kind == TaskKind::LEAVE && leave_task.is_some() {
     return Err(Error::conflict("leave in progress"));
   }
@@ -1182,6 +1183,13 @@ impl Worker {
         } else {
           Error::internal("reconciler cancelled")
         };
+        // A provider panic after leave fenced the network must not strand
+        // the node running. Never replace a success already recorded.
+        if let Some(signal) = &leave_signal
+          && self.shared.operations.planes().network_stopped()
+        {
+          let _ = signal.set(LeaveSignal::Fatal(failure.kind()));
+        }
         self.shared.publish_panicked(&self.id, &self.kind, failure);
       }
     }
@@ -2199,6 +2207,14 @@ mod tests {
         .expect("the leave signal fires"),
       Some(super::super::lifecycle::LeaveSignal::Complete)
     );
+    let refused = client
+      .submit(
+        TaskSpec::new(TaskKind::LEAVE, TaskPayload::None),
+        wedged_effect(),
+      )
+      .await
+      .expect_err("a completed leave still owns the slot until shutdown");
+    assert_eq!(refused.kind(), ErrorKind::Conflict);
   }
 
   #[tokio::test]

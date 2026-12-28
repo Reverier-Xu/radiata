@@ -15,7 +15,7 @@ use std::{
 use tokio::sync::mpsc;
 use tracing::warn;
 
-use crate::{Error, Result, TraceId, api::BoxFuture, packet::wire, protocol::wire::PacketKind};
+use crate::{Error, Result, TraceId, packet::wire, protocol::wire::PacketKind};
 
 /// One framed outbound session message.
 pub(crate) struct SessionFrame {
@@ -26,6 +26,10 @@ pub(crate) struct SessionFrame {
 impl SessionFrame {
   pub(crate) const fn new(kind: PacketKind, body: Vec<u8>) -> Self {
     Self { kind, body }
+  }
+
+  fn queued_bytes(&self) -> usize {
+    FRAME_OVERHEAD.saturating_add(self.body.len())
   }
 }
 
@@ -46,6 +50,15 @@ pub(super) struct QueueState {
   /// the channel.
   audit_reserved: AtomicUsize,
   audit_removed: AtomicUsize,
+}
+
+impl QueueState {
+  fn release(&self, bytes: usize) {
+    self.count.fetch_sub(1, Ordering::Relaxed);
+    self.bytes.fetch_sub(bytes, Ordering::Relaxed);
+    self.audit_removed.fetch_add(1, Ordering::Relaxed);
+    self.released.notify_one();
+  }
 }
 
 /// The admission overhead of one queued frame beyond its body bytes.
@@ -84,10 +97,7 @@ impl Reservation {
 impl Drop for Reservation {
   fn drop(&mut self) {
     if let Some(bytes) = self.held.take() {
-      self.state.count.fetch_sub(1, Ordering::Relaxed);
-      self.state.bytes.fetch_sub(bytes, Ordering::Relaxed);
-      self.state.audit_removed.fetch_add(1, Ordering::Relaxed);
-      self.state.released.notify_one();
+      self.state.release(bytes);
     }
   }
 }
@@ -177,10 +187,8 @@ impl BoundedSender {
     Arc::downgrade(&self.state)
   }
 
-  /// Best-effort admission-status relay (single construction site): the
-  /// encoded ack is enqueued when the bounded queue has room; a saturated
-  /// queue drops the status and the upstream liveness policy bounds the
-  /// wait regardless.
+  /// Relay status is best-effort, including during teardown: never wait
+  /// for a saturated upstream queue to make room for a failure report.
   pub(crate) fn try_send_status(&self, trace_id: &TraceId, status: wire::AckStatus) {
     if let Ok(body) = wire::encode_ack(&wire::AckFrame {
       trace_id: trace_id.clone(),
@@ -191,31 +199,12 @@ impl BoundedSender {
     }
   }
 
-  /// Awaiting variant of [`Self::try_send_status`] used when tearing a
-  /// session down: the drained queue has room and the interruption status
-  /// must reach the upstream hop before the connection closes.
-  pub(crate) async fn send_status(&self, trace_id: &TraceId, status: wire::AckStatus) {
-    if let Ok(body) = wire::encode_ack(&wire::AckFrame {
-      trace_id: trace_id.clone(),
-      status,
-      admitted_at_millis: 0,
-    }) {
-      let _ = self.send(SessionFrame::new(PacketKind::Ack, body)).await;
-    }
-  }
-
   /// The non-blocking variant used for best-effort control frames (relay
   /// acknowledgements): saturation drops the frame.
   pub(crate) fn try_send(&self, frame: SessionFrame) {
-    let bytes = FRAME_OVERHEAD.saturating_add(frame.body.len());
-    let Some(reserved) = self.try_reserve(bytes) else {
-      return;
-    };
-    if self.inner.try_send(frame).is_err() {
-      // The queue closed after admission; the guard releases the
-      // reservation on drop.
-      drop(reserved);
-    } else {
+    if let Ok(Some(reserved)) = self.reserve(frame.queued_bytes())
+      && self.inner.try_send(frame).is_ok()
+    {
       reserved.commit();
     }
   }
@@ -245,10 +234,6 @@ impl BoundedSender {
     }
   }
 
-  fn try_reserve(&self, bytes: usize) -> Option<Reservation> {
-    self.reserve(bytes).ok().flatten()
-  }
-
   /// The forwarding variant: waits for downstream capacity, so a slow
   /// destination stops the relay's reads until it progresses. Order is
   /// preserved by the FIFO queue.
@@ -268,7 +253,7 @@ impl BoundedSender {
   /// frame. A forwarding hop can now publish its ACK owner and enqueue
   /// synchronously; dropping the unsent frame returns every reservation.
   pub(crate) async fn prepare_send(&self, frame: SessionFrame) -> Result<PreparedFrame<'_>> {
-    let bytes = FRAME_OVERHEAD.saturating_add(frame.body.len());
+    let bytes = frame.queued_bytes();
     if bytes > self.max_bytes {
       warn!(kind = ?frame.kind, bytes, "oversized frame exceeds session queue byte bound");
       return Err(Error::frame_too_large("session queue"));
@@ -295,23 +280,18 @@ impl BoundedSender {
     }
   }
 
-  /// The blocking admission path used by payload frames.
-  pub(crate) fn send(&self, frame: SessionFrame) -> BoxFuture<'_, Result<()>> {
-    let bytes = FRAME_OVERHEAD.saturating_add(frame.body.len());
-    let inner = self.inner.clone();
-    Box::pin(async move {
-      let Some(reserved) = self.reserve(bytes)? else {
-        return Err(Error::overloaded("session queue"));
-      };
-      if inner.send(frame).await.is_err() {
-        // The queue closed after admission; the guard releases the
-        // reservation on drop.
-        drop(reserved);
-        return Err(Error::shutting_down("session queue"));
-      }
-      reserved.commit();
-      Ok(())
-    })
+  /// Reject saturation immediately; only await enqueue after admission.
+  pub(crate) async fn send(&self, frame: SessionFrame) -> Result<()> {
+    let Some(reserved) = self.reserve(frame.queued_bytes())? else {
+      return Err(Error::overloaded("session queue"));
+    };
+    self
+      .inner
+      .send(frame)
+      .await
+      .map_err(|_| Error::shutting_down("session queue"))?;
+    reserved.commit();
+    Ok(())
   }
 }
 
@@ -324,19 +304,8 @@ pub(crate) struct BoundedReceiver {
 impl BoundedReceiver {
   pub(crate) async fn recv(&mut self) -> Option<SessionFrame> {
     let frame = self.inner.recv().await?;
-    self.release(&frame);
+    self.state.release(frame.queued_bytes());
     Some(frame)
-  }
-
-  /// Releases one drained frame's reservation: the count, byte, and audit
-  /// accounting return to the queue and waiting relays wake on the
-  /// progress.
-  fn release(&self, frame: &SessionFrame) {
-    let bytes = FRAME_OVERHEAD.saturating_add(frame.body.len());
-    self.state.count.fetch_sub(1, Ordering::Relaxed);
-    self.state.bytes.fetch_sub(bytes, Ordering::Relaxed);
-    self.state.audit_removed.fetch_add(1, Ordering::Relaxed);
-    self.state.released.notify_one();
   }
 }
 
@@ -350,7 +319,7 @@ impl Drop for BoundedReceiver {
   fn drop(&mut self) {
     self.inner.close();
     while let Ok(frame) = self.inner.try_recv() {
-      self.release(&frame);
+      self.state.release(frame.queued_bytes());
     }
   }
 }
@@ -366,8 +335,8 @@ mod queue_tests {
 
   use futures_util::FutureExt;
 
-  use super::{BoundedReceiver, BoundedSender, FRAME_OVERHEAD, SessionFrame};
-  use crate::{ErrorKind, protocol::wire::PacketKind};
+  use super::{FRAME_OVERHEAD, SessionFrame, test_queue as queue};
+  use crate::{ErrorKind, TraceId, packet::wire::AckStatus, protocol::wire::PacketKind};
 
   fn frame(bytes: usize) -> SessionFrame {
     SessionFrame {
@@ -376,8 +345,19 @@ mod queue_tests {
     }
   }
 
-  fn queue(max_count: usize, max_bytes: usize) -> (BoundedSender, BoundedReceiver) {
-    super::test_queue(max_count, max_bytes)
+  #[tokio::test]
+  async fn send_status_drops_on_saturation_without_waiting_for_a_drain() {
+    let (sender, mut receiver) = queue(1, 1_000);
+    let trace = TraceId::parse("trace-000000000000000000001").unwrap();
+    sender.send(frame(10)).await.unwrap();
+    sender.try_send_status(&trace, AckStatus::Failed);
+    assert_eq!(receiver.recv().await.unwrap().kind, PacketKind::Chunk);
+    assert_eq!(sender.audit_delta(), 0);
+    assert_eq!(sender.queued_bytes(), 0);
+
+    sender.try_send_status(&trace, AckStatus::Failed);
+    assert_eq!(sender.queued_messages(), 1);
+    assert_eq!(receiver.recv().await.unwrap().kind, PacketKind::Ack);
   }
 
   #[tokio::test]

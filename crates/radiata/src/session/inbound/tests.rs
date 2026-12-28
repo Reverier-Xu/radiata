@@ -1305,6 +1305,40 @@ mod slow_consumer_tests {
   }
 
   #[tokio::test]
+  async fn duplicate_open_acks_share_the_original_admission_clock_sample() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    use crate::session::inbound::handle_open;
+
+    #[derive(Debug)]
+    struct TickingClock(AtomicI64);
+
+    impl crate::time::WallClock for TickingClock {
+      fn now(&self) -> std::time::SystemTime {
+        crate::time::from_millis(self.0.fetch_add(1, Ordering::Relaxed))
+      }
+    }
+
+    let clock = Arc::new(TickingClock(AtomicI64::new(42)));
+    let mut context = session_for(Arc::new(DrainingConsumer::new(None)));
+    context.clock = clock.clone();
+    let grant = grant();
+    let open = open_frame(1);
+    let mut incoming = std::collections::HashMap::new();
+    let (frames, mut acks) = test_queue(2, usize::MAX);
+    for _ in 0..2 {
+      assert!(handle_open(&open.body, &grant, &context, &frames, &mut incoming).await);
+      assert_eq!(frames.queued_messages(), 1);
+      let frame = acks.recv().await.unwrap();
+      let ack = crate::packet::wire::decode_ack(&frame.body, CONTROL_CBOR_LIMITS).unwrap();
+      assert_eq!(ack.status, AckStatus::Admitted);
+      assert_eq!(ack.admitted_at_millis, 42);
+    }
+    assert_eq!(clock.0.load(Ordering::Relaxed), 43);
+    assert_eq!(context.live_consumers.in_use(), 1);
+  }
+
+  #[tokio::test]
   async fn local_body_and_end_stay_on_their_session_when_a_relay_shares_the_trace() {
     use futures_util::FutureExt as _;
 

@@ -103,14 +103,9 @@ pub(super) fn accept_backoff(failures: u32) -> Duration {
   ACCEPT_BACKOFF_STEP.saturating_mul(steps)
 }
 
-enum ListenerClose {
-  Pending(BoxFuture<'static, Result<()>>),
-  Retired,
-  Panicked,
-}
-
 struct BoundListener {
-  close: ListenerClose,
+  close: Option<BoxFuture<'static, Result<()>>>,
+  close_error: Option<Error>,
   accept: tokio::task::JoinHandle<()>,
 }
 
@@ -134,7 +129,8 @@ impl ListenerTask {
     let accept = tokio::spawn(accept);
     Self {
       bound: tokio::sync::Mutex::new(Some(BoundListener {
-        close: ListenerClose::Pending(Box::pin(async move { listener.close().await })),
+        close: Some(Box::pin(async move { listener.close().await })),
+        close_error: None,
         accept,
       })),
     }
@@ -143,22 +139,20 @@ impl ListenerTask {
   async fn release(&self, signal_close: bool) -> Option<Result<()>> {
     let mut bound = self.bound.lock().await;
     let binding = bound.as_mut()?;
-    if let ListenerClose::Pending(close) = &mut binding.close {
-      // The provider may need accept to acknowledge close. Retire the
-      // future even on unwind, preserving any panic across a cancelled
-      // join. Shutdown skips polling altogether.
-      binding.close = if signal_close && AssertUnwindSafe(close).catch_unwind().await.is_err() {
-        ListenerClose::Panicked
-      } else {
-        ListenerClose::Retired
-      };
+    if let Some(close) = &mut binding.close {
+      // Accept may need to acknowledge close. Save any failure before
+      // joining so a cancelled stop can resume without polling close again.
+      if signal_close {
+        binding.close_error = match AssertUnwindSafe(close).catch_unwind().await {
+          Ok(result) => result.err(),
+          Err(_) => Some(Error::internal("listener close panicked")),
+        };
+      }
+      binding.close = None;
     }
     binding.accept.abort();
     let _ = (&mut binding.accept).await;
-    let outcome = match binding.close {
-      ListenerClose::Panicked => Err(Error::internal("listener close panicked")),
-      _ => Ok(()),
-    };
+    let outcome = binding.close_error.take().map_or(Ok(()), Err);
     *bound = None;
     Some(outcome)
   }
@@ -223,7 +217,7 @@ mod stop_listener_tests {
 
   use super::{ListenerTask, stop_listener};
   use crate::{
-    Endpoint, ErrorKind, Result,
+    Endpoint, Error, ErrorKind, ProviderErrorContext, ProviderErrorKind, Result,
     api::BoxFuture,
     runtime::{ListenerId, supervisor::ListenerRegistry},
     transport::{connection::Connection, framing::MergeHint, registry::TransportListener},
@@ -232,6 +226,7 @@ mod stop_listener_tests {
   #[derive(Debug, Default)]
   struct ConfirmingListener {
     panic_on_close: bool,
+    close_error: Option<ProviderErrorKind>,
     requested: Notify,
     confirmed: Notify,
     consumed: Notify,
@@ -258,6 +253,9 @@ mod stop_listener_tests {
     fn close(&self) -> BoxFuture<'_, Result<()>> {
       Box::pin(async move {
         assert!(!self.panic_on_close, "provider close panic");
+        if let Some(kind) = self.close_error {
+          return Err(Error::provider(kind, ProviderErrorContext::TransportClose));
+        }
         self.requested.notify_one();
         self.confirmed.notified().await;
         self.consumed.notify_one();
@@ -294,11 +292,25 @@ mod stop_listener_tests {
 
   #[tokio::test]
   async fn panicking_close_unpublishes_and_reports_failure_even_after_a_cancelled_join() {
+    let provider = ConfirmingListener {
+      panic_on_close: true,
+      ..Default::default()
+    };
+    assert_close_failure(provider, ErrorKind::Internal, "listener close panicked").await;
+  }
+
+  #[tokio::test]
+  async fn provider_close_error_survives_a_cancelled_join_and_unpublishes() {
+    let provider = ConfirmingListener {
+      close_error: Some(ProviderErrorKind::Io),
+      ..Default::default()
+    };
+    assert_close_failure(provider, ErrorKind::Io, "transport close").await;
+  }
+
+  async fn assert_close_failure(provider: ConfirmingListener, kind: ErrorKind, context: &str) {
+    let provider = Arc::new(provider);
     for cancel_join in [false, true] {
-      let provider = Arc::new(ConfirmingListener {
-        panic_on_close: true,
-        ..Default::default()
-      });
       let task = confirming_listener(&provider);
       let id = ListenerId::parse("listener-000000000000000000001").unwrap();
       let endpoint = provider.local_endpoint();
@@ -309,7 +321,7 @@ mod stop_listener_tests {
       )])));
 
       if cancel_join {
-        // The first poll catches the panic but accept cannot join until
+        // The first poll records the failure but accept cannot join until
         // this current-thread runtime yields. Leave must resume the join.
         tokio::select! {
           biased;
@@ -320,8 +332,8 @@ mod stop_listener_tests {
       let error = stop_listener(&listeners, &published, &id)
         .await
         .unwrap_err();
-      assert_eq!(error.kind(), ErrorKind::Internal);
-      assert_eq!(error.context(), "listener close panicked");
+      assert_eq!(error.kind(), kind);
+      assert_eq!(error.context(), context);
       assert_eq!(Arc::strong_count(&provider), 1);
       assert!(listeners.lock().unwrap().is_empty());
       assert!(published.lock().unwrap().is_empty());

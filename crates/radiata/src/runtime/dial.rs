@@ -145,13 +145,12 @@ mod publication_tests {
       .await
       .unwrap();
     let endpoint = listener.local_endpoint();
-    let dial = async || {
+    let dial = async |shutdown| {
       let (connection, accepted) = tokio::join!(
         transport.connect(endpoint.clone()),
         listener.accept(&|| None)
       );
       let _accepted = accepted.unwrap();
-      let (_shutdown, shutdown) = tokio::sync::watch::channel(());
       let mut tasks = tokio::task::JoinSet::new();
       let result = keep_outbound_session(
         connection.unwrap(),
@@ -169,25 +168,36 @@ mod publication_tests {
       tasks.shutdown().await;
       result
     };
+    let (_tx, running) = tokio::sync::watch::channel(());
     packet
       .authorization_boundary()
       .section()
       .await
       .record(&peer);
-    assert_eq!(dial().await.unwrap_err().kind(), ErrorKind::Revoked);
+    assert_eq!(
+      dial(running.clone()).await.unwrap_err().kind(),
+      ErrorKind::Revoked
+    );
     assert!(sessions.lock().unwrap().is_empty());
     packet
       .authorization_boundary()
       .section()
       .await
       .forget(&peer);
+    let (tx, shutdown) = tokio::sync::watch::channel(());
+    tx.send(()).unwrap();
+    assert_eq!(
+      dial(shutdown).await.unwrap_err().kind(),
+      ErrorKind::ShuttingDown
+    );
+    assert!(sessions.lock().unwrap().is_empty());
     let poisoned = Arc::clone(&sessions);
     let _ = std::thread::spawn(move || {
       let _guard = poisoned.lock().unwrap();
       panic!("poison the session table");
     })
     .join();
-    assert_eq!(dial().await.unwrap_err().kind(), ErrorKind::Internal);
+    assert_eq!(dial(running).await.unwrap_err().kind(), ErrorKind::Internal);
   }
 }
 

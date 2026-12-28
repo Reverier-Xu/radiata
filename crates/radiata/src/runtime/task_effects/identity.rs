@@ -35,7 +35,7 @@ use crate::{
     page::decode_stored_row, store as membership_store, sync::announce_leave,
   },
   protocol::credential::CredentialSecret,
-  session::stream::{DialClass, retire_session},
+  session::stream::{DialClass, retire_all_sessions, retire_session},
   task::encode_unit,
   time::now,
   transport::registry::Transport,
@@ -553,9 +553,9 @@ async fn reconcile_credential(deps: Arc<OperationDeps>, rotate: bool) -> Result<
 /// shuts down with the active-leave reason.
 ///
 /// Admission-time failures are the pure shape checks (a stopped node, a
-/// missing acknowledgement marker, a second leave while one is admitted
-/// (the first leave holds its exclusivity slot until its terminal
-/// report), reported as [`ErrorKind::Conflict`]); the frozen-store refusal and
+/// missing acknowledgement marker, a second leave while one is admitted,
+/// reported as [`ErrorKind::Conflict`]). Only a failure before teardown
+/// releases the leave slot. The frozen-store refusal and
 /// every journal/teardown failure are effect-time and surface on the task's
 /// [`Task::wait`]. A failure after the network teardown began also shuts
 /// the node down with [`crate::ShutdownReason::Fatal`]: it has no
@@ -588,8 +588,7 @@ pub(crate) async fn leave(
 /// already hold. A receipt-less budget expires into the documented
 /// silent leave, which the cleanup path covers. The task's terminal
 /// publication lands before the manager signals the supervisor's
-/// active-leave shutdown, so a `wait` caller always observes the outcome
-/// before any teardown begins. A failure before the network teardown
+/// active-leave shutdown. A failure before the network teardown
 /// (journal, announcement) is the caller's to retry and leaves the node
 /// running; a failure once the teardown began reports the fatal shutdown
 /// itself, because the node has no listeners and no sessions left to
@@ -608,12 +607,15 @@ async fn reconcile_leave(deps: Arc<OperationDeps>) -> Result<EffectOutcome> {
   )
   .await?;
 
-  // Network teardown first: no new sessions or inbound metadata while
-  // the identity is replaced and the old metadata is wiped. Both steps
-  // are idempotent, so a concurrent stop-listener or disconnect never
-  // fails the leave after a partial teardown. From here on the node's
-  // network is down, so a failure must drive the fatal shutdown; the
-  // node never stays silently `Running`.
+  let former = journaled.intent.former_node().clone();
+  let replacement = journaled.intent.replacement_node().clone();
+  let output = encode_leave(&LeaveOutcome::new(former.clone(), replacement.clone()))?;
+
+  // Only now is leave irreversible. Publishers check this watch under
+  // their registry lock: either they see shutdown or the teardown below
+  // sees their entry. The manager's journaled leave runs independently
+  // of the network shutdown watch.
+  let _ = planes.shutdown.send(());
   let teardown = async {
     let listener_ids: Vec<ListenerId> = planes
       .listeners
@@ -625,18 +627,7 @@ async fn reconcile_leave(deps: Arc<OperationDeps>) -> Result<EffectOutcome> {
     for listener in listener_ids {
       stop_listener_for_leave(&planes.listeners, &planes.published_endpoints, &listener).await?;
     }
-    let peers: Vec<NodeId> = planes
-      .sessions
-      .lock()
-      .map_err(|_| Error::poisoned("session table"))?
-      .keys()
-      .cloned()
-      .collect();
-    for peer in peers {
-      // Idempotent by construction: a peer with no session entry is
-      // already down, never an error.
-      retire_session(&planes.sessions, &peer)?;
-    }
+    retire_all_sessions(&planes.sessions)?;
 
     run_leave(
       context.store(),
@@ -658,17 +649,10 @@ async fn reconcile_leave(deps: Arc<OperationDeps>) -> Result<EffectOutcome> {
       .try_send(super::super::lifecycle::LeaveSignal::Fatal(error.kind()));
     return Err(error);
   }
-  let (former, replacement) = (
-    journaled.intent.former_node().clone(),
-    journaled.intent.replacement_node().clone(),
-  );
   deps
     .events()
-    .emit(IdentityReplaced::new(former.clone(), replacement.clone()));
-  Ok(EffectOutcome::new(encode_leave(&LeaveOutcome::new(
-    former,
-    replacement,
-  ))?))
+    .emit(IdentityReplaced::new(former, replacement));
+  Ok(EffectOutcome::new(output))
 }
 
 /// Stops one listener for the leave teardown. The stop-listener effect
@@ -700,7 +684,7 @@ mod leave_teardown_tests {
       ListenerId,
       supervisor::{
         ListenerRegistry,
-        test_support::{RuntimeFixture, runtime_fixture_over},
+        test_support::{RuntimeFixture, reference_and_config, runtime_fixture_over},
       },
     },
   };
@@ -725,6 +709,25 @@ mod leave_teardown_tests {
     super::stop_listener_for_leave(&listeners, &published, &listener)
       .await
       .expect("an already-removed listener is already down");
+  }
+
+  #[tokio::test]
+  async fn failed_leave_announcement_does_not_fence_network_publication() {
+    let (factory, config) = reference_and_config();
+    let mut fixture = runtime_fixture_over(factory, config, |_| {}).await;
+    let deps = fixture.dependencies.operations.unwrap();
+    let sessions = fixture.sessions;
+    let _ = std::thread::spawn(move || {
+      let _guard = sessions.lock().unwrap();
+      panic!("poison the announcement's peer lookup");
+    })
+    .join();
+    let Err(error) = super::reconcile_leave(Arc::clone(&deps)).await else {
+      panic!("the announcement must fail");
+    };
+    assert_eq!(error.context(), "session table");
+    assert!(!deps.planes().shutdown_rx.has_changed().unwrap());
+    assert!(fixture.leave_signals.try_recv().is_err());
   }
 
   /// The tolerance is narrow: only the idempotent `NotFound` is skipped.

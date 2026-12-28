@@ -177,6 +177,10 @@ async fn reconcile_listen(
       .listeners
       .lock()
       .map_err(|_| Error::poisoned("listener registry"))?;
+    // Pair with leave's listener snapshot, even if bind started earlier.
+    if planes.network_stopped() {
+      return Err(Error::shutting_down("listener publication"));
+    }
     let std::collections::btree_map::Entry::Vacant(slot) = listeners.entry(id) else {
       return Err(Error::conflict("listener id"));
     };
@@ -288,13 +292,20 @@ mod listener_lifecycle_tests {
 
   use super::{OperationDeps, reconcile_listen, reconcile_stop_listener};
   use crate::{
-    Endpoint, ErrorKind, ListenerId, ShutdownReason,
+    BoxFuture, Endpoint, ErrorKind, ListenerId, ReplaceIdentityAndDeleteOldCoreMetadata, Result,
+    ShutdownReason,
     runtime::{
-      LifecycleSnapshot,
+      LifecycleSnapshot, leave,
       shutdown::finish_shutdown,
       supervisor::{LifecyclePublisher, RuntimeDependencies, test_support},
+      task_manager::{TaskManagerDeps, spawn_task_manager},
     },
-    transport::{registry::Transport, tcp::TcpTransport},
+    time::HostWallClock,
+    transport::{
+      connection::Connection,
+      registry::{Transport, TransportAdmission, TransportListener},
+      tcp::TcpTransport,
+    },
   };
 
   async fn dependencies() -> RuntimeDependencies {
@@ -346,10 +357,65 @@ mod listener_lifecycle_tests {
   }
 
   #[tokio::test]
-  async fn listener_published_during_shutdown_drops_accepts_without_handing_off_connections() {
+  async fn bind_finishing_after_leave_cannot_republish_a_listener() {
+    #[derive(Debug)]
+    struct SlowBind;
+
+    impl Transport for SlowBind {
+      fn admission(&self) -> TransportAdmission {
+        TcpTransport::new().admission()
+      }
+
+      fn bind(&self, endpoint: Endpoint) -> BoxFuture<'static, Result<Box<dyn TransportListener>>> {
+        Box::pin(async move {
+          tokio::task::yield_now().await;
+          TcpTransport::new().bind(endpoint).await
+        })
+      }
+
+      fn connect(&self, endpoint: Endpoint) -> BoxFuture<'static, Result<Connection>> {
+        TcpTransport::new().connect(endpoint)
+      }
+    }
+
     let deps = dependencies().await.operations.unwrap();
-    deps.planes().shutdown.send(()).unwrap();
+    let planes = deps.planes();
+    let (client, manager) = spawn_task_manager(TaskManagerDeps {
+      entropy: Arc::clone(&planes.entropy),
+      clock: Arc::new(HostWallClock),
+      operations: Arc::clone(&deps),
+      leave_signal: planes.leave_signal.clone(),
+    })
+    .unwrap();
+    let endpoint = Endpoint::parse("tcp://127.0.0.1:0").unwrap();
+    let mut bind = std::pin::pin!(reconcile_listen(
+      Arc::clone(&deps),
+      Arc::new(SlowBind),
+      endpoint
+    ));
+    assert!(futures_util::poll!(&mut bind).is_pending());
+    // No supervisor: only leave itself can close publication here.
+    leave(&client, ReplaceIdentityAndDeleteOldCoreMetadata::new())
+      .await
+      .unwrap()
+      .wait()
+      .await
+      .unwrap();
+    let Err(error) = bind.await else {
+      panic!("leave must fence the in-flight bind");
+    };
+    assert_eq!(error.kind(), ErrorKind::ShuttingDown);
+    assert!(planes.listeners.lock().unwrap().is_empty());
+    assert!(planes.published_endpoints.lock().unwrap().is_empty());
+    manager.begin_shutdown();
+    manager.drain().await;
+  }
+
+  #[tokio::test]
+  async fn existing_listener_drops_accepts_during_shutdown_without_handing_off_connections() {
+    let deps = dependencies().await.operations.unwrap();
     let (id, endpoint) = listen(&deps).await;
+    deps.planes().shutdown.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
       let mut connection = TcpTransport::new().connect(endpoint).await.unwrap();
       assert!(connection.receive().await.unwrap().is_none());

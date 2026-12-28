@@ -84,8 +84,9 @@ pub(crate) struct EffectPlanes {
   pub(crate) packet: Arc<SessionPacketContext>,
   /// The live authenticated sessions.
   pub(crate) sessions: SessionTable,
-  /// The supervisor signals shutdown once. Effects clone the original
-  /// receiver: subscribing after a slow bind would miss the signal.
+  /// Leave signals before network teardown, the supervisor at shutdown.
+  /// Clone the original receiver without advancing it: subscribing after
+  /// a slow bind or handshake would miss the publication fence.
   pub(crate) shutdown: watch::Sender<()>,
   pub(crate) shutdown_rx: watch::Receiver<()>,
   /// The tracked connection tasks: kept session pumps, in-flight dials,
@@ -136,6 +137,14 @@ pub(crate) struct EffectPlanes {
   /// `Running` with every listener and session already down (see
   /// [`super::lifecycle::LeaveSignal`]).
   pub(crate) leave_signal: tokio::sync::mpsc::Sender<super::lifecycle::LeaveSignal>,
+}
+
+impl EffectPlanes {
+  /// The original receiver never advances: once teardown starts this
+  /// incarnation cannot publish network state again.
+  pub(super) fn network_stopped(&self) -> bool {
+    self.shutdown_rx.has_changed().unwrap_or(true)
+  }
 }
 
 /// The node-shared operation handles behind every mutating verb,

@@ -1,13 +1,9 @@
-//! Session-carried membership sync.
+//! Membership maintenance and leave announcements over authenticated sessions.
 //!
-//! An authenticated session carries bounded sync payloads in one
-//! direction: a [`MembershipPage`] of node descriptors and the issuer's
-//! trust bindings as keyset pages. Entries are trusted through the
-//! authenticated session that delivered them; decoding checks
-//! only canonical wire rules and bounded capacities. Every member pages
-//! its local descriptors, so reciprocal trust, exact descriptors, and
-//! topology converge over the same authenticated sessions the facade
-//! observes.
+//! The membership sync protocol carries owner-signed leave records and
+//! receipts for their durable application. Maintenance publishes the local
+//! descriptor; the reconciliation plane distributes descriptors, trust
+//! bindings, resources and tombstones.
 
 use std::{
   fmt::{Debug, Formatter},
@@ -16,6 +12,7 @@ use std::{
   time::Duration,
 };
 
+use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use minicbor::bytes::ByteVec;
 
 use crate::{
@@ -131,10 +128,8 @@ impl SyncPayload {
   }
 }
 
-/// The core receiver of membership sync streams over authenticated
-/// sessions. Entries are trusted through the session that delivered them;
-/// decoding enforces canonical wire rules and bounded capacities before
-/// install.
+/// Receives leave announcements and applied receipts over authenticated
+/// sessions.
 pub(crate) struct MembershipSyncConsumer {
   // Held weakly so the registry shared with a live node handle never pins
   // the node's metadata store after shutdown; a packet arriving after the
@@ -205,10 +200,8 @@ pub(crate) fn member_changed(
   revision.bump();
 }
 
-/// The leave-plane's applied-receipt signal: bumped once per durable
-/// leave-record install on this node (the node itself being the record's
-/// subject). [`announce_leave`] parks on it so the announcement resolves
-/// on durable application.
+/// Wakes [`announce_leave`] when a peer reports applying this node's leave
+/// record.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LeaveAppliedSignal {
   notify: Arc<tokio::sync::Notify>,
@@ -225,13 +218,8 @@ impl LeaveAppliedSignal {
     self.notify.notify_one();
   }
 
-  /// Arms and awaits one notification. The enable-before-await ordering
-  /// inside keeps a bump that races the arming captured (Notify permits).
-  pub(crate) async fn wait(&self) {
-    let notified = self.notify.notified();
-    tokio::pin!(notified);
-    notified.as_mut().enable();
-    notified.await;
+  fn wait(&self) -> tokio::sync::futures::Notified<'_> {
+    self.notify.notified()
   }
 }
 
@@ -271,27 +259,12 @@ pub(crate) async fn announce_leave(
   leave_announcement_started(peers.len());
   let protocol = ProtocolTag::parse(MEMBERSHIP_SYNC_PROTOCOL)?;
   let encoded = SyncPayload::Leave(minicbor::bytes::ByteVec::from(record.encode()?)).encode()?;
-  let acked = Arc::new(tokio::sync::Notify::new());
-  // Register the applied-receipt interest before any pump runs: the
-  // enable-before-check ordering closes the lost-wakeup window against
-  // an apply that completes while the wait is being armed.
-  let (resolved_tx, resolved_rx) = tokio::sync::oneshot::channel();
-  let applied_signal = leave_applied.clone();
-  let acked_waiter = acked.clone();
-  // The waiter is aborted below when neither outcome lands inside the
-  // budget: `applied_signal.wait()` has no further bump guaranteed once
-  // the leave times out, so a detached waiter would park for the
-  // incarnation's lifetime, one leaked task per timed-out leave.
-  let waiter = tokio::spawn(async move {
-    // The receipt is the durable outcome; an admission acknowledgement
-    // means admission without a receipt. Notify permits make the arming
-    // race against a fast receipt harmless.
-    let applied = tokio::select! {
-      _ = applied_signal.wait() => true,
-      _ = acked_waiter.notified() => false,
-    };
-    let _ = resolved_tx.send(applied);
-  });
+  // Arm before any pump can trigger a receipt. Keeping the wait local
+  // unregisters it on setup failure, early return or cancellation.
+  let applied = leave_applied.wait();
+  tokio::pin!(applied);
+  applied.as_mut().enable();
+  let acks = FuturesUnordered::new();
   let local = context.identity().node().clone();
   let mut pumps = Vec::new();
   for peer in peers {
@@ -307,12 +280,7 @@ pub(crate) async fn announce_leave(
       continue;
     };
     let (ack, pump) = send_pumped_payload(entry, &local, entropy, &peer, &protocol, &encoded)?;
-    let acked = Arc::clone(&acked);
-    tokio::spawn(async move {
-      if matches!(ack.await, Ok(Ok(_))) {
-        acked.notify_one();
-      }
-    });
+    acks.push(ack);
     pumps.push(pump);
   }
   if pumps.is_empty() {
@@ -321,17 +289,13 @@ pub(crate) async fn announce_leave(
     leave_announcement_skipped();
     return Ok(());
   }
-  let deadline = tokio::time::Instant::now() + LEAVE_ACK_WAIT;
-  // The wait resolves on whichever lands first: the applied receipt (the
-  // durable outcome) or an admission acknowledgement. Neither lands inside
-  // the budget: the documented silent-leave degradation. The journaled
-  // record keeps the leave retryable.
-  let applied_in_time = tokio::time::timeout_at(deadline, resolved_rx)
-    .await
-    .ok()
-    .and_then(|resolved| resolved.ok())
-    .unwrap_or(false);
-  waiter.abort();
+  // If every admission fails, keep listening for a receipt until the
+  // original deadline. A closed channel is not an acknowledgement.
+  let applied_in_time = tokio::select! {
+    _ = applied => true,
+    true = acks.any(|ack| std::future::ready(matches!(ack, Ok(Ok(_))))) => false,
+    _ = tokio::time::sleep(LEAVE_ACK_WAIT) => false,
+  };
   tracing::debug!(
     applied = applied_in_time,
     "leave announcement wait completed"
@@ -517,6 +481,44 @@ mod tests {
         .is_err(),
       "without a fresh bump the next wait parks"
     );
+  }
+
+  #[tokio::test]
+  async fn announce_leave_drops_receipt_waiter_on_pump_setup_failure() {
+    use crate::identity::{
+      leave::sign_leave_record,
+      testing::{ScriptedKeys, SequenceEntropy, fresh_reference, open_context},
+    };
+
+    #[derive(Debug)]
+    struct FailingEntropy;
+
+    impl Entropy for FailingEntropy {
+      fn fill(&self, _output: &mut [u8]) -> Result<()> {
+        Err(Error::provider(
+          crate::ProviderErrorKind::Io,
+          crate::ProviderErrorContext::Entropy,
+        ))
+      }
+    }
+
+    let (_, factory) = fresh_reference();
+    let keys = ScriptedKeys::full();
+    let entropy = Arc::new(SequenceEntropy::default());
+    let context = open_context(&factory, &keys, &entropy).await.unwrap();
+    let record = sign_leave_record(&context, &keys.as_provider())
+      .await
+      .unwrap();
+    let sessions = SessionTable::default();
+    let (entry, _rx) = crate::session::stream::test_entry(entropy.as_ref());
+    sessions.lock().unwrap().insert(node(2), entry);
+    let signal = LeaveAppliedSignal::new();
+    // Trace ID generation fails after the receipt wait has been armed.
+    let failing: Arc<dyn Entropy> = Arc::new(FailingEntropy);
+    announce_leave(&context, &failing, &record, &sessions, &signal)
+      .await
+      .expect_err("pump setup must propagate the entropy error");
+    assert_eq!(Arc::strong_count(&signal.notify), 1, "no detached waiter");
   }
 
   /// The local descriptor's endpoint rewrite must carry the descriptor's

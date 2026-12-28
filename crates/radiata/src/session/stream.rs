@@ -475,12 +475,17 @@ pub(crate) enum SessionPublication {
 
 fn publish_session(
   table: &SessionTable, revoked: &RevokedSubjects, local: &NodeId, peer: &NodeId,
-  mut entry: SessionEntry, events: &crate::node::EventHub,
+  mut entry: SessionEntry, events: &crate::node::EventHub, shutdown: &watch::Receiver<()>,
 ) -> Result<SessionPublication> {
   if revoked.contains(peer) {
     return Err(Error::revoked("session publication"));
   }
   let mut sessions = table.lock().map_err(|_| Error::poisoned("session table"))?;
+  // Leave and explicit shutdown signal before draining this same table.
+  // A handshake finishing after the drain must not repopulate it.
+  if shutdown.has_changed().unwrap_or(true) {
+    return Err(Error::shutting_down("session publication"));
+  }
   let previous = sessions.get(peer);
   // A dead entry never blocks reconnection. Same-direction reconnects
   // always replace; only the live winner of a crossed dial can stay.
@@ -677,6 +682,7 @@ pub(crate) async fn run_session(
     &peer,
     entry,
     &context.events,
+    &shutdown,
   );
   let serve = match &publication {
     Ok(SessionPublication::Published) => true,
@@ -774,10 +780,9 @@ async fn teardown_ended_session(
       .emit(crate::SessionChanged::new(peer.clone()));
   }
   writer_task.abort();
-  // Pending admissions and in-flight incoming bodies observe the
-  // interruption explicitly: pending acks fail with StreamInterrupted,
-  // forwarded hops relay a failed acknowledgement upstream, and dropped
-  // body channels close without an end marker. Every hop fed by THIS
+  // Local pending acks fail with StreamInterrupted and dropped body
+  // channels close without an end marker. Relaying the failure upstream
+  // is best-effort. Every hop fed by THIS
   // session incarnation terminates downstream explicitly; the winner's
   // routes registered by a replacement session for the same peer are a
   // different identity and stay untouched.
@@ -787,9 +792,7 @@ async fn teardown_ended_session(
     debug!(interrupted, "session closed pending admissions");
   }
   for (trace_id, upstream) in relays {
-    upstream
-      .send_status(&trace_id, crate::packet::wire::AckStatus::Failed)
-      .await;
+    upstream.try_send_status(&trace_id, crate::packet::wire::AckStatus::Failed);
   }
   forward::close_for_session(&context.routing.forwarding, identity).await;
 }
@@ -965,7 +968,9 @@ mod replacement_tests {
     let (mut inbound, _rx) = test_entry(&SystemEntropy);
     inbound.direction = DialDirection::Incoming;
     let winner = inbound.session_id().clone();
-    let publish = |entry| publish_session(&table, &revoked, &local, &peer, entry, &events).unwrap();
+    let (_tx, shutdown) = tokio::sync::watch::channel(());
+    let publish =
+      |entry| publish_session(&table, &revoked, &local, &peer, entry, &events, &shutdown).unwrap();
     assert_eq!(publish(inbound), SessionPublication::Published);
     assert_eq!(
       publish(test_entry(&SystemEntropy).0),

@@ -106,12 +106,6 @@ struct AdmittedStream {
   next_sequence: u64,
   context: Digest,
   admitted_at_millis: i64,
-  /// Whether this stream is currently spending its bounded drain grace.
-  /// The grace is per stall: every chunk the reader queues after a stall
-  /// proves the consumer is draining again and re-arms the grace, so a
-  /// consumer that pauses briefly many times across a long body is never
-  /// terminated, and only one that stays stalled past the patience is.
-  drain_grace_spent: bool,
 }
 
 /// UNIX-milliseconds from the injected wall clock, used for the admission
@@ -431,8 +425,7 @@ fn admit_stream(
   incoming: &mut HashMap<TraceId, AdmittedStream>,
 ) -> Result<StreamAdmission> {
   let trace_id = open.trace_id.clone();
-  let mut reack_admitted_at: Option<i64> = None;
-  let status = 'status: {
+  let status = 'rejected: {
     // The immutable opening context decides duplicate handling: an
     // identical retransmission reports the current admission status
     // without invoking the consumer twice; a conflicting one fails closed.
@@ -443,14 +436,13 @@ fn admit_stream(
       &open.metadata,
     );
     match incoming.get(&trace_id) {
-      // An identical retransmission reports the current admission status
-      // with the original admission time; the consumer is not invoked
-      // twice.
       Some(admitted) if admitted.context == context_digest => {
-        reack_admitted_at = Some(admitted.admitted_at_millis);
-        break 'status AckStatus::Admitted;
+        return Ok(StreamAdmission {
+          status: AckStatus::Admitted,
+          admitted_at_millis: admitted.admitted_at_millis,
+        });
       }
-      Some(_) => break 'status AckStatus::Unsupported,
+      Some(_) => break 'rejected AckStatus::Unsupported,
       None => {}
     }
     match context.registry.protocol(&open.protocol)? {
@@ -463,7 +455,7 @@ fn admit_stream(
         // budget: every admitted stream occupies queue capacity, so one
         // knob bounds both.
         if incoming.len() >= context.policy.queue_messages {
-          break 'status AckStatus::Overloaded;
+          break 'rejected AckStatus::Overloaded;
         }
         // The consumer's lifecycle slot is reserved BEFORE admission and
         // handed to the consumer task: a stream whose wire stream ends still
@@ -476,9 +468,9 @@ fn admit_stream(
             budget = context.live_consumers.limit(),
             "node consumer lifecycle budget exhausted; open refused"
           );
-          break 'status AckStatus::Overloaded;
+          break 'rejected AckStatus::Overloaded;
         };
-        let admitted_at = clock_millis(context.clock.as_ref());
+        let admitted_at_millis = clock_millis(context.clock.as_ref());
         let (stream, body) = mpsc::channel(INCOMING_STREAM_CHUNKS + INCOMING_STREAM_TERMINAL_SLOTS);
         incoming.insert(
           open.trace_id.clone(),
@@ -486,8 +478,7 @@ fn admit_stream(
             stream,
             next_sequence: 0,
             context: context_digest,
-            admitted_at_millis: admitted_at,
-            drain_grace_spent: false,
+            admitted_at_millis,
           },
         );
         let packet = IncomingStream::new(
@@ -529,7 +520,10 @@ fn admit_stream(
             "packet consumer finished"
           );
         });
-        AckStatus::Admitted
+        return Ok(StreamAdmission {
+          status: AckStatus::Admitted,
+          admitted_at_millis,
+        });
       }
       // Unknown protocol tag or owning feature not selected on this
       // session: rejected before admission, never reaching a consumer.
@@ -548,7 +542,7 @@ fn admit_stream(
   };
   Ok(StreamAdmission {
     status,
-    admitted_at_millis: reack_admitted_at.unwrap_or_else(|| clock_millis(context.clock.as_ref())),
+    admitted_at_millis: clock_millis(context.clock.as_ref()),
   })
 }
 
@@ -751,10 +745,7 @@ async fn deliver_chunk_local(
   let chunk_item = StreamItem::Chunk(bytes);
   let delivered = if !window_full {
     admitted.stream.try_send(chunk_item)
-  } else if admitted.drain_grace_spent {
-    Err(mpsc::error::TrySendError::Full(chunk_item))
   } else {
-    admitted.drain_grace_spent = true;
     // Spend the grace on this stall: wait, bounded by the patience, until
     // the consumer frees a chunk slot *and* the terminal slot the window
     // keeps in reserve. Reserving both is what keeps the policy honest:
@@ -783,21 +774,12 @@ async fn deliver_chunk_local(
     }
   };
   match delivered {
-    Ok(()) => {
-      // Every queued chunk proves the consumer is draining: re-arm the
-      // stall grace so the next full window gets its own bounded
-      // patience. A consumer that pauses briefly many times across a long
-      // body is never terminated; only one that stays stalled past the
-      // patience is.
-      admitted.drain_grace_spent = false;
-      true
-    }
+    Ok(()) => true,
     Err(error) => {
       // The consumer is gone (closed) or stayed stalled through its grace
       // (full). Either way this stream ends here, explicitly: dropping the
       // sender closes the body channel, which the consumer surfaces as one
-      // typed `StreamInterrupted`, and the failed status tells the origin
-      // to stop the stream too.
+      // typed `StreamInterrupted`. Reporting upstream is best-effort.
       let full = matches!(error, mpsc::error::TrySendError::Full(_));
       warn!(
         trace_id = %chunk.trace_id,
