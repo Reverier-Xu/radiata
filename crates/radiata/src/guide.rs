@@ -852,12 +852,13 @@
 //! wall-clock watermark: every peer adopts the maximum it has seen, and the
 //! next GC pass deletes the leave/cleanup tombstones stamped at or before it
 //! and retires their pinned bindings in the same transaction. Issue one only
-//! when every node is online and reachable and node wall clocks agree within
-//! one second; the crate uses UNIX timestamps exclusively, so clock agreement
-//! is the obligation.
-//! A node whose clock
-//! lags the watermark has its own tombstones treated as already collected:
-//! the documented cost of the watermark contract.
+//! when all remaining nodes are online, have converged, and their wall
+//! clocks agree within one second. The operator must verify convergence:
+//! a live session does not prove that a peer has applied every removal.
+//! After collection, stale state can reintroduce an old binding. Use
+//! revocation for lasting exclusion, not cleanup.
+//! A node whose clock lags the watermark has its own tombstones treated as
+//! already collected: the documented cost of the watermark contract.
 //!
 //! # 8. Operations are tasks
 //!

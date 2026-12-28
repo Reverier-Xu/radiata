@@ -175,6 +175,9 @@ pub trait KeyProvider: fmt::Debug + Send + Sync + 'static {
 
   fn public_key<'a>(&'a self, handle: &'a KeyHandle) -> BoxFuture<'a, Result<PublicKey>>;
 
+  /// Success must return a signature over exactly `message` that verifies
+  /// under the public key for `handle`. The issuer may persist the result
+  /// directly; report a provider error if signing failed.
   fn sign<'a>(
     &'a self, handle: &'a KeyHandle, message: &'a [u8],
   ) -> BoxFuture<'a, Result<Signature>>;

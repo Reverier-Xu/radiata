@@ -39,7 +39,7 @@ pub(crate) enum JournalPurpose {
   Merge(GenerationId),
   /// One merge adoption attempt, keyed by merge id.
   MergeAdoption(MergeId),
-  /// One key deletion intent, keyed by provider handle digest.
+  /// One key deletion intent, keyed by the hex-encoded provider handle.
   KeyDeletion(KeyHandle),
 }
 
@@ -829,10 +829,10 @@ impl KeyDeletionIntent {
 
 impl std::fmt::Debug for KeyDeletionIntent {
   fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    // Omit both the provider handle and the purpose that embeds it in hex.
     formatter
       .debug_struct("KeyDeletionIntent")
       .field("operation", &self.operation)
-      .field("purpose", &self.purpose)
       .field("transaction", &self.transaction)
       .finish_non_exhaustive()
   }
@@ -1492,6 +1492,18 @@ mod tests {
       .map(|byte| format!("{byte:02x}"))
       .collect();
     assert!(!identity_debug.contains(&handle_hex));
+
+    let deletion = KeyDeletionIntent::new(
+      operation(),
+      handle(),
+      JournalPurpose::KeyDeletion(handle()).text(),
+      transaction(),
+      base_revision(),
+    )
+    .unwrap();
+    let deletion_debug = format!("{deletion:?}");
+    assert!(!deletion_debug.contains("opaque-handle-01"));
+    assert!(!deletion_debug.contains(&handle_hex));
 
     let grant = merge_grant();
     let grant_debug = format!("{grant:?}");

@@ -172,7 +172,9 @@ pub(crate) enum MergeState {
 /// Commits one merge triple atomically or classifies the exact existing
 /// outcome.
 ///
-/// The issuer grant signature is strictly verified by core before commit.
+/// Fresh grants rely on the local signing provider's contract. The
+/// receiving node verifies the grant before adoption; the issuer verifies
+/// stored grants when classifying a replay.
 /// Replaying the identical complete triple is idempotent; re-admission of
 /// the same (generation, subject) pair with a fresh merge id returns the
 /// existing grant (`re_admission`); conflicting reuse (another key for the

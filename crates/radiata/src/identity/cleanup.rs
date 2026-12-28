@@ -2,21 +2,19 @@
 //!
 //! `cleanup_node` issues a convergent, issuer-signed removal tombstone for
 //! a node the operator has decommissioned. The record carries the exact
-//! subject binding and the issuer's signature; receivers verify it against
-//! the permanently retained issuer binding and the subject binding (a
-//! divergent subject key is conflicting evidence and fails closed).
+//! subject binding and the issuer's signature. Receivers require a retained
+//! issuer binding and reject a conflicting subject binding if one exists.
 //! Divergent-but-valid tombstones over the same binding from different
 //! issuers merge deterministically (the earliest signed stamp wins, the
 //! canonical encoding breaking ties), so partitioned cleanups converge.
 //!
 //! A cleanup tombstone is terminal for as long as it lives: the cleaned
 //! node is excluded from session establishment and recovery dialing, and
-//! its historical signed records remain valid evidence. Removal is
-//! operational, not permanent: when the checkpoint GC reclaims a collected
-//! tombstone it retires the subject binding the record pins in the same
-//! transaction, so the old key can no longer authenticate and the node id
-//! revives only through a fresh merge under a new key (the join-credential
-//! path). Permanent exclusion is revocation's contract, never cleanup's.
+//! its historical signed records remain valid evidence. When checkpoint
+//! GC deletes a local tombstone, it also deletes the matching subject
+//! binding in the same transaction unless revocation pins that binding.
+//! This does not erase peer copies or prevent later adoption of the same
+//! key. Permanent exclusion requires revocation.
 //!
 //! The checkpoint is an operator assertion, not an autonomous retention
 //! policy: `issue_cleanup_checkpoint` stamps the local wall clock and every
@@ -24,10 +22,8 @@
 //! ensure every node is online and reachable and that node wall clocks agree
 //! within one second before issuing one. The crate uses UNIX timestamps
 //! exclusively: there is no timezone or local-time semantics anywhere, so
-//! clock agreement is the deployment obligation. A node whose clock lags
-//! the watermark has its own leave and
-//! cleanup tombstones treated as already collected; that is the documented
-//! cost of the watermark contract, not a recoverable state.
+//! clock agreement is the deployment obligation. A slow clock can make
+//! a new leave or cleanup tombstone immediately eligible for collection.
 
 use std::{cmp::Ordering, collections::BTreeSet, sync::Arc};
 
@@ -155,8 +151,7 @@ impl CleanupRecord {
     &self.issuer
   }
 
-  /// Verifies the issuer signature against `issuer_key` (the issuer's
-  /// permanently retained binding).
+  /// Verifies the issuer signature against the retained issuer key.
   #[cfg_attr(not(any(test, fuzzing)), allow(dead_code))]
   pub(crate) fn verify(&self, issuer_key: &PublicKey) -> Result<()> {
     self.verify_with(issuer_key, &CryptoRegistry::builtin())
@@ -348,7 +343,8 @@ canonical_record! {
 /// It is hygiene knowledge, not authorization: it never gates live
 /// entries or revocation records directly. The GC epoch it declares is
 /// the one place a watermark removes trust evidence: collecting a
-/// leave/cleanup tombstone retires the binding it pins with it.
+/// leave/cleanup tombstone also retires the matching local binding
+/// unless a revocation pins it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CleanupCheckpoint {
   watermark_millis: i64,
@@ -893,9 +889,8 @@ mod tests {
   }
 
   /// The GC pass collects only the tombstones at or before the checkpoint
-  /// watermark: newer tombstones and revocation records stay, and the
-  /// subject's binding stays as the permanent anchor. The checkpoint is
-  /// max-wins by watermark.
+  /// watermark. Newer tombstones and revocations stay, and a revocation
+  /// protects its binding from retirement. Checkpoints merge by maximum.
   #[tokio::test]
   async fn checkpoint_gc_collects_only_up_to_the_watermark() {
     use crate::identity::revocation::{RevocationRecord, is_revoked};
@@ -1175,9 +1170,7 @@ mod tests {
         .contains_key(&subject)
     );
 
-    // The revival path: a fresh merge (the join credential's durable
-    // commit) installs the new binding and the node authenticates under
-    // it: the only resurrection the contract allows.
+    // A fresh merge can install a new binding for the same node id.
     let new_key = scripted_public_key(79);
     let rebind = MergeProposal::new(
       subject.clone(),

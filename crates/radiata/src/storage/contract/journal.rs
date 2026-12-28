@@ -22,9 +22,9 @@ use crate::{
     MetadataStore,
     pending::{PendingCleanupOutcome, PendingTransaction, pending_key, pending_namespace},
     receipt::{
-      ACTIVE_MARKER_VALUE, ReceiptCleanupOutcome, ReceiptReferenceChange, ReceiptReferenceOutcome,
-      ReceiptReferenceToken, internal_namespace, reference_edge_key, reference_head_key,
-      used_id_key,
+      ACTIVE_MARKER_VALUE, ReceiptCleanupOutcome, ReceiptIdentity, ReceiptReferenceChange,
+      ReceiptReferenceOutcome, ReceiptReferenceToken, internal_namespace, reference_edge_key,
+      reference_head_key, used_id_key,
     },
   },
   time::WallClock,
@@ -1019,10 +1019,34 @@ async fn identity_records_declared_uncommitted_resolution_is_durable() {
   assert!(recovered.is_none());
   assert!(!store.is_blocked().unwrap());
   let unrelated = prepare_plain_put(&store, 474, 9).await;
+  let receipt = committed(store.commit(unrelated).await.unwrap());
+  let healthy = ReceiptIdentity::from_receipt(&receipt);
   assert!(matches!(
-    store.commit(unrelated).await.unwrap(),
-    CommitOutcome::Committed(_)
+    store
+      .cleanup_receipt(&healthy, contract_transaction_id(484))
+      .await
+      .unwrap(),
+    ReceiptCleanupOutcome::Anchored(_)
   ));
+  drop(store);
+
+  // Neither invent the lost provider evidence nor let it block retention
+  // of independent transactions once both anchors are due.
+  let (store, recovered) = open_pending(&plain_factory, 1_000).await;
+  assert!(recovered.is_none());
+  assert_eq!(
+    store.apply_receipt_retention().await.unwrap().forgotten(),
+    1
+  );
+  assert!(
+    !reference
+      .state
+      .lock()
+      .unwrap()
+      .receipts
+      .contains_key(receipt.transaction())
+  );
+  assert!(!store.is_blocked().unwrap());
 }
 
 /// The declaration refuses every state it does not target: a ready store
