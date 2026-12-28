@@ -34,16 +34,21 @@ require_lane "incomplete rejection" 'incomplete_or_under_budget_evidence_is_reje
 require_lane "masked lineage" 'masked_attempt_lineages_are_rejected'
 cargo test --locked --all-features -p radiata-test-support --lib ledger
 
-# The repository's own evidence lanes must validate against the same
-# validator semantics: the soak ledger produced by verify-soak.sh parses
-# through the sealed parser and carries the current schema tag.
+# Soak emits a separate, nested schema, not the flat CI attestation.
+# Check one generated record here; verify-soak.sh checks churn and lineage.
 SOAK_LEDGER="$TMP/soak-ledger.ndjson"
 RADIATA_SOAK_DURATION_SECS=20 \
 RADIATA_SOAK_LEDGER="$SOAK_LEDGER" \
 RADIATA_SOAK_COMMIT="$(git rev-parse HEAD)" \
   cargo test --locked --all-features --test soak -- --ignored --exact soak_churn_then_baseline_return
-grep -q 'radiata.woooo.tech/schemas/v1/soak-attempt' "$SOAK_LEDGER" || {
-  printf 'soak ledger does not carry the current schema tag\n' >&2
+jq -se --arg commit "$(git rev-parse HEAD)" '
+  length == 1 and (.[0] |
+    .schema == "radiata.woooo.tech/schemas/v1/soak-attempt" and
+    .commit == $commit and .predecessor == "" and .retry == "complete" and
+    (.duration_secs | type == "number" and . >= 20) and
+    (.baseline_return | type == "object") and .result == "pass")
+' "$SOAK_LEDGER" > /dev/null || {
+  printf 'invalid soak attempt record\n' >&2
   exit 1
 }
 

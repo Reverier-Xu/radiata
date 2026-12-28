@@ -128,11 +128,12 @@ impl core::fmt::Display for ValidationError {
 
 impl std::error::Error for ValidationError {}
 
-/// Minimal bounded JSON object extraction for the flat attestation
-/// records. The ledger producers emit canonical flat objects; the parser
-/// pulls exactly the allowlisted string keys and rejects duplicate keys.
-fn flat_object(line: &str) -> Result<BTreeMap<String, String>, ValidationError> {
-  let trimmed = line.trim();
+const JSON_WHITESPACE: [char; 4] = [' ', '\t', '\r', '\n'];
+
+/// Only seconds and uninterrupted may be bare JSON scalars. Also accept
+/// their quoted forms for ledgers that encode all values as strings.
+fn flat_object(line: &str) -> Result<BTreeMap<&str, &str>, ValidationError> {
+  let trimmed = line.trim_matches(JSON_WHITESPACE);
   let Some(inner) = trimmed
     .strip_prefix('{')
     .and_then(|rest| rest.strip_suffix('}'))
@@ -140,72 +141,78 @@ fn flat_object(line: &str) -> Result<BTreeMap<String, String>, ValidationError> 
     return Err(ValidationError::InvalidField("object shape"));
   };
   let mut fields = BTreeMap::new();
-  let mut rest = inner.trim();
-  while !rest.is_empty() {
-    let Some(key) = scan_string(&mut rest) else {
-      return Err(ValidationError::InvalidField("object key"));
-    };
-    rest = rest.trim_start();
-    let Some(after_colon) = rest.strip_prefix(':') else {
-      return Err(ValidationError::InvalidField("object colon"));
-    };
-    rest = after_colon.trim_start();
-    let value = if rest.starts_with('"') {
-      scan_string(&mut rest).ok_or(ValidationError::InvalidField("object value"))?
-    } else {
-      let end = rest.find(',').unwrap_or(rest.len());
-      let raw = rest[..end].trim().to_owned();
-      if raw.is_empty() {
-        return Err(ValidationError::InvalidField("object value"));
-      }
-      rest = &rest[end..];
-      raw
+  let mut rest = inner.trim_matches(JSON_WHITESPACE);
+  loop {
+    let key = scan_string(&mut rest).ok_or(ValidationError::InvalidField("object key"))?;
+    let scalar = match key {
+      "budget_seconds" | "duration_seconds" | "uninterrupted" => true,
+      "schema" | "commit" | "lock_digest" | "provider_run_id" | "attempt" | "job" | "target"
+      | "retry" | "predecessor" | "result" => false,
+      _ => return Err(ValidationError::InvalidField("unknown key")),
     };
     rest = rest
-      .trim_start()
-      .strip_prefix(',')
-      .unwrap_or(rest)
-      .trim_start();
+      .trim_start_matches(JSON_WHITESPACE)
+      .strip_prefix(':')
+      .ok_or(ValidationError::InvalidField("object colon"))?
+      .trim_start_matches(JSON_WHITESPACE);
+    let value = if scalar && !rest.starts_with('"') {
+      let end = rest.find(',').unwrap_or(rest.len());
+      let raw = rest[..end].trim_end_matches(JSON_WHITESPACE);
+      rest = &rest[end..];
+      raw
+    } else {
+      scan_string(&mut rest).ok_or(ValidationError::InvalidField("object value"))?
+    };
     if fields.insert(key, value).is_some() {
       return Err(ValidationError::InvalidField("duplicate key"));
     }
+    rest = rest.trim_start_matches(JSON_WHITESPACE);
+    if rest.is_empty() {
+      return Ok(fields);
+    }
+    rest = rest
+      .strip_prefix(',')
+      .ok_or(ValidationError::InvalidField("object comma"))?
+      .trim_start_matches(JSON_WHITESPACE);
   }
-  Ok(fields)
 }
 
 /// Scans one quoted string from the front of `rest`, advancing past the
 /// closing quote. Escapes are not recognized: producers emit canonical
 /// text without them.
-fn scan_string(rest: &mut &str) -> Option<String> {
-  let after = rest.trim_start().strip_prefix('"')?;
-  let end = after.find('"')?;
-  let value = after[..end].to_owned();
-  *rest = &after[end + 1..];
+fn scan_string<'a>(rest: &mut &'a str) -> Option<&'a str> {
+  let (value, tail) = rest.strip_prefix('"')?.split_once('"')?;
+  if value.bytes().any(|byte| byte == b'\\' || byte < 0x20) {
+    return None;
+  }
+  *rest = tail;
   Some(value)
 }
 
-fn require(
-  fields: &BTreeMap<String, String>, name: &'static str,
-) -> Result<String, ValidationError> {
+fn require<'a>(
+  fields: &BTreeMap<&str, &'a str>, name: &'static str,
+) -> Result<&'a str, ValidationError> {
   fields
     .get(name)
-    .cloned()
+    .copied()
     .filter(|value| !value.is_empty())
     .ok_or(ValidationError::MissingField(name))
 }
 
-fn require_u64(
-  fields: &BTreeMap<String, String>, name: &'static str,
-) -> Result<u64, ValidationError> {
-  require(fields, name)?
+fn require_u64(fields: &BTreeMap<&str, &str>, name: &'static str) -> Result<u64, ValidationError> {
+  let value = require(fields, name)?;
+  if value.starts_with('+') || (value.starts_with('0') && value.len() > 1) {
+    return Err(ValidationError::InvalidField(name));
+  }
+  value
     .parse()
     .map_err(|_| ValidationError::InvalidField(name))
 }
 
 fn require_bool(
-  fields: &BTreeMap<String, String>, name: &'static str,
+  fields: &BTreeMap<&str, &str>, name: &'static str,
 ) -> Result<bool, ValidationError> {
-  match require(fields, name)?.as_str() {
+  match require(fields, name)? {
     "true" => Ok(true),
     "false" => Ok(false),
     _ => Err(ValidationError::InvalidField(name)),
@@ -219,28 +226,30 @@ fn require_bool(
 /// values.
 pub fn parse_attestation(line: &str) -> Result<Attestation, ValidationError> {
   let fields = flat_object(line)?;
-  if fields.get("schema").map(String::as_str) != Some(ATTESTATION_SCHEMA) {
-    return Err(ValidationError::UnknownSchema(
-      fields.get("schema").cloned().unwrap_or_default(),
-    ));
+  let schema = fields.get("schema").copied().unwrap_or_default();
+  if schema != ATTESTATION_SCHEMA {
+    return Err(ValidationError::UnknownSchema(schema.into()));
   }
   let uninterrupted = require_bool(&fields, "uninterrupted")?;
-  let result = AttemptResult::parse(&require(&fields, "result")?)
+  let result = AttemptResult::parse(require(&fields, "result")?)
     .ok_or(ValidationError::InvalidField("result"))?;
   let retry =
-    RetryClass::parse(&require(&fields, "retry")?).ok_or(ValidationError::InvalidField("retry"))?;
+    RetryClass::parse(require(&fields, "retry")?).ok_or(ValidationError::InvalidField("retry"))?;
   Ok(Attestation {
-    commit: require(&fields, "commit")?,
-    lock_digest: require(&fields, "lock_digest")?,
-    provider_run_id: require(&fields, "provider_run_id")?,
-    attempt: require(&fields, "attempt")?,
-    job: require(&fields, "job")?,
-    target: require(&fields, "target")?,
+    commit: require(&fields, "commit")?.into(),
+    lock_digest: require(&fields, "lock_digest")?.into(),
+    provider_run_id: require(&fields, "provider_run_id")?.into(),
+    attempt: require(&fields, "attempt")?.into(),
+    job: require(&fields, "job")?.into(),
+    target: require(&fields, "target")?.into(),
     budget_seconds: require_u64(&fields, "budget_seconds")?,
     duration_seconds: require_u64(&fields, "duration_seconds")?,
     uninterrupted,
     retry,
-    predecessor: fields.get("predecessor").cloned().unwrap_or_default(),
+    predecessor: fields
+      .get("predecessor")
+      .ok_or(ValidationError::MissingField("predecessor"))?
+      .to_string(),
     result,
   })
 }
@@ -321,41 +330,39 @@ pub fn validate_lineage(attestations: &[Attestation]) -> Result<(), ValidationEr
 pub fn line_digest(line: &str) -> String {
   let mut hasher = Sha256::new();
   hasher.update(line.trim_end().as_bytes());
-  hex(&hasher.finalize())
+  crate::encode_hex(&hasher.finalize())
 }
 
 /// The canonical digest of one attempt record (the lineage chain link).
+/// Each variable-width field is length-prefixed so its contents cannot
+/// shift the boundary between adjacent fields.
 ///
 /// # Panics
 /// Never: the SHA-256 digest of a fixed input cannot fail.
 #[must_use]
 pub fn attempt_digest(attestation: &Attestation) -> String {
   let mut hasher = Sha256::new();
-  hasher.update(attestation.commit.as_bytes());
-  hasher.update([0]);
-  hasher.update(attestation.lock_digest.as_bytes());
-  hasher.update([0]);
-  hasher.update(attestation.provider_run_id.as_bytes());
-  hasher.update([0]);
-  hasher.update(attestation.attempt.as_bytes());
-  hasher.update([0]);
-  hasher.update(attestation.job.as_bytes());
-  hasher.update([0]);
-  hasher.update(attestation.target.as_bytes());
-  hasher.update([0]);
-  hasher.update(attestation.retry.as_str().as_bytes());
-  hasher.update([0]);
-  hasher.update(attestation.duration_seconds.to_le_bytes());
-  hex(&hasher.finalize())
-}
-
-fn hex(bytes: &[u8]) -> String {
-  let mut text = String::with_capacity(bytes.len() * 2);
-  for byte in bytes {
-    text.push(char::from_digit(u32::from(byte >> 4), 16).unwrap_or('0'));
-    text.push(char::from_digit(u32::from(byte & 0x0F), 16).unwrap_or('0'));
+  for field in [
+    attestation.commit.as_str(),
+    &attestation.lock_digest,
+    &attestation.provider_run_id,
+    &attestation.attempt,
+    &attestation.job,
+    &attestation.target,
+    attestation.retry.as_str(),
+    &attestation.predecessor,
+    match attestation.result {
+      AttemptResult::Pass => "pass",
+      AttemptResult::Fail => "fail",
+    },
+  ] {
+    hasher.update((field.len() as u64).to_le_bytes());
+    hasher.update(field.as_bytes());
   }
-  text
+  hasher.update(attestation.budget_seconds.to_le_bytes());
+  hasher.update(attestation.duration_seconds.to_le_bytes());
+  hasher.update([u8::from(attestation.uninterrupted)]);
+  crate::encode_hex(&hasher.finalize())
 }
 
 #[cfg(test)]
@@ -407,7 +414,60 @@ mod tests {
     let line = "{\"schema\":\"x\",\"result\":\"pass\"}";
     assert_eq!(line_digest(line), line_digest(&format!("{line}\n")));
     assert_ne!(line_digest(line), line_digest("{\"schema\":\"x\"}"));
-    assert_eq!(line_digest("").len(), 64);
+    assert_eq!(
+      line_digest(""),
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+  }
+
+  #[test]
+  fn attempt_digest_binds_each_attestation_field() {
+    let digest = attempt_digest(&passing_attestation());
+    for (name, replacement) in [
+      ("commit", "123abc"),
+      ("lock_digest", "456def"),
+      ("provider_run_id", "run-2"),
+      ("attempt", "2"),
+      ("job", "stable"),
+      ("target", "quality-stable"),
+      ("budget_seconds", "299"),
+      ("duration_seconds", "301"),
+      ("uninterrupted", "false"),
+      ("retry", "infrastructure"),
+      ("predecessor", digest.as_str()),
+      ("result", "fail"),
+    ] {
+      let changed = parse_attestation(&attestation_line(&[(name, replacement.into())])).unwrap();
+      assert_ne!(attempt_digest(&changed), digest, "unbound field: {name}");
+    }
+  }
+
+  #[test]
+  fn parse_attestation_accepts_ci_scalars() {
+    let line = attestation_line(&[])
+      .replace("\"300\"", "300")
+      .replace("\"true\"", "true");
+    assert_eq!(parse_attestation(&line).unwrap(), passing_attestation());
+  }
+
+  #[test]
+  fn parse_attestation_rejects_noncanonical_objects() {
+    let line = attestation_line(&[]);
+    for invalid in [
+      line.replace("\"predecessor\":\"\",", ""),
+      line.replace('}', r#","extra":"value"}"#),
+      line.replace('}', r#","result":"pass"}"#),
+      line.replacen(',', " ", 1),
+      line.replace('}', ",}"),
+      line.replace("\"run-1\"", "null"),
+      line.replace("run-1", "run\\1"),
+      line.replace("run-1", "run\n1"),
+      line.replace("\"300\"", "+300"),
+      line.replace("\"300\"", "0300"),
+      line.replace("\"true\"", "1"),
+    ] {
+      assert!(parse_attestation(&invalid).is_err(), "accepted {invalid}");
+    }
   }
 
   // The complete current-semantic record passes preflight.
