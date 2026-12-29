@@ -735,18 +735,20 @@ impl RouteContext {
     ))
   }
 
-  /// Authenticate the holder before arrival, and check the budget before
-  /// either the synchronous receiver or the async forwarder can plan.
-  fn needs_forwarding(&self, local: &NodeId, peer: &NodeId) -> Result<bool> {
+  /// Authenticate the holder and check arrival before charging this relay.
+  /// Both planning and validation use the budget left for downstream relays.
+  fn begin_forwarding(&mut self, local: &NodeId, peer: &NodeId) -> Result<bool> {
     if self.hop.current != *peer {
       return Err(Error::not_trusted("route holder"));
     }
     if self.destination == *local {
       return Ok(false);
     }
-    if self.hop.remaining_hops == 0 {
-      return Err(Error::resource_exhausted("route hops"));
-    }
+    self.hop.remaining_hops = self
+      .hop
+      .remaining_hops
+      .checked_sub(1)
+      .ok_or_else(|| Error::resource_exhausted("route hops"))?;
     Ok(true)
   }
 
@@ -758,9 +760,9 @@ impl RouteContext {
   /// and core re-validates what it returns (`InvalidInput` unless it is
   /// non-empty and duplicate-free, `ResourceExhausted` beyond the budget).
   pub(crate) fn receive(
-    self, local: &NodeId, peer: &NodeId, plan: impl FnOnce(&Self) -> Result<Vec<NodeId>>,
+    mut self, local: &NodeId, peer: &NodeId, plan: impl FnOnce(&Self) -> Result<Vec<NodeId>>,
   ) -> Result<RouteProgress> {
-    if !self.needs_forwarding(local, peer)? {
+    if !self.begin_forwarding(local, peer)? {
       return Ok(RouteProgress::Arrive);
     }
     let planned = self.path().is_empty().then(|| plan(&self)).transpose()?;
@@ -768,16 +770,18 @@ impl RouteContext {
     Ok(RouteProgress::Continue { next_hop, context })
   }
 
-  /// After `needs_forwarding` succeeds, validate any newly planned path
-  /// and advance the holder and budget exactly once.
+  /// After `begin_forwarding` charges this relay, validate any newly
+  /// planned path and advance the holder.
   fn forward(mut self, local: &NodeId, planned: Option<Vec<NodeId>>) -> Result<(NodeId, Self)> {
     if let Some(path) = planned {
       validate_planned_path(&path, self.hop.remaining_hops)?;
       self.hop.path = path;
     }
+    if self.remaining_hops() == 0 && self.path().first() != Some(&self.destination) {
+      return Err(Error::route_unavailable("route hops"));
+    }
     let previous = mem::replace(&mut self.hop.current, local.clone());
     self.hop.visited.push(previous);
-    self.hop.remaining_hops -= 1;
     self.dispatch()
   }
 }
@@ -952,8 +956,8 @@ impl NextHopView<'_> {
   }
 
   /// The hop budget left for this delivery attempt: the number of relays
-  /// the plan may still traverse. The origin's dispatch consumes no
-  /// budget and arrival is checked before it, so a plan of
+  /// the plan may still traverse. The origin's dispatch is free, the
+  /// local relay is already charged, and arrival is free, so a plan of
   /// `remaining_hops + 1` entries (the relays plus the destination) is
   /// exactly what the walk can carry, and a policy bounds its path by
   /// that.
@@ -1514,7 +1518,7 @@ mod tests {
       (Vec::new(), ErrorKind::InvalidInput),
       (vec![node(3), node(3)], ErrorKind::InvalidInput),
       (
-        vec![node(2), node(3), node(4), node(5), node(6), node(7)],
+        vec![node(3), node(5), node(6), node(7), node(4)],
         ErrorKind::ResourceExhausted,
       ),
     ] {
@@ -1527,12 +1531,19 @@ mod tests {
     // A well-formed plan is followed from its head, and a plan that stops
     // short of the destination is a prefix the next holder continues.
     for (plan, head, tail) in [
-      (vec![node(3), node(4)], node(3), vec![node(4)]),
+      (
+        vec![node(3), node(5), node(6), node(4)],
+        node(3),
+        vec![node(5), node(6), node(4)],
+      ),
       (vec![node(3)], node(3), Vec::new()),
     ] {
       match context
         .clone()
-        .receive(&node(2), &node(1), |_| Ok(plan.clone()))
+        .receive(&node(2), &node(1), |view| {
+          assert_eq!(view.remaining_hops(), 3);
+          Ok(plan.clone())
+        })
         .unwrap()
       {
         crate::routing::RouteProgress::Continue { next_hop, context } => {
@@ -1800,6 +1811,16 @@ mod tests {
     }
   }
 
+  #[test]
+  fn the_last_relay_cannot_follow_a_carried_path_to_another_relay() {
+    let trace = TraceId::generate(&crate::api::SystemEntropy).unwrap();
+    let context = super::RouteContext::new(trace, node(1), node(4), vec![node(3)], 1);
+    let error = context
+      .receive(&node(2), &node(1), |_| panic!("a carried path is binding"))
+      .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::RouteUnavailable);
+  }
+
   /// Arrival happens exactly at the selected destination; the budget bounds
   /// total route work independent of how many hops are attempted.
   #[test]
@@ -1813,16 +1834,20 @@ mod tests {
     );
     // Walk the route 1 -> 2 -> 3 -> 4 under receiver validation: each hop
     // consumes exactly one unit of budget.
-    let mut context = origin;
+    let (first, mut context) = origin.dispatch().unwrap();
+    assert_eq!(first, node(2));
+    assert_eq!(context.remaining_hops(), 3);
     for local_index in [2_u8, 3, 4] {
       let step = context
-        .clone()
         .receive(&node(local_index), &node(local_index - 1), |_| {
-          Ok(vec![node(local_index + 1)])
+          panic!("a carried path must not consult the policy")
         })
         .unwrap();
       context = match step {
-        crate::routing::RouteProgress::Continue { context, .. } => context,
+        crate::routing::RouteProgress::Continue { next_hop, context } => {
+          assert_eq!(next_hop, node(local_index + 1));
+          context
+        }
         crate::routing::RouteProgress::Arrive => panic!("premature arrival"),
       };
     }

@@ -221,7 +221,7 @@ pub(crate) async fn open(
   registry: &RoutingRegistry, route_policy: &QualifiedTag, forwarding_capacity: usize,
   relay_hop_deadline: Duration,
 ) -> bool {
-  let envelope = RouteContext::from_frame(
+  let mut envelope = RouteContext::from_frame(
     open.trace_id.clone(),
     open.source.clone(),
     open.destination.clone(),
@@ -229,7 +229,7 @@ pub(crate) async fn open(
   );
   // Never replace a carried path or a plugin's choice with local branches.
   let explore = envelope.path().is_empty() && route_policy.as_str() == super::DefaultNextHop::TAG;
-  match envelope.needs_forwarding(local, peer) {
+  match envelope.begin_forwarding(local, peer) {
     Ok(true) => {}
     Err(error) if error.kind() == ErrorKind::ResourceExhausted => {
       // A valid holder with no relay budget cannot dispatch this open,
@@ -257,12 +257,17 @@ pub(crate) async fn open(
   // plan's eligible first hops and the alternative branches of a failed
   // attempt, so strictly forward progress stays structural: the candidate
   // set shrinks with every hop.
-  let candidates = loop_free_candidates(
+  let mut candidates = loop_free_candidates(
     envelope.source(),
     envelope.current(),
     envelope.visited(),
     &peers,
   );
+  // At the last relay neither the first attempt nor a re-dispatch can
+  // use a non-destination peer, even when the topology is unknown.
+  if envelope.remaining_hops() == 0 {
+    candidates.retain(|peer| peer == &open.destination);
+  }
   // The plan runs only when the carried path is exhausted: the unlearned
   // fallback, and the alternative branch of a re-dispatch. A carried path
   // is followed without consulting any policy.
@@ -1261,8 +1266,9 @@ mod tests {
 
     impl crate::RouteNextHop for CountingPolicy {
       fn plan<'a>(
-        &'a self, _: crate::NextHopView<'a>,
+        &'a self, view: crate::NextHopView<'a>,
       ) -> crate::BoxFuture<'a, crate::Result<Option<Vec<NodeId>>>> {
+        assert_eq!(view.remaining_hops(), 0);
         self.0.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(None) })
       }
@@ -2166,6 +2172,85 @@ mod retry_tests {
     assert_eq!(ack.trace_id, trace(1));
     assert_eq!(ack.status, super::AckStatus::Failed);
     assert!(replies.recv().now_or_never().is_none());
+  }
+
+  #[tokio::test]
+  async fn relay_planning_charges_once_before_selecting_and_redispatching() {
+    let mut registry = super::RoutingRegistry::new();
+    registry.register_default().unwrap();
+    let tag = crate::DefaultNextHop::tag().unwrap();
+    // From 2, the cheaper 3 -> 4 -> 9 needs two more relays. Only
+    // 7 -> 9 fits after 2 has spent one of the two incoming hops.
+    let graph = registry.graph();
+    graph.report(&node(2), &node(3), &[(node(4), 10)]);
+    graph.report(&node(2), &node(4), &[(node(9), 10)]);
+    graph.report(&node(2), &node(7), &[(node(9), 50)]);
+    let source = identity(1, 1);
+    let deadline = Duration::from_secs(5);
+    let entropy = entropy();
+    for (remaining_hops, direct, attempts) in
+      [(2, false, &[7, 3][..]), (1, false, &[]), (1, true, &[9])]
+    {
+      let sessions = SessionTable::default();
+      let mut writers = std::collections::HashMap::new();
+      for peer in [3, 7, 9] {
+        if peer == 9 && !direct {
+          continue;
+        }
+        let (entry, writer) = test_entry(entropy.as_ref());
+        sessions.lock().unwrap().insert(node(peer), entry);
+        writers.insert(peer, writer);
+      }
+      let table = new_table();
+      let (upstream, mut replies) = test_queue(1, usize::MAX);
+      let open = super::OpenFrame {
+        trace_id: trace(99),
+        source: node(1),
+        destination: node(9),
+        protocol: crate::ProtocolTag::parse("radiata.woooo.tech/protocols/test-echo").unwrap(),
+        metadata: crate::StreamMetadata::new(),
+        route: Some(crate::routing::HopState {
+          current: node(1),
+          visited: Vec::new(),
+          remaining_hops,
+          path: Vec::new(),
+        }),
+      };
+      super::open(
+        &node(2),
+        source.peer(),
+        &source,
+        open,
+        &upstream,
+        &sessions,
+        &table,
+        &registry,
+        &tag,
+        1,
+        deadline,
+      )
+      .await;
+      for &peer in attempts {
+        let next = super::locked(&table)[&trace(99)].downstream_session.clone();
+        assert_eq!(next.peer(), &node(peer));
+        let writer = writers.get_mut(&peer).unwrap();
+        let frame = writer.recv().now_or_never().flatten().unwrap();
+        let route = super::wire::decode_open(&frame.body, crate::protocol::CONTROL_CBOR_LIMITS)
+          .unwrap()
+          .route
+          .unwrap();
+        assert_eq!(route.remaining_hops, remaining_hops - 1);
+        assert_eq!(route.current, node(2));
+        assert_eq!(route.visited, [node(1)]);
+        assert!(route.path.is_empty());
+        fail_attempt(&table, &sessions, deadline).await;
+      }
+      assert!(!super::contains(&table, &trace(99)));
+      let failure = replies.recv().now_or_never().flatten().unwrap();
+      let ack =
+        super::wire::decode_ack(&failure.body, crate::protocol::CONTROL_CBOR_LIMITS).unwrap();
+      assert_eq!(ack.status, super::AckStatus::NoBranch);
+    }
   }
 
   /// A confirmed empty downstream branch re-dispatches the open to the hop's
