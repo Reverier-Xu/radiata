@@ -49,7 +49,7 @@ use crate::{
   identity::lifecycle::LocalIdentityContext,
   membership::{
     recovery::{RecoveryController, RecoveryPolicy},
-    sync::{LeaveAppliedSignal, ensure_local_descriptor},
+    sync::{LeaveAppliedSignal, PublishedEndpoints},
   },
   node::{EventHub, MemberRevisionSignal},
   session::{
@@ -104,7 +104,7 @@ pub(crate) struct EffectPlanes {
   pub(crate) listeners: ListenerRegistry,
   /// The advertised endpoints the listeners publish (never the bound
   /// wildcard sockets).
-  pub(crate) published_endpoints: Arc<Mutex<Vec<Endpoint>>>,
+  pub(crate) published_endpoints: Arc<PublishedEndpoints>,
   /// The local descriptor's lazy-publication gate: the endpoint set the
   /// descriptor was last successfully ensured against plus the
   /// single-flight flag bounding the read views' kicked publications at
@@ -333,18 +333,16 @@ pub(super) async fn ensure_self_descriptor(deps: &OperationDeps) -> Result<()> {
   let planes = deps.planes();
   let endpoints = planes
     .published_endpoints
-    .lock()
-    .map(|endpoints| endpoints.clone())
-    .unwrap_or_default();
-  ensure_local_descriptor(
-    &planes.context,
-    &planes.entropy,
-    endpoints.clone(),
-    deps.events(),
-    &planes.member_revision,
-  )
-  .await?;
-  planes.descriptor_publication.record(&endpoints);
+    .publish(
+      &planes.context,
+      &planes.entropy,
+      deps.events(),
+      &planes.member_revision,
+    )
+    .await?;
+  planes
+    .descriptor_publication
+    .record(endpoints.as_deref().map_or(&[], Vec::as_slice));
   Ok(())
 }
 
@@ -391,12 +389,12 @@ const DESCRIPTOR_PUBLICATION_RETRY: Duration = Duration::from_millis(100);
 /// listen effect, so a read after a bound listener stays deterministic.
 pub(super) fn kick_self_descriptor_publication(deps: &Arc<OperationDeps>) {
   let planes = deps.planes();
-  let endpoints = planes
-    .published_endpoints
-    .lock()
-    .map(|endpoints| endpoints.clone())
-    .unwrap_or_default();
-  if planes.descriptor_publication.ensured_against(&endpoints) {
+  if let Ok(endpoints) = planes.published_endpoints.snapshot()
+    && !endpoints.as_deref().is_some_and(Vec::is_empty)
+    && planes
+      .descriptor_publication
+      .ensured_against(endpoints.as_deref().map_or(&[], Vec::as_slice))
+  {
     return;
   }
   if !planes.descriptor_publication.begin() {

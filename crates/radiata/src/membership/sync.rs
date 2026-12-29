@@ -8,7 +8,7 @@
 use std::{
   fmt::{Debug, Formatter},
   str,
-  sync::{Arc, Weak},
+  sync::{Arc, Mutex, Weak},
   time::Duration,
 };
 
@@ -342,6 +342,82 @@ pub(crate) fn sync_protocol_definition() -> Result<ProtocolDefinition> {
   ))
 }
 
+/// `None` leaves existing advisory endpoints alone. Removing the final
+/// binding leaves `Some([])` until the withdrawal is durably observed.
+#[derive(Default)]
+pub(crate) struct PublishedEndpoints {
+  candidates: Mutex<Option<Arc<Vec<Endpoint>>>>,
+  publishing: tokio::sync::Mutex<()>,
+}
+
+impl PublishedEndpoints {
+  pub(crate) fn add(&self, endpoint: &Endpoint) -> Result<()> {
+    let mut candidates = self
+      .candidates
+      .lock()
+      .map_err(|_| Error::poisoned("published endpoints"))?;
+    let endpoints = candidates.get_or_insert_default();
+    if !endpoints.contains(endpoint) {
+      Arc::make_mut(endpoints).push(endpoint.clone());
+    }
+    Ok(())
+  }
+
+  pub(crate) fn remove(&self, endpoint: &Endpoint) -> Result<()> {
+    let mut candidates = self
+      .candidates
+      .lock()
+      .map_err(|_| Error::poisoned("published endpoints"))?;
+    if let Some(endpoints) = candidates.as_mut() {
+      Arc::make_mut(endpoints).retain(|candidate| candidate != endpoint);
+    }
+    Ok(())
+  }
+
+  pub(crate) fn snapshot(&self) -> Result<Option<Arc<Vec<Endpoint>>>> {
+    self
+      .candidates
+      .lock()
+      .map(|set| set.clone())
+      .map_err(|_| Error::poisoned("published endpoints"))
+  }
+
+  /// Serialize the snapshot through commit, not listener updates or reads.
+  /// Otherwise an older bind can land after an empty withdrawal that saw
+  /// nothing to rewrite, with no further nonempty tick to correct it.
+  pub(crate) async fn publish(
+    &self, context: &Arc<LocalIdentityContext>, entropy: &Arc<dyn Entropy>, events: &Arc<EventHub>,
+    revision: &MemberRevisionSignal,
+  ) -> Result<Option<Arc<Vec<Endpoint>>>> {
+    let _publishing = self.publishing.lock().await;
+    let endpoints = self.snapshot()?;
+    ensure_local_descriptor(
+      context,
+      entropy,
+      endpoints.as_deref().map(Vec::as_slice),
+      events,
+      revision,
+    )
+    .await?;
+    if let Some(withdrawal) = &endpoints
+      && withdrawal.is_empty()
+    {
+      let mut candidates = self
+        .candidates
+        .lock()
+        .map_err(|_| Error::poisoned("published endpoints"))?;
+      // A rebind followed by another stop owns a distinct empty snapshot.
+      if candidates
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, withdrawal))
+      {
+        *candidates = None;
+      }
+    }
+    Ok(endpoints)
+  }
+}
+
 /// Ensures the local descriptor exists (revision 1) with the given
 /// endpoint candidates, so the anti-entropy tick can page it. The
 /// read-decide-rewrite and its race recovery live in the unified
@@ -352,8 +428,8 @@ pub(crate) fn sync_protocol_definition() -> Result<ProtocolDefinition> {
 /// paired member-set notification fires here: the transient
 /// [`crate::MemberChanged`] event plus the persistent revision bump,
 /// keeping the revision counter's one-to-one promise.
-pub(crate) async fn ensure_local_descriptor(
-  context: &Arc<LocalIdentityContext>, entropy: &Arc<dyn Entropy>, endpoints: Vec<Endpoint>,
+async fn ensure_local_descriptor(
+  context: &Arc<LocalIdentityContext>, entropy: &Arc<dyn Entropy>, endpoints: Option<&[Endpoint]>,
   events: &Arc<EventHub>, revision: &MemberRevisionSignal,
 ) -> Result<()> {
   let node = context.identity().node().clone();
@@ -383,12 +459,14 @@ pub(crate) async fn ensure_local_descriptor(
 /// publish eagerly; successful outbound sessions and member queries
 /// schedule publication even without a listener.
 pub(crate) async fn membership_maintenance_tick(
-  context: &Arc<LocalIdentityContext>, entropy: &Arc<dyn Entropy>, local_endpoints: &[Endpoint],
-  events: &Arc<EventHub>, revision: &MemberRevisionSignal,
+  context: &Arc<LocalIdentityContext>, entropy: &Arc<dyn Entropy>,
+  local_endpoints: &PublishedEndpoints, events: &Arc<EventHub>, revision: &MemberRevisionSignal,
 ) -> Result<()> {
   // Do not create an empty descriptor just because a startup tick fired.
-  if !local_endpoints.is_empty() {
-    ensure_local_descriptor(context, entropy, local_endpoints.to_vec(), events, revision).await?;
+  if local_endpoints.snapshot()?.is_some() {
+    local_endpoints
+      .publish(context, entropy, events, revision)
+      .await?;
   }
   Ok(())
 }
@@ -618,10 +696,19 @@ mod tests {
         .unwrap()
     };
 
+    let listeners = PublishedEndpoints::default();
+    let tick = || membership_maintenance_tick(&context, &entropy, &listeners, &events, &revision);
+    tick().await.unwrap();
+    assert!(
+      store::read_descriptor(context.store(), context.identity().node())
+        .await
+        .unwrap()
+        .is_none()
+    );
+
     // First publication: revision 1, no labels.
-    ensure_local_descriptor(&context, &entropy, vec![one.clone()], &events, &revision)
-      .await
-      .unwrap();
+    listeners.add(&one).unwrap();
+    tick().await.unwrap();
     assert_eq!(read_current(Arc::clone(&context)).await.revision(), 1);
 
     // The owner patches capability labels at revision 2.
@@ -639,28 +726,96 @@ mod tests {
 
     // Listener drift rewrites the endpoint set (a listener was added):
     // the rewrite must carry the patched labels.
-    ensure_local_descriptor(
-      &context,
-      &entropy,
-      vec![one.clone(), two.clone()],
-      &events,
-      &revision,
-    )
-    .await
-    .unwrap();
+    listeners.add(&two).unwrap();
+    tick().await.unwrap();
     let grown = read_current(Arc::clone(&context)).await;
     assert_eq!(grown.revision(), 3);
     assert_eq!(grown.endpoints(), &[one.clone(), two.clone()][..]);
     assert_eq!(grown.labels().get(&tier), Some(&gold));
 
     // The shrink side (the listener was removed) preserves them too.
-    ensure_local_descriptor(&context, &entropy, vec![one.clone()], &events, &revision)
-      .await
-      .unwrap();
+    listeners.remove(&two).unwrap();
+    tick().await.unwrap();
     let shrunk = read_current(Arc::clone(&context)).await;
     assert_eq!(shrunk.revision(), 4);
     assert_eq!(shrunk.endpoints(), &[one.clone()][..]);
     assert_eq!(shrunk.labels().get(&tier), Some(&gold));
+
+    // An in-flight withdrawal cannot acknowledge a later bind/stop pair.
+    listeners.remove(&one).unwrap();
+    let permit = context.store().write_permit().await.unwrap();
+    let mut withdrawal = std::pin::pin!(tick());
+    assert!(futures_util::poll!(&mut withdrawal).is_pending());
+    listeners.add(&two).unwrap();
+    listeners.remove(&two).unwrap();
+    drop(permit);
+    withdrawal.await.unwrap();
+    assert!(listeners.snapshot().unwrap().is_some());
+    tick().await.unwrap();
+    assert!(listeners.snapshot().unwrap().is_none());
+    let withdrawn = read_current(Arc::clone(&context)).await;
+    assert_eq!(withdrawn.revision(), 5);
+    assert!(withdrawn.endpoints().is_empty());
+    assert_eq!(withdrawn.labels().get(&tier), Some(&gold));
+
+    // A new advisory endpoint set after withdrawal is not another stop.
+    let advisory = crate::membership::apply_metadata_patch(
+      &withdrawn,
+      crate::NodeMetadataPatch::new().add_endpoint(two).unwrap(),
+    )
+    .unwrap();
+    store::store_descriptor(context.store(), entropy.as_ref(), &advisory)
+      .await
+      .unwrap();
+    tick().await.unwrap();
+    listeners
+      .publish(&context, &entropy, &events, &revision)
+      .await
+      .unwrap();
+    assert_eq!(read_current(Arc::clone(&context)).await, advisory);
+  }
+
+  /// A stop must not acknowledge the old empty descriptor while a tick
+  /// that already sampled the listener is waiting to commit its address.
+  #[tokio::test]
+  async fn withdrawal_waits_for_an_in_flight_listener_rewrite() {
+    use crate::identity::testing::{ScriptedKeys, SequenceEntropy, fresh_reference, open_context};
+
+    let (_, factory) = fresh_reference();
+    let entropy = Arc::new(SequenceEntropy::default());
+    let context = Arc::new(
+      open_context(&factory, &ScriptedKeys::full(), &entropy)
+        .await
+        .unwrap(),
+    );
+    let entropy: Arc<dyn Entropy> = entropy;
+    let events = Arc::new(EventHub::new());
+    let (tx, rx) = tokio::sync::watch::channel(0_u64);
+    let revision = MemberRevisionSignal::new(tx);
+    let listeners = PublishedEndpoints::default();
+    let publish = || listeners.publish(&context, &entropy, &events, &revision);
+    publish().await.unwrap();
+
+    let endpoint = Endpoint::parse("wss://one.example:9000").unwrap();
+    listeners.add(&endpoint).unwrap();
+    let permit = context.store().write_permit().await.unwrap();
+    let mut tick = std::pin::pin!(membership_maintenance_tick(
+      &context, &entropy, &listeners, &events, &revision
+    ));
+    assert!(futures_util::poll!(&mut tick).is_pending());
+    listeners.remove(&endpoint).unwrap();
+    let mut stop = std::pin::pin!(publish());
+    assert!(futures_util::poll!(&mut stop).is_pending());
+    drop(permit);
+    tokio::try_join!(tick, stop).unwrap();
+
+    let withdrawn = store::read_descriptor(context.store(), context.identity().node())
+      .await
+      .unwrap()
+      .unwrap();
+    assert!(withdrawn.endpoints().is_empty());
+    assert_eq!(withdrawn.revision(), 3);
+    assert_eq!(*rx.borrow(), 3);
   }
 
   /// Join and the first resource write can both observe a missing self
@@ -684,7 +839,7 @@ mod tests {
 
     // Both reads complete before either caller can take the writer permit.
     let permit = context.store().write_permit().await.unwrap();
-    let ensure = || ensure_local_descriptor(&context, &entropy, Vec::new(), &events, &revision);
+    let ensure = || ensure_local_descriptor(&context, &entropy, None, &events, &revision);
     let mut join = std::pin::pin!(ensure());
     let mut write = std::pin::pin!(ensure());
     assert!(futures_util::poll!(&mut join).is_pending());
@@ -742,9 +897,15 @@ mod tests {
     let two = crate::Endpoint::parse("wss://two.example:9000").unwrap();
 
     // First publication: revision 1 over one endpoint, one bump.
-    ensure_local_descriptor(&context, &entropy, vec![one.clone()], &events, &revision)
-      .await
-      .unwrap();
+    ensure_local_descriptor(
+      &context,
+      &entropy,
+      Some(std::slice::from_ref(&one)),
+      &events,
+      &revision,
+    )
+    .await
+    .unwrap();
     assert_eq!(*revision_rx.borrow(), 1);
     assert!(matches!(
       member_events.try_recv().unwrap(),
@@ -782,11 +943,12 @@ mod tests {
     let encoded = concurrent.encode().unwrap();
     let injected_namespace = descriptor_namespace.clone();
     let injected_key = descriptor_key.clone();
+    let injected_reference = Arc::clone(&reference);
     faulting.push_hook(Box::new(move || {
       // The injected row is exactly what the production persist path
       // stores: the sealed row envelope over the record bytes.
       inject_enveloped_entry(
-        &reference,
+        &injected_reference,
         &injected_namespace,
         &injected_key,
         encoded.clone(),
@@ -799,7 +961,7 @@ mod tests {
     ensure_local_descriptor(
       &context,
       &entropy,
-      vec![one.clone(), two.clone()],
+      Some(&[one.clone(), two.clone()]),
       &events,
       &revision,
     )
@@ -823,6 +985,38 @@ mod tests {
         .unwrap()
         .unwrap();
     assert_eq!(stored, concurrent, "the concurrent record stays installed");
+
+    // The same conflict on a last-listener withdrawal must leave work
+    // for the next tick; there is no bound endpoint to trigger it later.
+    let patched = crate::membership::apply_metadata_patch(
+      &stored,
+      crate::NodeMetadataPatch::new().add_endpoint(two).unwrap(),
+    )
+    .unwrap();
+    let encoded = patched.encode().unwrap();
+    faulting.push_hook(Box::new(move || {
+      inject_enveloped_entry(
+        &reference,
+        &descriptor_namespace,
+        &descriptor_key,
+        encoded.clone(),
+      );
+    }));
+    let listeners = PublishedEndpoints::default();
+    listeners.add(&one).unwrap();
+    listeners.remove(&one).unwrap();
+    let tick = || membership_maintenance_tick(&context, &entropy, &listeners, &events, &revision);
+    assert_eq!(tick().await.unwrap_err().kind(), crate::ErrorKind::Conflict);
+    assert_eq!(*revision_rx.borrow(), 1);
+    tick().await.unwrap();
+    let withdrawn = store::read_descriptor(context.store(), context.identity().node())
+      .await
+      .unwrap()
+      .unwrap();
+    assert!(withdrawn.endpoints().is_empty());
+    assert_eq!(withdrawn.revision(), patched.revision() + 1);
+    assert_eq!(withdrawn.labels(), patched.labels());
+    assert_eq!(*revision_rx.borrow(), 2);
   }
 
   /// The leave-apply lane reports its failures honestly: the apply site
@@ -1158,7 +1352,10 @@ mod tests {
     }
 
     async fn tick(&self) {
-      let endpoints = vec![crate::Endpoint::parse("wss://127.0.0.1:0").unwrap()];
+      let endpoints = PublishedEndpoints::default();
+      endpoints
+        .add(&crate::Endpoint::parse("wss://127.0.0.1:0").unwrap())
+        .unwrap();
       membership_maintenance_tick(
         &self.context,
         &self.entropy,

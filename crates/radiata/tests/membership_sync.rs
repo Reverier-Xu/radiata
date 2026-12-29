@@ -1885,7 +1885,7 @@ async fn descriptor_labels_survive_listener_rewrites_locally_and_on_peers() {
           return (local, peer.expect("converged implies the peer view"));
         }
         assert!(
-          deadline.elapsed() < Duration::from_secs(60),
+          std::time::Instant::now() < deadline,
           "descriptor rewrite never converged: local_endpoints={:?} \
            peer_endpoints={:?} local_labels={:?} peer_labels={:?}",
           local.endpoints(),
@@ -1971,6 +1971,37 @@ async fn descriptor_labels_survive_listener_rewrites_locally_and_on_peers() {
   let (local, peer) = converge(1).await;
   assert_eq!(local.endpoints(), &[first_endpoint.clone()][..]);
   assert_eq!(peer.endpoints(), &[first_endpoint.clone()][..]);
+  assert_eq!(local.labels().get(&tier), Some(&gold));
+  assert_eq!(peer.labels().get(&tier), Some(&gold));
+
+  // Removing the last listener withdraws its endpoint, rather than
+  // treating an empty listener list as a startup without listeners.
+  let revision = local.owner_revision();
+  assert_eq!(peer.owner_revision(), revision);
+  let listeners = issuer.handle.listeners();
+  let bound = listeners.list(PageSpec::first(8).unwrap()).await.unwrap();
+  assert_eq!(bound.items().len(), 1);
+  listeners
+    .delete(bound.items()[0].id().clone())
+    .await
+    .unwrap()
+    .wait()
+    .await
+    .unwrap();
+  assert!(
+    listeners
+      .list(PageSpec::first(8).unwrap())
+      .await
+      .unwrap()
+      .items()
+      .is_empty()
+  );
+  let withdrawn = own_view(issuer.handle.clone(), issuer_id.clone()).await;
+  assert!(withdrawn.endpoints().is_empty());
+  assert_eq!(withdrawn.owner_revision(), revision + 1);
+  let (local, peer) = converge(0).await;
+  assert_eq!(local.owner_revision(), withdrawn.owner_revision());
+  assert_eq!(peer.owner_revision(), local.owner_revision());
   assert_eq!(local.labels().get(&tier), Some(&gold));
   assert_eq!(peer.labels().get(&tier), Some(&gold));
 

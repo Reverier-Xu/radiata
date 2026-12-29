@@ -184,30 +184,22 @@ async fn reconcile_listen(
     let std::collections::btree_map::Entry::Vacant(slot) = listeners.entry(id) else {
       return Err(Error::conflict("listener id"));
     };
-    let mut endpoints = planes
-      .published_endpoints
-      .lock()
-      .map_err(|_| Error::poisoned("published endpoints"))?;
-    if !endpoints.contains(&published) {
-      endpoints.push(published.clone());
-    }
+    planes.published_endpoints.add(&published)?;
     slot.insert((published, Arc::new(ListenerTask::spawn(listener, accept))));
   }
-  // Eager publication at the listener transition: the member read views
-  // never await the lazy ensure inline, so the listener effect publishes
-  // the descriptor here, on this effect's own lane, so a read that
-  // follows the listen task's completion deterministically observes the
-  // local node.
-  // Best-effort by the maintenance tick's contract: a failed
-  // publication defers to the read views' kick and the tick's own
-  // rewrite without failing the already-bound listener.
-  if let Err(error) = ensure_self_descriptor(&deps).await {
+  publish_listener_change(&deps).await;
+  Ok(EffectOutcome::new(output))
+}
+
+/// Publish on the effect lane before returning to the owner. A storage
+/// failure cannot undo a bind or release; the maintenance tick retries.
+async fn publish_listener_change(deps: &OperationDeps) {
+  if let Err(error) = ensure_self_descriptor(deps).await {
     tracing::warn!(
       kind = ?error.kind(),
-      "eager descriptor publication at listen deferred to the lazy paths"
+      "eager descriptor publication at listener transition deferred to the lazy paths"
     );
   }
-  Ok(EffectOutcome::new(output))
 }
 
 /// Admits one listener teardown by id. The effect unbinds the listener
@@ -241,6 +233,11 @@ async fn reconcile_stop_listener(
   let planes = deps.planes();
   super::super::listeners::stop_listener(&planes.listeners, &planes.published_endpoints, &listener)
     .await?;
+  // Settle the withdrawal before a subsequent owner patch can supply
+  // new advisory endpoints on the now-listenerless node.
+  if !planes.network_stopped() {
+    publish_listener_change(&deps).await;
+  }
   Ok(EffectOutcome::new(encode_unit()?))
 }
 
@@ -349,7 +346,14 @@ mod listener_lifecycle_tests {
     };
     assert_eq!(error.kind(), ErrorKind::Internal);
     assert!(deps.planes().connection_tasks.lock().unwrap().is_empty());
-    assert!(deps.planes().published_endpoints.lock().unwrap().is_empty());
+    assert!(
+      deps
+        .planes()
+        .published_endpoints
+        .snapshot()
+        .unwrap()
+        .is_none()
+    );
     tcp
       .bind(endpoint)
       .await
@@ -405,7 +409,7 @@ mod listener_lifecycle_tests {
     };
     assert_eq!(error.kind(), ErrorKind::ShuttingDown);
     assert!(planes.listeners.lock().unwrap().is_empty());
-    assert!(planes.published_endpoints.lock().unwrap().is_empty());
+    assert!(planes.published_endpoints.snapshot().unwrap().is_none());
     manager.begin_shutdown();
     manager.drain().await;
   }
@@ -433,7 +437,14 @@ mod listener_lifecycle_tests {
       .await
       .unwrap();
     assert!(deps.planes().listeners.lock().unwrap().is_empty());
-    assert!(deps.planes().published_endpoints.lock().unwrap().is_empty());
+    assert!(
+      deps
+        .planes()
+        .published_endpoints
+        .snapshot()
+        .unwrap()
+        .is_none()
+    );
     TcpTransport::new()
       .bind(endpoint)
       .await

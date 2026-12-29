@@ -4,11 +4,7 @@
 //! lives in [`super::task_effects`] (`reconcile_listen`); both mutate the
 //! one shared listener registry.
 
-use std::{
-  panic::AssertUnwindSafe,
-  sync::{Arc, Mutex},
-  time::Duration,
-};
+use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration};
 
 use futures_util::FutureExt;
 use minicbor::{Decode, Encode};
@@ -18,6 +14,7 @@ use crate::{
   Endpoint, Error, PageCursor, Result, TaskOutput,
   api::BoxFuture,
   identity::id::{Id, IdFamily, IdGenerator, Sealed},
+  membership::sync::PublishedEndpoints,
   task::output::{decode, decode_field, encode},
   transport::registry::TransportListener,
   view::page_view,
@@ -173,8 +170,7 @@ pub(super) async fn shutdown_listeners(listeners: &ListenerRegistry) {
 
 /// Explicit stop and leave unpublish only after the binding is released.
 pub(super) async fn stop_listener(
-  listeners: &ListenerRegistry, published_endpoints: &Arc<Mutex<Vec<Endpoint>>>,
-  listener: &ListenerId,
+  listeners: &ListenerRegistry, published_endpoints: &PublishedEndpoints, listener: &ListenerId,
 ) -> Result<()> {
   let task = listeners
     .lock()
@@ -194,10 +190,7 @@ pub(super) async fn stop_listener(
     .remove(listener)
     .ok_or_else(|| Error::not_found("listener"))?;
   if !listeners.values().any(|(other, _)| other == &endpoint) {
-    published_endpoints
-      .lock()
-      .map_err(|_| Error::poisoned("published endpoints"))?
-      .retain(|candidate| candidate != &endpoint);
+    published_endpoints.remove(&endpoint)?;
   }
   outcome
 }
@@ -314,7 +307,8 @@ mod stop_listener_tests {
       let task = confirming_listener(&provider);
       let id = ListenerId::parse("listener-000000000000000000001").unwrap();
       let endpoint = provider.local_endpoint();
-      let published = Arc::new(Mutex::new(vec![endpoint.clone()]));
+      let published = super::PublishedEndpoints::default();
+      published.add(&endpoint).unwrap();
       let listeners = Arc::new(Mutex::new(BTreeMap::from([(
         id.clone(),
         (endpoint, Arc::new(task)),
@@ -336,7 +330,7 @@ mod stop_listener_tests {
       assert_eq!(error.context(), context);
       assert_eq!(Arc::strong_count(&provider), 1);
       assert!(listeners.lock().unwrap().is_empty());
-      assert!(published.lock().unwrap().is_empty());
+      assert_eq!(published.snapshot().unwrap(), Some(Arc::default()));
       let retry = stop_listener(&listeners, &published, &id)
         .await
         .unwrap_err();
@@ -350,7 +344,8 @@ mod stop_listener_tests {
     let task = confirming_listener(&provider);
     let id = ListenerId::parse("listener-000000000000000000001").unwrap();
     let endpoint = provider.local_endpoint();
-    let published = Arc::new(Mutex::new(vec![endpoint.clone()]));
+    let published = super::PublishedEndpoints::default();
+    published.add(&endpoint).unwrap();
     let listeners = Arc::new(Mutex::new(BTreeMap::from([(
       id.clone(),
       (endpoint, Arc::new(task)),
@@ -377,7 +372,7 @@ mod stop_listener_tests {
     .expect("stop must not wait for a second confirmation");
     assert_eq!(Arc::strong_count(&provider), 1);
     assert!(listeners.lock().unwrap().is_empty());
-    assert!(published.lock().unwrap().is_empty());
+    assert_eq!(published.snapshot().unwrap(), Some(Arc::default()));
   }
 
   /// A poisoned listener registry reports the registry's named internal
@@ -392,7 +387,7 @@ mod stop_listener_tests {
       panic!("poison the listener registry");
     })
     .join();
-    let published = Arc::new(Mutex::new(Vec::new()));
+    let published = super::PublishedEndpoints::default();
     let listener = ListenerId::parse("listener-000000000000000000001").unwrap();
 
     let error = stop_listener(&listeners, &published, &listener)

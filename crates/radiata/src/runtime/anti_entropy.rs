@@ -4,16 +4,12 @@
 //! requests that run the identical round for deterministic convergence
 //! checks.
 
-use std::{
-  sync::{Arc, Mutex},
-  time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use crate::{
-  Endpoint,
   api::Entropy,
   identity::lifecycle::LocalIdentityContext,
-  membership::sync::membership_maintenance_tick,
+  membership::sync::{PublishedEndpoints, membership_maintenance_tick},
   node::{EventHub, MemberRevisionSignal},
   reconcile::plane::ReconcilePlane,
   runtime::RuntimeClient,
@@ -37,7 +33,7 @@ use crate::{
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_sync_driver(
   context: &Arc<LocalIdentityContext>, entropy: Arc<dyn Entropy>, runtime: RuntimeClient,
-  published_endpoints: Arc<Mutex<Vec<Endpoint>>>, schedule: &str,
+  published_endpoints: Arc<PublishedEndpoints>, schedule: &str,
   shutdown: tokio::sync::watch::Receiver<()>,
   mut round_requests: tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<()>>,
   events: Arc<EventHub>, revision: MemberRevisionSignal, reconcile: Option<ReconcilePlane>,
@@ -58,7 +54,7 @@ pub(super) fn spawn_sync_driver(
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_round(
       context: &Arc<LocalIdentityContext>, entropy: &Arc<dyn Entropy>, runtime: &RuntimeClient,
-      endpoints: &[Endpoint], events: &Arc<EventHub>, revision: &MemberRevisionSignal,
+      endpoints: &PublishedEndpoints, events: &Arc<EventHub>, revision: &MemberRevisionSignal,
       reconcile: Option<&ReconcilePlane>, packet: &SessionPacketContext,
     ) {
       if let Err(error) = packet.publish_links() {
@@ -78,8 +74,8 @@ pub(super) fn spawn_sync_driver(
       }
     }
 
-    // The scheduled body: clone the shared handles per run, snapshot the
-    // published endpoints, and dispatch one round.
+    // The scheduled body: clone the shared handles per run and dispatch one
+    // round.
     let body_context = Arc::clone(&driver_context);
     let body_entropy = Arc::clone(&driver_entropy);
     let body_runtime = driver_runtime.clone();
@@ -98,10 +94,6 @@ pub(super) fn spawn_sync_driver(
       let reconcile = body_reconcile.clone();
       let packet = Arc::clone(&body_packet);
       async move {
-        let endpoints: Vec<Endpoint> = endpoints
-          .lock()
-          .map(|endpoints| endpoints.clone())
-          .unwrap_or_default();
         dispatch_round(
           &context,
           &entropy,
@@ -152,15 +144,11 @@ pub(super) fn spawn_sync_driver(
         // to a wall-clock tick, but the caller awaits its completion, so
         // convergence checks need no cadence sleeps.
         Some(round) = round_requests.recv() => {
-          let endpoints: Vec<Endpoint> = driver_endpoints
-            .lock()
-            .map(|endpoints| endpoints.clone())
-            .unwrap_or_default();
           dispatch_round(
             &driver_context,
             &driver_entropy,
             &driver_runtime,
-            &endpoints,
+            &driver_endpoints,
             &driver_events,
             &driver_revision,
             driver_reconcile.as_ref(),

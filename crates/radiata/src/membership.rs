@@ -831,8 +831,8 @@ pub(crate) mod store {
   }
 
   /// The unified ensure path for this node's own descriptor: reads the
-  /// register once, decides the endpoint rewrite (an empty candidate set
-  /// never downgrades published endpoints and never bumps the revision;
+  /// register once, decides the endpoint rewrite (`None` preserves any
+  /// existing endpoints, `Some([])` explicitly withdraws them;
   /// an unchanged set is a no-op; a change rewrites at the next revision
   /// carrying the descriptor's existing capability labels), stores
   /// through [`store_descriptor`], and recovers the raced writer's
@@ -846,33 +846,16 @@ pub(crate) mod store {
   /// before acting never misses the bump.
   pub(crate) async fn ensure_local_descriptor(
     store: &MetadataStore, entropy: &dyn Entropy, node: &NodeId, public_key: &PublicKey,
-    endpoints: Vec<Endpoint>,
+    endpoints: Option<&[Endpoint]>,
   ) -> Result<bool> {
     let existing = read_descriptor(store, node).await?;
-    let changed = match &existing {
-      Some(current) => {
-        let same_endpoints = current.endpoints().len() == endpoints.len()
-          && current
-            .endpoints()
-            .iter()
-            .zip(&endpoints)
-            .all(|(left, right)| left == right);
-        if same_endpoints {
-          false
-        } else if endpoints.is_empty() {
-          // An empty candidate set never downgrades published endpoints:
-          // the startup tick fires before any listener exists and must not
-          // bump the revision (descriptor endpoint stability).
-          return Ok(false);
-        } else {
-          true
-        }
-      }
-      None => true,
-    };
-    if !changed {
+    if let Some(current) = &existing
+      && endpoints.is_none_or(|set| set == current.endpoints())
+    {
       return Ok(false);
     }
+    let withdrawing = matches!(endpoints, Some([]));
+    let endpoints = endpoints.unwrap_or_default().to_vec();
     let descriptor_revision = existing
       .as_ref()
       .map_or(1, |current| current.revision().saturating_add(1));
@@ -911,7 +894,12 @@ pub(crate) mod store {
       let Some(current) = read_descriptor(store, node).await? else {
         return Err(error);
       };
-      if current.revision() < descriptor_revision {
+      // A one-shot withdrawal must stay pending if a racing metadata
+      // patch won without dropping the endpoints. Unlike bound listeners,
+      // it has no periodic rewrite once acknowledged.
+      if current.revision() < descriptor_revision
+        || (withdrawing && !current.endpoints().is_empty())
+      {
         return Err(error);
       }
       // A conflict proves *this* write did not land, even when the winner

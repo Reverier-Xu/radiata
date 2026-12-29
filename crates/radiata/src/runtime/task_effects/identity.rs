@@ -1,7 +1,4 @@
-use std::{
-  collections::BTreeSet,
-  sync::{Arc, Mutex},
-};
+use std::{collections::BTreeSet, sync::Arc};
 
 use super::{
   super::{
@@ -32,7 +29,9 @@ use crate::{
   },
   membership::{
     apply_metadata_patch, descriptor_namespace, encode_member, member_view,
-    page::decode_stored_row, store as membership_store, sync::announce_leave,
+    page::decode_stored_row,
+    store as membership_store,
+    sync::{PublishedEndpoints, announce_leave},
   },
   protocol::credential::CredentialSecret,
   session::stream::{DialClass, retire_all_sessions, retire_session_deferred},
@@ -668,8 +667,7 @@ async fn reconcile_leave(deps: Arc<OperationDeps>) -> Result<EffectOutcome> {
 /// stop that won the race must not fail the leave after it tore the rest
 /// of the network down.
 async fn stop_listener_for_leave(
-  listeners: &ListenerRegistry, published_endpoints: &Arc<Mutex<Vec<Endpoint>>>,
-  listener: &ListenerId,
+  listeners: &ListenerRegistry, published_endpoints: &PublishedEndpoints, listener: &ListenerId,
 ) -> Result<()> {
   match super::super::listeners::stop_listener(listeners, published_endpoints, listener).await {
     Ok(()) => Ok(()),
@@ -764,7 +762,7 @@ mod leave_teardown_tests {
   #[tokio::test]
   async fn an_already_removed_listener_does_not_fail_the_leave_teardown() {
     let listeners: ListenerRegistry = Arc::new(Mutex::new(BTreeMap::new()));
-    let published = Arc::new(Mutex::new(Vec::new()));
+    let published = super::PublishedEndpoints::default();
     let listener = ListenerId::parse("listener-000000000000000000001").expect("listener id");
     assert_eq!(
       super::super::super::listeners::stop_listener(&listeners, &published, &listener)

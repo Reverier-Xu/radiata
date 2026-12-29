@@ -534,7 +534,7 @@ mod tests {
       entropy.as_ref(),
       identity.node(),
       identity.public_key(),
-      vec![crate::Endpoint::parse("wss://127.0.0.1:9443").unwrap()],
+      Some(&[crate::Endpoint::parse("wss://127.0.0.1:9443").unwrap()]),
     )
     .await
     .unwrap();
