@@ -48,10 +48,10 @@
 //! over the canonical bytes and every validation rejection happens before the
 //! caller is asked to sign or merge anything.
 
-use minicbor::{Decode, Decoder, Encode, bytes::ByteVec};
+use minicbor::{CborLen, Decode, Decoder, Encode, bytes::ByteVec};
 
 use super::{
-  CONTROL_CBOR_LIMITS,
+  CONTROL_CBOR_LIMITS, CborLimits,
   credential::{
     CredentialProof, CredentialSecret, PROOF_LEN, ProofRole, derive_proof, verify_proof,
   },
@@ -887,7 +887,10 @@ fn assemble_transcript(
     selection: ByteVec::from(selection.to_vec()),
     channel_binding: ByteVec::from(channel_binding.to_vec()),
   };
-  encode_canonical(&wire, CONTROL_CBOR_LIMITS).map_err(|_| HandshakeError::Malformed {
+  // This local ten-item array nests identities three levels deep. Both offers
+  // and the selection are individually bounded, not one shared wire body.
+  let limits = CborLimits::new(3, 10, minicbor::len(&wire));
+  encode_canonical(&wire, limits).map_err(|_| HandshakeError::Malformed {
     context: "handshake transcript",
   })
 }
@@ -955,7 +958,7 @@ struct GrantDeliveryWire {
   grant: ByteVec,
 }
 
-#[derive(Encode)]
+#[derive(Encode, CborLen)]
 #[cbor(array)]
 struct IdentityWire {
   #[n(0)]
@@ -965,7 +968,7 @@ struct IdentityWire {
 }
 
 /// The canonical handshake transcript, fixed items in order.
-#[derive(Encode)]
+#[derive(Encode, CborLen)]
 #[cbor(array)]
 struct TranscriptWire {
   #[n(0)]
@@ -1157,6 +1160,19 @@ mod tests {
     pair: &TestPair, mutations: &[(u8, usize, u8)], wrong_responder_signature: bool,
     wrong_initiator_signature: bool,
   ) -> Result<Exchange, HandshakeError> {
+    drive_with_registry(
+      pair,
+      mutations,
+      wrong_responder_signature,
+      wrong_initiator_signature,
+      registry,
+    )
+  }
+
+  fn drive_with_registry(
+    pair: &TestPair, mutations: &[(u8, usize, u8)], wrong_responder_signature: bool,
+    wrong_initiator_signature: bool, registry: impl Fn() -> FeatureRegistry,
+  ) -> Result<Exchange, HandshakeError> {
     let mut initiator = Handshake::new(pair.initiator.config.clone(), registry()).unwrap();
     let mut responder = Handshake::new(pair.responder.config.clone(), registry()).unwrap();
     let mut messages: Vec<Vec<u8>> = Vec::new();
@@ -1213,6 +1229,42 @@ mod tests {
 
   fn fresh(endpoint: &TestEndpoint) -> Handshake {
     Handshake::new(endpoint.config.clone(), registry()).unwrap()
+  }
+
+  #[test]
+  fn handshake_transcript_can_exceed_one_control_body() {
+    use crate::protocol::{
+      MAX_BODY_BYTES,
+      feature::builtin_definitions,
+      offer::{fixtures::extension_feature, node_offer},
+    };
+
+    let mut definitions = builtin_definitions().unwrap();
+    let mut required = std::collections::BTreeSet::new();
+    for index in 0..120 {
+      let extension = extension_feature(&format!("v{}/x{index:053}", "7".repeat(47)), index);
+      required.insert(extension.tag().clone());
+      definitions.push(extension);
+    }
+    let registry = || FeatureRegistry::build(definitions.clone()).unwrap();
+    let offer = node_offer(&registry(), &required).unwrap();
+    let mut pair = member_pair();
+    pair.initiator.config.local_offer = offer.clone();
+    pair.responder.config.local_offer = offer;
+    let Exchange {
+      messages,
+      initiator,
+      responder,
+    } = drive_with_registry(&pair, &[], false, false, registry).unwrap();
+    assert!(
+      messages
+        .iter()
+        .all(|message| message.len() <= MAX_BODY_BYTES)
+    );
+    let transcript = initiator.transcript_bytes().unwrap();
+    assert!(transcript.len() > MAX_BODY_BYTES);
+    assert_eq!(transcript, responder.transcript_bytes().unwrap());
+    assert_eq!(initiator.transcript_digest(), responder.transcript_digest());
   }
 
   #[test]
