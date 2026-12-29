@@ -1146,7 +1146,9 @@ pub trait ResourceHook: Debug + Send + Sync + 'static {
 
   /// Defaults or normalizes the write at admission; the hooks compose
   /// left to right in canonical tag order, and the composed result is
-  /// the intent the effect attempts to commit.
+  /// the intent the effect attempts to commit. The original write and
+  /// the final result must each fit the record size limit; intermediate
+  /// results are not encoded.
   fn mutate(&self, write: ResourceWrite) -> Result<ResourceWrite> {
     Ok(write)
   }
@@ -1416,7 +1418,7 @@ fn lane_of(pin: &str) -> usize {
 /// Runs one write's admission hooks on the caller's task, in canonical
 /// tag order: every `validate` runs first (the first rejection wins and
 /// fails the verb with that error), then the `mutate`s compose
-/// left-to-right, so the composed result is the intent the effect signs.
+/// left-to-right, so the composed result is the intent the effect stores.
 /// A panic in a hook aborts the caller's future only: the node is
 /// unaffected (the same isolation class as any panicking caller code).
 pub(crate) fn apply_resource_hooks(

@@ -27,7 +27,15 @@ pub(crate) async fn put_resource(
   expected: Option<ResourceVersion>,
 ) -> Result<Task<ResourceMutationView>> {
   resource::check_write_shape(write.name(), write.labels())?;
-  let write = apply_resource_hooks(&extensions.resource_hooks(), write)?;
+  let write = match extensions.resource_hooks().as_slice() {
+    [] => write,
+    hooks => {
+      let write = apply_resource_hooks(hooks, write)?;
+      // Only the final composition needs to fit the record envelope.
+      resource::check_write_shape(write.name(), write.labels())?;
+      write
+    }
+  };
   // The write intent is a single-use value (no `Clone`), so the effect
   // owns it through an `Arc` every retry attempt reborrows.
   let write = Arc::new(write);

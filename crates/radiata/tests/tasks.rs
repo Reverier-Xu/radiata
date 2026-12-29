@@ -938,6 +938,84 @@ async fn resource_hook_rejection_fails_admission_typed() {
   node.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn resource_hooks_check_the_final_size_not_intermediate_mutations() {
+  #[derive(Debug)]
+  struct Expand;
+
+  impl ResourceHook for Expand {
+    fn mutate(&self, write: ResourceWrite) -> Result<ResourceWrite> {
+      // Each label is legal, but their values alone fill the record budget.
+      let mut labels = write.labels().clone();
+      let value = LabelValue::parse(&"x".repeat(256))?;
+      for index in 0..64 {
+        let key = LabelKey::parse(&format!("example.org/labels/key-{index}"))?;
+        labels = labels.custom(key, value.clone())?;
+      }
+      Ok(ResourceWrite::new(write.name().clone(), labels))
+    }
+  }
+
+  #[derive(Debug)]
+  struct Shrink(ResourceName);
+
+  impl ResourceHook for Shrink {
+    fn mutate(&self, write: ResourceWrite) -> Result<ResourceWrite> {
+      assert_eq!(write.labels().custom_labels().entries().len(), 64);
+      if write.name() != &self.0 {
+        return Ok(write);
+      }
+      let labels = ResourceLabels::new(LabelValue::parse("compact")?, write.labels().uri().clone());
+      Ok(ResourceWrite::new(self.0.clone(), labels))
+    }
+  }
+
+  common::init_tracing();
+  let oversized = Expand.mutate(resource_write(1)).unwrap();
+  let name = resource_write(2).name().clone();
+  let mut extensions = ExtensionRegistry::new();
+  // Register in reverse order: composition must follow the tags.
+  extensions
+    .register_resource_hook(
+      QualifiedTag::parse("example.org/hooks/v1/shrink").unwrap(),
+      Arc::new(Shrink(name.clone())),
+    )
+    .unwrap()
+    .register_resource_hook(
+      QualifiedTag::parse("example.org/hooks/v1/expand").unwrap(),
+      Arc::new(Expand),
+    )
+    .unwrap();
+  let node = start_node(26, extensions, NodeConfig::new()).await;
+  let resources = node.resources();
+  let direct = resources.put(oversized).await.unwrap_err();
+  assert_eq!(direct.kind(), ErrorKind::InvalidInput);
+  let mutated = resources.put(resource_write(1)).await.unwrap_err();
+  assert_eq!(mutated.kind(), direct.kind());
+  assert_eq!(mutated.context(), direct.context());
+
+  let other = resources
+    .put(resource_write(2))
+    .await
+    .unwrap()
+    .wait()
+    .await
+    .unwrap();
+  let stored = resources.get(name).await.unwrap().unwrap();
+  assert_eq!(stored.labels().resource_type().as_str(), "compact");
+  assert_eq!(other.accepted().labels(), stored.labels());
+
+  // Even a missing register must not defer the shape failure to the CAS.
+  let version = other.accepted().version().clone();
+  let conditional = resources
+    .put_expected(resource_write(1), version)
+    .await
+    .unwrap_err();
+  assert_eq!(conditional.kind(), direct.kind());
+  assert_eq!(conditional.context(), direct.context());
+  node.shutdown().await.unwrap();
+}
+
 /// An `observed` error is a diagnostic only: the task still succeeds
 /// and the commit stands, because observers can never fail a task.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
