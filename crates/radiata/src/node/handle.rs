@@ -19,11 +19,16 @@ use crate::{
   runtime::{self, Control, RuntimeClient},
 };
 
+/// A handle returned by [`crate::NodeBuilder::start`] and its clones keep
+/// the node running. A handle supplied by [`crate::ReconcileContext::handle`]
+/// and its clones do not: they can query and submit work while the node
+/// runs, but cannot initiate [`shutdown()`](Self::shutdown). Cloning
+/// preserves this distinction.
 #[derive(Clone)]
 pub struct NodeHandle {
-  runtime: RuntimeClient,
+  pub(super) runtime: RuntimeClient,
   entropy: Arc<dyn Entropy>,
-  extensions: Arc<ExtensionRegistry>,
+  pub(super) extensions: Arc<ExtensionRegistry>,
   events: Arc<EventHub>,
   member_revision: MemberRevision,
 }
@@ -40,6 +45,16 @@ impl NodeHandle {
       events,
       member_revision,
     }
+  }
+
+  pub(super) fn reconcile_handle(&self) -> Self {
+    Self::new(
+      self.runtime.internal_engine_client(),
+      self.entropy.clone(),
+      self.extensions.clone(),
+      self.events.clone(),
+      self.member_revision.clone(),
+    )
   }
 
   /// Opens an outbound stream, allocating its core-generated [`TraceId`]
@@ -162,7 +177,9 @@ impl NodeHandle {
   /// the bounded live+terminal task table, and `submit` for
   /// caller-registered extension kinds.
   pub fn tasks(&self) -> Tasks {
-    Tasks::new(&self.runtime, &self.extensions, self)
+    Tasks {
+      handle: self.clone(),
+    }
   }
 
   /// The node's trigger declarations: durable node-local rows driven by
@@ -179,6 +196,9 @@ impl NodeHandle {
   /// completes before the outcome resolves. If an admitted leave completes
   /// or fails after network teardown during this drain, its `ActiveLeave`
   /// or `Fatal` reason takes precedence over `Explicit`.
+  ///
+  /// On a running node, a reconcile context's handle or its clone returns
+  /// [`crate::ErrorKind::NotReady`] instead of requesting shutdown.
   pub async fn shutdown(&self) -> Result<ShutdownOutcome> {
     self.runtime.shutdown().await
   }

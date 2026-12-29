@@ -1543,9 +1543,11 @@ pub struct ReconcileContext {
 
 impl ReconcileContext {
   /// The ordinary public node surface this attempt reconciles through.
-  /// A trigger's handle supports queries while the node runs, but cannot
-  /// request shutdown or keep the node running after the last external
-  /// handle drops. This also applies to clones of that handle.
+  /// For manual and triggered tasks alike, this handle and its clones
+  /// can query the running node but cannot initiate [`NodeHandle::shutdown`]
+  /// or keep the node running after the last external handle drops. A
+  /// query that needs a full node command queue returns
+  /// [`ErrorKind::Overloaded`] rather than holding the node open for capacity.
   pub const fn handle(&self) -> &NodeHandle {
     &self.handle
   }

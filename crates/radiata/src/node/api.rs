@@ -379,27 +379,11 @@ impl Routes {
 /// bounded live+terminal task table, and `submit` for caller-registered
 /// extension kinds.
 pub struct Tasks {
-  runtime: RuntimeClient,
-  /// The node-local extension registry: the custom-kind reconciler
-  /// lookup behind `submit`.
-  extensions: Arc<ExtensionRegistry>,
-  /// The ordinary public handle the custom-kind reconcilers receive in
-  /// their [`crate::ReconcileContext`]: a caller workflow over the
-  /// public surface, never privileged core access.
-  handle: NodeHandle,
+  /// Only the copy captured by the effect is non-owning.
+  pub(super) handle: NodeHandle,
 }
 
 impl Tasks {
-  pub(crate) fn new(
-    runtime: &RuntimeClient, extensions: &Arc<ExtensionRegistry>, handle: &NodeHandle,
-  ) -> Self {
-    Self {
-      runtime: runtime.clone(),
-      extensions: extensions.clone(),
-      handle: handle.clone(),
-    }
-  }
-
   /// One task's current status, when live or inside the bounded
   /// terminal history. `Ok(None)` for an unknown or evicted id.
   ///
@@ -407,13 +391,13 @@ impl Tasks {
   /// the node stopped: the table's post-shutdown state is not part of
   /// the public contract.
   pub async fn get(&self, id: TaskId) -> Result<Option<TaskView>> {
-    self.runtime.get_task(id)
+    Ok(self.client()?.observer.table.view(&id))
   }
 
   /// Tasks in admission ordinal order (newest last).
   /// Local read like [`Tasks::get`]; see its shutdown note.
   pub async fn list(&self, page: PageSpec) -> Result<TaskPage> {
-    self.runtime.page_tasks(page)
+    self.client()?.observer.table.page_views(page)
   }
 
   /// Awaits one task's terminal phase and resolves with its terminal
@@ -427,9 +411,7 @@ impl Tasks {
   /// `tokio::time::timeout` over the runtime's own bounded retry
   /// schedules.
   pub async fn wait(&self, id: TaskId) -> Result<TaskView> {
-    self.require_running()?;
-    let client = self.client()?;
-    Ok(client.observer.await_terminal(&id).await?.view(id))
+    Ok(self.client()?.observer.await_terminal(&id).await?.view(id))
   }
 
   /// Submits one custom-kind task. The kind tag must live under a
@@ -441,6 +423,11 @@ impl Tasks {
   /// ride the handle the reconciler itself received, and its optional
   /// output bytes ride the task's
   /// [`TaskOutput`](crate::TaskOutput) payload.
+  ///
+  /// As with a trigger, the [`ReconcileContext::handle`] and its clones
+  /// can query and submit work but neither keep the node running nor
+  /// initiate [`NodeHandle::shutdown`]. A caller's separately held handle
+  /// is unaffected.
   ///
   /// Admission-time failures are the pure shape checks (a stopped node,
   /// the reserved domain, an unregistered kind); every reconciler error
@@ -454,18 +441,17 @@ impl Tasks {
   /// retries it; re-driving a failed workflow is the caller's own
   /// re-submission.
   pub async fn submit(&self, spec: CustomTaskSpec) -> Result<Task<()>> {
-    let client = self.client()?.clone();
     if spec.kind().domain() == BUILTIN_DOMAIN {
       // Both refusals name the offending kind: the error context
       // carries the offending value (see `Error`'s full-detail stance).
       return Err(Error::unsupported(format!("task kind {}", spec.kind())));
     }
-    let Some(reconciler) = self.extensions.task_reconciler(spec.kind()) else {
+    let Some(reconciler) = self.handle.extensions.task_reconciler(spec.kind()) else {
       return Err(Error::unsupported(format!("task kind {}", spec.kind())));
     };
-    self.require_running()?;
+    let client = self.client()?;
     let kind = TaskKind::from(spec.kind().clone());
-    let handle = self.handle.clone();
+    let handle = self.handle.reconcile_handle();
     let effect: TaskEffect = Arc::new(move |_deps, attempt| {
       let reconciler = Arc::clone(&reconciler);
       let handle = handle.clone();
@@ -499,16 +485,8 @@ impl Tasks {
     Ok(Task::from_parts(id, kind, client.observer.clone()))
   }
 
-  /// The local shutdown gate shared by every accessor verb.
-  fn require_running(&self) -> Result<()> {
-    if self.runtime.status() != NodeStatus::Running {
-      return Err(Error::shutting_down("node tasks"));
-    }
-    Ok(())
-  }
-
   fn client(&self) -> Result<&TaskClient> {
-    self.runtime.task_client()
+    self.handle.runtime.task_client("node tasks")
   }
 }
 
@@ -572,8 +550,7 @@ impl Triggers {
       tokio::task::spawn_blocking(move || trigger::prepare_time_trigger(&name, &pattern, target))
         .await
         .map_err(|_| Error::internal("trigger preparation"))??;
-    let client = self.admit_client().await?;
-    runtime::register_trigger(&client, prepared).await
+    runtime::register_trigger(self.admit_client()?, prepared).await
   }
 
   /// Registers one event trigger: `predicate` filters the live resource
@@ -588,8 +565,7 @@ impl Triggers {
   ) -> Result<Task<()>> {
     let row = trigger::prepare_event_trigger(name, predicate, target.clone())?;
     trigger::validate_trigger_target(&self.extensions, &target)?;
-    let client = self.admit_client().await?;
-    runtime::register_trigger(&client, row).await
+    runtime::register_trigger(self.admit_client()?, row).await
   }
 
   /// Removes one trigger declaration by name. Idempotent: an absent
@@ -600,16 +576,10 @@ impl Triggers {
   /// typed: the caller learns a live declaration still carries the
   /// name.
   pub async fn remove(&self, name: &str) -> Result<Task<()>> {
-    let client = self.admit_client().await?;
-    runtime::remove_trigger(&client, name.to_owned()).await
+    runtime::remove_trigger(self.admit_client()?, name.to_owned()).await
   }
 
-  /// The running-gated admission client (the same gate every mutating
-  /// verb applies).
-  async fn admit_client(&self) -> Result<TaskClient> {
-    if self.runtime.status() != NodeStatus::Running {
-      return Err(Error::shutting_down("node triggers"));
-    }
-    Ok(self.runtime.task_client()?.clone())
+  fn admit_client(&self) -> Result<&TaskClient> {
+    self.runtime.task_client("node triggers")
   }
 }

@@ -548,6 +548,94 @@ async fn reconciler_panic_fails_the_task_and_keeps_the_node_serving() {
   node.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn dropping_the_last_external_handle_cancels_a_parked_custom_task() {
+  common::init_tracing();
+  let (extensions, log, release) = probe_extensions(vec![Step::Park]);
+  let node = start_node(24, extensions, NodeConfig::new()).await;
+  let task = node.tasks().submit(probe_spec()).await.unwrap();
+  // Wait for the attempt itself, not just the manager's Running event.
+  tokio::time::timeout(Duration::from_secs(5), async {
+    while log.contexts.lock().unwrap().is_empty() {
+      tokio::task::yield_now().await;
+    }
+  })
+  .await
+  .unwrap();
+
+  drop(node);
+  let error = tokio::time::timeout(Duration::from_secs(5), task.wait())
+    .await
+    .expect("the parked attempt must not keep the supervisor alive")
+    .unwrap_err();
+  assert_eq!(error.kind(), ErrorKind::ShuttingDown);
+  tokio::time::timeout(Duration::from_secs(5), release.closed())
+    .await
+    .expect("the extension must be released without opening its gate");
+}
+
+#[tokio::test]
+async fn custom_task_context_clones_can_query_and_submit_without_owning_the_node() {
+  #[derive(Debug)]
+  struct Capture(tokio::sync::mpsc::Sender<NodeHandle>);
+
+  impl TaskReconciler for Capture {
+    fn reconcile<'a>(&'a self, ctx: ReconcileContext) -> BoxFuture<'a, Result<ReconcileDecision>> {
+      Box::pin(async move {
+        self.0.send(ctx.handle().clone()).await.unwrap();
+        Ok(ReconcileDecision::Succeeded)
+      })
+    }
+  }
+
+  common::init_tracing();
+  let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+  let mut extensions = ExtensionRegistry::new();
+  let kind = QualifiedTag::parse(PROBE_KIND).unwrap();
+  extensions
+    .register_task_reconciler(kind.clone(), Arc::new(Capture(tx)))
+    .unwrap();
+  let node = start_node(25, extensions, NodeConfig::new()).await;
+  let owner = node.clone();
+  let task = node.tasks().submit(probe_spec()).await.unwrap();
+  task.wait().await.unwrap();
+  let manual = rx.recv().await.unwrap();
+  node
+    .triggers()
+    .register_time("probe", "{*}-{*}-{*}T{*}:{*}:{*}Z", kind)
+    .await
+    .unwrap()
+    .wait()
+    .await
+    .unwrap();
+  drop(node);
+  let triggered = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+    .await
+    .unwrap()
+    .unwrap();
+  let local = owner.local_node().await.unwrap();
+  for (handle, seed) in [(&manual, 1), (&triggered, 2)] {
+    assert_eq!(handle.local_node().await.unwrap(), local);
+    let task = handle.resources().put(resource_write(seed)).await.unwrap();
+    task.wait().await.unwrap();
+    let refused = handle.shutdown().await.unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::NotReady);
+  }
+
+  drop(owner);
+  let reason = tokio::time::timeout(Duration::from_secs(5), manual.wait_for_shutdown())
+    .await
+    .expect("neither context clone owns the node")
+    .unwrap();
+  assert_eq!(reason, radiata::ShutdownReason::Explicit);
+  for handle in [&manual, &triggered] {
+    assert_eq!(
+      handle.local_node().await.unwrap_err().kind(),
+      ErrorKind::ShuttingDown
+    );
+  }
+}
+
 /// Shutdown cancels in-flight tasks: the cancellable extension kind
 /// exits mid-flight, its waits fail typed, and the shutdown completes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

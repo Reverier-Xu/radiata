@@ -4,7 +4,7 @@ use crate::{
   ConnectionDegreeView, Error, ErrorKind, ListenerPage, MemberPage, MemberView, NodeId,
   ObservabilitySnapshot, PageSpec, PublicKey, RecoveryView, ResourceName, ResourcePage,
   ResourceView, ResourceWatch, ResourceWatchOptions, Result, RouteStatusView, Selector,
-  SessionPage, TaskId, TaskPage, TaskView, TopologyPage, TrustPage,
+  SessionPage, TopologyPage, TrustPage,
   packet::{OutboundRequest, RouteHandle, RouteRecord},
   routing::{RouteTable, insert_route},
 };
@@ -202,7 +202,7 @@ pub(crate) enum Control {
 #[derive(Clone)]
 enum ControlAccess {
   External(mpsc::Sender<Control>),
-  Trigger(mpsc::WeakSender<Control>),
+  Internal(mpsc::WeakSender<Control>),
   RoutingOnly,
 }
 
@@ -253,12 +253,13 @@ impl RuntimeClient {
     }
   }
 
-  /// Trigger tasks can query the node, but the engine and its contexts
-  /// must not keep it running after the last external handle drops.
+  /// The trigger engine and all custom task effects can query the node
+  /// without keeping it running after the last external handle drops.
+  /// Submitting through an internal handle preserves its weak sender.
   pub(crate) fn internal_engine_client(&self) -> Self {
     let mut client = self.clone();
     if let ControlAccess::External(sender) = &self.control {
-      client.control = ControlAccess::Trigger(sender.downgrade());
+      client.control = ControlAccess::Internal(sender.downgrade());
     }
     client
   }
@@ -268,45 +269,17 @@ impl RuntimeClient {
   /// (exactly like [`crate::NodeHandle::watch`]), and only a node handle
   /// carries a task client (a routing-only client deliberately does not).
   pub(crate) fn admit(&self) -> Result<&super::task_manager::TaskClient> {
+    self.task_client("node operations")
+  }
+
+  /// Task observations and submissions share the same lifecycle gate.
+  pub(crate) fn task_client(
+    &self, context: &'static str,
+  ) -> Result<&super::task_manager::TaskClient> {
     if self.status() != NodeStatus::Running {
-      return Err(Error::shutting_down("node operations"));
+      return Err(Error::shutting_down(context));
     }
-    self
-      .tasks
-      .as_ref()
-      .ok_or_else(|| Error::not_ready("node operations"))
-  }
-
-  /// The task manager's observation client: the `node.tasks()` accessor
-  /// reads the shared table and submits custom kinds through it.
-  pub(crate) fn task_client(&self) -> Result<&super::task_manager::TaskClient> {
-    self
-      .tasks
-      .as_ref()
-      .ok_or_else(|| Error::not_ready("node tasks"))
-  }
-
-  /// One task's current status, when live or inside the bounded terminal
-  /// history. The read is local (no supervisor round trip) and refuses
-  /// typed once the node stopped: the table's post-shutdown state is not
-  /// part of the public contract.
-  pub(crate) fn get_task(&self, id: TaskId) -> Result<Option<TaskView>> {
-    self.require_running_tasks()?;
-    Ok(self.task_client()?.observer.table.view(&id))
-  }
-
-  /// Tasks in admission ordinal order (newest last). Local
-  /// read like [`Self::get_task`]; see its shutdown note.
-  pub(crate) fn page_tasks(&self, page: PageSpec) -> Result<TaskPage> {
-    self.require_running_tasks()?;
-    self.task_client()?.observer.table.page_views(page)
-  }
-
-  fn require_running_tasks(&self) -> Result<()> {
-    if self.status() != NodeStatus::Running {
-      return Err(Error::shutting_down("node tasks"));
-    }
-    Ok(())
+    self.tasks.as_ref().ok_or_else(|| Error::not_ready(context))
   }
 
   pub(crate) fn status(&self) -> NodeStatus {
@@ -337,23 +310,22 @@ impl RuntimeClient {
     Build: FnOnce(oneshot::Sender<Result<Output>>) -> Control,
     Output: Send + 'static, {
     let (reply, response) = oneshot::channel();
-    // A trigger borrows liveness only to enqueue, never while awaiting a reply.
-    {
-      let upgraded;
-      let control = match &self.control {
-        ControlAccess::External(sender) => sender,
-        ControlAccess::Trigger(sender) => {
-          upgraded = sender
-            .upgrade()
-            .ok_or_else(|| Error::shutting_down("node control"))?;
-          &upgraded
-        }
-        ControlAccess::RoutingOnly => return Err(Error::not_ready("node command channel")),
-      };
-      control
+    match &self.control {
+      ControlAccess::External(sender) => sender
         .send(build(reply))
         .await
-        .map_err(|_| Error::shutting_down("node control"))?;
+        .map_err(|_| Error::shutting_down("node control"))?,
+      // A suspended query must never hold a strong sender, even while
+      // waiting for queue capacity. Only borrow liveness synchronously.
+      ControlAccess::Internal(sender) => sender
+        .upgrade()
+        .ok_or_else(|| Error::shutting_down("node control"))?
+        .try_send(build(reply))
+        .map_err(|error| match error {
+          mpsc::error::TrySendError::Full(_) => Error::overloaded("node control"),
+          mpsc::error::TrySendError::Closed(_) => Error::shutting_down("node control"),
+        })?,
+      ControlAccess::RoutingOnly => return Err(Error::not_ready("node command channel")),
     }
     match response.await {
       Ok(result) => result,
@@ -429,5 +401,40 @@ impl RuntimeClient {
         .await
         .map_err(|_| Error::internal("node shutdown state"))?;
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[tokio::test]
+  async fn a_full_command_queue_cannot_turn_an_internal_query_into_an_owner() {
+    let (tx, rx) = mpsc::channel(1);
+    let owner = RuntimeClient::new(
+      tx,
+      watch::channel(LifecycleSnapshot::running()).1,
+      RouteTable::default(),
+      1,
+      mpsc::channel(1).0,
+      None,
+    );
+    let client = owner.internal_engine_client();
+    let query = || client.send_command(|reply| Control::GetLocalNode { reply });
+    let mut first = std::pin::pin!(query());
+    assert!(futures_util::poll!(first.as_mut()).is_pending());
+    assert_eq!(rx.len(), 1);
+    let mut second = std::pin::pin!(query());
+    let full = futures_util::poll!(second.as_mut());
+    // Neither future is dropped or polled again before the owner exits.
+    drop(owner);
+    assert!(
+      rx.is_closed(),
+      "a pending internal query retained a strong sender"
+    );
+    assert!(
+      matches!(full, std::task::Poll::Ready(Err(error)) if error.kind() == ErrorKind::Overloaded)
+    );
+    assert_eq!(query().await.unwrap_err().kind(), ErrorKind::ShuttingDown);
   }
 }
