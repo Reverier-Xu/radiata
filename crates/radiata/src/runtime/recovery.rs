@@ -340,14 +340,6 @@ impl TickState {
     if let Ok(mut handles) = self.connection_tasks().lock() {
       handles.retain(|handle| !handle.is_finished());
     }
-    let direct: BTreeSet<NodeId> = self
-      .sessions()
-      .lock()
-      .map_err(|_| Error::poisoned("session table"))?
-      .iter()
-      .filter(|(_, entry)| entry.alive())
-      .map(|(peer, _)| peer.clone())
-      .collect();
     let store = self.context().store();
     let local = self.context().identity().node().clone();
     let known_members =
@@ -361,54 +353,36 @@ impl TickState {
     self
       .endpoint_selector()
       .retain_members(|member| known_members.contains_key(member));
+    // Observe sessions after the potentially slow membership read.
+    let direct: BTreeSet<NodeId> = self
+      .sessions()
+      .lock()
+      .map_err(|_| Error::poisoned("session table"))?
+      .iter()
+      .filter(|(_, entry)| entry.alive())
+      .map(|(peer, _)| peer.clone())
+      .collect();
     let now = clock();
-    let dial_due = {
-      let mut controller = self
-        .recovery()
-        .lock()
-        .map_err(|_| Error::poisoned("recovery controller"))?;
-      controller.observe(&known, &direct);
-      controller.state() == RecoveryState::Recovering && controller.due(now)
-    };
-    self.maybe_prune_recovery_edges(&direct)?;
-    // Size the window before advancing the cursor. A dial from a prior
-    // tick can still hold a slot; truncating a full window afterwards
-    // would repeatedly skip its tail. No slot means no backoff step.
-    let fan_out = self.config().recovery().fan_out().max(1);
-    let available = fan_out.saturating_sub(self.recovery_pending.load(Ordering::Relaxed));
-    if !dial_due || available == 0 {
-      return Ok(());
-    }
-    // The node is fully isolated: retry every table member it is not
-    // directly connected to, one bounded fan-out step at a time, until
-    // any one connects (the "any one route" deployment contract). The
-    // candidate set carries every published endpoint per member.
-    let mut candidates: BTreeMap<NodeId, Vec<Endpoint>> = BTreeMap::new();
-    for member in known.difference(&direct) {
-      if let Some(endpoints) = known_members.get(member) {
-        candidates.insert(member.clone(), endpoints.clone());
-      }
-    }
     let step = {
       let mut controller = self
         .recovery()
         .lock()
         .map_err(|_| Error::poisoned("recovery controller"))?;
-      controller.next_step_with_budget(
+      controller.observe(&known, &direct);
+      // Only this worker takes slots. Completions can only free more,
+      // so execute the entire window the controller advances past.
+      controller.step_if_due(
         now,
-        &candidates.keys().cloned().collect(),
-        available,
+        &known,
+        self.recovery_pending.load(Ordering::Relaxed),
         self.entropy().as_ref(),
       )
     };
+    let Some(step) = step else {
+      return self.maybe_prune_recovery_edges(&direct);
+    };
     for member in step.targets {
-      // Keep the per-spawn guard. Only this worker takes recovery slots;
-      // concurrent completions can only increase the available budget.
-      if self.recovery_pending.load(Ordering::Relaxed) >= fan_out {
-        debug!("recovery step truncated at the in-flight fan-out bound");
-        break;
-      }
-      let Some(endpoints) = candidates.get(&member) else {
+      let Some(endpoints) = known_members.get(&member) else {
         continue;
       };
       // Endpoint-level failover with a PER-MEMBER serial: every dial of
@@ -802,8 +776,7 @@ mod tests {
             crate::EndpointSelector::new(std::sync::Arc::new(crate::PublishedOrderPolicy));
           let mut dialed: BTreeMap<crate::NodeId, BTreeSet<usize>> = BTreeMap::new();
           for step in 0..candidate_count * endpoint_count {
-            let decision =
-              controller.next_step_with_budget(step as u64, &candidates, fan_out, &entropy);
+            let decision = controller.next_step(step as u64, &candidates, &entropy);
             for target in decision.targets {
               let index = selector
                 .next_endpoint(&target, &endpoints[&target])

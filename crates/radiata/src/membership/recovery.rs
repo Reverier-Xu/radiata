@@ -76,7 +76,7 @@ pub(crate) struct RecoveryController {
   /// wakes: every due-check inside one schedule compares against the
   /// same sampled value. `None` before the first step of a schedule.
   scheduled_backoff: Option<u64>,
-  pending: BTreeSet<NodeId>,
+  pending_count: usize,
   /// The rotating candidate window: each step takes at most `fan_out`
   /// candidates starting at this offset (modulo the candidate count), so
   /// an isolated node sweeps its whole member table across successive
@@ -92,7 +92,7 @@ impl RecoveryController {
       attempts: 0,
       last_attempt_at: 0,
       scheduled_backoff: None,
-      pending: BTreeSet::new(),
+      pending_count: 0,
       cursor: 0,
     }
   }
@@ -104,7 +104,7 @@ impl RecoveryController {
   /// The count of known online members still pending an authenticated
   /// path (the unreachable set the controller is healing).
   pub(crate) fn pending_count(&self) -> usize {
-    self.pending.len()
+    self.pending_count
   }
 
   /// The wall-clock seconds of the next scheduled attempt, when recovery
@@ -125,18 +125,16 @@ impl RecoveryController {
   /// unreachable; it quiesces when all are connected through some
   /// authenticated path.
   pub(crate) fn observe(&mut self, known_members: &BTreeSet<NodeId>, reachable: &BTreeSet<NodeId>) {
-    let unreachable: BTreeSet<NodeId> = known_members.difference(reachable).cloned().collect();
+    self.pending_count = known_members.difference(reachable).count();
     if reachable.is_empty() {
       if known_members.is_empty() {
         // No members known yet: nothing to recover toward.
         self.state = RecoveryState::Idle;
-        self.pending.clear();
         self.scheduled_backoff = None;
         return;
       }
       // Fully isolated: every table member is a retry candidate, and the
       // controller retries until any one connects.
-      self.pending = unreachable;
       if self.state != RecoveryState::Recovering {
         self.state = RecoveryState::Recovering;
         self.attempts = 0;
@@ -149,7 +147,6 @@ impl RecoveryController {
     // At least one authenticated path exists: the "any one route"
     // deployment contract is satisfied, so recovery quiesces. The
     // unreachable remainder stays visible as the pending diagnostic count.
-    self.pending = unreachable;
     if self.state != RecoveryState::Connected {
       self.state = RecoveryState::Connected;
       self.attempts = 0;
@@ -157,12 +154,21 @@ impl RecoveryController {
     }
   }
 
+  /// A full dial window must not advance the cursor or arm a new backoff.
+  pub(crate) fn step_if_due(
+    &mut self, now: u64, candidates: &BTreeSet<NodeId>, in_flight: usize, entropy: &dyn Entropy,
+  ) -> Option<RecoveryStep> {
+    let available = self.policy.fan_out.max(1).saturating_sub(in_flight);
+    (available != 0 && self.due(now))
+      .then(|| self.next_step_with_budget(now, candidates, available, entropy))
+  }
+
   /// A step with every slot available for controller tests and simulations.
   #[cfg(test)]
-  fn next_step(
+  pub(crate) fn next_step(
     &mut self, now: u64, candidates: &BTreeSet<NodeId>, entropy: &dyn Entropy,
   ) -> RecoveryStep {
-    self.next_step_with_budget(now, candidates, usize::MAX, entropy)
+    self.next_step_with_budget(now, candidates, self.policy.fan_out.max(1), entropy)
   }
 
   /// Computes the next recovery step: a bounded set of targets within the
@@ -177,20 +183,20 @@ impl RecoveryController {
   /// taken, so consecutive steps cover disjoint members until the sweep
   /// wraps and a prefix of permanently-down members cannot starve the
   /// rest of the table.
-  pub(crate) fn next_step_with_budget(
+  fn next_step_with_budget(
     &mut self, now: u64, candidates: &BTreeSet<NodeId>, available: usize, entropy: &dyn Entropy,
   ) -> RecoveryStep {
-    let fan_out = self.policy.fan_out.max(1).min(available);
-    let ordered: Vec<NodeId> = candidates.iter().cloned().collect();
-    let count = ordered.len();
-    let take = fan_out.min(count);
+    let count = candidates.len();
+    let take = available.min(count);
     let start = if count == 0 { 0 } else { self.cursor % count };
-    let targets: Vec<NodeId> = (0..take)
-      .map(|offset| ordered[(start + offset) % count].clone())
+    let targets = candidates
+      .iter()
+      .cycle()
+      .skip(start)
+      .take(take)
+      .cloned()
       .collect();
-    if count > 0 {
-      self.cursor = self.cursor.wrapping_add(take);
-    }
+    self.cursor = self.cursor.wrapping_add(take);
     self.attempts = self.attempts.saturating_add(1);
     let sampled = self.sample_jitter(self.base_seconds(), entropy);
     let due_already = now >= self.last_attempt_at.saturating_add(sampled);
