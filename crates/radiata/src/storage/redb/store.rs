@@ -18,7 +18,9 @@
 
 use std::{fmt, path::PathBuf, sync::Arc};
 
-use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{
+  Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
+};
 
 use crate::{
   BoxFuture, CommitOutcome, CommitReceipt, Digest, DurabilityLevel, Error, ProviderErrorContext,
@@ -915,11 +917,9 @@ fn current_generation(
 ) -> Result<u64> {
   let stored = meta
     .get(REVISION_META_KEY.as_bytes())
-    .map_err(|error| map_storage_error(error, context))?;
-  Ok(match stored {
-    Some(guard) => decode_revision(guard.value(), context)?,
-    None => 0,
-  })
+    .map_err(|error| map_storage_error(error, context))?
+    .ok_or_else(|| super::super::storage_corrupt(context))?;
+  decode_revision(stored.value(), context)
 }
 
 /// Decodes the persisted 8-byte big-endian generation counter. The
@@ -1008,21 +1008,6 @@ fn upgrade_on_open(
   Ok(())
 }
 
-/// Whether `table` exists in the preflight's read transaction: a missing
-/// table is the open's initialize step, never corruption.
-fn table_exists<K, V>(
-  read: &redb::ReadTransaction, table: TableDefinition<'_, K, V>,
-) -> Result<bool>
-where
-  K: redb::Key + 'static,
-  V: redb::Value + 'static, {
-  match read.open_table(table) {
-    Ok(_) => Ok(true),
-    Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
-    Err(error) => Err(map_table_error(error, ProviderErrorContext::StorageOpen)),
-  }
-}
-
 /// Decides an open's write phase from one read-only transaction: the
 /// schema is complete when the meta revision row and every table exist,
 /// and the value digests are complete when no entry lacks its sidecar
@@ -1032,29 +1017,38 @@ fn open_write_steps(database: &Database) -> Result<Option<OpenWrite>> {
   let read = database
     .begin_read()
     .map_err(|error| map_transaction_error(error, ProviderErrorContext::StorageOpen))?;
-  let mut initialize = !table_exists(&read, META_TABLE)?
-    || !table_exists(&read, ENTRIES_TABLE)?
-    || !table_exists(&read, DIGESTS_TABLE)?
-    || !table_exists(&read, RECEIPTS_TABLE)?;
-  if !initialize {
-    let meta = read
-      .open_table(META_TABLE)
-      .map_err(|error| map_table_error(error, ProviderErrorContext::StorageOpen))?;
-    let revision = meta
+  let open = |table| match read.open_table(table) {
+    Ok(table) => Ok(Some(table)),
+    Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+    Err(error) => Err(map_table_error(error, ProviderErrorContext::StorageOpen)),
+  };
+  let meta = open(META_TABLE)?;
+  let entries = open(ENTRIES_TABLE)?;
+  let digests = open(DIGESTS_TABLE)?;
+  let receipts = open(RECEIPTS_TABLE)?;
+  let has_revision = match meta {
+    Some(meta) => meta
       .get(REVISION_META_KEY.as_bytes())
-      .map_err(|error| map_storage_error(error, ProviderErrorContext::StorageOpen))?;
-    initialize = revision.is_none();
+      .map_err(|error| map_storage_error(error, ProviderErrorContext::StorageOpen))?
+      .is_some(),
+    None => false,
+  };
+  if !has_revision {
+    // Initialization creates the digest table and revision atomically.
+    // Even before digests, a receipt proves a commit; entries alone do not.
+    let has_receipts = match &receipts {
+      Some(receipts) => !receipts
+        .is_empty()
+        .map_err(|error| map_storage_error(error, ProviderErrorContext::StorageOpen))?,
+      None => false,
+    };
+    if digests.is_some() || has_receipts {
+      return Err(super::super::storage_corrupt(
+        ProviderErrorContext::StorageOpen,
+      ));
+    }
   }
-  let entries = match read.open_table(ENTRIES_TABLE) {
-    Ok(entries) => Some(entries),
-    Err(redb::TableError::TableDoesNotExist(_)) => None,
-    Err(error) => return Err(map_table_error(error, ProviderErrorContext::StorageOpen)),
-  };
-  let digests = match read.open_table(DIGESTS_TABLE) {
-    Ok(digests) => Some(digests),
-    Err(redb::TableError::TableDoesNotExist(_)) => None,
-    Err(error) => return Err(map_table_error(error, ProviderErrorContext::StorageOpen)),
-  };
+  let initialize = !has_revision || entries.is_none() || digests.is_none() || receipts.is_none();
   // The first entry without a sidecar row settles the verdict: a
   // complete file is scanned once, read-only, and a file needing the
   // upgrade never scans past its first gap.
@@ -1536,6 +1530,77 @@ mod followup_tests {
         .unwrap_or_else(|| panic!("the entry {:?} must survive the backfill", key));
       assert_eq!(stored.as_bytes(), value);
     }
+  }
+
+  #[tokio::test]
+  async fn missing_revision_after_commit_fails_open_without_resetting_the_generation() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("store.redb");
+    let factory = RedbStoreFactory::new(path.clone());
+    let storage: Arc<dyn Storage> = factory
+      .open(StoreRequirements::metadata())
+      .await
+      .unwrap()
+      .into();
+    let transaction = put(&storage, 66, b"first", b"committed").await;
+    assert!(matches!(
+      storage.commit(transaction).await.unwrap(),
+      CommitOutcome::Committed(_)
+    ));
+    drop(storage);
+
+    // First lose only the revision. Even without the digest table, a
+    // surviving receipt still rules out a fresh generation zero.
+    for pre_digest in [false, true] {
+      {
+        let database = redb::Database::open(&path).unwrap();
+        let write = database.begin_write().unwrap();
+        if pre_digest {
+          assert!(write.delete_table(DIGESTS_TABLE).unwrap());
+        } else {
+          let mut meta = write.open_table(super::META_TABLE).unwrap();
+          assert!(
+            meta
+              .remove(super::REVISION_META_KEY.as_bytes())
+              .unwrap()
+              .is_some()
+          );
+        }
+        write.commit().unwrap();
+        let snapshot = database.begin_read().unwrap();
+        assert_eq!(
+          super::snapshot_revision(&snapshot).unwrap_err().kind(),
+          ErrorKind::StorageCorrupt
+        );
+      }
+      let error = factory
+        .open(StoreRequirements::metadata())
+        .await
+        .unwrap_err();
+      assert_eq!(error.kind(), ErrorKind::StorageCorrupt);
+      assert_eq!(error.context(), "storage open");
+      assert_eq!(factory.open_write_transactions(), 1);
+    }
+  }
+
+  #[tokio::test]
+  async fn missing_revision_in_an_initialized_empty_store_fails_open() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("store.redb");
+    let factory = RedbStoreFactory::new(path.clone());
+    factory.open(StoreRequirements::metadata()).await.unwrap();
+    {
+      let database = redb::Database::open(&path).unwrap();
+      let write = database.begin_write().unwrap();
+      assert!(write.delete_table(super::META_TABLE).unwrap());
+      write.commit().unwrap();
+    }
+    let error = factory
+      .open(StoreRequirements::metadata())
+      .await
+      .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::StorageCorrupt);
+    assert_eq!(factory.open_write_transactions(), 1);
   }
 
   /// Reopening a fully initialized store takes no write transaction: the
