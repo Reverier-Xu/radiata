@@ -2151,6 +2151,27 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn cadence_reaches_the_tail_when_the_first_peers_become_due_again() {
+    let context = context_with_bindings(&[]).await;
+    let shared = plane_shared(&context).await;
+    let mut plane = shared.lock().unwrap();
+    // The first window becomes due again with one peer still unserved.
+    let windows = super::DETECTION_CADENCE_TICKS as usize + 1;
+    let count = windows * super::ROOT_EXCHANGE_WINDOW + 1;
+    for index in 0..count {
+      let mut state = super::PeerState::fresh();
+      state.primed = true;
+      state.ticks_since_exchange = super::DETECTION_CADENCE_TICKS;
+      plane.peers.insert(node(index as u64 + 1), state);
+    }
+    let served: std::collections::BTreeSet<_> = (0..=windows)
+      .flat_map(|_| super::cadence_window(&mut plane))
+      .filter_map(|(peer, message)| matches!(message, Message::Root { .. }).then_some(peer))
+      .collect();
+    assert_eq!(served.len(), count);
+  }
+
+  #[tokio::test]
   async fn held_roots_are_bounded_at_prime_and_cadence_and_release_one_round_at_a_time() {
     let context = context_with_bindings(&[101, 102]).await;
     let shared = plane_shared(&context).await;

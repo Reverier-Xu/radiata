@@ -292,22 +292,16 @@ pub(crate) async fn delivered_within_bound(
 /// cursor evidence (a pull-based repair).
 pub(crate) const SEND_ACK_WAIT: Duration = Duration::from_secs(5);
 
-/// The fair rotation window over one canonical peer list: at most `cap`
-/// peers starting immediately after `after` (wrapping), so consecutive
-/// rounds cover the whole list without starving any peer. `after` is the
-/// previous window's last peer; an unknown or absent continuation point
-/// restarts from the front, so membership churn only re-orders
-/// coverage. Returns the window and its last peer as the next
-/// continuation point.
+/// Take at most `cap` peers in ascending ID order, wrapping at the end.
+/// Resume strictly after the last ID even when that peer is no longer
+/// due: restarting at the front would starve the tail of a busy list.
 pub(crate) fn rotation_window<'a>(
   peers: &'a [NodeId], after: Option<&NodeId>, cap: usize,
 ) -> (Vec<&'a NodeId>, Option<&'a NodeId>) {
   if peers.is_empty() || cap == 0 {
     return (Vec::new(), None);
   }
-  let start = after
-    .and_then(|last| peers.iter().position(|peer| peer == last))
-    .map_or(0, |index| (index + 1) % peers.len());
+  let start = after.map_or(0, |last| peers.partition_point(|peer| peer <= last));
   let take = cap.min(peers.len());
   let window: Vec<&NodeId> = (0..take)
     .map(|offset| &peers[(start + offset) % peers.len()])
@@ -380,8 +374,7 @@ mod tests {
     assert_eq!(wrapped.len(), peers.len());
     assert_eq!(wrapped[0].as_str(), peers[0].as_str());
 
-    // An unknown continuation point restarts from the front; an empty
-    // list or a zero cap yields nothing.
+    // A continuation beyond the final peer wraps to the front.
     let unknown = crate::NodeId::parse("node-000000000000000000099").unwrap();
     let (restart, _) = rotation_window(&peers, Some(&unknown), 1);
     assert_eq!(restart[0].as_str(), peers[0].as_str());
