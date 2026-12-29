@@ -102,8 +102,8 @@
 //! # Bounds
 //!
 //! Every emitted message respects the wire constants (ranges and bounds
-//! <= 32 per message, rows <= 64 per message, each ROWS body kept under
-//! the 64 KiB envelope by a per-message byte budget). One drive returns
+//! <= 32 per message, rows <= 64 per message, oversized rows sent alone
+//! within the single-row wire budget). One drive returns
 //! at most [`MESSAGE_BUDGET_PER_DRIVE`] messages; surplus work waits in
 //! the outbound backlog and later drives drain it, so a malicious peer
 //! cannot make one drive unbounded. The backlog itself is bounded for
@@ -118,7 +118,7 @@
 //! (versions, tombstone markers), and the engine reconciles sets: key
 //! replacement and merge semantics live in the lane's row encoding. The
 //! row-size ceiling is likewise a lane-layer contract: one
-//! row must independently fit one ROWS message inside the 64 KiB wire
+//! row must independently fit one ROWS message inside the chunked sync
 //! envelope ([`super::wire::row_fits_message`]), enforced with a typed
 //! error at [`Engine::insert_row`]: a row that cannot cross a session
 //! never enters the index.
@@ -140,7 +140,7 @@
 //!
 //! ROWS carries its own minimal `[key, content]` row encoding, because
 //! the engine is lane-agnostic and knows no lane's row schema; the
-//! chunk discipline (32/64 KiB pump bounds) lives at the session layer
+//! chunk discipline lives at the session layer
 //! that carries the encoded bodies.
 
 use std::{collections::VecDeque, mem};
@@ -165,16 +165,16 @@ pub(crate) const FANOUT: u128 = 4;
 /// existing pump lanes use; surplus work waits in the backlog.
 pub(crate) const MESSAGE_BUDGET_PER_DRIVE: usize = 64;
 
-/// The row-byte budget of one ROWS message: headroom under the 64 KiB
-/// wire envelope for the CBOR framing of up to 64 rows.
+/// The batching target leaves headroom under the control-body ceiling
+/// for the framing of up to 64 rows. A larger row ships by itself.
 const ROW_BYTES_BUDGET: usize = 48 * 1_024;
 
 /// The ceiling on ROWS messages waiting in the engine's outbound
 /// backlog: row emission (NEED answers and direct pushes) stops packing
 /// once this many ROWS messages are queued, so a message flood bounds
 /// the engine's queued memory at `ROWS_BACKLOG_CEILING` messages of
-/// cloned local rows (<= `ROWS_BACKLOG_CEILING * ROW_BYTES_BUDGET` bytes
-/// absolutely; rows that do not exist locally cannot be cloned). The
+/// cloned local rows (each message bounded by
+/// [`super::wire::MAX_ROWS_BODY_BYTES`], including singletons). The
 /// dropped remainder is never lost state: the peer's fingerprints
 /// still mismatch and the next root exchange re-drives the transfer in
 /// a fresh batch. Sized at the pump lanes' 4 096-chunk drain discipline
@@ -1386,6 +1386,89 @@ mod tests {
     assert!(engine.drive(Drive::Drain).unwrap().is_empty());
   }
 
+  async fn round_trip_stored_descriptor(size: usize) {
+    use std::sync::Arc;
+
+    use crate::{
+      Endpoint, NodeId,
+      identity::testing::scripted_public_key,
+      membership::{NodeDescriptor, testing},
+      provider::StorageFactory,
+      reconcile::{plane::RECONCILE_SCHEMA, wire},
+      storage::contract::{ReferenceFactory, required_capabilities},
+      sync_common::{chunk_payload, decode_plain_sync_envelope, drain_body, encode_sync_envelope},
+    };
+
+    let node = NodeId::parse(&format!("node-{:021}", 1)).unwrap();
+    // Keep every endpoint in the same CBOR header class.
+    let make = |extra: usize| {
+      let endpoints = (0..1_024)
+        .map(|i| {
+          let host = "x".repeat(30 + extra / 1_024 + usize::from(i < extra % 1_024));
+          Endpoint::parse(&format!("wss://n{i:04}.{host}.example:9000")).unwrap()
+        })
+        .collect();
+      NodeDescriptor::new(node.clone(), scripted_public_key(1), endpoints, 1, 1)
+    };
+    let descriptor = make(size - make(0).encode().unwrap().len());
+    let factory: Arc<dyn StorageFactory> = Arc::new(ReferenceFactory::new(required_capabilities()));
+    testing::store_descriptor(&factory, &descriptor)
+      .await
+      .unwrap();
+    let stored = testing::read_descriptor(&factory, &node)
+      .await
+      .unwrap()
+      .unwrap();
+    let content = stored.encode().unwrap();
+    assert_eq!(content.len(), size);
+
+    let lane = LaneId::Descriptors;
+    let mut engine = Engine::new(lane);
+    let key = node.as_str().as_bytes();
+    engine.insert_row(key, &content).unwrap();
+    let answer = engine
+      .drive(Drive::Message(Message::Need {
+        lane,
+        bounds: vec![DigestRange {
+          start: 0,
+          end: u64::MAX,
+        }],
+      }))
+      .unwrap();
+    let rows = answer
+      .iter()
+      .find(|message| matches!(message, Message::Rows { .. }))
+      .unwrap();
+    let body = wire::encode(rows).unwrap();
+    let encoded = encode_sync_envelope(RECONCILE_SCHEMA, None, body.into()).unwrap();
+    let chunks = futures_util::stream::iter(chunk_payload(&encoded).map(Ok));
+    let received = drain_body(std::pin::pin!(chunks), "descriptor sync")
+      .await
+      .unwrap();
+    let payload =
+      decode_plain_sync_envelope(&received, RECONCILE_SCHEMA, "canonical", "schema").unwrap();
+    assert_eq!(
+      wire::decode(&payload).unwrap(),
+      Message::Rows {
+        lane,
+        rows: vec![Row {
+          key: key.to_vec(),
+          content,
+        }],
+      }
+    );
+  }
+
+  #[tokio::test]
+  async fn reconcile_descriptor_fitting_old_rows_body_crosses_the_outer_envelope() {
+    round_trip_stored_descriptor(65_490).await;
+  }
+
+  #[tokio::test]
+  async fn reconcile_descriptor_at_the_storage_limit_crosses_the_outer_envelope() {
+    round_trip_stored_descriptor(crate::protocol::MAX_BODY_BYTES).await;
+  }
+
   /// The row-size ceiling is exactly the single-row ROWS fit, checked
   /// at the local-write boundary: a row at the byte boundary enters
   /// the index, one byte more is a typed error, and the gap band (rows
@@ -1393,23 +1476,37 @@ mod tests {
   /// is rejected by the gate.
   #[test]
   fn reconcile_row_size_ceiling_is_enforced_at_the_write_boundary() {
+    use crate::reconcile::wire::{MAX_ROWS_BODY_BYTES, row_fits_message};
+
     let mut engine = Engine::new(LaneId::Descriptors);
-    // 23-byte key (1-byte header), content below 64 KiB (3-byte
-    // header): 5 + 1 + 23 + 3 + 65_504 = 65_536 exactly.
-    let key = vec![0x41u8; 23];
-    let fitting = vec![0x42u8; 65_504];
-    assert!(engine.insert_row(&key, &fitting).is_ok());
-    let one_over = vec![0x43u8; 65_505];
-    let error = engine.insert_row(&key, &one_over).unwrap_err();
+    let key = [0x41; 23];
+    let fitting = (0..=MAX_ROWS_BODY_BYTES)
+      .rev()
+      .find(|&len| row_fits_message(key.len(), len))
+      .unwrap();
+    let mut content = vec![0x42; fitting];
+    engine.insert_row(&key, &content).unwrap();
+    content.push(0x43);
+    // The digest still fits: only the ROWS gate can reject this row.
+    assert!(item_digest(&key, &content).is_ok());
+    let error = engine.insert_row(&key, &content).unwrap_err();
     assert_eq!(error.kind(), crate::ErrorKind::InvalidInput);
-    // The gap band: the digest preimage (7-byte overhead) still fits,
-    // so only the row-size gate can reject it.
-    let gap = vec![0x44u8; 65_507];
-    assert!(item_digest(&key, &gap).is_ok());
-    let error = engine.insert_row(&key, &gap).unwrap_err();
-    assert_eq!(error.kind(), crate::ErrorKind::InvalidInput);
-    // Only the boundary row is held.
     assert_eq!(engine.len(), 1);
+  }
+
+  #[test]
+  fn reconcile_rows_above_the_batch_target_ship_individually() {
+    use crate::{protocol::MAX_BODY_BYTES, reconcile::wire};
+
+    let mut engine = Engine::new(LaneId::Descriptors);
+    for key in [1, 2] {
+      engine.insert_row(&[key], &vec![0; MAX_BODY_BYTES]).unwrap();
+    }
+    assert_eq!(engine.push_rows(0, u64::MAX, true), 2);
+    for message in engine.backlog {
+      assert!(matches!(&message, Message::Rows { rows, .. } if rows.len() == 1));
+      assert!(wire::encode(&message).is_ok());
+    }
   }
 
   /// The duplicate-NEED merge: while an answer is still pending in

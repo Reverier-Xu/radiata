@@ -19,18 +19,15 @@
 use minicbor::{Decode, Encode, bytes::ByteVec};
 use sha2::{Digest as ShaDigest, Sha256};
 
+use super::wire::MAX_ROWS_BODY_BYTES;
 use crate::{
   Result,
-  protocol::{CborLimits, MAX_BODY_BYTES, encode_canonical},
+  protocol::{CborLimits, encode_canonical},
 };
 
-/// The canonical preimage budget: a backstop at the control-plane body
-/// ceiling. The binding constraint is tighter: one row must independently
-/// fit one ROWS message (`super::wire::row_fits_message`), which the
-/// engine enforces with a typed error at the local-write boundary, so any
-/// row that reaches this budget's limit was already rejected before
-/// hashing mattered.
-const PREIMAGE_LIMITS: CborLimits = CborLimits::new(4, 4, MAX_BODY_BYTES);
+/// The canonical pair is strictly smaller than the ROWS body carrying it,
+/// so the same byte ceiling admits every row the engine can send.
+const PREIMAGE_LIMITS: CborLimits = CborLimits::new(4, 4, MAX_ROWS_BODY_BYTES);
 
 /// The digest preimage: exactly the canonical CBOR encoding of the
 /// two-element array `[key, content]`. Canonical form makes the
@@ -70,8 +67,7 @@ pub(crate) fn item_digest(key: &[u8], content: &[u8]) -> Result<u64> {
 mod tests {
   use sha2::Digest as _;
 
-  use super::item_digest;
-  use crate::protocol::MAX_BODY_BYTES;
+  use super::{MAX_ROWS_BODY_BYTES, item_digest};
 
   /// The preimage shape is pinned independently of the helper: the exact
   /// canonical bytes `0x82` followed by `bstr(key)` and `bstr(content)`,
@@ -109,7 +105,7 @@ mod tests {
   /// with a typed error before hashing.
   #[test]
   fn reconcile_digest_rejects_preimages_over_the_body_budget() {
-    let oversize = vec![0u8; MAX_BODY_BYTES];
+    let oversize = vec![0u8; MAX_ROWS_BODY_BYTES];
     assert!(item_digest(&oversize, b"").is_err());
   }
 }

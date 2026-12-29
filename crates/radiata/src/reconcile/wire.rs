@@ -32,6 +32,7 @@ use crate::{
   },
   protocol::{CborLimits, MAX_BODY_BYTES, decode_canonical_strict, encode_canonical},
   storage::RowEnvelope,
+  sync_common::MAX_SYNC_BYTES,
 };
 
 /// The maximum fingerprint-range entries one HINT or OFFER message, and
@@ -40,16 +41,18 @@ use crate::{
 /// negotiation message never exceeds the hint budget.
 pub(crate) const MAX_RANGES_PER_MESSAGE: usize = 32;
 
-/// The maximum row entries one ROWS message may carry: a constant
-/// per-message ceiling (64 rows) that, with the engine's per-message
-/// byte budget, keeps every ROWS body far inside the 64 KiB control
-/// envelope. Over-bound shapes fail closed on both directions.
+/// The maximum row entries one ROWS or eager HINT may carry.
+/// Over-bound shapes fail closed in both directions.
 pub(crate) const MAX_ROWS_PER_MESSAGE: usize = 64;
 
-/// The CBOR budget of every reconcile message body: shared control-plane
-/// body ceiling, shallow fixed-shape nesting, and item counts far below
-/// the collection bound (the shape checks below are the real limits).
+/// Normal messages and multi-row batches retain the control-body ceiling.
 pub(crate) const RECONCILE_CBOR_LIMITS: CborLimits = CborLimits::new(8, 1_024, MAX_BODY_BYTES);
+
+/// A single row may carry a full control-sized record plus key and CBOR
+/// framing. Reserve half the stream for the outer envelope rather than
+/// coupling the inner limit to the encoded schema or byte-string header.
+pub(super) const MAX_ROWS_BODY_BYTES: usize = MAX_SYNC_BYTES / 2;
+const ROWS_CBOR_LIMITS: CborLimits = CborLimits::new(8, 1_024, MAX_ROWS_BODY_BYTES);
 
 /// The message-kind code of `ROOT`.
 pub(crate) const KIND_ROOT: u8 = 1;
@@ -455,6 +458,7 @@ pub(crate) fn encode(message: &Message) -> Result<Vec<u8>> {
       )
     }
     Message::Rows { lane: _, rows } => {
+      let limits = rows_limits(rows.len());
       let rows = rows_to_wire(rows)?;
       encode_canonical(
         &RowsWire {
@@ -462,7 +466,7 @@ pub(crate) fn encode(message: &Message) -> Result<Vec<u8>> {
           lane: code,
           rows,
         },
-        RECONCILE_CBOR_LIMITS,
+        limits,
       )
     }
     Message::Done {
@@ -525,20 +529,13 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Message> {
     }
     KIND_ROWS => {
       let wire: RowsWire =
-        decode_canonical_strict(bytes, RECONCILE_CBOR_LIMITS, "reconcile rows canonical")?;
-      if wire.rows.len() > MAX_ROWS_PER_MESSAGE {
-        return Err(Error::invalid_input("reconcile rows bound"));
+        decode_canonical_strict(bytes, ROWS_CBOR_LIMITS, "reconcile rows canonical")?;
+      if bytes.len() > rows_limits(wire.rows.len()).max_body_len() {
+        return Err(Error::invalid_input("reconcile rows size"));
       }
       Ok(Message::Rows {
         lane: lane_from(wire.lane)?,
-        rows: wire
-          .rows
-          .into_iter()
-          .map(|row| Row {
-            key: row.key.to_vec(),
-            content: row.content.to_vec(),
-          })
-          .collect(),
+        rows: rows_from_wire(wire.rows)?,
       })
     }
     KIND_DONE => {
@@ -686,39 +683,31 @@ fn check_bounds(bounds: &[DigestRange]) -> Result<()> {
   Ok(())
 }
 
-/// The exact encoded length of one ROWS message carrying the single
-/// row `(key_len, content_len)`: five fixed header bytes (the message
-/// array, kind, lane, one-entry rows array, the row array) plus the
-/// two byte-string headers.
-fn single_row_message_len(key_len: usize, content_len: usize) -> usize {
-  5 + bstr_header_len(key_len) + key_len + bstr_header_len(content_len) + content_len
-}
-
-/// The canonical CBOR byte-string header length for a payload of
-/// `len` bytes (shortest-argument form).
-fn bstr_header_len(len: usize) -> usize {
-  if len < 24 {
-    1
-  } else if len < 0x100 {
-    2
-  } else if len < 0x1_0000 {
-    3
-  } else if len < 0x1_0000_0000 {
-    5
+/// Only a row sent on its own needs the extra framing headroom.
+fn rows_limits(count: usize) -> CborLimits {
+  if count == 1 {
+    ROWS_CBOR_LIMITS
   } else {
-    9
+    RECONCILE_CBOR_LIMITS
   }
 }
 
-/// The plane's row-size contract: one row must independently fit one
-/// ROWS message body inside the wire envelope ([`MAX_BODY_BYTES`]).
-/// This is the tightest row-size constraint there is: the digest
-/// preimage and every piggybacked framing of the same row are strictly
-/// smaller, so the engine enforces exactly this at the local-write
-/// boundary: a row that cannot ride one ROWS message alone can never
-/// cross a session.
+/// The exact encoded length of one ROWS message carrying the single
+/// row `(key_len, content_len)`: five fixed header bytes (the message
+/// array, kind, lane, one-entry rows array, the row array) plus the
+/// two byte strings. A CBOR byte-string header has the same width as
+/// its length encoded as an unsigned integer.
+fn single_row_message_len(key_len: usize, content_len: usize) -> usize {
+  5 + minicbor::len(key_len) + key_len + minicbor::len(content_len) + content_len
+}
+
+/// The engine admits only rows that fit an independent ROWS body. The
+/// digest preimage is smaller, and the stream reserves separate space for
+/// the plain sync envelope. Large rows never ride an eager HINT.
 pub(crate) fn row_fits_message(key_len: usize, content_len: usize) -> bool {
-  single_row_message_len(key_len, content_len) <= MAX_BODY_BYTES
+  key_len <= MAX_ROWS_BODY_BYTES
+    && content_len <= MAX_ROWS_BODY_BYTES
+    && single_row_message_len(key_len, content_len) <= MAX_ROWS_BODY_BYTES
 }
 
 #[cfg(test)]
@@ -1035,66 +1024,66 @@ mod tests {
     );
   }
 
-  /// The row-size contract is exact to the byte: `row_fits_message`
-  /// agrees with the actual encoder at the envelope boundary (a row
-  /// that fits is a single-row ROWS body of exactly
-  /// [`super::MAX_BODY_BYTES`] bytes; one byte more fails the encode).
+  /// Exercise both sides of the CBOR header-width transitions. The
+  /// largest admitted row must fill the real body exactly and still
+  /// round-trip through the session envelope; one byte more must fail.
   #[test]
   fn reconcile_wire_row_size_contract_matches_the_encoder_at_the_boundary() {
-    use super::{MAX_BODY_BYTES, row_fits_message};
-    // 23-byte key (1-byte header) + content below 64 KiB (3-byte
-    // header): the fit boundary is content = 65_504.
-    let key = vec![0x41u8; 23];
-    let fitting = vec![0x42u8; 65_504];
-    let one_over = vec![0x43u8; 65_505];
-    assert!(row_fits_message(key.len(), fitting.len()));
-    assert!(!row_fits_message(key.len(), one_over.len()));
-    let message = Message::Rows {
-      lane: LaneId::Descriptors,
-      rows: vec![Row {
-        key: key.clone(),
-        content: fitting,
-      }],
+    use super::{MAX_ROWS_BODY_BYTES, row_fits_message};
+    use crate::{
+      reconcile::plane::RECONCILE_SCHEMA,
+      sync_common::{decode_plain_sync_envelope, encode_sync_envelope},
     };
-    let bytes = encode(&message).unwrap();
-    assert_eq!(bytes.len(), MAX_BODY_BYTES);
-    let error = encode(&Message::Rows {
-      lane: LaneId::Descriptors,
-      rows: vec![Row {
-        key,
-        content: one_over,
-      }],
-    })
-    .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::InvalidInput);
-    // Header-size classes shift the boundary exactly as the arithmetic
-    // says: a 24-byte key needs one header byte more, so the largest
-    // fitting content shrinks by two (one for the key byte, one for the
-    // header byte).
-    let key24 = vec![0x41u8; 24];
-    let fitting24 = vec![0x42u8; 65_502];
-    let one_over24 = vec![0x43u8; 65_503];
-    assert!(row_fits_message(key24.len(), fitting24.len()));
-    assert!(!row_fits_message(key24.len(), one_over24.len()));
-    let bytes = encode(&Message::Rows {
-      lane: LaneId::Descriptors,
-      rows: vec![Row {
-        key: key24.clone(),
-        content: fitting24,
-      }],
-    })
-    .unwrap();
-    assert_eq!(bytes.len(), MAX_BODY_BYTES);
-    assert!(
-      encode(&Message::Rows {
+
+    for key_len in [23, 24, 255, 256] {
+      let fitting = (0..=MAX_ROWS_BODY_BYTES)
+        .rev()
+        .find(|&len| row_fits_message(key_len, len))
+        .unwrap();
+      let make = |len| Message::Rows {
         lane: LaneId::Descriptors,
         rows: vec![Row {
-          key: key24,
-          content: one_over24
+          key: vec![0x41; key_len],
+          content: vec![0x42; len],
         }],
+      };
+      let message = make(fitting);
+      let bytes = encode(&message).unwrap();
+      assert_eq!(bytes.len(), MAX_ROWS_BODY_BYTES);
+      let encoded = encode_sync_envelope(RECONCILE_SCHEMA, None, bytes.into()).unwrap();
+      let payload =
+        decode_plain_sync_envelope(&encoded, RECONCILE_SCHEMA, "canonical", "schema").unwrap();
+      assert_eq!(decode(&payload).unwrap(), message);
+      assert!(!row_fits_message(key_len, fitting + 1));
+      assert_eq!(
+        encode(&make(fitting + 1)).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+      );
+    }
+  }
+
+  #[test]
+  fn reconcile_wire_only_single_rows_can_exceed_the_control_budget() {
+    use super::{MAX_BODY_BYTES, MAX_ROWS_BODY_BYTES, RowsWire, rows_to_wire};
+
+    let lane = LaneId::Resources;
+    for (count, content_len) in [(1, MAX_ROWS_BODY_BYTES), (2, MAX_BODY_BYTES / 2)] {
+      let rows = vec![
+        Row {
+          key: vec![1],
+          content: vec![0; content_len],
+        };
+        count
+      ];
+      let bytes = minicbor::to_vec(RowsWire {
+        kind: KIND_ROWS,
+        lane: lane.code(),
+        rows: rows_to_wire(&rows).unwrap(),
       })
-      .is_err()
-    );
+      .unwrap();
+      assert!(decode(&bytes).is_err());
+      assert!(encode(&Message::Rows { lane, rows }).is_err());
+    }
   }
 
   /// Inverted ranges and unknown lane codes fail closed even when the

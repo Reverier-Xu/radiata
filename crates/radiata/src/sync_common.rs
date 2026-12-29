@@ -17,7 +17,7 @@ use crate::{
   packet::{
     BodyStream, MAX_CHUNK_BYTES, OutboundRequest, RoutedAckOutcome, StaticBody, StreamMetadata,
   },
-  protocol::{CONTROL_CBOR_LIMITS, decode_canonical_strict, encode_canonical},
+  protocol::{CONTROL_CBOR_LIMITS, CborLimits, decode_canonical_strict, encode_canonical},
   routing::outbound,
   runtime::RuntimeClient,
   session::{
@@ -52,11 +52,9 @@ pub(crate) async fn drain_body(
   Ok(bytes)
 }
 
-/// Splits one encoded payload into pump-legal chunks: each chunk stays
-/// within the packet chunk bound, so the pump forwards a payload between
-/// the 32 KiB chunk bound and the 64 KiB control-page bound (the
-/// size-ladder note in `crate::paging`). The receiver's [`drain_body`]
-/// reassembles the chunk stream into one body.
+/// Splits one encoded payload into pump-legal chunks. The receiver's
+/// [`drain_body`] reassembles the chunk stream into one bounded body,
+/// even for a reconcile envelope larger than a control page.
 pub(crate) fn chunk_payload(encoded: &[u8]) -> impl Iterator<Item = Arc<[u8]>> + '_ {
   encoded.chunks(MAX_CHUNK_BYTES).map(Arc::from)
 }
@@ -73,6 +71,11 @@ struct KindedSyncEnvelopeWire {
   payload: ByteVec,
 }
 
+/// Reconciliation carries a complete record plus row and schema framing
+/// over a chunked stream, not a single control frame. Kinded membership
+/// pages retain their control-body budget.
+const PLAIN_SYNC_LIMITS: CborLimits = CborLimits::new(16, 1_024, MAX_SYNC_BYTES);
+
 /// The plain sync payload envelope: `[schema, payload]`.
 #[derive(Encode, Decode)]
 #[cbor(array)]
@@ -84,7 +87,7 @@ struct PlainSyncEnvelopeWire {
 }
 
 /// Encodes one sync payload under the lane's schema into the canonical
-/// control-body envelope. `Some(kind)` wraps the payload in the kinded
+/// sync envelope. `Some(kind)` wraps the payload in the kinded
 /// three-field envelope, `None` in the plain two-field envelope; both
 /// byte shapes are frozen wire invariants and must never change.
 pub(crate) fn encode_sync_envelope(
@@ -104,7 +107,7 @@ pub(crate) fn encode_sync_envelope(
         schema: schema.to_owned(),
         payload,
       },
-      CONTROL_CBOR_LIMITS,
+      PLAIN_SYNC_LIMITS,
     ),
   }
 }
@@ -130,7 +133,7 @@ pub(crate) fn decode_plain_sync_envelope(
   bytes: &[u8], schema: &str, canonical_context: &'static str, schema_context: &'static str,
 ) -> Result<ByteVec> {
   let wire: PlainSyncEnvelopeWire =
-    decode_canonical_strict(bytes, CONTROL_CBOR_LIMITS, canonical_context)?;
+    decode_canonical_strict(bytes, PLAIN_SYNC_LIMITS, canonical_context)?;
   if wire.schema != schema {
     return Err(Error::invalid_input(schema_context));
   }
@@ -409,6 +412,30 @@ mod tests {
       )
       .is_err()
     );
+  }
+
+  #[test]
+  fn only_plain_envelopes_use_the_chunked_stream_budget() {
+    use crate::protocol::MAX_BODY_BYTES;
+
+    let payload = ByteVec::from(vec![0; MAX_BODY_BYTES]);
+    assert!(encode_sync_envelope(TEST_SCHEMA, Some(7), payload.clone()).is_err());
+    let kinded = minicbor::to_vec(super::KindedSyncEnvelopeWire {
+      schema: TEST_SCHEMA.to_owned(),
+      kind: 7,
+      payload,
+    })
+    .unwrap();
+    assert!(decode_kinded_sync_envelope(&kinded, TEST_SCHEMA, "canonical", "schema").is_err());
+
+    let oversized = ByteVec::from(vec![0; super::MAX_SYNC_BYTES]);
+    assert!(encode_sync_envelope(TEST_SCHEMA, None, oversized.clone()).is_err());
+    let plain = minicbor::to_vec(super::PlainSyncEnvelopeWire {
+      schema: TEST_SCHEMA.to_owned(),
+      payload: oversized,
+    })
+    .unwrap();
+    assert!(decode_plain_sync_envelope(&plain, TEST_SCHEMA, "canonical", "schema").is_err());
   }
 
   /// The bounded delivery verdict: a resolved admission is true, and a
