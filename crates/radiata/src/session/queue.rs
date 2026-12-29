@@ -4,12 +4,9 @@
 //! is never partially enqueued, and the receiving half releases each
 //! reservation as a frame drains.
 
-use std::{
-  sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
-  },
-  time::Duration,
+use std::sync::{
+  Arc, Mutex,
+  atomic::{AtomicUsize, Ordering},
 };
 
 use tokio::sync::mpsc;
@@ -47,8 +44,7 @@ pub(super) struct QueueState {
   count: AtomicUsize,
   bytes: AtomicUsize,
   admit: Mutex<()>,
-  /// Signalled by [`BoundedReceiver::recv`] after every reservation
-  /// release, so waiting relays wake on progress.
+  /// Signalled after a drain or an uncommitted reservation's rollback.
   released: tokio::sync::Notify,
   /// Soak diagnostic: admissions granted and removals (drains
   /// plus error-path releases). reserved - removed = frames sitting in
@@ -62,17 +58,13 @@ impl QueueState {
     self.count.fetch_sub(1, Ordering::Relaxed);
     self.bytes.fetch_sub(bytes, Ordering::Relaxed);
     self.audit_removed.fetch_add(1, Ordering::Relaxed);
-    self.released.notify_one();
+    // The oldest waiter may need more bytes than were just released.
+    self.released.notify_waiters();
   }
 }
 
 /// The admission overhead of one queued frame beyond its body bytes.
 const FRAME_OVERHEAD: usize = 16;
-
-/// Upper bound on one wait for a queue release when the receiver is gone
-/// or silent; each wake re-checks capacity and closure, so this bounds
-/// staleness without busy-spinning.
-const WAIT_BACKSTOP: Duration = Duration::from_millis(50);
 
 /// A held admission reservation: releases the queue accounting on drop
 /// unless [`Self::commit`] transfers it to the channel, so a send
@@ -259,8 +251,8 @@ impl BoundedSender {
   /// The forwarding variant: waits for downstream capacity, so a slow
   /// destination stops the relay's reads until it progresses. Order is
   /// preserved by the FIFO queue.
-  /// Wakeups come from [`BoundedReceiver::recv`] releases; the bounded
-  /// backstop covers a closed queue that will never release again.
+  /// Waiters retry admission on any reservation release and stop on
+  /// receiver closure, even if all reservations are still unpublished.
   /// A frame whose encoded size alone exceeds the byte bound can never be
   /// admitted, so it is rejected immediately with the dedicated
   /// frame-too-large kind: a permanent rejection, never backpressure.
@@ -280,26 +272,23 @@ impl BoundedSender {
       warn!(kind = ?frame.kind, bytes, "oversized frame exceeds session queue byte bound");
       return Err(Error::frame_too_large("session queue"));
     }
-    loop {
-      match self.reserve(&frame)? {
-        Some(reserved) => {
-          return Ok(PreparedFrame {
-            channel: &self.inner,
-            frame,
-            reserved,
-          });
-        }
-        None => {
-          if self.inner.is_closed() {
-            return Err(Error::shutting_down("session queue"));
-          }
-          tokio::select! {
-            _ = self.state.released.notified() => {}
-            _ = tokio::time::sleep(WAIT_BACKSTOP) => {}
-          }
-        }
+    while !self.inner.is_closed() {
+      // A Notified created before the check observes notify_waiters even
+      // if the release races with our first poll after failed admission.
+      let released = self.state.released.notified();
+      if let Some(reserved) = self.reserve(&frame)? {
+        return Ok(PreparedFrame {
+          channel: &self.inner,
+          frame,
+          reserved,
+        });
+      }
+      tokio::select! {
+        _ = released => {}
+        _ = self.closed() => break,
       }
     }
+    Err(Error::shutting_down("session queue"))
   }
 
   /// Reject saturation immediately; only await enqueue after admission.
@@ -369,6 +358,75 @@ mod queue_tests {
       kind: PacketKind::Chunk,
       body: vec![0_u8; bytes],
     }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn a_drain_wakes_a_fitting_ack_behind_a_larger_waiter() {
+    use crate::packet::wire::{AckFrame, encode_ack};
+
+    let ack = encode_ack(&AckFrame {
+      trace_id: TraceId::parse("trace-000000000000000000001").unwrap(),
+      status: AckStatus::Overloaded,
+      admitted_at_millis: 1_000,
+    })
+    .unwrap();
+    assert!(ack.len() <= 128);
+    let (sender, mut receiver) = queue(2, 2 * FRAME_OVERHEAD + 128 + 512);
+    assert!(sender.try_send(frame(128)));
+    assert!(sender.try_send(frame(512)));
+    let mut large = Box::pin(sender.send_waiting(frame(400)));
+    let mut small = Box::pin(sender.send_waiting(SessionFrame::new(PacketKind::Ack, ack)));
+    assert!(large.as_mut().now_or_never().is_none());
+    assert!(small.as_mut().now_or_never().is_none());
+
+    // One slot opens, but only the ACK fits the released byte budget.
+    receiver.recv().await.unwrap();
+    assert!(large.as_mut().now_or_never().is_none());
+    assert!(matches!(small.now_or_never(), Some(Ok(()))));
+    drop(large);
+    assert_eq!(receiver.recv().await.unwrap().body.len(), 512);
+    assert_eq!(receiver.recv().await.unwrap().kind, PacketKind::Ack);
+    assert_eq!(sender.audit_delta(), 0);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn rolling_back_a_prepared_frame_wakes_waiters_even_if_one_cancels() {
+    let (sender, mut receiver) = queue(1, 1_000);
+    let prepared = sender.prepare_send(frame(10)).await.unwrap();
+    let mut cancelled = Box::pin(sender.send_waiting(frame(20)));
+    let mut waiting = Box::pin(sender.send_waiting(frame(30)));
+    assert!(cancelled.as_mut().now_or_never().is_none());
+    assert!(waiting.as_mut().now_or_never().is_none());
+
+    drop(prepared);
+    drop(cancelled);
+    assert!(matches!(waiting.now_or_never(), Some(Ok(()))));
+    assert_eq!(sender.audit_delta(), 1);
+    assert_eq!(receiver.recv().await.unwrap().body.len(), 30);
+    assert_eq!(sender.audit_delta(), 0);
+    assert_eq!(sender.queued_bytes(), 0);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn closing_without_a_drain_wakes_a_waiter_behind_a_prepared_frame() {
+    let (sender, receiver) = queue(1, 1_000);
+    let prepared = sender.prepare_send(frame(10)).await.unwrap();
+    let mut waiting = Box::pin(sender.send_waiting(frame(10)));
+    assert!(waiting.as_mut().now_or_never().is_none());
+
+    drop(receiver);
+    assert!(matches!(
+      waiting.now_or_never(),
+      Some(Err(error)) if error.kind() == ErrorKind::ShuttingDown
+    ));
+    assert_eq!(sender.audit_delta(), 1);
+    drop(prepared);
+    assert!(matches!(
+      sender.prepare_send(frame(10)).await,
+      Err(error) if error.kind() == ErrorKind::ShuttingDown
+    ));
+    assert_eq!(sender.audit_delta(), 0);
+    assert_eq!(sender.queued_bytes(), 0);
   }
 
   #[tokio::test]

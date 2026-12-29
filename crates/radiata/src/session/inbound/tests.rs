@@ -1259,9 +1259,16 @@ mod slow_consumer_tests {
 
     // A permanently stalled writer still terminates the session.
     assert!(handle_open(&first.body, &grant, &context, &frames, &mut incoming).await);
+    let deadline = context.routing.relay_hop_deadline();
     let started = tokio::time::Instant::now();
-    assert!(!handle_open(&second.body, &grant, &context, &frames, &mut incoming).await);
-    assert!(started.elapsed() >= context.routing.relay_hop_deadline());
+    let stalled = handle_open(&second.body, &grant, &context, &frames, &mut incoming);
+    // Allow one timer tick of rounding on the paused clock.
+    assert!(
+      !tokio::time::timeout(deadline + Duration::from_millis(1), stalled)
+        .await
+        .unwrap()
+    );
+    assert!(started.elapsed() >= deadline);
   }
 
   #[tokio::test]
