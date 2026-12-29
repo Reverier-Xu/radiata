@@ -11,7 +11,7 @@ use super::{DESCRIPTOR_RECORD_VERSION, DescriptorWire, NODE_DESCRIPTOR_SCHEMA, N
 pub(crate) use crate::paging::PAGE_MAX_ITEMS as MAX_PAGE_DESCRIPTORS;
 use crate::{
   Error, LabelKey, LabelSet, LabelValue, NodeId, Result,
-  protocol::{CONTROL_CBOR_LIMITS, decode_canonical_strict},
+  protocol::{CONTROL_CBOR_LIMITS, check_record_header, decode_canonical_strict},
 };
 
 /// Decodes one stored descriptor row: the row envelope's payload element
@@ -29,26 +29,14 @@ pub(crate) fn decode_stored_row(bytes: &[u8]) -> Result<NodeDescriptor> {
 /// that delivered them, so decoding checks only schema, version, and
 /// canonical wire rules. Only record version 2 carries the required shape.
 pub(crate) fn decode_descriptor(bytes: &[u8]) -> Result<NodeDescriptor> {
+  check_record_header(
+    bytes,
+    NODE_DESCRIPTOR_SCHEMA,
+    DESCRIPTOR_RECORD_VERSION,
+    "node descriptor schema",
+  )?;
   let wire: DescriptorWire =
-    decode_canonical_strict(bytes, CONTROL_CBOR_LIMITS, "node descriptor canonical").map_err(
-      |error| {
-        // Other versions can have a different shape. Inspect only the
-        // header on failure so a stored version mismatch is never healed
-        // as corruption. This path cannot accept a record.
-        let mut header = minicbor::Decoder::new(bytes);
-        if matches!(header.array(), Ok(Some(2..)))
-          && let Ok(schema) = header.str()
-          && let Ok(version) = header.u64()
-          && (schema != NODE_DESCRIPTOR_SCHEMA || version != u64::from(DESCRIPTOR_RECORD_VERSION))
-        {
-          return Error::unsupported_schema("node descriptor schema");
-        }
-        error
-      },
-    )?;
-  if wire.schema != NODE_DESCRIPTOR_SCHEMA || wire.record_version != DESCRIPTOR_RECORD_VERSION {
-    return Err(Error::unsupported_schema("node descriptor schema"));
-  }
+    decode_canonical_strict(bytes, CONTROL_CBOR_LIMITS, "node descriptor canonical")?;
   if wire.version != 1 {
     return Err(Error::unsupported_schema("node descriptor version"));
   }

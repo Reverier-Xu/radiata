@@ -518,34 +518,56 @@ mod tests {
     let mut unknown_version: ResourceRecordWire = minicbor::decode(&bytes).unwrap();
     unknown_version.record_version += 1;
 
-    for wire in [unknown_schema, unknown_version] {
+    let payloads = |wire: ResourceRecordWire| {
+      let original = encode_canonical(&wire, RECORD_LIMITS).unwrap();
+      // Extend the encoded array by one field without assuming its layout.
+      let mut decoder = minicbor::Decoder::new(&original);
+      let count = decoder.array().unwrap().unwrap();
+      let mut extended = Vec::new();
+      minicbor::Encoder::new(&mut extended)
+        .array(count + 1)
+        .unwrap();
+      extended.extend_from_slice(&original[decoder.position()..]);
+      minicbor::Encoder::new(&mut extended).u8(1).unwrap();
+      [original, extended]
+    };
+    for payload in [unknown_version, unknown_schema]
+      .into_iter()
+      .flat_map(payloads)
+    {
       let value = RowEnvelope::seal_versioned(
         &namespace,
         &key,
         super::register_row_version(&stored),
         stored.labels(),
-        Arc::from(encode_canonical(&wire, RECORD_LIMITS).unwrap()),
+        Arc::from(payload),
       )
       .unwrap();
-      inject_entry(
-        &reference,
-        (namespace.clone(), key.clone()),
-        value.as_bytes().to_vec(),
-      );
+      let inject = || {
+        inject_entry(
+          &reference,
+          (namespace.clone(), key.clone()),
+          value.as_bytes().to_vec(),
+        );
+      };
+      let unchanged = async || {
+        let snapshot = store.snapshot().await.unwrap();
+        snapshot.get(&namespace, &key).await.unwrap().unwrap() == value
+      };
 
+      inject();
       let read = read_record(&store, &name()).await.unwrap_err();
-      let put = commit_expected_record(&store, &SystemEntropy, &incoming, None)
-        .await
-        .unwrap_err();
-      let batch = super::commit_page_batch(&store, &SystemEntropy, std::iter::once(&incoming))
-        .await
-        .unwrap_err();
-      for error in [read, put, batch] {
-        assert_eq!(error.kind(), ErrorKind::UnsupportedSchema);
-      }
-      let snapshot = store.snapshot().await.unwrap();
-      let unchanged = snapshot.get(&namespace, &key).await.unwrap().unwrap();
-      assert_eq!(unchanged.as_bytes(), value.as_bytes());
+      let put = commit_expected_record(&store, &SystemEntropy, &incoming, None).await;
+      let after_put = unchanged().await;
+      inject();
+      let batch =
+        super::commit_page_batch(&store, &SystemEntropy, std::iter::once(&incoming)).await;
+      assert_eq!(
+        (read.kind(), after_put, unchanged().await),
+        (ErrorKind::UnsupportedSchema, true, true)
+      );
+      assert_eq!(put.unwrap_err().kind(), ErrorKind::UnsupportedSchema);
+      assert_eq!(batch.unwrap_err().kind(), ErrorKind::UnsupportedSchema);
       assert_eq!(store.register_epoch(), 0);
     }
   }

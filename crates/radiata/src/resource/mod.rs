@@ -32,7 +32,7 @@ use crate::{
   identity::signature::body_digest,
   label::validate_bounded_value,
   protocol::{
-    CborLimits, decode_canonical_strict, encode_canonical,
+    CborLimits, check_record_header, decode_canonical_strict, encode_canonical,
     tag::{CATEGORY_RESOURCES, fold_tag_domain},
   },
   task::output::{LabelWire, decode, decode_digest, decode_field, encode, label_entries},
@@ -765,11 +765,14 @@ impl ResourceRecord {
   /// any record whose stored digest does not match its decoded fields
   /// before the caller can compare or persist it.
   pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
+    check_record_header(
+      bytes,
+      RESOURCE_RECORD_SCHEMA,
+      RECORD_VERSION,
+      "resource record schema",
+    )?;
     let wire: ResourceRecordWire =
       decode_canonical_strict(bytes, RECORD_LIMITS, "resource record canonical")?;
-    if wire.schema != RESOURCE_RECORD_SCHEMA || wire.record_version != RECORD_VERSION {
-      return Err(Error::unsupported_schema("resource record schema"));
-    }
     let name = ResourceName::parse(&wire.name)?;
     let resource_type = LabelValue::parse(&wire.resource_type)?;
     let resource_uri = ResourceUri::parse(&wire.resource_uri)?;

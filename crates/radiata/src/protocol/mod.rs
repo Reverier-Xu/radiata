@@ -26,7 +26,7 @@ pub(crate) const MAX_BODY_BYTES: usize = 65_536;
 pub(crate) const CONTROL_CBOR_LIMITS: CborLimits = CborLimits::new(16, 1_024, MAX_BODY_BYTES);
 
 pub(crate) use cbor::{
-  CborLimits, StrictDecodeFailure, decode_canonical, decode_canonical_strict,
+  CborLimits, StrictDecodeFailure, check_record_header, decode_canonical, decode_canonical_strict,
   decode_canonical_strict_or, encode_canonical, validate_canonical,
 };
 pub(crate) use envelope::{PRELUDE_LEN, Prelude, check_frame, split_message};

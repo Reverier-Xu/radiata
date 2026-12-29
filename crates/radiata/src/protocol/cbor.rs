@@ -122,6 +122,25 @@ where
   Ok(value)
 }
 
+/// Check the `[schema, version, ...]` prefix before decoding the current
+/// layout. A different layout may not decode at all; callers that repair
+/// corrupt rows must still recognize an unsupported format. This is not
+/// a substitute for strict canonical decoding of the full record.
+pub(crate) fn check_record_header(
+  bytes: &[u8], schema: &str, version: u16, context: &'static str,
+) -> Result<()> {
+  let mut header = Decoder::new(bytes);
+  if !matches!(header.array(), Ok(Some(2..))) {
+    return Err(Error::invalid_input(context));
+  }
+  let found = header.str().map_err(|_| Error::invalid_input(context))?;
+  let revision = header.u64().map_err(|_| Error::invalid_input(context))?;
+  if found != schema || revision != u64::from(version) {
+    return Err(Error::unsupported_schema(context));
+  }
+  Ok(())
+}
+
 /// Decodes canonical CBOR and additionally rejects non-canonical
 /// encodings: the decoded value must re-encode to byte-identical input.
 /// Every persisted record and every authenticated-session payload decodes
