@@ -42,6 +42,7 @@ fn test_context(
     crate::runtime::RuntimeClient::routing_only(
       mpsc::channel(4).0,
       Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+      4,
     ),
     clock,
     entropy,

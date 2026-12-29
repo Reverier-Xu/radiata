@@ -1,6 +1,6 @@
 //! The outbound packet plane: the admission state that resolves one
-//! request's destination and first hop, records the route, and records
-//! bounded terminal route failures so asynchronous senders can observe
+//! request's destination and first hop, updates its reserved route, and
+//! records terminal route failures so asynchronous senders can observe
 //! them, all off the supervisor's control loop. A request whose resolved
 //! destination is the local node resolves to the pump's local delivery
 //! leg: the node admits it through the same body an inbound open uses and
@@ -13,15 +13,12 @@ use tracing::{debug, info};
 use super::supervisor::Supervisor;
 use crate::{
   Error, ErrorKind, ExtensionRegistry, NodeId, QualifiedTag, Result, RouteChanged, RouteHandle,
-  RouteNextHop, Selector, StreamTarget, TraceId,
+  RouteNextHop, RouteState, Selector, StreamTarget, TraceId,
   identity::{lifecycle::LocalIdentityContext, trust::store::peer_is_terminal},
   membership::store as membership_store,
   node::EventHub,
-  packet::{OutboundRequest, RouteRecord, observe::TARGET, validate_caller_path},
-  routing::{
-    PlannedRoute, RouteTable, StoreCandidateReader, insert_route, plan_of, record_terminal_failure,
-    resolve_plan,
-  },
+  packet::{OutboundRequest, observe::TARGET, validate_caller_path},
+  routing::{PlannedRoute, RouteTable, StoreCandidateReader, plan_of, resolve_plan, update_route},
   session::{
     DeliveryLeg, LocalLeg,
     stream::{SessionEntry, SessionPacketContext, SessionTable},
@@ -54,6 +51,15 @@ pub(super) struct PumpHandoff {
 struct PendingAdmission<'a> {
   admission: &'a PacketAdmission,
   request: Option<OutboundRequest>,
+}
+
+impl PendingAdmission<'_> {
+  fn take(&mut self) -> Result<OutboundRequest> {
+    self
+      .request
+      .take()
+      .ok_or_else(|| Error::internal("missing pending admission"))
+  }
 }
 
 impl Drop for PendingAdmission<'_> {
@@ -91,7 +97,6 @@ pub(super) struct PacketAdmission {
   sessions: SessionTable,
   local: NodeId,
   routes: RouteTable,
-  route_capacity: usize,
   events: Arc<EventHub>,
 }
 
@@ -104,23 +109,28 @@ impl PacketAdmission {
       sessions: supervisor.dependencies.sessions.clone(),
       local: supervisor.packet.local().clone(),
       routes: supervisor.dependencies.routes.clone(),
-      route_capacity: supervisor.route_capacity,
       events: Arc::clone(&supervisor.dependencies.events),
     }
   }
 
-  /// Resolves, validates, and records one outbound request off the
-  /// control loop. `Ok(Some(handoff))` means the route record landed
-  /// (record-before-pump) and the request is ready for the loop's pump;
-  /// `Ok(None)` means a terminal admission failure already recorded the
-  /// bounded route failure and rejected the request in place. `packet` is
-  /// the node-shared packet context the local delivery leg pumps through;
-  /// it is cloned into the leg, never held by this admission plane.
+  /// Resolves and validates one registered outbound request off the
+  /// control loop. `Ok(Some(handoff))` means the request is ready for the
+  /// loop's pump; `Ok(None)` means admission failed and the request was
+  /// rejected in place. `packet` is cloned into the local delivery leg,
+  /// never held by this admission plane.
   pub(super) async fn admit(
     &self, context: &Arc<LocalIdentityContext>, packet: &Arc<SessionPacketContext>,
-    mut request: OutboundRequest,
+    request: OutboundRequest,
   ) -> Result<Option<PumpHandoff>> {
     let trace_id = request.trace_id.clone();
+    let mut pending = PendingAdmission {
+      admission: self,
+      request: Some(request),
+    };
+    let request = pending
+      .request
+      .as_mut()
+      .ok_or_else(|| Error::internal("missing pending admission"))?;
     // A caller-named path is the stream's own routing decision: it is
     // validated here and then followed hop by hop.
     let caller_path = match &request.target {
@@ -149,20 +159,17 @@ impl PacketAdmission {
         // A failed selection records bounded terminal route metadata
         // only: identity and typed failure, never a body or a fabricated
         // selected node.
-        self.reject(request, error.kind());
+        self.reject(pending.take()?, error.kind());
         return Ok(None);
       }
     };
-    if let Err(error) = insert_route(
-      &self.routes,
-      self.route_capacity,
-      RouteRecord::new(trace_id.clone(), destination.clone()),
-    ) {
-      info!(target: TARGET, %trace_id, node = %self.local, role = "source", %destination,
-        stage = "terminal", phase = "route_record", result = "failed", bytes = 0,
-        error = ?error.kind(), "route registration rejected");
-      request.reject(error.kind());
-      return Err(error);
+    if update_route(&self.routes, &trace_id, |record| {
+      record.select(destination.clone());
+    })
+    .is_none()
+    {
+      pending.take()?.reject(ErrorKind::Internal);
+      return Err(Error::internal("missing pending route"));
     }
     // The stream's routing policy resolves here, before the node-level
     // route policy plans a path: an unregistered tag fails typed at
@@ -172,7 +179,7 @@ impl PacketAdmission {
       .routing()
       .routing_policy(request.routing_policy.tag())
     else {
-      self.reject(request, ErrorKind::InvalidInput);
+      self.reject(pending.take()?, ErrorKind::InvalidInput);
       return Ok(None);
     };
     self
@@ -189,16 +196,12 @@ impl PacketAdmission {
       debug!(destination = %destination, "routing packet to the local node");
       return Ok(Some(PumpHandoff {
         leg: DeliveryLeg::Local(LocalLeg::new(packet, trace_id.clone())),
-        request,
+        request: pending.take()?,
         route: None,
       }));
     }
     let max_hops = request.max_hops;
     let direct = request.routing_policy == crate::RoutingPolicy::DIRECT;
-    let mut pending = PendingAdmission {
-      admission: self,
-      request: Some(request),
-    };
     let selected = match caller_path {
       Some(path) => self
         .caller_route(context, &destination, &path, max_hops)
@@ -220,9 +223,7 @@ impl PacketAdmission {
     // errors and an unavailable hop follow the same rejection path.
     let resolved = selected
       .and_then(|(path, explore)| self.resolve_first_hop(&trace_id, &destination, path, explore));
-    let Some(request) = pending.request.take() else {
-      return Err(Error::internal("missing pending admission"));
-    };
+    let request = pending.take()?;
     match resolved {
       Ok((entry, route)) => Ok(Some(PumpHandoff {
         leg: DeliveryLeg::Session(entry),
@@ -328,12 +329,9 @@ impl PacketAdmission {
     self.reject(handoff.request, ErrorKind::Overloaded);
   }
 
-  /// Records one bounded terminal route failure for an outbound trace so
-  /// asynchronous senders can observe it through `GetRoute`: identity and
-  /// typed failure only, never a body or a fabricated selected node. An
-  /// already-tracked route keeps its real selected node: only the state
-  /// moves to the typed failure.
-  fn reject(&self, request: OutboundRequest, kind: ErrorKind) {
+  /// Fail the reserved route without fabricating a destination or
+  /// replacing an earlier failure.
+  pub(super) fn reject(&self, request: OutboundRequest, kind: ErrorKind) {
     let trace_id = &request.trace_id;
     let destination = match &request.target {
       StreamTarget::Exact(node)
@@ -342,15 +340,19 @@ impl PacketAdmission {
       } => Some(node.as_str()),
       StreamTarget::MatchingNodes(_) => None,
     };
-    record_terminal_failure(&self.routes, self.route_capacity, trace_id, kind);
+    let changed = update_route(&self.routes, trace_id, |record| {
+      record.update(RouteState::Failed(kind));
+    });
     info!(target: TARGET, %trace_id, node = %self.local, role = "source", destination,
       protocol = %request.protocol, stage = "terminal", phase = if destination.is_some() { "admission" } else { "selection" },
       result = "failed", bytes = 0, error = ?kind, "outbound admission rejected");
-    self
-      .events
-      .emit(RouteChanged::new(RouteHandle::from_trace_id(
-        trace_id.clone(),
-      )));
+    if changed.is_some() {
+      self
+        .events
+        .emit(RouteChanged::new(RouteHandle::from_trace_id(
+          trace_id.clone(),
+        )));
+    }
     request.reject(kind);
   }
 
@@ -442,21 +444,24 @@ mod tests {
   use super::*;
   use crate::{
     BoxFuture, CandidateNodeReader, DefaultLoadBalancer, LoadBalancingPolicy, NextHopView,
-    RouteState, RoutingPolicy,
+    RoutingPolicy,
     api::SystemEntropy,
     identity::{
       cleanup::{persist_cleanup_record, sign_cleanup_record},
       leave::{persist_leave_record, sign_leave_record},
       lifecycle::ensure_self_binding,
     },
-    packet::{RoutedAckOutcome, StaticBody},
+    packet::{RouteRecord, RoutedAckOutcome, StaticBody},
+    routing::insert_route,
     runtime::supervisor::test_support::{
       insert_live_session, install_member, member_id, reference_and_config, supervisor_over,
     },
     session::stream::DialClass,
   };
 
-  fn request(target: StreamTarget) -> (OutboundRequest, oneshot::Receiver<RoutedAckOutcome>) {
+  fn request(
+    admission: &PacketAdmission, target: StreamTarget,
+  ) -> (OutboundRequest, oneshot::Receiver<RoutedAckOutcome>) {
     let (ack_notify, ack) = oneshot::channel();
     let request = OutboundRequest {
       trace_id: TraceId::generate(&SystemEntropy).unwrap(),
@@ -469,6 +474,12 @@ mod tests {
       body: Box::pin(StaticBody::new(Arc::from(&b"probe"[..]))),
       ack_notify,
     };
+    insert_route(
+      &admission.routes,
+      8,
+      RouteRecord::unselected(request.trace_id.clone()),
+    )
+    .unwrap();
     (request, ack)
   }
 
@@ -495,13 +506,17 @@ mod tests {
       .unwrap();
     insert_live_session(&sessions, member_id(3), entropy.as_ref(), DialClass::Caller);
     let admission = PacketAdmission::new(&supervisor);
-    let (request, _ack) = request(StreamTarget::MatchingNodes(matching()));
+    let (request, _ack) = request(&admission, StreamTarget::MatchingNodes(matching()));
     let handoff = admission
       .admit(&context, &supervisor.packet, request)
       .await
       .unwrap()
       .unwrap();
     assert_eq!(handoff.request.target, StreamTarget::Exact(member_id(8)));
+    assert_eq!(
+      admission.routes.lock().unwrap()[&handoff.request.trace_id].selected_node,
+      Some(member_id(8))
+    );
     let route = handoff.route.unwrap();
     assert_eq!(route.path, vec![member_id(3)]);
     assert!(route.fallback.is_some());
@@ -601,7 +616,7 @@ mod tests {
       insert_live_session(&sessions, peer, entropy.as_ref(), DialClass::Caller);
     }
     for path in [vec![member_id(2)], vec![member_id(2), member_id(3)]] {
-      let (mut request, _ack) = request(StreamTarget::Exact(member_id(3)));
+      let (mut request, _ack) = request(&admission, StreamTarget::Exact(member_id(3)));
       stream_policy(&mut admission, &mut request, StreamPlan::Path(path.clone()));
       let handoff = admission
         .admit(&context, &supervisor.packet, request)
@@ -627,7 +642,7 @@ mod tests {
       vec![member_id(2), admission.local.clone()],
       vec![member_id(3), member_id(2)],
     ] {
-      let (mut request, ack) = request(StreamTarget::Exact(member_id(3)));
+      let (mut request, ack) = request(&admission, StreamTarget::Exact(member_id(3)));
       stream_policy(&mut admission, &mut request, StreamPlan::Path(path));
       assert!(
         admission
@@ -648,7 +663,7 @@ mod tests {
     let mut admission = PacketAdmission::new(&supervisor);
     insert_live_session(&sessions, member_id(2), entropy.as_ref(), DialClass::Caller);
     for (destination, expected) in [(member_id(2), vec![]), (member_id(3), vec![member_id(2)])] {
-      let (mut request, _ack) = request(StreamTarget::Exact(destination));
+      let (mut request, _ack) = request(&admission, StreamTarget::Exact(destination));
       stream_policy(&mut admission, &mut request, StreamPlan::Defer);
       let handoff = admission
         .admit(&context, &supervisor.packet, request)
@@ -669,10 +684,13 @@ mod tests {
     let admission = PacketAdmission::new(&supervisor);
     install_member(&supervisor, &reference, 3, &[9443]).await;
     insert_live_session(&sessions, member_id(3), entropy.as_ref(), DialClass::Caller);
-    let (request, _ack) = request(StreamTarget::Path {
-      destination: member_id(3),
-      path: vec![member_id(3)],
-    });
+    let (request, _ack) = request(
+      &admission,
+      StreamTarget::Path {
+        destination: member_id(3),
+        path: vec![member_id(3)],
+      },
+    );
     let handoff = admission
       .admit(&context, &supervisor.packet, request)
       .await
@@ -693,7 +711,7 @@ mod tests {
     for peer in [&destination, &relay] {
       insert_live_session(&sessions, peer.clone(), entropy.as_ref(), DialClass::Caller);
     }
-    let (request, _ack) = request(StreamTarget::Exact(destination.clone()));
+    let (request, _ack) = request(&admission, StreamTarget::Exact(destination.clone()));
     let direct = admission
       .extensions
       .routing()
@@ -734,7 +752,7 @@ mod tests {
     let (supervisor, _, sessions) = supervisor_over(reference, config).await;
     let context = supervisor.context().unwrap();
     let admission = PacketAdmission::new(&supervisor);
-    let (request, ack) = request(StreamTarget::Exact(member_id(3)));
+    let (request, ack) = request(&admission, StreamTarget::Exact(member_id(3)));
     let trace = request.trace_id.clone();
     let _ = std::thread::spawn(move || {
       let _guard = sessions.lock().unwrap();
@@ -749,13 +767,51 @@ mod tests {
     assert!(matches!(ack.await, Ok(Err(ErrorKind::Internal))));
   }
 
+  #[derive(Debug)]
+  struct PendingSelection;
+
+  impl LoadBalancingPolicy for PendingSelection {
+    fn select<'a>(
+      &'a self, _: &'a Selector, _: &'a dyn CandidateNodeReader,
+    ) -> BoxFuture<'a, Result<NodeId>> {
+      Box::pin(std::future::pending())
+    }
+  }
+
+  #[tokio::test]
+  async fn cancelling_destination_selection_finishes_the_unselected_route() {
+    let (reference, config) = reference_and_config();
+    let (supervisor, ..) = supervisor_over(reference, config).await;
+    let context = supervisor.context().unwrap();
+    let mut admission = PacketAdmission::new(&supervisor);
+    let tag = QualifiedTag::parse("example.com/policies/pending").unwrap();
+    let mut registry = ExtensionRegistry::new();
+    registry
+      .register_load_balancer(tag.clone(), Arc::new(PendingSelection))
+      .unwrap();
+    admission.extensions = Arc::new(registry);
+    let (mut request, ack) = request(&admission, StreamTarget::MatchingNodes(matching()));
+    request.load_balancer = Some(tag);
+    let trace = request.trace_id.clone();
+    let mut pending = Box::pin(admission.admit(&context, &supervisor.packet, request));
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    drop(pending);
+    assert!(matches!(ack.await, Ok(Err(ErrorKind::ShuttingDown))));
+    let routes = admission.routes.lock().unwrap();
+    assert_eq!(
+      routes[&trace].state,
+      RouteState::Failed(ErrorKind::ShuttingDown)
+    );
+    assert!(routes[&trace].selected_node.is_none());
+  }
+
   #[tokio::test]
   async fn cancelling_admission_during_policy_planning_rejects_and_finishes_the_route() {
     let (reference, config) = reference_and_config();
     let (supervisor, ..) = supervisor_over(reference, config).await;
     let context = supervisor.context().unwrap();
     let mut admission = PacketAdmission::new(&supervisor);
-    let (mut request, ack) = request(StreamTarget::Exact(member_id(3)));
+    let (mut request, ack) = request(&admission, StreamTarget::Exact(member_id(3)));
     stream_policy(&mut admission, &mut request, StreamPlan::Pending);
     let trace = request.trace_id.clone();
     let mut pending = Box::pin(admission.admit(&context, &supervisor.packet, request));

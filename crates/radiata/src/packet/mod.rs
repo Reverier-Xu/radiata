@@ -362,11 +362,11 @@ impl OutboundStream {
     })
   }
 
-  /// Starts streaming in the background and returns the route handle
-  /// immediately. Delivery progress and terminal state are observable
-  /// through the `GetRoute` query once the admission task has run: the
-  /// route record is inserted when admission completes, so an immediate
-  /// query may still observe `NotFound`.
+  /// Queues the stream without waiting for destination admission. On
+  /// success, `node.routes().get(&handle)` can observe the route immediately,
+  /// even before a destination is selected. Terminal records may be evicted.
+  /// A full queue returns [`ErrorKind::Overloaded`]; a route table full of
+  /// active streams returns [`ErrorKind::ResourceExhausted`].
   pub fn send_async<S>(self, body: S) -> Result<RouteHandle>
   where
     S: Stream<Item = Result<Arc<[u8]>>> + Send + 'static, {
@@ -805,21 +805,15 @@ pub(crate) struct RouteRecord {
 }
 
 impl RouteRecord {
+  #[cfg(test)]
   pub(crate) fn new(trace_id: TraceId, selected_node: NodeId) -> Self {
     Self {
-      trace_id,
       selected_node: Some(selected_node),
-      admitted_by: Default::default(),
-      streaming: None,
-      state: RouteState::Routing,
-      bytes_forwarded: 0,
-      updated_at: now(),
+      ..Self::unselected(trace_id)
     }
   }
 
-  /// A route record for a delivery that failed before any destination was
-  /// selected (bounded terminal trace metadata only).
-  pub(crate) fn failing(trace_id: TraceId) -> Self {
+  pub(crate) fn unselected(trace_id: TraceId) -> Self {
     Self {
       trace_id,
       selected_node: None,
@@ -829,6 +823,11 @@ impl RouteRecord {
       bytes_forwarded: 0,
       updated_at: now(),
     }
+  }
+
+  pub(crate) fn select(&mut self, destination: NodeId) {
+    self.selected_node = Some(destination);
+    self.updated_at = now();
   }
 
   pub(crate) fn start_streaming(&mut self) -> oneshot::Receiver<()> {
@@ -908,6 +907,7 @@ mod tests {
     let runtime = crate::runtime::RuntimeClient::routing_only(
       packets,
       Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+      1,
     );
     let (_, body) = tokio::sync::mpsc::channel(1);
     IncomingStream::new(

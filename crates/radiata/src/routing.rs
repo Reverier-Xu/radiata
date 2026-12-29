@@ -59,7 +59,7 @@ pub(crate) mod table;
 pub(crate) mod trace;
 
 pub(crate) use graph::{RouteOutcome, TopologyGraph};
-pub(crate) use table::{RouteTable, insert_route, record_terminal_failure};
+pub(crate) use table::{RouteTable, insert_route, update_route};
 pub use trace::TraceId;
 
 /// One route's state changed. Transient: subscribers re-read

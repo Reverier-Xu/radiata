@@ -397,6 +397,7 @@ pub(crate) async fn spawn_runtime(
     control_tx,
     state_rx,
     routes,
+    dependencies.config.route_capacity(),
     packet_tx.clone(),
     Some(task_client.clone()),
   );
@@ -484,6 +485,7 @@ async fn supervise(
   let mut tasks = JoinSet::<()>::new();
   let mut lifecycle = LifecyclePublisher::new(state);
   if !announce_running(&mut lifecycle, ready) {
+    close_packet_queue(&mut packet_rx).await;
     finish_shutdown(
       control,
       tasks,
@@ -507,6 +509,7 @@ async fn supervise(
       let (error, dependencies) = *failure;
       tracing::error!(kind = ?error.kind(), "supervisor provisioning failed");
       lifecycle.publish(LifecycleSnapshot::failed());
+      close_packet_queue(&mut packet_rx).await;
       finish_shutdown(
         control,
         tasks,
@@ -528,6 +531,7 @@ async fn supervise(
       // still tears down with the fatal reason, never a silent
       // half-running node.
       tracing::error!(kind = ?error.kind(), "tick worker provisioning failed");
+      close_packet_queue(&mut packet_rx).await;
       let (dependencies, drained) = supervisor.into_dependencies();
       finish_shutdown(
         control,
@@ -550,6 +554,7 @@ async fn supervise(
     &mut tasks,
   )
   .await;
+  close_packet_queue(&mut packet_rx).await;
   // The one shutdown sequence runs here, once the loop has stopped serving
   // arms: the supervisor releases its planes first so the teardown below
   // awaits them, and the reason the loop returned with is the reason every
@@ -565,6 +570,16 @@ async fn supervise(
     terminal.reason,
   )
   .await;
+}
+
+/// Wait for outstanding queue permits too: no submission may register a
+/// route after `finish_shutdown` sweeps the remaining records and emits
+/// their terminal events.
+async fn close_packet_queue(queue: &mut mpsc::Receiver<OutboundRequest>) {
+  queue.close();
+  while let Some(request) = queue.recv().await {
+    request.reject(ErrorKind::ShuttingDown);
+  }
 }
 
 /// Publishes the running snapshot and hands the caller its ready signal: the
@@ -616,12 +631,12 @@ async fn run_control_loop(
   tasks: &mut JoinSet<()>,
 ) -> TerminalPhase {
   // The packet admission plane: target
-  // resolution, descriptor validation, first-hop selection, and the route
-  // record run in spawned admission tasks, never inline here: a
+  // resolution, descriptor validation, and first-hop selection run in
+  // spawned admission tasks, never inline here: a
   // caller-supplied policy that never resolves parks one bounded
   // admission slot while the control loop's control reads, other packet
   // admissions, and shutdown keep flowing. Record-before-pump ordering
-  // survives the move: the admission task records the route before it
+  // survives the move: the admission task records the selection before it
   // hands the ready request back through the bounded channel below, and
   // only the loop (the pump `JoinSet`'s owner) spawns `run_outbound`.
   let admission = PacketAdmission::new(supervisor);
@@ -803,7 +818,7 @@ fn admit_packet(
   // admission and lives only inside the admission task: a long-lived clone
   // here would survive the shutdown path's storage drain.
   let Some(context) = supervisor.dependencies.context.clone() else {
-    request.reject(ErrorKind::Internal);
+    admission.reject(request, ErrorKind::Internal);
     return;
   };
   let admission = admission.clone();
@@ -851,8 +866,8 @@ fn admit_packet(
   });
 }
 
-/// Spawns the pump for one admitted packet: the route record already landed
-/// in the admission task (record-before-pump), so the pump only runs the
+/// Spawns the pump for one admitted packet: the admission task already
+/// updated the reserved route (record-before-pump), so the pump only runs the
 /// request under the loop's task set. The handoff's delivery leg decides
 /// where the frames go: a session leg rides the outbound session pump; the
 /// local leg admits and consumes the stream in-process.
@@ -883,7 +898,6 @@ fn reap_packet_task(finished: Option<Result<(), tokio::task::JoinError>>) {
 pub(super) struct Supervisor {
   pub(super) dependencies: RuntimeDependencies,
   pub(super) packet: Arc<SessionPacketContext>,
-  pub(super) route_capacity: usize,
   /// The recovery controller, shared with the start-recovery effect's
   /// plane and the tick workers: one controller truth per incarnation,
   /// briefly locked (never across an await) by the read view, the
@@ -1044,7 +1058,7 @@ fn session_packet_context(
     context.identity().node().clone(),
     dependencies.extensions.clone(),
     policy,
-    RuntimeClient::routing_only(packet_tx, dependencies.routes.clone()),
+    RuntimeClient::routing_only(packet_tx, dependencies.routes.clone(), route_capacity),
     Arc::new(HostWallClock),
     dependencies.entropy.clone(),
     dependencies.events.clone(),
@@ -1130,7 +1144,7 @@ impl Supervisor {
     let sync_driver = Some(spawn_sync_driver(
       &sync_context,
       dependencies.entropy.clone(),
-      RuntimeClient::routing_only(packet_tx.clone(), dependencies.routes.clone()),
+      RuntimeClient::routing_only(packet_tx, dependencies.routes.clone(), route_capacity),
       Arc::clone(&published_endpoints),
       dependencies.config.anti_entropy_schedule(),
       planes.shutdown_rx.clone(),
@@ -1144,7 +1158,6 @@ impl Supervisor {
     Ok(Self {
       dependencies,
       packet,
-      route_capacity,
       recovery,
       exclusion_cache,
       sync_driver,
@@ -1744,7 +1757,7 @@ mod admission_loop_tests {
 
   use super::{
     ADMISSION_CONCURRENCY, CONTROL_CAPACITY, Control, LeaveSignal, LifecycleSnapshot,
-    RuntimeSignals, ShutdownReason, supervise,
+    RuntimeClient, RuntimeSignals, ShutdownReason, supervise,
     test_support::{self, RuntimeFixture},
   };
   use crate::{
@@ -1806,11 +1819,35 @@ mod admission_loop_tests {
     (request, ack)
   }
 
+  #[tokio::test]
+  async fn waiting_for_packet_queue_space_does_not_reserve_a_route() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let routes = crate::routing::RouteTable::default();
+    let client = RuntimeClient::routing_only(tx, routes.clone(), 1);
+    let probe = |id| probe_request(trace(id), StreamTarget::Exact(test_support::member_id(9))).0;
+    client.try_send_packet(probe(1)).unwrap();
+    assert_eq!(
+      client.try_send_packet(probe(2)).unwrap_err().kind(),
+      crate::ErrorKind::Overloaded
+    );
+    let mut waiting = Box::pin(client.send_packet(probe(3)));
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    drop(waiting);
+    assert_eq!(rx.recv().await.unwrap().trace_id, trace(1));
+    assert_eq!(routes.lock().unwrap().len(), 1);
+    assert_eq!(
+      client.try_send_packet(probe(4)).unwrap_err().kind(),
+      crate::ErrorKind::ResourceExhausted
+    );
+    assert!(rx.is_empty());
+    assert_eq!(rx.capacity(), 1);
+  }
+
   /// The running control loop over the pending-policy fixture: the probe
   /// surface both admission tests drive.
   struct PendingLoop {
     control: mpsc::Sender<Control>,
-    packet: mpsc::Sender<OutboundRequest>,
+    client: RuntimeClient,
     routes: crate::routing::RouteTable,
     events: Arc<crate::node::EventHub>,
     sessions: crate::session::stream::SessionTable,
@@ -1863,9 +1900,14 @@ mod admission_loop_tests {
     let (control_tx, control_rx) = mpsc::channel(CONTROL_CAPACITY);
     let (state_tx, state_rx) = watch::channel(LifecycleSnapshot::starting());
     let (ready_tx, ready_rx) = oneshot::channel();
+    let client = RuntimeClient::routing_only(
+      packet_tx.clone(),
+      routes.clone(),
+      dependencies.config.route_capacity(),
+    );
     let task = tokio::spawn(supervise(
       dependencies,
-      (packet_tx.clone(), packet_rx),
+      (packet_tx, packet_rx),
       sync_rounds,
       RuntimeSignals {
         control: control_rx,
@@ -1877,7 +1919,7 @@ mod admission_loop_tests {
     ready_rx.await.expect("the control loop starts");
     PendingLoop {
       control: control_tx,
-      packet: packet_tx,
+      client,
       routes,
       events,
       sessions,
@@ -1906,7 +1948,11 @@ mod admission_loop_tests {
       &self, seed: u32, destination: crate::NodeId,
     ) -> oneshot::Receiver<RoutedAckOutcome> {
       let (request, ack) = probe_request(trace(seed), StreamTarget::Exact(destination));
-      self.packet.send(request).await.expect("packet channel");
+      self
+        .client
+        .send_packet(request)
+        .await
+        .expect("packet channel");
       ack
     }
 
@@ -2012,7 +2058,8 @@ mod admission_loop_tests {
         .routes
         .lock()
         .expect("route table")
-        .contains_key(&direct_trace)
+        .get(&direct_trace)
+        .is_some_and(|record| record.selected_node.is_some())
       {
         tokio::task::yield_now().await;
       }
@@ -2043,7 +2090,7 @@ mod admission_loop_tests {
     pending.sessions.lock().unwrap().insert(peer.clone(), entry);
     let (mut request, ack) = probe_request(trace(1), StreamTarget::Exact(peer.clone()));
     request.body = Box::pin(request.body.chain(futures_util::stream::pending()));
-    pending.packet.send(request).await.unwrap();
+    pending.client.send_packet(request).await.unwrap();
     tokio::time::timeout(PROBE_BOX, async {
       frames.recv().await.unwrap(); // Open
       let Some(PendingAck::Wait { notify, .. }) = acks.take(&trace(1)) else {
@@ -2110,7 +2157,9 @@ mod admission_loop_tests {
     // No permit is free and the wedged admissions never release one, so
     // the overflow request stays queued (the packet arm is disabled) and
     // the policy is never oversubscribed.
-    let _overflow_ack = pending.send(99, test_support::member_id(90)).await;
+    let overflow_ack = pending.send(99, test_support::member_id(90)).await;
+    let routes = pending.routes.clone();
+    assert!(routes.lock().unwrap()[&trace(99)].selected_node.is_none());
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
       pending.calls.load(Ordering::Relaxed),
@@ -2120,6 +2169,14 @@ mod admission_loop_tests {
 
     pending.read().await;
     pending.shutdown().await;
+    assert!(matches!(
+      overflow_ack.await,
+      Ok(Err(crate::ErrorKind::ShuttingDown))
+    ));
+    assert_eq!(
+      routes.lock().unwrap()[&trace(99)].state,
+      crate::RouteState::Failed(crate::ErrorKind::ShuttingDown)
+    );
   }
 
   /// A stream whose routing-policy tag names no registered policy fails
@@ -2137,7 +2194,11 @@ mod admission_loop_tests {
       StreamTarget::Exact(test_support::member_id(9)),
       unregistered,
     );
-    pending.packet.send(request).await.expect("packet channel");
+    pending
+      .client
+      .send_packet(request)
+      .await
+      .expect("packet channel");
     let outcome = tokio::time::timeout(PROBE_BOX, ack)
       .await
       .expect("the admission must answer")

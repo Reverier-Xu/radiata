@@ -50,11 +50,8 @@ pub(crate) fn insert_route(
   insert_locked(&mut table, capacity, record)
 }
 
-/// The shared insert body for callers already holding the table lock:
-/// presence decisions (capacity eviction, `Failed` stickiness) and the
-/// write land in one lock span, so [`record_terminal_failure`] can decide
-/// a trace is untracked and insert its terminal record without an
-/// untracked gap a concurrent write could slip into.
+/// Keep the absence check in [`record_unsupported_open`] and its insert
+/// under the same lock as capacity eviction and trace conflict checks.
 fn insert_locked(
   table: &mut BTreeMap<TraceId, RouteRecord>, capacity: usize, record: RouteRecord,
 ) -> Result<()> {
@@ -102,41 +99,10 @@ pub(crate) fn record_unsupported_open(routes: &RouteTable, capacity: usize, trac
   if let Ok(mut table) = routes.lock()
     && !table.contains_key(trace_id)
   {
-    let mut record = RouteRecord::failing(trace_id.clone());
+    let mut record = RouteRecord::unselected(trace_id.clone());
     record.update(RouteState::Failed(ErrorKind::Unsupported));
     let _ = insert_locked(&mut table, capacity, record);
   }
-}
-
-/// Records one bounded terminal route failure: an already-tracked route
-/// keeps its real selected node and forwarded bytes while only the state
-/// moves to the typed failure (a recorded failure stays final); an
-/// untracked trace gets a fresh bounded terminal record within the
-/// node's configured route-record capacity. Never payload bytes.
-pub(crate) fn record_terminal_failure(
-  routes: &RouteTable, capacity: usize, trace_id: &TraceId, kind: ErrorKind,
-) {
-  let mut table = match routes.lock() {
-    Ok(table) => table,
-    // A poisoned table cannot record bounded trace facts.
-    Err(_) => return,
-  };
-  if let Some(record) = table.get_mut(trace_id) {
-    // The observed destination and progress survive the failure; a
-    // recorded failure is final, so a later terminal fact never
-    // overwrites the first one.
-    if !matches!(record.state, RouteState::Failed(_)) {
-      record.update(RouteState::Failed(kind));
-    }
-    return;
-  }
-  // Presence was decided and the insert lands inside the same lock span:
-  // no concurrent write can slip a record between the absent check and
-  // the terminal insert, so a racing active insert keeps its real
-  // selected node.
-  let mut record = RouteRecord::failing(trace_id.clone());
-  record.update(RouteState::Failed(kind));
-  let _ = insert_locked(&mut table, capacity, record);
 }
 
 #[cfg(test)]
@@ -165,7 +131,9 @@ mod terminal_failure_tests {
     insert_route(&routes, 8, record).unwrap();
 
     for kind in [ErrorKind::StreamInterrupted, ErrorKind::Unsupported] {
-      record_terminal_failure(&routes, 8, &trace(1), kind);
+      update_route(&routes, &trace(1), |record| {
+        record.update(RouteState::Failed(kind));
+      });
 
       let table = routes.lock().unwrap();
       assert_eq!(table.len(), 1);
@@ -179,14 +147,11 @@ mod terminal_failure_tests {
     }
   }
 
-  /// A terminal failure on an untracked trace inserts exactly one
-  /// bounded terminal record with no fabricated selected node, and a
-  /// repeated failure never grows the table.
   #[test]
-  fn untracked_terminal_failures_record_one_bounded_fact() {
+  fn unsupported_opens_record_one_bounded_fact_without_a_selected_node() {
     let routes: RouteTable = Arc::new(Mutex::new(BTreeMap::new()));
-    record_terminal_failure(&routes, 8, &trace(2), ErrorKind::Unsupported);
-    record_terminal_failure(&routes, 8, &trace(2), ErrorKind::Unsupported);
+    record_unsupported_open(&routes, 8, &trace(2));
+    record_unsupported_open(&routes, 8, &trace(2));
 
     let table = routes.lock().unwrap();
     assert_eq!(table.len(), 1);
@@ -223,7 +188,9 @@ mod insert_route_tests {
     insert_route(&routes, 8, RouteRecord::new(trace(1), node(7))).unwrap();
     let retry = || insert_route(&routes, 8, RouteRecord::new(trace(1), node(9)));
     assert_eq!(retry().unwrap_err().kind(), ErrorKind::Conflict);
-    record_terminal_failure(&routes, 8, &trace(1), ErrorKind::StreamInterrupted);
+    update_route(&routes, &trace(1), |record| {
+      record.update(RouteState::Failed(ErrorKind::StreamInterrupted));
+    });
     assert_eq!(retry().unwrap_err().kind(), ErrorKind::Conflict);
 
     let table = routes.lock().unwrap();

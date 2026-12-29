@@ -2474,6 +2474,7 @@ mod tests {
       control_tx,
       state_rx,
       Default::default(),
+      crate::NodeConfig::new().route_capacity(),
       packet_tx,
       Some(client.clone()),
     );

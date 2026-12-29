@@ -327,8 +327,6 @@ async fn wait_until_streaming(handle: &NodeHandle, route: &radiata::RouteHandle)
         );
         matches!(view.state(), RouteState::Streaming)
       }
-      // The supervisor inserts the route asynchronously after send_async.
-      Err(error) if error.kind() == ErrorKind::NotFound => false,
       Err(error) => panic!("route query failed: {error:?}"),
     },
     Duration::from_secs(15),
@@ -340,10 +338,7 @@ async fn wait_until_streaming(handle: &NodeHandle, route: &radiata::RouteHandle)
 async fn wait_until_terminal(handle: &NodeHandle, route: &radiata::RouteHandle) -> RouteState {
   let deadline = std::time::Instant::now() + Duration::from_secs(30);
   loop {
-    let state = match handle.routes().get(route) {
-      Ok(view) => view.state().clone(),
-      Err(_) => continue,
-    };
+    let state = handle.routes().get(route).unwrap().state().clone();
     if matches!(state, RouteState::Failed(_) | RouteState::Delivered) {
       return state;
     }

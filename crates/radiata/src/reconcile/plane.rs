@@ -1966,7 +1966,8 @@ mod tests {
     shared.sessions.lock().unwrap().insert(peer.clone(), entry);
     let (packet_tx, mut packet_rx) = tokio::sync::mpsc::channel(64);
     let routes: RouteTable = Arc::new(Mutex::new(BTreeMap::new()));
-    let runtime = RuntimeClient::routing_only(packet_tx, routes);
+    let runtime =
+      RuntimeClient::routing_only(packet_tx, routes, crate::NodeConfig::new().route_capacity());
     tokio::spawn(async move {
       while let Some(request) = packet_rx.recv().await {
         let _ = request.ack_notify.send(Ok(RoutedAck {
@@ -2252,7 +2253,8 @@ mod tests {
     shared.sessions.lock().unwrap().insert(peer.clone(), entry);
     let (packet_tx, mut packet_rx) = tokio::sync::mpsc::channel(8);
     let routes: RouteTable = Arc::new(Mutex::new(BTreeMap::new()));
-    let runtime = RuntimeClient::routing_only(packet_tx, routes);
+    let runtime =
+      RuntimeClient::routing_only(packet_tx, routes, crate::NodeConfig::new().route_capacity());
     let plane = super::ReconcilePlane {
       shared: Arc::clone(&shared),
     };
@@ -2445,7 +2447,8 @@ mod tests {
     // would against a live peer.
     let (packet_tx, mut packet_rx) = tokio::sync::mpsc::channel(64);
     let routes: RouteTable = Arc::new(Mutex::new(BTreeMap::new()));
-    let runtime = RuntimeClient::routing_only(packet_tx, routes);
+    let runtime =
+      RuntimeClient::routing_only(packet_tx, routes, crate::NodeConfig::new().route_capacity());
     let recorded: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
     let recorder = Arc::clone(&recorded);
     let acker = peer.clone();

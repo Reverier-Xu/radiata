@@ -5,8 +5,8 @@ use crate::{
   ObservabilitySnapshot, PageSpec, PublicKey, RecoveryView, ResourceName, ResourcePage,
   ResourceView, ResourceWatch, ResourceWatchOptions, Result, RouteStatusView, Selector,
   SessionPage, TaskId, TaskPage, TaskView, TopologyPage, TrustPage,
-  packet::{OutboundRequest, RouteHandle},
-  routing::RouteTable,
+  packet::{OutboundRequest, RouteHandle, RouteRecord},
+  routing::{RouteTable, insert_route},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -202,6 +202,7 @@ pub(crate) struct RuntimeClient {
   control: ControlAccess,
   state: watch::Receiver<LifecycleSnapshot>,
   routes: RouteTable,
+  route_capacity: usize,
   packet: mpsc::Sender<OutboundRequest>,
   /// The node's task-manager client, carried by every handle-creating
   /// client the way the control sender is: a live handle keeps the manager
@@ -212,12 +213,14 @@ pub(crate) struct RuntimeClient {
 impl RuntimeClient {
   pub(crate) fn new(
     control: mpsc::Sender<Control>, state: watch::Receiver<LifecycleSnapshot>, routes: RouteTable,
-    packet: mpsc::Sender<OutboundRequest>, tasks: Option<super::task_manager::TaskClient>,
+    route_capacity: usize, packet: mpsc::Sender<OutboundRequest>,
+    tasks: Option<super::task_manager::TaskClient>,
   ) -> Self {
     Self {
       control: ControlAccess::External(control),
       state,
       routes,
+      route_capacity,
       packet,
       tasks,
     }
@@ -228,11 +231,14 @@ impl RuntimeClient {
   /// so an admitted packet's reply capability never keeps the supervisor's
   /// command channel or the task manager open after the last `NodeHandle`
   /// drops.
-  pub(crate) fn routing_only(packet: mpsc::Sender<OutboundRequest>, routes: RouteTable) -> Self {
+  pub(crate) fn routing_only(
+    packet: mpsc::Sender<OutboundRequest>, routes: RouteTable, route_capacity: usize,
+  ) -> Self {
     Self {
       control: ControlAccess::RoutingOnly,
       state: watch::channel(LifecycleSnapshot::running()).1,
       routes,
+      route_capacity,
       packet,
       tasks: None,
     }
@@ -358,20 +364,36 @@ impl RuntimeClient {
   /// acknowledgement channel and route records, never through the node
   /// command bus.
   pub(crate) async fn send_packet(&self, request: OutboundRequest) -> Result<()> {
-    self
+    let permit = self
       .packet
-      .send(request)
+      .reserve()
       .await
-      .map_err(|_| Error::shutting_down("node routing"))
+      .map_err(|_| Error::shutting_down("node routing"))?;
+    self.submit_packet(permit, request)
   }
 
   /// The non-blocking variant behind `send_async`: queue saturation is a
   /// typed overload, never an unbounded queue.
   pub(crate) fn try_send_packet(&self, request: OutboundRequest) -> Result<()> {
-    self.packet.try_send(request).map_err(|error| match error {
+    let permit = self.packet.try_reserve().map_err(|error| match error {
       mpsc::error::TrySendError::Full(_) => Error::overloaded("node routing"),
       mpsc::error::TrySendError::Closed(_) => Error::shutting_down("node routing"),
-    })
+    })?;
+    self.submit_packet(permit, request)
+  }
+
+  /// Reserve queue space first so backpressure never consumes a route slot.
+  /// Once registered, publish the request without another cancellation point.
+  fn submit_packet(
+    &self, permit: mpsc::Permit<'_, OutboundRequest>, request: OutboundRequest,
+  ) -> Result<()> {
+    insert_route(
+      &self.routes,
+      self.route_capacity,
+      RouteRecord::unselected(request.trace_id.clone()),
+    )?;
+    permit.send(request);
+    Ok(())
   }
 
   /// Reads one in-memory route record (bounded trace metadata only, no

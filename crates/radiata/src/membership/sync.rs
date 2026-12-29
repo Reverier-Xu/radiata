@@ -1105,7 +1105,8 @@ mod tests {
     let (packet, _received) = tokio::sync::mpsc::channel(16);
     let routes: crate::routing::RouteTable =
       Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
-    let runtime = RuntimeClient::routing_only(packet, routes);
+    let runtime =
+      RuntimeClient::routing_only(packet, routes, crate::NodeConfig::new().route_capacity());
     let events = Arc::new(crate::node::EventHub::new());
     let (revision_tx, _revision_rx) = tokio::sync::watch::channel(0_u64);
     let revision = crate::node::MemberRevisionSignal::new(revision_tx);
@@ -1171,6 +1172,7 @@ mod tests {
     /// The far node's plane: production nodes tick their own planes
     /// (the derived-view repair and the cadence live there).
     peer_plane: crate::reconcile::plane::ReconcilePlane,
+    peer_runtime: RuntimeClient,
   }
 
   impl CadenceHarness {
@@ -1237,9 +1239,13 @@ mod tests {
       let (entry, _rx) = crate::session::stream::test_entry(entropy.as_ref());
       sessions.lock().unwrap().insert(peer.clone(), entry);
       let (packet_tx, mut packet_rx) = tokio::sync::mpsc::channel(64);
-      let routes: crate::routing::RouteTable =
-        Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
-      let runtime = RuntimeClient::routing_only(packet_tx.clone(), routes);
+      // The two nodes share a mock wire, not a trace namespace. Their
+      // independent entropy sources can generate identical trace IDs.
+      let routes = crate::routing::RouteTable::default();
+      let peer_routes = crate::routing::RouteTable::default();
+      let capacity = crate::NodeConfig::new().route_capacity();
+      let runtime = RuntimeClient::routing_only(packet_tx.clone(), routes.clone(), capacity);
+      let peer_runtime = RuntimeClient::routing_only(packet_tx, peer_routes.clone(), capacity);
       let events = Arc::new(crate::node::EventHub::new());
       let (revision_tx, _revision_rx) = tokio::sync::watch::channel(0_u64);
       let revision = crate::node::MemberRevisionSignal::new(revision_tx);
@@ -1300,6 +1306,7 @@ mod tests {
       let drainer_own_plane = plane.clone();
       let drainer_peer_plane = peer_plane.clone();
       let drainer_runtime = runtime.clone();
+      let drainer_peer_runtime = peer_runtime.clone();
       tokio::spawn(async move {
         while let Some(mut request) = packet_rx.recv().await {
           let mut bytes = Vec::new();
@@ -1342,7 +1349,7 @@ mod tests {
                 }
               }
               let _ = drainer_peer_plane
-                .deliver(&drainer_runtime, &local, message.clone())
+                .deliver(&drainer_peer_runtime, &local, message.clone())
                 .await;
             } else {
               let _ = drainer_own_plane
@@ -1350,6 +1357,12 @@ mod tests {
                 .await;
             }
           }
+          // This mock wire consumes the entire body instead of running a pump.
+          let source = if to_peer { &routes } else { &peer_routes };
+          crate::routing::update_route(source, &request.trace_id, |record| {
+            record.update(crate::RouteState::Delivered);
+          })
+          .unwrap();
           let _ = request.ack_notify.send(Ok(crate::packet::RoutedAck {
             by: drainer_peer.clone(),
             admitted_at: std::time::SystemTime::now(),
@@ -1369,12 +1382,13 @@ mod tests {
         tombstone_rows,
         peer_context,
         peer_plane,
+        peer_runtime,
       }
     }
 
     /// Ticks the far node's plane (its own driver in production).
     async fn peer_tick(&self) {
-      self.peer_plane.tick(&self.runtime).await.unwrap();
+      self.peer_plane.tick(&self.peer_runtime).await.unwrap();
     }
 
     async fn tick(&self) {

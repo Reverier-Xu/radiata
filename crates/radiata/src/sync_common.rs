@@ -494,7 +494,7 @@ mod tests {
   ) {
     let (tx, rx) = tokio::sync::mpsc::channel::<crate::packet::OutboundRequest>(1);
     let routes: crate::routing::RouteTable = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
-    let runtime = crate::runtime::RuntimeClient::routing_only(tx.clone(), routes);
+    let runtime = crate::runtime::RuntimeClient::routing_only(tx.clone(), routes, 1);
     let entropy: Arc<dyn crate::api::Entropy> =
       Arc::new(crate::identity::testing::SequenceEntropy::default());
     let peer = crate::NodeId::generate(entropy.as_ref()).expect("peer id");

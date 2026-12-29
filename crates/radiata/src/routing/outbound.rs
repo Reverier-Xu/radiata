@@ -536,7 +536,9 @@ mod pump_tail_tests {
     let routes = RouteTable::default();
     let trace_id = trace(30);
     crate::routing::insert_route(&routes, 1, RouteRecord::new(trace_id.clone(), node(2))).unwrap();
-    crate::routing::record_terminal_failure(&routes, 1, &trace_id, ErrorKind::StreamInterrupted);
+    update_route(&routes, &trace_id, |record| {
+      record.update(RouteState::Failed(ErrorKind::StreamInterrupted));
+    });
 
     let tracking = PumpTracking {
       routes: routes.clone(),

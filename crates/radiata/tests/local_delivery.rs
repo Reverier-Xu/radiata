@@ -50,6 +50,10 @@ impl PacketConsumer for Collector {
 }
 
 async fn start_node(seed: u64, collector: Arc<Collector>) -> NodeHandle {
+  start_configured(seed, collector, NodeConfig::new()).await
+}
+
+async fn start_configured(seed: u64, collector: Arc<Collector>, config: NodeConfig) -> NodeHandle {
   common::init_tracing();
   let storage = Arc::new(MemoryStorageFactory::new(required_capabilities()));
   let keys = Arc::new(ScriptedKeys::full_at(1_500_000 + seed * 1_000));
@@ -66,7 +70,7 @@ async fn start_node(seed: u64, collector: Arc<Collector>) -> NodeHandle {
     .unwrap();
   NodeBuilder::new(storage)
     .keys(keys)
-    .config(NodeConfig::new())
+    .config(config)
     .extensions(extensions)
     .start()
     .await
@@ -101,11 +105,9 @@ async fn wait_for<F: FnMut() -> bool>(mut probe: F, what: &'static str) {
 async fn wait_until_terminal(handle: &NodeHandle, route: &RouteHandle) -> RouteState {
   let deadline = std::time::Instant::now() + Duration::from_secs(30);
   loop {
-    if let Ok(view) = handle.routes().get(route) {
-      let state = view.state().clone();
-      if matches!(state, RouteState::Failed(_) | RouteState::Delivered) {
-        return state;
-      }
+    let state = handle.routes().get(route).unwrap().state().clone();
+    if matches!(state, RouteState::Failed(_) | RouteState::Delivered) {
+      return state;
     }
     assert!(
       std::time::Instant::now() < deadline,
@@ -184,6 +186,77 @@ async fn local_self_delivery_reaches_the_consumer_on_an_isolated_node() {
   .await;
   assert_eq!(collector.packets.lock().unwrap()[1].2, b"async");
 
+  handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn async_send_never_returns_an_untracked_handle_when_routes_are_full() {
+  let config = NodeConfig::new().with_route_capacity(1).unwrap();
+  let handle = start_configured(4, Arc::new(Collector::default()), config).await;
+  let local = handle.local_node().await.unwrap().node_id().clone();
+  let open = || {
+    handle
+      .open_stream(
+        StreamTarget::Exact(local.clone()),
+        protocol(),
+        policy(),
+        StreamMetadata::new(),
+      )
+      .unwrap()
+  };
+  let (release, wait) = tokio::sync::oneshot::channel();
+  let first = open()
+    .send_async(futures_util::stream::once(async move {
+      wait.await.unwrap();
+      Ok(Arc::from(&b"first"[..]))
+    }))
+    .unwrap();
+  // No yield on this single-thread runtime: the first request is still queued.
+  let queued = handle.routes().get(&first).unwrap();
+  assert_eq!(queued.state(), &RouteState::Routing);
+  assert!(queued.selected_node().is_none());
+  assert_eq!(
+    open()
+      .send_async(body(b"queued competitor"))
+      .unwrap_err()
+      .kind(),
+    ErrorKind::ResourceExhausted
+  );
+  assert_eq!(
+    handle.routes().get(&first).unwrap().state(),
+    &RouteState::Routing
+  );
+  wait_for(
+    || handle.routes().get(&first).unwrap().state() == &RouteState::Streaming,
+    "first stream",
+  )
+  .await;
+  assert_eq!(
+    open()
+      .send_sync(body(b"sync competitor"))
+      .await
+      .unwrap_err()
+      .kind(),
+    ErrorKind::ResourceExhausted
+  );
+  assert_eq!(
+    open().send_async(body(b"refused")).unwrap_err().kind(),
+    ErrorKind::ResourceExhausted
+  );
+  assert_eq!(
+    handle.routes().get(&first).unwrap().state(),
+    &RouteState::Streaming
+  );
+  release.send(()).unwrap();
+  assert_eq!(
+    wait_until_terminal(&handle, &first).await,
+    RouteState::Delivered
+  );
+  let next = open().send_async(body(b"next")).unwrap();
+  assert_eq!(
+    wait_until_terminal(&handle, &next).await,
+    RouteState::Delivered
+  );
   handle.shutdown().await.unwrap();
 }
 

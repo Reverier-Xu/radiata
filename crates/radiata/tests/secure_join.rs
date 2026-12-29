@@ -1426,9 +1426,6 @@ async fn secure_join_peer_shutdown_interrupts_inflight_stream_explicitly() {
   let deadline = std::time::Instant::now() + Duration::from_secs(15);
   while !streaming {
     match joiner_handle.routes().get(&route) {
-      // The supervisor inserts the record asynchronously after `send_async`
-      // queues the request; keep waiting until it exists.
-      Err(error) if error.kind() == ErrorKind::NotFound => {}
       Ok(view) if matches!(view.state(), RouteState::Failed(_)) => break,
       Ok(view) => streaming = matches!(view.state(), RouteState::Streaming),
       Err(error) => panic!("route query failed: {error:?}"),
