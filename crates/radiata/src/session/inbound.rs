@@ -1058,21 +1058,26 @@ impl DeliveryLeg {
   }
 
   /// Delivers one ordered body chunk (already re-chunked to the wire
-  /// bound by the pump): the session leg encodes it and queues it on the
-  /// session's bounded frame queue; the local leg feeds the admitted
-  /// stream's body channel.
+  /// bound by the pump): the session leg waits for queue capacity while
+  /// the pump watches for route failure or session teardown. The local
+  /// leg feeds the admitted stream's body channel.
   pub(crate) async fn deliver_chunk(&self, chunk: ChunkFrame) -> Result<(), ErrorKind> {
     match self {
       Self::Session(entry) => {
-        let encoded = wire::encode_chunk(&chunk).map_err(|error| error.kind())?;
-        entry
+        let body = wire::encode_chunk(&chunk).map_err(|error| error.kind())?;
+        let mut pending = PendingChunk {
+          point: entry.frames.point("source", "out"),
+          chunk: &chunk,
+        };
+        let sent = entry
           .frames
-          .send(SessionFrame {
-            kind: PacketKind::Chunk,
-            body: encoded,
-          })
-          .await
-          .map_err(|_| ErrorKind::StreamInterrupted)
+          .send_waiting(SessionFrame::new(PacketKind::Chunk, body))
+          .await;
+        pending.point = None;
+        sent.map_err(|error| match error.kind() {
+          ErrorKind::ShuttingDown => ErrorKind::StreamInterrupted,
+          kind => kind,
+        })
       }
       Self::Local(leg) => leg.deliver_chunk(chunk).await,
     }

@@ -657,7 +657,7 @@ mod pump_tail_tests {
 mod body_failure_tests {
   use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-  use futures_util::stream;
+  use futures_util::{FutureExt, stream};
 
   use super::*;
   use crate::{packet::RouteRecord, protocol::wire::PacketKind};
@@ -751,51 +751,166 @@ mod body_failure_tests {
     );
   }
 
-  /// The completed path is untouched: a body that ends normally still
-  /// delivers the completed end and records `Delivered`.
-  #[tokio::test]
-  async fn completed_body_still_ends_the_remote_stream_normally() {
-    let trace_id = trace(52);
-    let routes: RouteTable = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
-    crate::routing::insert_route(&routes, 8, RouteRecord::new(trace_id.clone(), node(2))).unwrap();
-
-    let (entry, mut frames) =
-      crate::session::stream::test_entry(&crate::identity::testing::SequenceEntropy::default());
-    let (ack_tx, _ack_rx) = oneshot::channel();
-    let request = crate::packet::OutboundRequest {
+  async fn static_pump(
+    entry: crate::session::stream::SessionEntry, trace_id: &TraceId, routes: &RouteTable,
+    bytes: Arc<[u8]>,
+  ) {
+    crate::routing::insert_route(routes, 8, RouteRecord::new(trace_id.clone(), node(2))).unwrap();
+    let (ack_notify, _ack_rx) = oneshot::channel();
+    let request = OutboundRequest {
       trace_id: trace_id.clone(),
-      target: crate::packet::StreamTarget::Exact(node(2)),
+      target: StreamTarget::Exact(node(2)),
       routing_policy: crate::RoutingPolicy::DIRECT,
       load_balancer: None,
       max_hops: 1,
       protocol: crate::ProtocolTag::parse("radiata.woooo.tech/protocols/test-echo").unwrap(),
       metadata: crate::StreamMetadata::new(),
-      body: Box::pin(crate::packet::StaticBody::new(Arc::from(&b"ok"[..]))),
-      ack_notify: ack_tx,
+      body: Box::pin(crate::packet::StaticBody::new(bytes)),
+      ack_notify,
     };
+    run_outbound(
+      DeliveryLeg::Session(entry),
+      node(1),
+      request,
+      Some(PumpTracking {
+        routes: routes.clone(),
+        events: Arc::default(),
+      }),
+      None,
+    )
+    .await;
+  }
+
+  #[tokio::test]
+  async fn source_chunks_wait_for_session_capacity_in_order() {
+    // Exhaust the frame count and byte budget independently. Either queue
+    // can hold one full chunk, but never both before the writer drains it.
+    for (count, bytes) in [(1, 4 * MAX_CHUNK_BYTES), (4, MAX_CHUNK_BYTES + 1024)] {
+      let trace_id = trace(53);
+      let routes = RouteTable::default();
+      let (mut entry, _) =
+        crate::session::stream::test_entry(&crate::identity::testing::SequenceEntropy::default());
+      let (sender, mut frames) = crate::session::stream::test_queue(count, bytes);
+      entry.frames = sender;
+      let mut body = vec![7; 2 * MAX_CHUNK_BYTES];
+      body[MAX_CHUNK_BYTES..].fill(8);
+      let body: Arc<[u8]> = body.into();
+      let pump = static_pump(entry.clone(), &trace_id, &routes, body.clone());
+      let writer = async {
+        assert_eq!(frames.recv().await.unwrap().kind, PacketKind::Open);
+        arm_admission(&entry, &trace_id).await;
+        drop(entry);
+        for (sequence, expected) in body.chunks(MAX_CHUNK_BYTES).enumerate() {
+          let frame = frames.recv().await.unwrap();
+          assert_eq!(frame.kind, PacketKind::Chunk);
+          let chunk =
+            crate::packet::wire::decode_chunk(&frame.body, crate::protocol::CONTROL_CBOR_LIMITS)
+              .unwrap();
+          assert_eq!(chunk.trace_id, trace_id);
+          assert_eq!(chunk.sequence, sequence as u64);
+          assert_eq!(chunk.bytes.as_slice(), expected);
+          assert_eq!(
+            routes.lock().unwrap()[&trace_id].bytes_forwarded,
+            ((sequence + 1) * MAX_CHUNK_BYTES) as u64
+          );
+        }
+        let end = frames.recv().await.unwrap();
+        assert_eq!(end.kind, PacketKind::End);
+        let end =
+          crate::packet::wire::decode_end(&end.body, crate::protocol::CONTROL_CBOR_LIMITS).unwrap();
+        assert_eq!(end.reason, EndReason::Completed);
+        assert!(frames.recv().await.is_none());
+      };
+      tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(pump, writer)
+      })
+      .await
+      .expect("draining the queue must wake the source");
+      assert_eq!(
+        routes.lock().unwrap()[&trace_id].state,
+        RouteState::Delivered
+      );
+    }
+  }
+
+  #[tokio::test]
+  async fn route_failure_cancels_a_waiting_source_chunk_before_drain() {
+    let trace_id = trace(55);
+    let routes = RouteTable::default();
+    let (mut entry, _) =
+      crate::session::stream::test_entry(&crate::identity::testing::SequenceEntropy::default());
+    let (sender, mut frames) = crate::session::stream::test_queue(1, 4 * MAX_CHUNK_BYTES);
+    entry.frames = sender;
+    let body = Arc::from(vec![7; 2 * MAX_CHUNK_BYTES]);
+    let mut pump = std::pin::pin!(static_pump(entry.clone(), &trace_id, &routes, body));
+    assert!(futures_util::poll!(&mut pump).is_pending());
+    assert_eq!(frames.recv().await.unwrap().kind, PacketKind::Open);
+    arm_admission(&entry, &trace_id).await;
+    drop(entry);
+    assert!(futures_util::poll!(&mut pump).is_pending());
+    update_route(&routes, &trace_id, |record| {
+      record.update(RouteState::Failed(ErrorKind::StreamInterrupted));
+    });
+    assert!(futures_util::poll!(&mut pump).is_ready());
+    assert_eq!(frames.recv().await.unwrap().kind, PacketKind::Chunk);
+    assert!(frames.recv().await.is_none());
+    assert_eq!(
+      routes.lock().unwrap()[&trace_id].bytes_forwarded,
+      MAX_CHUNK_BYTES as u64
+    );
+  }
+
+  #[tokio::test]
+  async fn source_chunk_distinguishes_oversize_from_writer_closure() {
+    let (mut entry, _) =
+      crate::session::stream::test_entry(&crate::identity::testing::SequenceEntropy::default());
+    let (sender, frames) = crate::session::stream::test_queue(1, 1024);
+    entry.frames = sender;
+    let leg = DeliveryLeg::Session(entry);
+    let chunk = |size| ChunkFrame {
+      trace_id: trace(54),
+      sequence: 0,
+      bytes: ByteVec::from(vec![7; size]),
+    };
+    assert_eq!(
+      leg.deliver_chunk(chunk(MAX_CHUNK_BYTES)).now_or_never(),
+      Some(Err(ErrorKind::FrameTooLarge))
+    );
+    leg.deliver_chunk(chunk(1)).await.unwrap();
+    let mut waiting = std::pin::pin!(leg.deliver_chunk(chunk(1)));
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    drop(frames);
+    assert_eq!(
+      waiting.now_or_never(),
+      Some(Err(ErrorKind::StreamInterrupted))
+    );
+  }
+
+  /// The completed path is untouched: a body that ends normally still
+  /// delivers the completed end and records `Delivered`.
+  #[tokio::test]
+  async fn completed_body_still_ends_the_remote_stream_normally() {
+    let trace_id = trace(52);
+    let routes = RouteTable::default();
+    let (entry, mut frames) =
+      crate::session::stream::test_entry(&crate::identity::testing::SequenceEntropy::default());
     let arm_entry = entry.clone();
     let arm_trace = trace_id.clone();
     let armed = tokio::spawn(async move { arm_admission(&arm_entry, &arm_trace).await });
 
     tokio::time::timeout(
       Duration::from_secs(30),
-      run_outbound(
-        DeliveryLeg::Session(entry),
-        node(1),
-        request,
-        Some(PumpTracking {
-          routes: routes.clone(),
-          events: Arc::default(),
-        }),
-        None,
-      ),
+      static_pump(entry, &trace_id, &routes, Arc::from(&b"ok"[..])),
     )
     .await
     .expect("the pump finishes within the deadline");
     armed.await.unwrap();
 
-    let _open = frames.recv().await.expect("open frame");
-    let _chunk = frames.recv().await.expect("chunk");
+    assert_eq!(
+      frames.recv().await.expect("open frame").kind,
+      PacketKind::Open
+    );
+    assert_eq!(frames.recv().await.expect("chunk").kind, PacketKind::Chunk);
     let end = frames.recv().await.expect("completed end");
     assert_eq!(end.kind, PacketKind::End);
     let end =
@@ -842,6 +957,47 @@ mod learned_topology_tests {
       body: Box::pin(StaticBody::new(Arc::from(&b"learn"[..]))),
       ack_notify,
     }
+  }
+
+  #[tokio::test]
+  async fn a_ready_source_still_observes_route_failure_before_exhausting_the_body() {
+    let (mut entry, _) = crate::session::stream::test_entry(&crate::api::SystemEntropy);
+    let (sender, mut frames) = crate::session::stream::test_queue(1024, usize::MAX);
+    entry.frames = sender;
+    let routes = RouteTable::default();
+    let id = trace(66);
+    crate::routing::insert_route(&routes, 1, RouteRecord::new(id.clone(), node(9))).unwrap();
+    let mut req = request(id.clone(), &node(9));
+    let failure = routes.clone();
+    let trace = id.clone();
+    req.body = Box::pin(futures_util::stream::iter((0..512).map(move |index| {
+      if index == 1 {
+        update_route(&failure, &trace, |record| {
+          record.update(RouteState::Failed(ErrorKind::StreamInterrupted))
+        })
+        .unwrap();
+      }
+      Ok(Arc::<[u8]>::from([7]))
+    })));
+    let tracking = PumpTracking {
+      routes,
+      events: Arc::default(),
+    };
+    let pump = tokio::spawn(run_outbound(
+      DeliveryLeg::Session(entry.clone()),
+      node(1),
+      req,
+      Some(tracking),
+      None,
+    ));
+    frames.recv().await.unwrap();
+    arm_admission(&entry, &id).await;
+    pump.await.unwrap();
+    let queued = entry.frames.queued_messages();
+    assert!(
+      (1..512).contains(&queued),
+      "queued {queued} frames despite cancellation"
+    );
   }
 
   #[tokio::test(start_paused = true)]

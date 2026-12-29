@@ -260,7 +260,11 @@ impl BoundedSender {
   /// is cancellation-safe: a dropped future releases any reservation it
   /// held, so a cancelled park leaves the accounting intact.
   pub(crate) async fn send_waiting(&self, frame: SessionFrame) -> Result<()> {
-    self.prepare_send(frame).await?.enqueue()
+    // The fast path enqueues with try_send. Like Sender::send, yield
+    // to cancellation even when every reservation is immediately ready.
+    tokio::task::coop::cooperative(self.prepare_send(frame))
+      .await?
+      .enqueue()
   }
 
   /// Reserve both queue budgets and the channel slot before exposing a
