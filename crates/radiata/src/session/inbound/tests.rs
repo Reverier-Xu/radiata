@@ -1524,6 +1524,51 @@ mod slow_consumer_tests {
     assert_eq!(chunks.lock().unwrap().last().unwrap(), "ff00");
   }
 
+  #[tokio::test]
+  async fn dropping_a_completed_local_leg_preserves_the_next_stream_on_the_same_trace() {
+    use crate::packet::wire::EndReason;
+
+    let context = Arc::new(session_for(Arc::new(DrainingConsumer::new(None))));
+    let open =
+      || crate::packet::wire::decode_open(&open_frame(1).body, CONTROL_CBOR_LIMITS).unwrap();
+    let mut first = LocalLeg::new(&context, trace(1));
+    first.deliver_open(open()).await.unwrap();
+    assert!(first.deliver_end(EndReason::Completed).await);
+
+    // The pump publishes Delivered before dropping its leg. A new pump
+    // can already have opened the same trace in that interval.
+    let mut next = LocalLeg::new(&context, trace(1));
+    next.deliver_open(open()).await.unwrap();
+    drop(first);
+    next
+      .deliver_chunk(ChunkFrame {
+        trace_id: trace(1),
+        sequence: 0,
+        bytes: vec![7].into(),
+      })
+      .await
+      .unwrap();
+    assert!(next.deliver_end(EndReason::Completed).await);
+  }
+
+  #[tokio::test]
+  async fn only_the_admitting_local_leg_releases_an_unfinished_stream_on_drop() {
+    let consumer = Arc::new(DrainingConsumer::new(None));
+    let context = Arc::new(session_for(consumer.clone()));
+    let mut owner = LocalLeg::new(&context, trace(1));
+    let open = crate::packet::wire::decode_open(&open_frame(1).body, CONTROL_CBOR_LIMITS).unwrap();
+    owner.deliver_open(open).await.unwrap();
+    drop(LocalLeg::new(&context, trace(1)));
+    let incoming = &context.local_delivery.incoming;
+    assert!(incoming.lock().unwrap().contains_key(&trace(1)));
+    drop(owner);
+    assert!(incoming.lock().unwrap().is_empty());
+    assert_eq!(
+      consumer.body_of(&trace(1)).await.1,
+      Some(crate::ErrorKind::StreamInterrupted)
+    );
+  }
+
   /// Regression: the local leg's terminal must reach a consumer whose
   /// body channel is completely full. The pump is the channel's only
   /// sender and its chunk sends respect the channel's full capacity

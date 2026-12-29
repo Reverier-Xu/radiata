@@ -658,6 +658,7 @@ pub(crate) struct LocalLeg {
   plane: Arc<LocalDelivery>,
   packet: Arc<SessionPacketContext>,
   trace_id: TraceId,
+  owns_entry: AtomicBool,
 }
 
 impl LocalLeg {
@@ -667,6 +668,7 @@ impl LocalLeg {
       plane: Arc::clone(&packet.local_delivery),
       packet: Arc::clone(packet),
       trace_id,
+      owns_entry: AtomicBool::new(false),
     }
   }
 
@@ -685,13 +687,18 @@ impl LocalLeg {
         .incoming
         .lock()
         .map_err(|_| ErrorKind::Internal)?;
-      admit_stream(
+      let vacant = !incoming.contains_key(&self.trace_id);
+      let admission = admit_stream(
         open,
         |feature| self.packet.registry.feature_digest(feature).is_some(),
         &self.packet,
         &mut incoming,
       )
-      .map_err(|error| error.kind())?
+      .map_err(|error| error.kind())?;
+      if vacant && admission.status == AckStatus::Admitted {
+        *self.owns_entry.get_mut() = true;
+      }
+      admission
     };
     let sent =
       if let Some(PendingAck::Wait { notify, .. }) = self.plane.pending_acks.take(&self.trace_id) {
@@ -752,6 +759,15 @@ impl LocalLeg {
     }
   }
 
+  /// End and Drop share one removal. The trace can be admitted again
+  /// before the completed pump drops its leg.
+  fn take_entry(&self) -> Option<AdmittedStream> {
+    if !self.owns_entry.swap(false, Ordering::Relaxed) {
+      return None;
+    }
+    self.plane.incoming.lock().ok()?.remove(&self.trace_id)
+  }
+
   /// The local leg's typed terminal: awaits the consumer's window like a
   /// chunk (the pump feeds one stream, so the window is plain
   /// backpressure) and removes the table entry. `false` means the
@@ -764,13 +780,7 @@ impl LocalLeg {
   /// arrives. The wait is bounded by the drain patience like a chunk.
   async fn deliver_end(&self, reason: EndReason) -> bool {
     let terminal = terminal_item(reason);
-    let admitted = self
-      .plane
-      .incoming
-      .lock()
-      .ok()
-      .and_then(|mut incoming| incoming.remove(&self.trace_id));
-    match admitted {
+    match self.take_entry() {
       Some(admitted) => {
         let patience = self.packet.policy.stream_drain_patience;
         matches!(
@@ -785,14 +795,8 @@ impl LocalLeg {
 
 impl Drop for LocalLeg {
   fn drop(&mut self) {
-    // The shared node-level table outlives this pump: a leg whose pump
-    // ended before its typed terminal (an aborted task, a shutdown) must
-    // not strand its admission in the table and its slot in the queue
-    // bound. A completed stream already removed its entry; the removal is
-    // then a no-op.
-    if let Ok(mut incoming) = self.plane.incoming.lock() {
-      incoming.remove(&self.trace_id);
-    }
+    // Release the admission if the pump was aborted before its terminal.
+    self.take_entry();
   }
 }
 
