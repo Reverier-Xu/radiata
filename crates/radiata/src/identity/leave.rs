@@ -377,7 +377,7 @@ pub(crate) fn leave_record_key(node: &NodeId) -> StoreKey {
 /// the binding lanes), exactly like a cleanup tombstone does.
 pub(crate) async fn persist_leave_record(
   store: &MetadataStore, entropy: &dyn Entropy, record: &LeaveRecord,
-) -> Result<()> {
+) -> Result<records::TerminalInstall> {
   let _permit = store.write_permit().await?;
   record.verify_with(store.crypto())?;
   let (binding_namespace, binding_key) = records::identity_binding_key(record.node())?;
@@ -909,7 +909,8 @@ async fn ensure_journaled_record(
     return Err(super::lifecycle::discovery_corrupt());
   }
   let record = sign_leave_record(context, keys).await?;
-  persist_leave_record(store, entropy, &record).await
+  persist_leave_record(store, entropy, &record).await?;
+  Ok(())
 }
 
 #[cfg(test)]

@@ -122,16 +122,20 @@ pub(super) async fn apply_leave_record(
   // A persist failure must be attributable at the apply site: the
   // sender keeps forwarding the record, so an unlogged failure here
   // looks like a receiver-side roster stall.
-  if let Err(error) = persist_leave_record(store, entropy.as_ref(), record).await {
-    tracing::debug!(
-      node = %record.node(),
-      kind = ?error.kind(),
-      "leave record persist failed"
-    );
-    return Err(error);
+  let install = persist_leave_record(store, entropy.as_ref(), record)
+    .await
+    .inspect_err(|error| {
+      tracing::debug!(
+        node = %record.node(),
+        kind = ?error.kind(),
+        "leave record persist failed"
+      );
+    })?;
+  if install == TerminalInstall::Installed {
+    leave_record_persisted(record.node().as_str());
+    member_changed(events, revision, record.node().clone());
   }
-  leave_record_persisted(record.node().as_str());
-  member_changed(events, revision, record.node().clone());
+  // A replay still confirms durability if the first receipt was lost.
   let (Some(source), Some(runtime)) = (source, runtime) else {
     return Ok(());
   };
@@ -725,6 +729,57 @@ mod tests {
         crate::EventReceive::Empty | crate::EventReceive::Closed => return drained,
         crate::EventReceive::Lagged { .. } => panic!("test subscription lagged"),
       }
+    }
+  }
+
+  #[tokio::test]
+  async fn replayed_leave_record_confirms_again_without_notifying_twice() {
+    use crate::identity::{
+      leave::LEAVE_RECORD_DOMAIN,
+      signature::signature_message,
+      testing::{ScriptedKeys, SequenceEntropy, fresh_reference, open_context, scripted_signing},
+    };
+
+    let (_reference, factory) = fresh_reference();
+    let keys = ScriptedKeys::full_at(9_800);
+    let entropy = Arc::new(SequenceEntropy::default());
+    let context = open_context(&factory, &keys, &entropy).await.unwrap();
+    let store = context.store();
+    let entropy: Arc<dyn Entropy> = entropy;
+    let leaver = node_at(9_810);
+    let key = key_at(9_811);
+    trust_store::adopt_binding(store, entropy.as_ref(), &leaver, &key)
+      .await
+      .unwrap();
+    let body = LeaveRecord::encode_signed_body(&leaver, &key, 1_000).unwrap();
+    let signature = scripted_signing(9_811).sign(&signature_message(LEAVE_RECORD_DOMAIN, &body));
+    let record = LeaveRecord::new(leaver.clone(), key, 1_000, signature);
+    let evidence = tombstone_evidence(store).await.unwrap();
+    let events = Arc::new(EventHub::new());
+    let mut member_events = events.subscribe::<crate::MemberChanged>(crate::EventOptions::new());
+    let (revision_tx, revision_rx) = tokio::sync::watch::channel(0_u64);
+    let revision = MemberRevisionSignal::new(revision_tx);
+    let (packet, mut receipts) = tokio::sync::mpsc::channel(2);
+    let runtime = RuntimeClient::routing_only(packet, crate::routing::RouteTable::default(), 2);
+
+    for expected_events in [1, 0] {
+      apply_leave_record(
+        store,
+        &entropy,
+        &events,
+        &revision,
+        &evidence,
+        &record,
+        Some(&leaver),
+        Some(&runtime),
+      )
+      .await
+      .unwrap();
+      assert!(receipts.try_recv().is_ok(), "each delivery gets a receipt");
+      assert_eq!(
+        (event_count(&mut member_events), *revision_rx.borrow()),
+        (expected_events, 1)
+      );
     }
   }
 

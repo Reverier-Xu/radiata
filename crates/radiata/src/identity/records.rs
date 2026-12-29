@@ -295,7 +295,7 @@ pub(crate) fn key_handle_fresh_checks(handle: &KeyHandle) -> Result<[StoreOperat
 pub(crate) async fn persist_terminal_record(
   store: &MetadataStore, entropy: &dyn Entropy, namespace: StoreNamespace, key: StoreKey,
   encoded: Arc<[u8]>, label: &'static str,
-) -> Result<()> {
+) -> Result<TerminalInstall> {
   // The family's declared contest must be the guarded single-record
   // install: a family whose slot merges divergent evidence never installs
   // through this path.
@@ -307,7 +307,7 @@ pub(crate) async fn persist_terminal_record(
   let expected = match snapshot.get(&namespace, &key).await? {
     Some(existing) => {
       if RowEnvelope::open(existing.as_bytes())?.as_slice() == encoded.as_ref() {
-        return Ok(());
+        return Ok(TerminalInstall::Unchanged);
       }
       return Err(Error::conflict(label));
     }
@@ -318,7 +318,8 @@ pub(crate) async fn persist_terminal_record(
   install_terminal_record(
     store, entropy, &namespace, key, encoded, expected, revision, label,
   )
-  .await
+  .await?;
+  Ok(TerminalInstall::Installed)
 }
 
 /// The deterministic canonical-winner verdict of one terminal tombstone
