@@ -81,11 +81,7 @@ async fn reconcile_core_controller(
   } else if kind == TaskKind::RECEIPT_RETENTION {
     super::super::retention::sweep_receipts(deps.planes().context.store()).await
   } else if kind == TaskKind::TOMBSTONE_COLLECTION {
-    super::super::retention::sweep_collected_tombstones(
-      deps.planes().context.store(),
-      deps.planes().entropy.as_ref(),
-    )
-    .await
+    super::super::retention::sweep_collected_tombstones(&deps).await
   } else if kind == TaskKind::TRIGGER_EVALUATION {
     evaluate_pass(deps.planes().context.store(), deps.triggers()).await
   } else {

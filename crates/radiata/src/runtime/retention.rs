@@ -16,11 +16,11 @@
 
 use std::{sync::Arc, time::Duration};
 
-use super::supervisor::TickState;
+use super::{supervisor::TickState, task_effects::OperationDeps};
 use crate::{
   Error, ErrorKind, Result, TaskKind,
-  api::Entropy,
   identity::{cleanup, sweep},
+  membership::sync::member_changed,
   resource::retention as resource_retention,
   storage::MetadataStore,
   task::TaskPhase,
@@ -142,9 +142,7 @@ impl TickState {
       run_controller_task(tasks, TaskKind::TOMBSTONE_COLLECTION).await;
       return;
     }
-    if let Err(error) =
-      sweep_collected_tombstones(self.context().store(), self.entropy().as_ref()).await
-    {
+    if let Err(error) = sweep_collected_tombstones(&self.operations).await {
       tracing::warn!(kind = ?error.kind(), "tombstone gc sweep failed");
     }
   }
@@ -185,14 +183,17 @@ pub(super) async fn sweep_receipts(store: &MetadataStore) -> Result<()> {
 /// controller effect and the inline fixture path: without an eligible
 /// watermark the pass is a no-op (the gate), with one the bounded sweep
 /// engine collects.
-pub(super) async fn sweep_collected_tombstones(
-  store: &MetadataStore, entropy: &dyn Entropy,
-) -> Result<()> {
-  match cleanup::latest_checkpoint_millis(store).await {
-    Ok(Some(watermark)) => sweep::collect_checkpoint_watermark(store, entropy, watermark)
-      .await
-      .map(|_| ()),
-    Ok(None) => Ok(()),
-    Err(error) => Err(error),
+pub(super) async fn sweep_collected_tombstones(deps: &OperationDeps) -> Result<()> {
+  let planes = deps.planes();
+  let store = planes.context.store();
+  if let Some(watermark) = cleanup::latest_checkpoint_millis(store).await? {
+    sweep::collect_checkpoint_watermark_with_retirements(
+      store,
+      planes.entropy.as_ref(),
+      watermark,
+      |node| member_changed(deps.events(), &planes.member_revision, node),
+    )
+    .await?;
   }
+  Ok(())
 }

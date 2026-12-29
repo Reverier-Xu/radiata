@@ -408,6 +408,8 @@ async fn leave_announces_to_connected_peers_before_rotating() {
       .any(|member| member.node_id() == &former && member.status() == MemberStatus::Left)
   );
 
+  let mut revisions = listener.member_revision();
+  let before_gc = revisions.current();
   // Issuance only starts the epoch. Wait for the sweep to remove the
   // previously observed binding before testing the post-GC contract.
   listener
@@ -425,6 +427,12 @@ async fn leave_announces_to_connected_peers_before_rotating() {
   })
   .await
   .expect("checkpoint GC did not collect the former binding");
+  assert_eq!(member_status(&listener, &former).await, None);
+  let revision = tokio::time::timeout(Duration::from_secs(5), revisions.changed())
+    .await
+    .expect("descriptor GC did not advance the member revision")
+    .unwrap();
+  assert!(revision > before_gc);
   assert_departure_survives_gc(&listener, &former).await;
   listener.shutdown().await.unwrap();
   drop(listener);

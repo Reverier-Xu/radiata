@@ -465,6 +465,13 @@ async fn checkpoint_gc_does_not_reactivate_a_cleaned_member() {
     .unwrap();
   wait_member_status(node, &subject_id, MemberStatus::Cleaned).await;
   trusted_key(node, &subject_id).await;
+  // The cleanup task has finished and the subject is offline. Subscribe
+  // now so its earlier transition to Cleaned cannot satisfy the GC checks.
+  let mut changes = node
+    .watch::<radiata::MemberChanged>(radiata::EventOptions::new())
+    .unwrap();
+  let mut revisions = node.member_revision();
+  let before_gc = revisions.current();
   let first = node
     .issue_cleanup_checkpoint()
     .await
@@ -489,18 +496,19 @@ async fn checkpoint_gc_does_not_reactivate_a_cleaned_member() {
   .await
   .expect("checkpoint GC did not collect the cleaned binding");
 
-  let status = node
-    .members()
-    .get(subject_id)
+  let member = node.members().get(subject_id.clone()).await.unwrap();
+  assert!(member.is_none());
+  let revision = tokio::time::timeout(Duration::from_secs(5), revisions.changed())
     .await
-    .unwrap()
-    .map(|view| view.status());
+    .expect("descriptor GC did not advance the member revision")
+    .unwrap();
+  assert_eq!(revision, before_gc + 1);
+  assert!(matches!(
+    changes.try_recv().unwrap(),
+    radiata::EventReceive::Item(change) if change.node_id() == &subject_id
+  ));
   let next = node.issue_cleanup_checkpoint().await.unwrap().wait().await;
-  assert!(
-    status != Some(MemberStatus::Active)
-      && next.as_ref().is_ok_and(|watermark| watermark >= &first),
-    "after checkpoint GC: status={status:?}, next={next:?}"
-  );
+  assert!(next.as_ref().is_ok_and(|watermark| watermark >= &first));
   node.shutdown().await.unwrap();
 }
 

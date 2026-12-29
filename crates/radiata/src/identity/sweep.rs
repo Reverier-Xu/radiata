@@ -235,6 +235,13 @@ fn row_policy_class(envelope: &RowEnvelope, declared: FamilyCleanup) -> Option<F
   }
 }
 
+#[cfg(test)]
+pub(crate) async fn collect_checkpoint_watermark(
+  store: &MetadataStore, entropy: &dyn Entropy, watermark: i64,
+) -> Result<usize> {
+  collect_checkpoint_watermark_with_retirements(store, entropy, watermark, |_| {}).await
+}
+
 /// The engine's entry: the checkpoint-watermark pass over every declared
 /// family, collecting the rows stamped at or before the adopted
 /// `watermark` (the caller reads the checkpoint: the pass's gate, since a
@@ -242,13 +249,16 @@ fn row_policy_class(envelope: &RowEnvelope, declared: FamilyCleanup) -> Option<F
 /// the runtime's cadence owner stays off the tick entirely). Bounded per
 /// family by [`TOMBSTONE_GC_BATCH`]. The scan runs before acquiring the
 /// writer permit; each delete requires the digest observed by the scan.
-pub(crate) async fn collect_checkpoint_watermark(
-  store: &MetadataStore, entropy: &dyn Entropy, watermark: i64,
+/// Report each confirmed terminal-record retirement immediately: a later
+/// row can fail without rolling back the earlier commit.
+pub(crate) async fn collect_checkpoint_watermark_with_retirements(
+  store: &MetadataStore, entropy: &dyn Entropy, watermark: i64, mut on_retire: impl FnMut(NodeId),
 ) -> Result<usize> {
   let probes = pin_probes()?;
   let mut collected = 0_usize;
   for family in watermark_families()? {
-    collected += collect_family(store, entropy, &family, &probes, watermark).await?;
+    collected +=
+      collect_family(store, entropy, &family, &probes, watermark, &mut on_retire).await?;
   }
   Ok(collected)
 }
@@ -259,7 +269,7 @@ pub(crate) async fn collect_checkpoint_watermark(
 /// instant per family scan, exactly like the single-sweep precedent.
 async fn collect_family(
   store: &MetadataStore, entropy: &dyn Entropy, family: &WatermarkFamily, probes: &[PinProbe],
-  watermark: i64,
+  watermark: i64, on_retire: &mut impl FnMut(NodeId),
 ) -> Result<usize> {
   let policy = families::family_policy(&family.namespace)?;
   let rows = collectible_rows(store, family, policy.cleanup(), watermark).await?;
@@ -267,6 +277,9 @@ async fn collect_family(
   let mut collected = 0_usize;
   for row in rows {
     if collect_row(store, entropy, family, policy.retirement(), probes, &row).await? {
+      // Left/Cleaned is keyed by node, even if a replacement descriptor
+      // with a different key survives this transaction.
+      on_retire(row.subject);
       collected += 1;
     }
   }
@@ -786,12 +799,17 @@ mod tests {
       persist_cleanup_record(store, entropy, &terminal)
         .await
         .unwrap();
-      assert_eq!(
-        collect_checkpoint_watermark(store, entropy, 1000)
-          .await
-          .unwrap(),
-        1
-      );
+      assert!(is_cleaned(store, &subject).await.unwrap());
+      let mut changed = None;
+      let collected = collect_checkpoint_watermark_with_retirements(store, entropy, 1000, |node| {
+        assert!(changed.replace(node).is_none());
+      })
+      .await
+      .unwrap();
+      assert_eq!(collected, 1);
+      assert!(!is_cleaned(store, &subject).await.unwrap());
+      // Even a surviving replacement loses the node-wide Cleaned status.
+      assert_eq!(changed.as_ref(), Some(&subject));
       assert_eq!(
         read_descriptor(store, &subject).await.unwrap(),
         (owner != old).then_some(descriptor)
@@ -838,7 +856,10 @@ mod tests {
         .await
         .unwrap();
       let epoch = store.register_epoch();
-      let result = collect_checkpoint_watermark(&store, entropy, 5_000).await;
+      let result = collect_checkpoint_watermark_with_retirements(&store, entropy, 5_000, |_| {
+        panic!("unconfirmed commit reported a terminal-record retirement");
+      })
+      .await;
       assert_eq!(faults.committed_ops().len(), 1);
       let applied = fault == CommitFault::UnknownApplied;
       if matches!(fault, CommitFault::PureConflict | CommitFault::PureAborted) {
@@ -880,6 +901,50 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn collect_checkpoint_watermark_reports_retirement_before_a_later_error() {
+    use crate::identity::testing::{CommitFault, FaultingFactory, RETENTION};
+
+    let (reference, factory) = fresh_reference();
+    let keys = ScriptedKeys::full();
+    let entropy = Arc::new(SequenceEntropy::default());
+    let context = open_context(&factory, &keys, &entropy).await.unwrap();
+    let entropy = entropy.as_ref();
+    ensure_self_binding(&context, entropy).await.unwrap();
+    for subject in [node(11), node(12)] {
+      let key = scripted_public_key(501);
+      let descriptor = NodeDescriptor::new(subject.clone(), key.clone(), vec![], 1, 1);
+      store_descriptor(context.store(), entropy, &descriptor)
+        .await
+        .unwrap();
+      let record = stamped_tombstone(&context, &keys, &subject, &key, 1_000).await;
+      persist_cleanup_record(context.store(), entropy, &record)
+        .await
+        .unwrap();
+    }
+    drop(context);
+
+    let faults = FaultingFactory::new(
+      &reference,
+      vec![CommitFault::Pass, CommitFault::UnknownNotApplied],
+    );
+    let store = MetadataStore::open(&faults.as_factory(), RETENTION)
+      .await
+      .unwrap();
+    let mut retired = Vec::new();
+    let result = collect_checkpoint_watermark_with_retirements(&store, entropy, 1_000, |node| {
+      retired.push(node);
+    })
+    .await;
+    assert_eq!(result.unwrap_err().kind(), crate::ErrorKind::CommitUnknown);
+    assert_eq!(retired.len(), 1);
+    store.reconcile().await.unwrap();
+    for subject in [node(11), node(12)] {
+      let descriptor = read_descriptor(&store, &subject).await.unwrap();
+      assert_eq!(descriptor.is_none(), retired.contains(&subject));
+    }
+  }
+
+  #[tokio::test]
   async fn pending_leave_after_scan_pins_the_binding_but_not_the_cleanup_record() {
     let factory = reference_factory();
     let keys = ScriptedKeys::full();
@@ -890,6 +955,8 @@ mod tests {
     let store = context.store();
     let subject = context.identity().node();
     let key = context.identity().public_key();
+    let descriptor = NodeDescriptor::new(subject.clone(), key.clone(), vec![], 1, 1);
+    store_descriptor(store, entropy, &descriptor).await.unwrap();
     let tombstone = stamped_tombstone(&context, &keys, subject, key, 1_000).await;
     persist_cleanup_record(store, entropy, &tombstone)
       .await
@@ -924,6 +991,10 @@ mod tests {
       .unwrap()
     );
     assert!(!is_cleaned(store, subject).await.unwrap());
+    assert_eq!(
+      read_descriptor(store, subject).await.unwrap(),
+      Some(descriptor)
+    );
     let bindings = crate::identity::trust::store::trusted_bindings(store)
       .await
       .unwrap();
@@ -942,6 +1013,8 @@ mod tests {
     let subject = node(9_530);
     let key = scripted_public_key(9_531);
     adopt_binding(store, entropy, &subject, &key).await.unwrap();
+    let descriptor = NodeDescriptor::new(subject.clone(), key.clone(), vec![], 1, 1);
+    store_descriptor(store, entropy, &descriptor).await.unwrap();
     let tombstone = stamped_tombstone(&context, &keys, &subject, &key, 1_000).await;
     persist_cleanup_record(store, entropy, &tombstone)
       .await
@@ -973,6 +1046,10 @@ mod tests {
     .unwrap();
     assert!(!collected);
     assert!(is_cleaned(store, &subject).await.unwrap());
+    assert_eq!(
+      read_descriptor(store, &subject).await.unwrap(),
+      Some(descriptor)
+    );
     let bindings = crate::identity::trust::store::trusted_bindings(store)
       .await
       .unwrap();

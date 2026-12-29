@@ -394,9 +394,9 @@ fn member_status_from_code(code: u8) -> Result<MemberStatus> {
   }
 }
 
-/// A member's owner-revision descriptor changed: a local
-/// update or a converged sync install. Transient: subscribers re-read the
-/// member views for the current state.
+/// A member's descriptor or departure records changed, including during
+/// checkpoint collection. Transient: re-read the member view for its
+/// current state; a collected member may no longer be present.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MemberChanged {
   node_id: NodeId,
