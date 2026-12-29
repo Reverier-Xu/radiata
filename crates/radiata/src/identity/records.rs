@@ -15,7 +15,7 @@ use crate::{
   TransactionId,
   api::Entropy,
   hex,
-  protocol::{CborLimits, signature::body_digest},
+  protocol::{CborLimits, MAX_BODY_BYTES, signature::body_digest},
   provider::KeyProvider,
   storage::{
     MetadataStore, RowEnvelope, families,
@@ -156,12 +156,11 @@ pub(crate) const FAMILIES: &[families::MetadataFamily] = &[
 ];
 
 const SINGLETON_KEY: &str = "self";
-const RECORD_LIMITS: CborLimits = CborLimits::new(1, 16, 16_384);
-
-/// Canonical-decoder bounds shared by every flat issuer-signed tombstone
-/// record (the revocation, leave, and cleanup records): one map-entry
-/// budget, eight inter-array values, 16 KiB body.
-pub(crate) const FLAT_RECORD_LIMITS: CborLimits = CborLimits::new(1, 8, 16_384);
+// A key and signature can each occupy 16 KiB before their algorithm
+// tags and the other fields. Bound the aggregate by the control-body
+// budget, not the individual field limit.
+const RECORD_LIMITS: CborLimits = CborLimits::new(1, 16, MAX_BODY_BYTES);
+pub(crate) const FLAT_RECORD_LIMITS: CborLimits = CborLimits::new(1, 8, MAX_BODY_BYTES);
 
 fn store_key(bytes: &[u8]) -> StoreKey {
   StoreKey::new(Arc::from(bytes))
@@ -1195,6 +1194,32 @@ mod tests {
       credential
     );
     let grant = merge_grant();
+    assert_eq!(MergeGrant::decode(&grant.encode().unwrap()).unwrap(), grant);
+  }
+
+  #[test]
+  fn identity_records_fit_maximum_key_and_signature_fields_together() {
+    let algorithm = crate::SignatureAlgorithmId::parse("example.org/crypto/wide").unwrap();
+    let public = PublicKey::from_bytes(algorithm.clone(), vec![1; 16_384]).unwrap();
+    let signature = Signature::from_bytes(algorithm, vec![2; 16_384]).unwrap();
+    let identity = LocalIdentity::new(node(SUBJECT_NODE), public.clone(), operation(), handle());
+    let binding = IdentityBinding::new(node(SUBJECT_NODE), public.clone());
+    let grant = MergeGrant::new(
+      merge(),
+      node(SUBJECT_NODE),
+      public,
+      node(ISSUER_NODE),
+      generation(),
+      signature,
+    );
+    assert_eq!(
+      LocalIdentity::decode(&identity.encode().unwrap()).unwrap(),
+      identity
+    );
+    assert_eq!(
+      IdentityBinding::decode(&binding.encode().unwrap()).unwrap(),
+      binding
+    );
     assert_eq!(MergeGrant::decode(&grant.encode().unwrap()).unwrap(), grant);
   }
 

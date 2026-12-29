@@ -178,7 +178,7 @@ pub(crate) const FAMILIES: &[crate::storage::families::MetadataFamily] =
   )];
 
 /// Canonical-decoder bounds for the flat intent record.
-const INTENT_LIMITS: CborLimits = CborLimits::new(4, 8, 16_384);
+const INTENT_LIMITS: CborLimits = CborLimits::new(4, 8, crate::protocol::MAX_BODY_BYTES);
 
 const INTENT_VERSION: u16 = 1;
 const INTENT_KEY: &str = "leave";
@@ -999,6 +999,36 @@ mod tests {
       assert!(
         scan.next().await.unwrap().is_none(),
         "family {tag} must be wiped"
+      );
+    }
+  }
+
+  #[test]
+  fn maximum_identity_fields_fit_both_leave_recovery_and_announcement() {
+    use crate::membership::sync::SyncPayload;
+
+    let algorithm = SignatureAlgorithmId::parse("example.org/crypto/wide").unwrap();
+    let signature = Signature::from_bytes(algorithm.clone(), vec![2; 16_384]).unwrap();
+    for key_len in [1, 16_384] {
+      let mut intent = LeaveIntent::new_for_test();
+      intent.former_key =
+        crate::PublicKey::from_bytes(algorithm.clone(), vec![1; key_len]).unwrap();
+      assert_eq!(
+        LeaveIntent::decode(&intent.encode().unwrap()).unwrap(),
+        intent
+      );
+      let record = LeaveRecord::new(
+        intent.former_node,
+        intent.former_key,
+        1_000,
+        signature.clone(),
+      );
+      let encoded = record.encode().unwrap();
+      assert_eq!(LeaveRecord::decode(&encoded).unwrap(), record);
+      let payload = SyncPayload::Leave(encoded.into());
+      assert_eq!(
+        SyncPayload::decode(&payload.encode().unwrap()).unwrap(),
+        payload
       );
     }
   }
