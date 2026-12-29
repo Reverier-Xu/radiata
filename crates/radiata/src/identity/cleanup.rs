@@ -296,7 +296,7 @@ pub(crate) async fn known_cleanup_records(
   store: &MetadataStore, cap: usize,
 ) -> Result<Vec<CleanupRecord>> {
   records::scan_decoded_records(
-    store,
+    store.snapshot().await?.as_ref(),
     families::namespace(CLEANUP_NAMESPACE)?,
     cap,
     skip_none,
@@ -306,9 +306,9 @@ pub(crate) async fn known_cleanup_records(
 }
 
 /// Every cleaned node, for exclusion sweeps.
-pub(crate) async fn cleaned_nodes(store: &MetadataStore) -> Result<BTreeSet<NodeId>> {
+pub(crate) async fn cleaned_nodes(snapshot: &dyn StoreSnapshot) -> Result<BTreeSet<NodeId>> {
   records::known_subjects(
-    store,
+    snapshot,
     families::namespace(CLEANUP_NAMESPACE)?,
     skip_none,
     CleanupRecord::decode,
@@ -706,7 +706,7 @@ mod tests {
       .unwrap();
     assert!(is_cleaned(context.store(), &subject).await.unwrap());
     assert!(
-      cleaned_nodes(context.store())
+      cleaned_nodes(context.store().snapshot().await.unwrap().as_ref())
         .await
         .unwrap()
         .contains(&subject)

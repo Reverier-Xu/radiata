@@ -410,9 +410,9 @@ pub(crate) async fn is_left(store: &MetadataStore, node: &NodeId) -> Result<bool
 }
 
 /// Every known leave record's node, for exclusion sweeps.
-pub(crate) async fn left_nodes(store: &MetadataStore) -> Result<BTreeSet<NodeId>> {
+pub(crate) async fn left_nodes(snapshot: &dyn StoreSnapshot) -> Result<BTreeSet<NodeId>> {
   records::known_subjects(
-    store,
+    snapshot,
     leave_namespace()?,
     intent_key_skip,
     LeaveRecord::decode,
@@ -429,7 +429,7 @@ pub(crate) async fn known_leave_records(
   store: &MetadataStore, cap: usize,
 ) -> Result<Vec<LeaveRecord>> {
   records::scan_decoded_records(
-    store,
+    store.snapshot().await?.as_ref(),
     leave_namespace()?,
     cap,
     intent_key_skip,
@@ -1050,7 +1050,12 @@ mod tests {
       .await
       .unwrap();
     assert!(is_left(context.store(), &node).await.unwrap());
-    assert!(left_nodes(context.store()).await.unwrap().contains(&node));
+    assert!(
+      left_nodes(context.store().snapshot().await.unwrap().as_ref())
+        .await
+        .unwrap()
+        .contains(&node)
+    );
     assert_eq!(
       known_leave_records(context.store(), 64)
         .await

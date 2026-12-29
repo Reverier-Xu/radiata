@@ -23,12 +23,13 @@ use super::{
 use crate::{
   DialObservation, Endpoint, Error, MemberStatus, NodeId, Result, SessionChanged, StoreRevision,
   TaskOutput,
-  identity::{cleanup::cleaned_nodes, leave::left_nodes, trust::store::trusted_bindings},
+  identity::{cleanup::cleaned_nodes, leave::left_nodes, trust::store::trusted_bindings_in},
   membership::{
     descriptor_namespace, member_status,
     page::decode_stored_row,
     recovery::{RecoveryController, RecoveryState},
   },
+  provider::StoreSnapshot,
   session::stream::{DialClass, SessionEntry, retire},
   storage::MetadataStore,
   task::output::{decode, encode},
@@ -193,10 +194,10 @@ pub(super) struct Departed {
 }
 
 impl Departed {
-  async fn compute(store: &MetadataStore) -> Result<Self> {
+  async fn compute(snapshot: &dyn StoreSnapshot) -> Result<Self> {
     Ok(Self {
-      cleaned: cleaned_nodes(store).await?,
-      left: left_nodes(store).await?,
+      cleaned: cleaned_nodes(snapshot).await?,
+      left: left_nodes(snapshot).await?,
     })
   }
 
@@ -234,8 +235,8 @@ impl Supervisor {
   /// on every two-second tick (and every member page) is unbounded work
   /// for an answer that only changes when a tombstone commit moves the
   /// revision. A poisoned cache only costs a recompute.
-  pub(super) async fn departed_exclusions(&self, store: &MetadataStore) -> Result<Departed> {
-    departed_exclusions(&self.exclusion_cache, store).await
+  pub(super) async fn departed_exclusions(&self, snapshot: &dyn StoreSnapshot) -> Result<Departed> {
+    departed_exclusions(&self.exclusion_cache, snapshot).await
   }
 }
 
@@ -268,15 +269,15 @@ pub(super) async fn known_online_member_endpoints(
   // cannot count one as pending: that would keep the controller
   // Recovering forever, never quiescent, attempts unbounded, and peg
   // the dial backoff at its maximum for every future partition.
-  let excluded = departed_exclusions(cache, store).await?.union();
+  let snapshot = store.snapshot().await?;
+  let excluded = departed_exclusions(cache, snapshot.as_ref()).await?.union();
   // The member table IS the recovery universe: every member with a
   // trusted binding, a live descriptor, and a published endpoint is a
   // retry candidate while the node is isolated. Scanning it every tick
   // (not once at startup) is what lets a first-join leaf (whose
   // descriptor table filled only after its first recovery tick)
   // still dial a different member after its bootstrap dies.
-  let bindings = trusted_bindings(store).await?;
-  let snapshot = store.snapshot().await?;
+  let bindings = trusted_bindings_in(snapshot.as_ref()).await?;
   let namespace = descriptor_namespace()?;
   let mut scan = snapshot.scan_from(&namespace, &[], None).await?;
   let mut known_members: BTreeMap<NodeId, Vec<Endpoint>> = BTreeMap::new();
@@ -292,7 +293,10 @@ pub(super) async fn known_online_member_endpoints(
       }
     };
     let node = descriptor.node().clone();
-    if &node == local || excluded.contains(&node) || !bindings.contains_key(&node) {
+    if &node == local
+      || excluded.contains(&node)
+      || bindings.get(&node) != Some(descriptor.public_key())
+    {
       continue;
     }
     if descriptor.endpoints().is_empty() {
@@ -708,16 +712,16 @@ pub(super) fn recovery_view(controller: &RecoveryController) -> RecoveryView {
 /// tombstone commit moves the revision. A poisoned cache only costs a
 /// recompute.
 pub(super) async fn departed_exclusions(
-  cache: &ExclusionCache, store: &MetadataStore,
+  cache: &ExclusionCache, snapshot: &dyn StoreSnapshot,
 ) -> Result<Departed> {
-  let revision = store.snapshot().await?.revision().clone();
+  let revision = snapshot.revision().clone();
   if let Ok(guard) = cache.lock()
     && let Some((cached_revision, cached)) = guard.as_ref()
     && cached_revision == &revision
   {
     return Ok(cached.clone());
   }
-  let departed = Departed::compute(store).await?;
+  let departed = Departed::compute(snapshot).await?;
   if let Ok(mut guard) = cache.lock() {
     *guard = Some((revision, departed.clone()));
   }

@@ -66,9 +66,8 @@ pub struct MemberView {
 
 /// The node's membership-removal state as observed from the local
 /// terminal records. A signed leave or cleanup record marks a member as
-/// removed from the cluster even though its descriptor remains stored as
-/// verification evidence, so the status is the authoritative liveness
-/// signal.
+/// removed from the cluster. Its descriptor remains visible as evidence
+/// until checkpoint collection retires that identity's descriptor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum MemberStatus {
@@ -111,7 +110,7 @@ impl MemberView {
   }
 
   /// The node's membership-removal state. Left and cleaned members keep
-  /// their descriptor as verification evidence; their record removes
+  /// their descriptor until checkpoint collection; their record removes
   /// them from the cluster, so count only [`MemberStatus::Active`] entries
   /// when computing live membership from a member page.
   pub fn status(&self) -> MemberStatus {
@@ -673,14 +672,42 @@ pub(crate) mod store {
     StoreKey::new(Arc::from(node.as_str().as_bytes().to_vec()))
   }
 
+  /// Retire only the descriptor of the removed identity. The node id may
+  /// already belong to a new key. Use the collector's snapshot and digest
+  /// so a concurrent replacement cannot be deleted with the old evidence.
+  pub(crate) async fn descriptor_retirement(
+    snapshot: &dyn crate::provider::StoreSnapshot, node: &NodeId, owner: &PublicKey,
+  ) -> Result<Option<StoreOperation>> {
+    let namespace = super::descriptor_namespace()?;
+    let key = descriptor_key(node);
+    let Some(stored) = snapshot.get(&namespace, &key).await? else {
+      return Ok(None);
+    };
+    let descriptor = page::decode_stored_row(stored.as_bytes())?;
+    if descriptor.node() != node || descriptor.public_key() != owner {
+      return Ok(None);
+    }
+    Ok(Some(StoreOperation::Delete {
+      namespace,
+      key,
+      expected: stored.digest().clone(),
+    }))
+  }
+
   /// Reads the current descriptor for one node, if any, over the running
   /// node's metadata store.
   pub(crate) async fn read_descriptor(
     store: &MetadataStore, node: &NodeId,
   ) -> Result<Option<NodeDescriptor>> {
+    read_descriptor_in(store.snapshot().await?.as_ref(), node).await
+  }
+
+  pub(crate) async fn read_descriptor_in(
+    snapshot: &dyn crate::provider::StoreSnapshot, node: &NodeId,
+  ) -> Result<Option<NodeDescriptor>> {
     let namespace = super::descriptor_namespace()?;
     let key = descriptor_key(node);
-    let value = store.snapshot().await?.get(&namespace, &key).await?;
+    let value = snapshot.get(&namespace, &key).await?;
     let Some(value) = value else {
       return Ok(None);
     };

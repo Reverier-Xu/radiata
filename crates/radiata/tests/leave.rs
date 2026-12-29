@@ -14,12 +14,13 @@ use std::{
 
 use radiata::{
   BoxFuture, Endpoint, Error, EventOptions, EventReceive, IdentityReplaced, KeyCapabilities,
-  KeyCreateState, KeyDeleteState, KeyHandle, KeyOperationId, NodeBuilder, PageSpec, PublicKey,
-  ReplaceIdentityAndDeleteOldCoreMetadata, ResourceLabels, ResourceName, ResourceUri,
-  ResourceWrite, Result, ShutdownReason, Signature, extension::KeyProvider,
+  KeyCreateState, KeyDeleteState, KeyHandle, KeyOperationId, MemberStatus, NodeBuilder, NodeHandle,
+  NodeId, PageSpec, PublicKey, ReplaceIdentityAndDeleteOldCoreMetadata, ResourceLabels,
+  ResourceName, ResourceUri, ResourceWrite, Result, ShutdownReason, Signature,
+  extension::KeyProvider,
 };
 #[cfg(feature = "redb")]
-use radiata::{NodeHandle, Selector, extension::StorageFactory};
+use radiata::{Selector, extension::StorageFactory};
 
 mod common;
 
@@ -267,10 +268,49 @@ async fn leave_replaces_identity_and_shuts_down_with_active_leave() {
   assert_eq!(handle.status(), radiata::NodeStatus::Stopped);
 }
 
-/// The leaver announces its owner-signed leave record to
-/// connected sessions before rotating; the peer persists the terminal
-/// evidence (one `MemberChanged` for the former identity) and the leaver's
-/// bounded first-ack wait completes well before its bound.
+async fn has_binding(node: &NodeHandle, member: &NodeId) -> bool {
+  node
+    .trust()
+    .list(PageSpec::first(8).unwrap())
+    .await
+    .unwrap()
+    .items()
+    .iter()
+    .any(|binding| binding.node_id() == member)
+}
+
+async fn member_status(node: &NodeHandle, member: &NodeId) -> Option<MemberStatus> {
+  node
+    .members()
+    .get(member.clone())
+    .await
+    .unwrap()
+    .map(|view| view.status())
+}
+
+async fn assert_departure_survives_gc(node: &NodeHandle, former: &NodeId) {
+  assert!(!has_binding(node, former).await);
+  let status = member_status(node, former).await;
+  let page = node
+    .members()
+    .list(PageSpec::first(8).unwrap())
+    .await
+    .unwrap();
+  let listed = page
+    .items()
+    .iter()
+    .find(|view| view.node_id() == former)
+    .map(|view| view.status());
+  let next = node.issue_cleanup_checkpoint().await.unwrap().wait().await;
+  assert!(
+    status != Some(MemberStatus::Active) && listed != Some(MemberStatus::Active) && next.is_ok(),
+    "after checkpoint GC: get={status:?}, list={listed:?}, next={next:?}"
+  );
+}
+
+/// The leaver announces its owner-signed leave record before rotating.
+/// The peer sees Left before checkpoint GC and must not count the former
+/// identity as active afterwards, even across restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn leave_announces_to_connected_peers_before_rotating() {
   {
@@ -291,8 +331,9 @@ async fn leave_announces_to_connected_peers_before_rotating() {
   let leaver_storage = Arc::new(common::MemoryStorageFactory::new(
     common::required_capabilities(),
   ));
-  let listener = NodeBuilder::new(listener_storage)
-    .keys(Arc::new(LeaveKeys::with_base(100)) as Arc<dyn KeyProvider>)
+  let listener_keys: Arc<dyn KeyProvider> = Arc::new(LeaveKeys::with_base(100));
+  let listener = NodeBuilder::new(listener_storage.clone())
+    .keys(listener_keys.clone())
     .start()
     .await
     .unwrap();
@@ -313,6 +354,17 @@ async fn leave_announces_to_connected_peers_before_rotating() {
     .clone();
   common::merge_with_retry(&leaver, &listener, endpoint).await;
   let former = leaver.local_node().await.unwrap().node_id().clone();
+  let listener_id = listener.local_node().await.unwrap().node_id().clone();
+  tokio::time::timeout(Duration::from_secs(90), async {
+    while member_status(&listener, &former).await != Some(MemberStatus::Active)
+      || !has_binding(&listener, &former).await
+    {
+      leaver.sync().await.unwrap();
+      tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+  })
+  .await
+  .expect("the listener never acquired the active descriptor and binding");
   let mut member_events = listener
     .watch::<radiata::MemberChanged>(EventOptions::new())
     .unwrap();
@@ -329,37 +381,21 @@ async fn leave_announces_to_connected_peers_before_rotating() {
   // The first admission acknowledgement arrived well inside the bound.
   assert!(started.elapsed() < Duration::from_secs(5));
 
-  // The peer observed the leave record for the former identity. The
-  // authoritative observation is the member page (the applied leave
-  // removes the former descriptor); the event stream is only a fast
-  // path, because a loaded runner may lag the subscription and lag
-  // drops notifications without replaying them.
-  let observed = tokio::time::timeout(Duration::from_secs(60), async {
-    loop {
-      let present = listener
-        .members()
-        .list(PageSpec::first(8).unwrap())
-        .await
-        .unwrap()
-        .items()
-        .iter()
-        .any(|member| member.node_id() == &former);
-      if !present {
-        break;
-      }
-      match tokio::time::timeout(Duration::from_millis(200), member_events.recv()).await {
-        Ok(Ok(EventReceive::Item(changed))) if changed.node_id() == &former => break,
-        Ok(Ok(_)) => continue,
-        Ok(Err(_)) | Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
-      }
+  assert_eq!(
+    leaver.wait_for_shutdown().await.unwrap(),
+    ShutdownReason::ActiveLeave
+  );
+
+  // A notification is only a wakeup; the member view must actually say Left.
+  tokio::time::timeout(Duration::from_secs(60), async {
+    while member_status(&listener, &former).await != Some(MemberStatus::Left) {
+      let _ = tokio::time::timeout(Duration::from_millis(200), member_events.recv()).await;
     }
   })
-  .await;
-  assert!(observed.is_ok(), "the peer never observed the leave");
-
-  // A still-visible left member is annotated as Left, never Active: the
-  // descriptor stays as verification evidence, so the status is the
-  // liveness signal.
+  .await
+  .expect("the peer never observed the leave");
+  drop(member_events);
+  assert!(has_binding(&listener, &former).await);
   let page = listener
     .members()
     .list(PageSpec::first(8).unwrap())
@@ -369,10 +405,41 @@ async fn leave_announces_to_connected_peers_before_rotating() {
     page
       .items()
       .iter()
-      .all(|member| member.node_id() != &former || member.status() == radiata::MemberStatus::Left)
+      .any(|member| member.node_id() == &former && member.status() == MemberStatus::Left)
   );
 
+  // Issuance only starts the epoch. Wait for the sweep to remove the
+  // previously observed binding before testing the post-GC contract.
+  listener
+    .issue_cleanup_checkpoint()
+    .await
+    .unwrap()
+    .wait()
+    .await
+    .unwrap();
+  tokio::time::timeout(Duration::from_secs(90), async {
+    while has_binding(&listener, &former).await {
+      listener.sync().await.unwrap();
+      tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+  })
+  .await
+  .expect("checkpoint GC did not collect the former binding");
+  assert_departure_survives_gc(&listener, &former).await;
   listener.shutdown().await.unwrap();
+  drop(listener);
+
+  let restarted = NodeBuilder::new(listener_storage)
+    .keys(listener_keys)
+    .start()
+    .await
+    .unwrap();
+  assert_eq!(
+    restarted.local_node().await.unwrap().node_id(),
+    &listener_id
+  );
+  assert_departure_survives_gc(&restarted, &former).await;
+  restarted.shutdown().await.unwrap();
 }
 
 /// Recovery must treat a departed member as forgotten: the surviving

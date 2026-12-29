@@ -2614,16 +2614,25 @@ mod tests {
     )
     .await
     .unwrap();
+    let old = NodeDescriptor::new(
+      subject.clone(),
+      other.identity().public_key().clone(),
+      vec![],
+      9,
+      1,
+    );
+    store_descriptor(store, &SystemEntropy, &old).await.unwrap();
     let shared = plane_shared(&context).await;
     let (peer, runtime) = live_peer(&shared);
     let plane = super::ReconcilePlane { shared };
-    let cached = || {
-      engine_rows(&plane.shared, &peer, LaneId::Trust)
+    let cached = |lane| {
+      engine_rows(&plane.shared, &peer, lane)
         .iter()
         .any(|(key, _)| key == subject.as_str().as_bytes())
     };
     plane.tick(&runtime).await.unwrap();
-    assert!(cached());
+    assert!(cached(LaneId::Trust));
+    assert!(cached(LaneId::Descriptors));
     persist_leave_record(store, &SystemEntropy, &leave)
       .await
       .unwrap();
@@ -2637,7 +2646,9 @@ mod tests {
     for _ in 0..3 {
       plane.tick(&runtime).await.unwrap();
       assert!(!trusted_bindings(store).await.unwrap().contains_key(subject));
-      assert!(!cached());
+      assert!(!cached(LaneId::Trust));
+      assert!(!cached(LaneId::Descriptors));
+      assert!(read_descriptor(store, subject).await.unwrap().is_none());
       assert!(
         !plane
           .shared
@@ -2669,7 +2680,12 @@ mod tests {
       trusted_bindings(store).await.unwrap().get(subject),
       Some(&key(103))
     );
-    assert!(cached());
+    assert!(cached(LaneId::Trust));
+    let new = NodeDescriptor::new(subject.clone(), key(103), vec![], 1, 1);
+    store_descriptor(store, &SystemEntropy, &new).await.unwrap();
+    plane.tick(&runtime).await.unwrap();
+    assert!(cached(LaneId::Descriptors));
+    assert_eq!(read_descriptor(store, subject).await.unwrap(), Some(new));
   }
 
   #[tokio::test]
@@ -2733,17 +2749,20 @@ mod tests {
     let store = context.store();
     // Use a derived-view lane: store-authoritative lanes never repair
     // absent data from the cache, even when a scan is cancelled.
-    let descriptor = NodeDescriptor::new(node(103), key(103), vec![], 1, 1);
+    use crate::identity::cleanup::{CHECKPOINT_KEY, CleanupCheckpoint, latest_checkpoint_millis};
+    let checkpoint = CleanupCheckpoint::new(1000, node(101));
+    let mut key = vec![wire::TombstoneKind::Checkpoint.prefix()];
+    key.extend_from_slice(CHECKPOINT_KEY.as_bytes());
     {
       let mut state = plane.shared.lock().unwrap();
       state
         .peers
         .get_mut(&peer)
         .unwrap()
-        .engine(LaneId::Descriptors)
-        .insert_row_quiet(node(103).as_str().as_bytes(), &descriptor.encode().unwrap())
+        .engine(LaneId::Tombstones)
+        .insert_row_quiet(&key, &checkpoint.encode().unwrap())
         .unwrap();
-      state.force_rescan.insert(LaneId::Descriptors);
+      state.force_rescan.insert(LaneId::Tombstones);
     }
     // Force both passes to suspend after scanning, while adoption waits
     // for the store writer. Cancel the first and finish the second.
@@ -2755,8 +2774,8 @@ mod tests {
     }
     {
       let state = plane.shared.lock().unwrap();
-      assert!(state.repair_pending.contains(&LaneId::Descriptors));
-      assert!(state.force_rescan.contains(&LaneId::Descriptors));
+      assert!(state.repair_pending.contains(&LaneId::Tombstones));
+      assert!(state.force_rescan.contains(&LaneId::Tombstones));
     }
     let retry = plane.tick(&runtime);
     tokio::pin!(retry);
@@ -2765,19 +2784,11 @@ mod tests {
       _ = &mut retry => panic!("repair was not retried"),
       _ = std::future::ready(()) => {}
     }
-    let new_work = BTreeSet::from([LaneId::Descriptors, LaneId::Resources]);
+    let new_work = BTreeSet::from([LaneId::Tombstones, LaneId::Resources]);
     plane.shared.lock().unwrap().force_rescan.extend(&new_work);
     drop(permit);
     retry.await.unwrap();
-    assert_eq!(
-      read_descriptor(store, &node(103))
-        .await
-        .unwrap()
-        .unwrap()
-        .encode()
-        .unwrap(),
-      descriptor.encode().unwrap()
-    );
+    assert_eq!(latest_checkpoint_millis(store).await.unwrap(), Some(1000));
     assert_eq!(plane.shared.lock().unwrap().force_rescan, new_work);
     plane.tick(&runtime).await.unwrap();
     assert!(plane.shared.lock().unwrap().force_rescan.is_empty());

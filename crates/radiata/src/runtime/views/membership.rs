@@ -31,14 +31,15 @@ impl Supervisor {
   pub(in crate::runtime) async fn member(&mut self, node: NodeId) -> Result<Option<MemberView>> {
     self.kick_self_descriptor();
     let connected = connected_peers(&self.dependencies.sessions)?.contains(&node);
-    let Some(descriptor) =
-      membership_store::read_descriptor(self.context()?.store(), &node).await?
+    // The checkpoint can remove both records atomically. Never combine a
+    // pre-collection descriptor with post-collection removal status.
+    let snapshot = self.context()?.store().snapshot().await?;
+    let Some(descriptor) = membership_store::read_descriptor_in(snapshot.as_ref(), &node).await?
     else {
       return Ok(None);
     };
-    let context = self.context()?;
     let status = self
-      .departed_exclusions(context.store())
+      .departed_exclusions(snapshot.as_ref())
       .await?
       .status(&node);
     let connectivity = member_connectivity(connected);
@@ -58,10 +59,8 @@ impl Supervisor {
     // once per page: the descriptor store deliberately retains left and
     // cleaned members as verification evidence, so the page annotates
     // their status.
-    let context = self.context()?;
-    let store = context.store();
-    let departed = self.departed_exclusions(store).await?;
-    let snapshot = store.snapshot().await?;
+    let snapshot = self.context()?.store().snapshot().await?;
+    let departed = self.departed_exclusions(snapshot.as_ref()).await?;
     let paged = scan_paged(
       snapshot.as_ref(),
       &namespace,

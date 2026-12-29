@@ -459,13 +459,12 @@ pub(crate) fn skip_none(_: &StoreKey) -> bool {
 /// returned future's Send proof simple; the decoders are associated
 /// functions already returning crate results.
 pub(crate) fn scan_decoded_records<'a, T>(
-  store: &'a MetadataStore, namespace: StoreNamespace, cap: usize, skip: fn(&StoreKey) -> bool,
-  decode: fn(&[u8]) -> Result<T>,
+  snapshot: &'a dyn crate::provider::StoreSnapshot, namespace: StoreNamespace, cap: usize,
+  skip: fn(&StoreKey) -> bool, decode: fn(&[u8]) -> Result<T>,
 ) -> BoxFuture<'a, Result<Vec<T>>>
 where
   T: Send + 'a, {
   Box::pin(async move {
-    let snapshot = store.snapshot().await?;
     let mut scan = snapshot.scan(&namespace, &[]).await?;
     let mut records = Vec::new();
     while let Some(entry) = scan.next().await? {
@@ -554,10 +553,10 @@ pub(crate) async fn key_present(
 /// ordered set the exclusion sweeps consume: one ordered namespace scan
 /// decoded through `decode`, each record projected to its subject.
 pub(crate) async fn known_subjects<T: Send>(
-  store: &MetadataStore, namespace: StoreNamespace, skip: fn(&StoreKey) -> bool,
-  decode: fn(&[u8]) -> Result<T>, subject: fn(&T) -> &NodeId,
+  snapshot: &dyn crate::provider::StoreSnapshot, namespace: StoreNamespace,
+  skip: fn(&StoreKey) -> bool, decode: fn(&[u8]) -> Result<T>, subject: fn(&T) -> &NodeId,
 ) -> Result<std::collections::BTreeSet<NodeId>> {
-  let records = scan_decoded_records(store, namespace, usize::MAX, skip, decode).await?;
+  let records = scan_decoded_records(snapshot, namespace, usize::MAX, skip, decode).await?;
   Ok(
     records
       .iter()

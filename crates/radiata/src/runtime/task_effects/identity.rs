@@ -338,8 +338,8 @@ async fn require_members_connected(planes: &EffectPlanes) -> Result<()> {
     .map(|(peer, _)| peer.clone())
     .collect();
   let store = planes.context.store();
-  let departed = departed_exclusions(&planes.exclusion_cache, store).await?;
   let snapshot = store.snapshot().await?;
+  let departed = departed_exclusions(&planes.exclusion_cache, snapshot.as_ref()).await?;
   let namespace = descriptor_namespace()?;
   let mut scan = snapshot.scan_from(&namespace, &[], None).await?;
   let mut unreachable = 0_usize;

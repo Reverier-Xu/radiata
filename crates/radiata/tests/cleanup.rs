@@ -3,8 +3,8 @@
 //! Every test drives the facade only: `CleanupNode` issues a convergent
 //! issuer-signed removal tombstone that syncs to every member, excludes
 //! the subject from new sessions and re-merges, and keeps the subject's
-//! binding as permanent verification evidence; `PurgeRevocation` clears a
-//! local revocation record explicitly.
+//! binding as verification evidence until checkpoint GC; `PurgeRevocation`
+//! clears a local revocation record explicitly.
 
 use std::{sync::Arc, time::Duration};
 
@@ -439,6 +439,69 @@ async fn checkpoint_converges_and_keeps_the_cluster_compositional() {
   for node in [&issuer, &subject, &observer, &late] {
     node.handle.shutdown().await.unwrap();
   }
+}
+
+/// With the subject offline, no peer can reintroduce stale state. Collecting
+/// the cleanup tombstone must not turn its descriptor back into a live member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn checkpoint_gc_does_not_reactivate_a_cleaned_member() {
+  let issuer = start_node(25).await;
+  let endpoint = listen(&issuer).await;
+  let subject = start_node(26).await;
+  listen(&subject).await;
+  common::merge_with_retry(&subject.handle, &issuer.handle, endpoint).await;
+  let subject_id = local_id(&subject.handle).await;
+  let node = &issuer.handle;
+  wait_member_status(node, &subject_id, MemberStatus::Active).await;
+  trusted_key(node, &subject_id).await;
+  subject.handle.shutdown().await.unwrap();
+
+  node
+    .cleanup(subject_id.clone())
+    .await
+    .unwrap()
+    .wait()
+    .await
+    .unwrap();
+  wait_member_status(node, &subject_id, MemberStatus::Cleaned).await;
+  trusted_key(node, &subject_id).await;
+  let first = node
+    .issue_cleanup_checkpoint()
+    .await
+    .unwrap()
+    .wait()
+    .await
+    .unwrap();
+  tokio::time::timeout(Duration::from_secs(90), async {
+    while node
+      .trust()
+      .list(PageSpec::first(8).unwrap())
+      .await
+      .unwrap()
+      .items()
+      .iter()
+      .any(|binding| binding.node_id() == &subject_id)
+    {
+      node.sync().await.unwrap();
+      tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+  })
+  .await
+  .expect("checkpoint GC did not collect the cleaned binding");
+
+  let status = node
+    .members()
+    .get(subject_id)
+    .await
+    .unwrap()
+    .map(|view| view.status());
+  let next = node.issue_cleanup_checkpoint().await.unwrap().wait().await;
+  assert!(
+    status != Some(MemberStatus::Active)
+      && next.as_ref().is_ok_and(|watermark| watermark >= &first),
+    "after checkpoint GC: status={status:?}, next={next:?}"
+  );
+  node.shutdown().await.unwrap();
 }
 
 /// A singleton node holds no other member, so the issue precondition

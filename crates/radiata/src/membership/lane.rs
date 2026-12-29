@@ -42,6 +42,12 @@ impl Lane for DescriptorsLane {
     LaneId::Descriptors
   }
 
+  // Checkpoint collection can retire the descriptor with its terminal
+  // record. Never recreate it from a peer's cached fingerprint rows.
+  fn store_authoritative(&self) -> bool {
+    true
+  }
+
   fn scan<'a>(&self, snapshot: &'a dyn StoreSnapshot) -> BoxFuture<'a, Result<LaneRows>> {
     Box::pin(async move {
       scan_namespaces(snapshot, &Self::NAMESPACES, |_key, value| {
@@ -65,12 +71,9 @@ impl Lane for DescriptorsLane {
       let store = lane.identity.store();
       // Row-level fault tolerance, the scan side's corrupt-row policy:
       // one undecodable or misattributed row skips with a typed reason,
-      // because a whole-batch error would wedge the derived-view repair
-      // on the same poison row forever (the engines hold it, so the
-      // engines hold it, so the fingerprints look converged while the
-      // store never receives the good rows behind it). Store failures
-      // below still propagate: they are real write faults, not corrupt
-      // input. The refused list carries the rows in their original
+      // so a bad row cannot prevent good rows from landing. Store
+      // failures propagate to keep uncommitted rows out of the engine
+      // until a subsequent exchange. The refused list carries the original
       // wire shape, so the receive boundary can keep them out of the
       // engines.
       let (decoded, mut refused) =

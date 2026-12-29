@@ -264,8 +264,13 @@ pub(crate) mod store {
   pub(crate) async fn trusted_bindings(
     store: &MetadataStore,
   ) -> Result<BTreeMap<NodeId, PublicKey>> {
+    trusted_bindings_in(store.snapshot().await?.as_ref()).await
+  }
+
+  pub(crate) async fn trusted_bindings_in(
+    snapshot: &dyn crate::provider::StoreSnapshot,
+  ) -> Result<BTreeMap<NodeId, PublicKey>> {
     let namespace = crate::identity::records::identity_binding_namespace()?;
-    let snapshot = store.snapshot().await?;
     let mut scan = snapshot.scan(&namespace, &[]).await?;
     let mut bindings = BTreeMap::new();
     while let Some(entry) = scan.next().await? {

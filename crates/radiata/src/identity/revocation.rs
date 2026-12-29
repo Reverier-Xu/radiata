@@ -735,7 +735,7 @@ mod tests {
     // namespace scan decodes it back, and (permanent records being exempt
     // from every GC pass) it is the only entry the scan finds.
     let known = records::scan_decoded_records(
-      &store,
+      store.snapshot().await.unwrap().as_ref(),
       super::namespace().unwrap(),
       64,
       records::skip_none,

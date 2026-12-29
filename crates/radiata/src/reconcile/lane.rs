@@ -392,15 +392,11 @@ mod tests {
         .reclaimed(false, &key, &content, &basis, Some(stamp))
     );
 
-    // The checkpoint can collect a binding alongside its terminal row,
-    // without leaving a separate marker in the trust namespace.
-    let trust = LaneId::Trust.policy();
-    assert!(trust.reclaimed(false, b"key", &fresh, &basis, None));
-    assert!(!trust.reclaimed(true, b"key", &fresh, &basis, None));
-    assert!(
-      !LaneId::Descriptors
-        .policy()
-        .reclaimed(false, b"key", &fresh, &basis, None)
-    );
+    // A checkpoint can collect the descriptor and binding with their
+    // terminal record, without leaving a marker in either namespace.
+    for lane in [LaneId::Trust, LaneId::Descriptors] {
+      assert!(lane.policy().reclaimed(false, b"key", &fresh, &basis, None));
+      assert!(!lane.policy().reclaimed(true, b"key", &fresh, &basis, None));
+    }
   }
 }

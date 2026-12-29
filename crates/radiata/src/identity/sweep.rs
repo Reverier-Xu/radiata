@@ -33,8 +33,9 @@
 //! subject carries no live row in a family declared
 //! [`FamilyPin::PermanentSubject`](crate::storage::families::FamilyPin)
 //! (revocation's permanent exclusion). The local transaction deletes
-//! the tombstone and retires the matching binding atomically. It stores
-//! no marker preventing later readoption of the same key.
+//! the tombstone and retires the matching descriptor and eligible binding
+//! atomically. It stores no marker preventing later readoption of the
+//! same key.
 //!
 //! A pending local leave temporarily pins its journaled leave record
 //! and the former node's binding, including against binding retirement
@@ -52,6 +53,7 @@ use crate::{
   CommitOutcome, Digest, LabelKey, NodeId, PublicKey, Result, StoreKey, StoreNamespace,
   StoreOperation, TransactionId,
   api::Entropy,
+  membership::{NODE_DESCRIPTOR_NAMESPACE, store::descriptor_retirement},
   provider::StoreSnapshot,
   storage::{
     MetadataStore, RowEnvelope,
@@ -348,13 +350,24 @@ async fn collect_row(
     key: row.key.clone(),
     expected: row.digest.clone(),
   }];
+  // Descriptor visibility is independent of trust retention: revocation
+  // can pin a key, and a terminal record can arrive ahead of its binding.
+  // Neither makes the corresponding descriptor an active member again.
+  let mut retired_descriptor = false;
   let mut retired_binding = false;
-  if !pending_leaver
-    && let Some(retire) =
+  if !pending_leaver {
+    if let Some(retire) =
+      descriptor_retirement(snapshot.as_ref(), &row.subject, &row.pinned_key).await?
+    {
+      retired_descriptor = true;
+      operations.push(retire);
+    }
+    if let Some(retire) =
       pinned_binding_retirement(retirement, store, snapshot.as_ref(), row, probes).await?
-  {
-    retired_binding = true;
-    operations.push(retire);
+    {
+      retired_binding = true;
+      operations.push(retire);
+    }
   }
   let revision = snapshot.revision().clone();
   drop(snapshot);
@@ -365,15 +378,20 @@ async fn collect_row(
     Ok(outcome) => crate::provider::commit_verdict(outcome, "checkpoint collection"),
     Err(error) => Err(error),
   };
-  // A possibly retired binding needs a trust rescan even if the next
-  // sweep finds no tombstone. Only a confirmed commit counts as collected.
-  if retired_binding
-    && (verdict.is_ok()
-      || verdict
-        .as_ref()
-        .is_err_and(|error| error.kind() == crate::ErrorKind::CommitUnknown))
+  // A possibly committed delete needs a rescan even if the next sweep
+  // finds no tombstone. Only a confirmed commit counts as collected.
+  if verdict.is_ok()
+    || verdict
+      .as_ref()
+      .is_err_and(|error| error.kind() == crate::ErrorKind::CommitUnknown)
   {
-    store.note_local_write_tag(IDENTITY_BINDING_NAMESPACE);
+    store.note_local_write_in(&family.namespace);
+    if retired_descriptor {
+      store.note_local_write_tag(NODE_DESCRIPTOR_NAMESPACE);
+    }
+    if retired_binding {
+      store.note_local_write_tag(IDENTITY_BINDING_NAMESPACE);
+    }
   }
   verdict.map(|_| true)
 }
@@ -469,6 +487,10 @@ mod tests {
       trust::store::adopt_binding,
     },
     keys::metadata::{KEY_SEED_NAMESPACE, MetadataKeyStore},
+    membership::{
+      NodeDescriptor,
+      store::{read_descriptor, store_descriptor},
+    },
     provider::KeyProvider as _,
     storage::families::FamilyPin,
   };
@@ -745,6 +767,39 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn checkpoint_matches_descriptor_owner_even_without_a_binding() {
+    let factory = reference_factory();
+    let keys = ScriptedKeys::full();
+    let entropy = Arc::new(SequenceEntropy::default());
+    let context = open_context(&factory, &keys, &entropy).await.unwrap();
+    let entropy = entropy.as_ref();
+    ensure_self_binding(&context, entropy).await.unwrap();
+    let store = context.store();
+    let old = scripted_public_key(501);
+    for (subject, owner) in [
+      (node(11), old.clone()),
+      (node(12), scripted_public_key(502)),
+    ] {
+      let descriptor = NodeDescriptor::new(subject.clone(), owner.clone(), vec![], 1, 1);
+      store_descriptor(store, entropy, &descriptor).await.unwrap();
+      let terminal = stamped_tombstone(&context, &keys, &subject, &old, 1000).await;
+      persist_cleanup_record(store, entropy, &terminal)
+        .await
+        .unwrap();
+      assert_eq!(
+        collect_checkpoint_watermark(store, entropy, 1000)
+          .await
+          .unwrap(),
+        1
+      );
+      assert_eq!(
+        read_descriptor(store, &subject).await.unwrap(),
+        (owner != old).then_some(descriptor)
+      );
+    }
+  }
+
+  #[tokio::test]
   async fn collect_checkpoint_watermark_distinguishes_unknown_from_rejection() {
     use crate::{
       ErrorKind, ReconcileOutcome,
@@ -765,6 +820,10 @@ mod tests {
       ensure_self_binding(&context, entropy).await.unwrap();
       let subject = node(9_540);
       let key = scripted_public_key(9_541);
+      let descriptor = NodeDescriptor::new(subject.clone(), key.clone(), vec![], 1, 1);
+      store_descriptor(context.store(), entropy, &descriptor)
+        .await
+        .unwrap();
       adopt_binding(context.store(), entropy, &subject, &key)
         .await
         .unwrap();
@@ -791,6 +850,11 @@ mod tests {
         let changes = store.dirty_namespaces_since(epoch);
         let bindings = families::namespace(IDENTITY_BINDING_NAMESPACE).unwrap();
         assert!(changes.namespaces.contains(&bindings));
+        assert!(
+          changes
+            .namespaces
+            .contains(&crate::membership::descriptor_namespace().unwrap())
+        );
         assert!(!changes.untracked);
         if applied {
           assert!(matches!(outcome, ReconcileOutcome::Committed(_)));
@@ -799,6 +863,10 @@ mod tests {
         }
       }
       assert_eq!(is_cleaned(&store, &subject).await.unwrap(), !applied);
+      assert_eq!(
+        read_descriptor(&store, &subject).await.unwrap(),
+        (!applied).then_some(descriptor)
+      );
       let bindings = crate::identity::trust::store::trusted_bindings(&store)
         .await
         .unwrap();

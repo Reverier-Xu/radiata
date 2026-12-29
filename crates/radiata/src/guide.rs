@@ -875,12 +875,14 @@
 //! collects tombstones by issuing a checkpoint, which is a cluster-wide
 //! wall-clock watermark: every peer adopts the maximum it has seen, and the
 //! next GC pass deletes the leave/cleanup tombstones stamped at or before it
-//! and retires their pinned bindings in the same transaction. Issue one only
+//! and retires the matching descriptors and eligible bindings in the same
+//! transaction. A collected descriptor no longer appears in `members()`.
+//! A descriptor for a different key is not collected. Issue a checkpoint only
 //! when all remaining nodes are online, have converged, and their wall
 //! clocks agree within one second. The operator must verify convergence:
 //! a live session does not prove that a peer has applied every removal.
-//! After collection, stale state can reintroduce an old binding. Use
-//! revocation for lasting exclusion, not cleanup.
+//! After collection, stale peers can reintroduce old descriptors or bindings.
+//! Use revocation for lasting exclusion, not cleanup.
 //! A node whose clock lags the watermark has its own tombstones treated as
 //! already collected: the documented cost of the watermark contract.
 //!

@@ -349,7 +349,8 @@ impl NodeHandle {
   /// Issues a convergent issuer-signed cleanup tombstone for one
   /// decommissioned node. Cleanup is an *operational* removal; revocation
   /// is permanent. Once the cleanup checkpoint GC has collected the
-  /// tombstone, it also retires the pinned binding. Re-admit the node
+  /// tombstone, it also retires the matching descriptor and, unless
+  /// pinned by a revocation, the corresponding binding. Re-admit the node
   /// through a fresh join. Do not clean a merely offline node: once the
   /// evidence is collected, stale replicas can restore old bindings.
   /// `wait` resolves after local persistence, not cluster-wide convergence.
