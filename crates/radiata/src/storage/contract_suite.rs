@@ -82,6 +82,35 @@ async fn collect_scan(mut scan: Box<dyn StoreScan + '_>) -> Vec<StoreEntry> {
   entries
 }
 
+fn entry(namespace: &StoreNamespace, key: &[u8], contents: &[u8]) -> StoreEntry {
+  StoreEntry::new(namespace.clone(), store_key(key), value(contents))
+}
+
+fn scan_fixture(
+  target: &StoreNamespace, other: &StoreNamespace,
+) -> (Vec<StoreEntry>, Vec<StoreOperation>) {
+  let keys: [&[u8]; 7] = [
+    b"",
+    b"\x00",
+    b"\x7F",
+    b"\x80",
+    b"\xFF",
+    b"\xFF\x00",
+    b"\xFF\xFF",
+  ];
+  let expected: Vec<_> = keys
+    .iter()
+    .enumerate()
+    .map(|(index, key)| entry(target, key, &[index as u8]))
+    .collect();
+  let operations = expected
+    .iter()
+    .map(|row| put(target, row.key().as_bytes(), row.value().as_bytes()))
+    .chain([put(other, &[0x00], b"other")])
+    .collect();
+  (expected, operations)
+}
+
 // ---- lane 1: snapshots, lookup, ordering -----------------------------
 
 async fn storage_contract_snapshot_lookup_and_ordering(factory: Arc<dyn StorageFactory>) {
@@ -91,31 +120,7 @@ async fn storage_contract_snapshot_lookup_and_ordering(factory: Arc<dyn StorageF
   let old_revision = old.revision().clone();
   let target_namespace = namespace("one");
   let other_namespace = namespace("two");
-  let keys = [
-    vec![],
-    vec![0x00],
-    vec![0x7F],
-    vec![0x80],
-    vec![0xFF],
-    vec![0xFF, 0x00],
-    vec![0xFF, 0xFF],
-  ];
-  let operations = keys
-    .iter()
-    .enumerate()
-    .map(|(index, key)| StoreOperation::Put {
-      namespace: target_namespace.clone(),
-      key: store_key(key),
-      expected: StoreExpectation::Absent,
-      value: value(&[index as u8]),
-    })
-    .chain([StoreOperation::Put {
-      namespace: other_namespace.clone(),
-      key: store_key(&[0x00]),
-      expected: StoreExpectation::Absent,
-      value: value(b"other"),
-    }])
-    .collect();
+  let (expected, operations) = scan_fixture(&target_namespace, &other_namespace);
   let initial_transaction = transaction(0, old_revision.clone(), operations).unwrap();
   assert!(matches!(
     storage.commit(initial_transaction).await.unwrap(),
@@ -151,25 +156,9 @@ async fn storage_contract_snapshot_lookup_and_ordering(factory: Arc<dyn StorageF
   );
 
   let all = collect_scan(current.scan(&target_namespace, &[]).await.unwrap()).await;
-  assert_eq!(
-    all
-      .iter()
-      .map(|entry| entry.key().as_bytes().to_vec())
-      .collect::<Vec<_>>(),
-    keys,
-  );
-  assert!(
-    all
-      .iter()
-      .all(|entry| entry.namespace() == &target_namespace)
-  );
+  assert_eq!(all, expected);
   let ff = collect_scan(current.scan(&target_namespace, &[0xFF]).await.unwrap()).await;
-  assert_eq!(
-    ff.iter()
-      .map(|entry| entry.key().as_bytes().to_vec())
-      .collect::<Vec<_>>(),
-    vec![vec![0xFF], vec![0xFF, 0x00], vec![0xFF, 0xFF]],
-  );
+  assert_eq!(ff, expected[4..]);
   let mut empty = current
     .scan(&target_namespace, &[0x01, 0x02])
     .await
@@ -178,9 +167,10 @@ async fn storage_contract_snapshot_lookup_and_ordering(factory: Arc<dyn StorageF
   assert!(empty.next().await.unwrap().is_none());
   drop(empty);
 
+  let current_revision = current.revision().clone();
   let overwrite_and_delete = transaction(
     1,
-    current.revision().clone(),
+    current_revision.clone(),
     vec![
       StoreOperation::Put {
         namespace: target_namespace.clone(),
@@ -200,6 +190,7 @@ async fn storage_contract_snapshot_lookup_and_ordering(factory: Arc<dyn StorageF
     storage.commit(overwrite_and_delete).await.unwrap(),
     CommitOutcome::Committed(_)
   ));
+  assert_eq!(current.revision(), &current_revision);
   assert_eq!(
     current
       .get(&target_namespace, &store_key(&[0x80]))
@@ -219,13 +210,15 @@ async fn storage_contract_snapshot_lookup_and_ordering(factory: Arc<dyn StorageF
     &[2],
   );
   let retained = collect_scan(current.scan(&target_namespace, &[]).await.unwrap()).await;
-  assert_eq!(
-    retained
-      .iter()
-      .map(|entry| entry.key().as_bytes().to_vec())
-      .collect::<Vec<_>>(),
-    keys,
-  );
+  assert_eq!(retained, expected);
+  let positioned = collect_scan(
+    current
+      .scan_from(&target_namespace, &[], Some(&[0x00]))
+      .await
+      .unwrap(),
+  )
+  .await;
+  assert_eq!(positioned, expected[2..]);
   let latest = storage.snapshot().await.unwrap();
   assert_eq!(
     latest
@@ -400,20 +393,43 @@ async fn storage_contract_conflicts_atomicity_and_idempotence(factory: Arc<dyn S
     outcome => panic!("unexpected outcome: {outcome:?}"),
   };
   assert_eq!(repeated, original_receipt);
-  let changed_digest = transaction(
-    10,
-    initial.revision().clone(),
-    vec![StoreOperation::Check {
-      namespace: first_namespace.clone(),
-      key: first_key.clone(),
-      expected: StoreExpectation::Absent,
-    }],
-  )
-  .unwrap();
-  assert!(matches!(
-    storage.commit(changed_digest).await.unwrap(),
-    CommitOutcome::Conflict
-  ));
+
+  // Changing the operations alone must not replay the old receipt. With
+  // a fresh base as well, only the retained receipt can reject this put.
+  let revision = storage.snapshot().await.unwrap().revision().clone();
+  let fresh_key = b"reused-id";
+  for base in [original.base_revision(), &revision] {
+    let changed_digest = StoreTransaction::new(
+      original.id().clone(),
+      base.clone(),
+      vec![put(&first_namespace, fresh_key, b"must-not-commit")],
+    )
+    .unwrap();
+    assert_ne!(
+      changed_digest.operation_digest(),
+      original.operation_digest()
+    );
+    assert_eq!(
+      storage.commit(changed_digest).await.unwrap(),
+      CommitOutcome::Conflict
+    );
+  }
+  let after = storage.snapshot().await.unwrap();
+  assert_eq!(after.revision(), &revision);
+  assert_eq!(
+    after
+      .get(&first_namespace, &store_key(fresh_key))
+      .await
+      .unwrap(),
+    None
+  );
+  assert_eq!(
+    storage
+      .reconcile(original.id(), original.operation_digest())
+      .await
+      .unwrap(),
+    ReconcileOutcome::Committed(original_receipt.clone())
+  );
 
   let exact_digest = value(b"first").digest().clone();
   let successful_batch = transaction(
@@ -573,31 +589,7 @@ async fn storage_contract_positioned_scans(factory: Arc<dyn StorageFactory>) {
   let initial = storage.snapshot().await.unwrap();
   let target_namespace = namespace("one");
   let other_namespace = namespace("two");
-  let keys = [
-    vec![],
-    vec![0x00],
-    vec![0x7F],
-    vec![0x80],
-    vec![0xFF],
-    vec![0xFF, 0x00],
-    vec![0xFF, 0xFF],
-  ];
-  let operations = keys
-    .iter()
-    .enumerate()
-    .map(|(index, key)| StoreOperation::Put {
-      namespace: target_namespace.clone(),
-      key: store_key(key),
-      expected: StoreExpectation::Absent,
-      value: value(&[index as u8]),
-    })
-    .chain([StoreOperation::Put {
-      namespace: other_namespace.clone(),
-      key: store_key(&[0x00]),
-      expected: StoreExpectation::Absent,
-      value: value(b"other"),
-    }])
-    .collect();
+  let (expected, operations) = scan_fixture(&target_namespace, &other_namespace);
   assert!(matches!(
     storage
       .commit(transaction(0, initial.revision().clone(), operations).unwrap())
@@ -607,12 +599,6 @@ async fn storage_contract_positioned_scans(factory: Arc<dyn StorageFactory>) {
   ));
 
   let current = storage.snapshot().await.unwrap();
-  let key_list = |entries: &[StoreEntry]| {
-    entries
-      .iter()
-      .map(|entry| entry.key().as_bytes().to_vec())
-      .collect::<Vec<Vec<u8>>>()
-  };
 
   // `None` observes exactly the plain scan.
   let plain = collect_scan(current.scan(&target_namespace, &[]).await.unwrap()).await;
@@ -623,13 +609,8 @@ async fn storage_contract_positioned_scans(factory: Arc<dyn StorageFactory>) {
       .unwrap(),
   )
   .await;
-  assert_eq!(key_list(&plain), keys);
-  assert_eq!(key_list(&plain), key_list(&unpositioned));
-  assert!(
-    plain
-      .iter()
-      .all(|entry| entry.namespace() == &target_namespace)
-  );
+  assert_eq!(plain, expected);
+  assert_eq!(unpositioned, plain);
 
   // The first key's cursor returns the remainder; the last key's cursor
   // is an empty scan, and exhaustion stays exhausted.
@@ -640,7 +621,7 @@ async fn storage_contract_positioned_scans(factory: Arc<dyn StorageFactory>) {
       .unwrap(),
   )
   .await;
-  assert_eq!(key_list(&head), keys[1..].to_vec());
+  assert_eq!(head, expected[1..]);
   let mut tail = current
     .scan_from(&target_namespace, &[], Some(&[0xFF, 0xFF]))
     .await
@@ -658,19 +639,11 @@ async fn storage_contract_positioned_scans(factory: Arc<dyn StorageFactory>) {
       .unwrap(),
   )
   .await;
-  assert_eq!(
-    key_list(&between),
-    vec![vec![0xFF], vec![0xFF, 0x00], vec![0xFF, 0xFF]]
-  );
+  assert_eq!(between, expected[4..]);
 
   // Prefix and position compose: `from` before the prefix range returns
   // the whole prefixed scan, inside it the strictly-later remainder,
   // past its last key an empty scan.
-  let prefixed = keys
-    .iter()
-    .filter(|key| key.starts_with(&[0xFF]))
-    .cloned()
-    .collect::<Vec<_>>();
   let before = collect_scan(
     current
       .scan_from(&target_namespace, &[0xFF], Some(&[0x00]))
@@ -678,7 +651,7 @@ async fn storage_contract_positioned_scans(factory: Arc<dyn StorageFactory>) {
       .unwrap(),
   )
   .await;
-  assert_eq!(key_list(&before), prefixed);
+  assert_eq!(before, expected[4..]);
   let inside = collect_scan(
     current
       .scan_from(&target_namespace, &[0xFF], Some(&[0xFF, 0x00]))
@@ -686,7 +659,7 @@ async fn storage_contract_positioned_scans(factory: Arc<dyn StorageFactory>) {
       .unwrap(),
   )
   .await;
-  assert_eq!(key_list(&inside), vec![vec![0xFF, 0xFF]]);
+  assert_eq!(inside, expected[6..]);
   let inside_gap = collect_scan(
     current
       .scan_from(&target_namespace, &[0xFF], Some(&[0xFF, 0x00, 0x00]))
@@ -694,7 +667,7 @@ async fn storage_contract_positioned_scans(factory: Arc<dyn StorageFactory>) {
       .unwrap(),
   )
   .await;
-  assert_eq!(key_list(&inside_gap), vec![vec![0xFF, 0xFF]]);
+  assert_eq!(inside_gap, expected[6..]);
   let mut past = current
     .scan_from(&target_namespace, &[0xFF], Some(&[0xFF, 0xFF]))
     .await
@@ -713,7 +686,7 @@ async fn storage_contract_positioned_scans(factory: Arc<dyn StorageFactory>) {
       .unwrap(),
   )
   .await;
-  assert_eq!(key_list(&other_plain), vec![vec![0x00]]);
+  assert_eq!(other_plain, [entry(&other_namespace, &[0x00], b"other")]);
   let other_positioned = collect_scan(
     current
       .scan_from(&other_namespace, &[], Some(&[0x00]))
@@ -792,33 +765,34 @@ async fn storage_contract_all_family_roundtrip(factory: Arc<dyn StorageFactory>)
 
   let current = storage.snapshot().await.unwrap();
   for family in &families {
-    for (index, key) in ROUNDTRIP_KEYS.iter().enumerate() {
-      let stored = current.get(family, &store_key(key)).await.unwrap();
-      assert_eq!(
-        stored.as_ref().map(|entry| entry.as_bytes().to_vec()),
-        Some(vec![index as u8, 0xAA]),
-        "exact lookup failed for family {}",
-        family.as_str(),
-      );
-    }
-
-    let scanned = collect_scan(current.scan(family, &[]).await.unwrap()).await;
-    let keys: Vec<Vec<u8>> = scanned
+    let expected: Vec<_> = ROUNDTRIP_KEYS
       .iter()
-      .map(|entry| entry.key().as_bytes().to_vec())
+      .enumerate()
+      .map(|(index, key)| entry(family, key, &[index as u8, 0xAA]))
       .collect();
-    let mut sorted = keys.clone();
-    sorted.sort();
-    assert_eq!(keys, sorted, "scan order violated in {}", family.as_str());
-    assert_eq!(keys.len(), ROUNDTRIP_KEYS.len());
+    for row in &expected {
+      let stored = current.get(family, row.key()).await.unwrap();
+      assert_eq!(
+        stored.as_ref(),
+        Some(row.value()),
+        "exact lookup failed for family {}",
+        family.as_str()
+      );
 
-    for key in ROUNDTRIP_KEYS {
-      let prefixed = collect_scan(current.scan(family, key).await.unwrap()).await;
-      let expected = ROUNDTRIP_KEYS
+      // The empty key also exercises the full ordered scan.
+      let prefix = row.key().as_bytes();
+      let scanned = collect_scan(current.scan(family, prefix).await.unwrap()).await;
+      let matching: Vec<_> = expected
         .iter()
-        .filter(|candidate| candidate.starts_with(key))
-        .count();
-      assert_eq!(prefixed.len(), expected);
+        .filter(|candidate| candidate.key().as_bytes().starts_with(prefix))
+        .cloned()
+        .collect();
+      assert_eq!(
+        scanned,
+        matching,
+        "scan failed for family {}",
+        family.as_str()
+      );
     }
   }
 
