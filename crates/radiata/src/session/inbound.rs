@@ -481,10 +481,16 @@ async fn admit_open(
   );
   let sent = async {
     let body = wire::encode_ack(&ack)?;
-    frames
-      .send(SessionFrame::new(PacketKind::Ack, body))
-      .await
-      .map_err(|_| Error::stream_interrupted("packet session"))
+    // The writer drains independently. A burst of opens can fill its
+    // queue even when the peer is reading. Preserve the admission verdict
+    // (especially Overloaded) without parking the reader indefinitely.
+    tokio::time::timeout(
+      context.routing.relay_hop_deadline(),
+      frames.send_waiting(SessionFrame::new(PacketKind::Ack, body)),
+    )
+    .await
+    .map_err(|_| Error::stream_interrupted("admission ack deadline"))?
+    .map_err(|_| Error::stream_interrupted("packet session"))
   }
   .await;
   Point::new(&local, grant.peer(), "destination", "out")

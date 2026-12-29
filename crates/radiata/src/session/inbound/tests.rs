@@ -1220,6 +1220,50 @@ mod slow_consumer_tests {
     }
   }
 
+  #[tokio::test(start_paused = true)]
+  async fn admission_ack_waits_for_a_full_writer_without_losing_the_live_stream() {
+    use crate::session::inbound::handle_open;
+
+    let mut context = session_for(Arc::new(DrainingConsumer::new(None)));
+    context.policy.queue_messages = 1;
+    let grant = grant();
+    let mut incoming = std::collections::HashMap::new();
+    let (frames, mut replies) = test_queue(1, 4096);
+    let first = open_frame(1);
+    let second = open_frame(2);
+    assert!(handle_open(&first.body, &grant, &context, &frames, &mut incoming).await);
+    {
+      let mut pending = std::pin::pin!(handle_open(
+        &second.body,
+        &grant,
+        &context,
+        &frames,
+        &mut incoming
+      ));
+      assert!(futures_util::poll!(&mut pending).is_pending());
+      let ack = replies.recv().await.unwrap();
+      assert_eq!(
+        crate::packet::wire::decode_ack(&ack.body, CONTROL_CBOR_LIMITS)
+          .unwrap()
+          .status,
+        AckStatus::Admitted
+      );
+      assert!(pending.await);
+    }
+    let ack = replies.recv().await.unwrap();
+    let refused = crate::packet::wire::decode_ack(&ack.body, CONTROL_CBOR_LIMITS).unwrap();
+    assert_eq!(refused.trace_id, trace(2));
+    assert_eq!(refused.status, AckStatus::Overloaded);
+    assert_eq!(incoming.len(), 1);
+    assert!(incoming.contains_key(&trace(1)));
+
+    // A permanently stalled writer still terminates the session.
+    assert!(handle_open(&first.body, &grant, &context, &frames, &mut incoming).await);
+    let started = tokio::time::Instant::now();
+    assert!(!handle_open(&second.body, &grant, &context, &frames, &mut incoming).await);
+    assert!(started.elapsed() >= context.routing.relay_hop_deadline());
+  }
+
   #[tokio::test]
   async fn retired_grant_refuses_buffered_opens_before_admission() {
     use crate::session::inbound::handle_open;
