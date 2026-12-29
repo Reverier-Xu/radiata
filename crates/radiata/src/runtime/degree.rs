@@ -168,13 +168,7 @@ impl TickState {
       &connected,
       self.entropy().as_ref(),
     )?;
-    // Per-member endpoint rotation: every dial of a member advances that
-    // member's OWN serial, wrapping per member: the same per-member
-    // rotation the recovery plane applies, through the shared endpoint
-    // selector's serial map. A member
-    // whose dialed endpoint is unreachable is retried on its next
-    // endpoint by the next tick that selects it, regardless of which
-    // members any one tick happens to select.
+    // Share each member's endpoint sweep with recovery and probes.
     for (peer, endpoints) in dials {
       // In-flight bound re-check per spawn: the
       // pre-batch gate compares the counter to the budget once, but
@@ -252,10 +246,6 @@ impl TickState {
       connected,
       self.entropy().as_ref(),
     )?;
-    // Per-member endpoint rotation, the same serial map the deficit
-    // path and the recovery plane share: a multi-homed member's
-    // endpoints rotate across successive probes of that member,
-    // wrapping per member.
     for (peer, endpoints) in dials {
       let Some(endpoint) = self.endpoint_selector().next_endpoint(&peer, &endpoints) else {
         continue;

@@ -385,14 +385,8 @@ impl TickState {
       let Some(endpoints) = known_members.get(&member) else {
         continue;
       };
-      // Endpoint-level failover with a PER-MEMBER serial: every dial of
-      // this member advances its own rotation, wrapping per member, so
-      // each member sweeps ALL its published endpoints no matter which
-      // members the schedule picks (a shared
-      // schedule serial aliases member position with endpoint index and
-      // can pin a member to one endpoint forever). The selector's
-      // candidate filter is fail-closed: only descriptor-published
-      // endpoints can come back.
+      // The selector advances this member's sweep independently of the
+      // schedule and only returns descriptor-published endpoints.
       let Some(endpoint) = self.endpoint_selector().next_endpoint(&member, endpoints) else {
         continue;
       };
@@ -565,8 +559,7 @@ pub(super) type DialFailureReport = fn(&NodeId, &Error);
 /// Outcomes feed the selection policy only after the transport resolves:
 /// an endpoint whose scheme has no registered transport fails before
 /// any observation exists, so it stays "unobserved" to an
-/// outcome-weighted policy (the per-member serial still advances, so
-/// rotation moves on regardless).
+/// outcome-weighted policy (the selector has already advanced).
 pub(super) fn spawn_member_dial(
   state: &TickState, pending: Arc<AtomicUsize>, peer: NodeId, receiver: Endpoint, class: DialClass,
   report: DialFailureReport,
@@ -745,7 +738,7 @@ mod tests {
   /// dial every endpoint of every member at least once. A shared
   /// schedule-level serial fails this whenever
   /// gcd(candidate_count, endpoint_count) > 1 (the aliasing above);
-  /// per-member serials sweep unconditionally. Driven through the
+  /// independent per-member rotations avoid it. Driven through the
   /// endpoint selector, the shared implementation the recovery and
   /// degree planes both resolve through, with the default
   /// published-order policy, so the contract pins the exact rotation
@@ -1438,7 +1431,7 @@ mod tests {
   #[derive(Debug)]
   struct MixedLatencyWire {
     attempts: tokio::sync::mpsc::UnboundedSender<Endpoint>,
-    slow: [Endpoint; 2],
+    slow: Vec<Endpoint>,
   }
 
   impl crate::TransportProvider for MixedLatencyWire {
@@ -1463,6 +1456,29 @@ mod tests {
     }
   }
 
+  async fn recording_supervisor(
+    factory: Arc<dyn StorageFactory>, config: NodeConfig, slow: Vec<Endpoint>,
+  ) -> (
+    super::Supervisor,
+    tokio::sync::mpsc::UnboundedReceiver<Endpoint>,
+  ) {
+    let (attempts, connects) = tokio::sync::mpsc::unbounded_channel();
+    let wire = Arc::new(MixedLatencyWire { attempts, slow });
+    let fixture =
+      crate::runtime::supervisor::test_support::runtime_fixture_over(factory, config, |registry| {
+        for scheme in ["wss", "tcp"] {
+          registry
+            .register_transport(crate::TransportName::parse(scheme).unwrap(), wire.clone())
+            .unwrap();
+        }
+      })
+      .await;
+    let supervisor =
+      super::Supervisor::new(fixture.dependencies, fixture.packet_tx, fixture.sync_rounds)
+        .unwrap_or_else(|failure| panic!("supervisor construction failed: {}", failure.0));
+    (supervisor, connects)
+  }
+
   /// A and C time out after 15s; B and D fail immediately so isolation
   /// persists across sweeps. Count only polled transport connects, not
   /// planned targets or spawned tasks. Drive wall and dial time together.
@@ -1477,26 +1493,19 @@ mod tests {
       .with_recovery_policy(
         crate::RecoveryConfig::new(2, Duration::from_secs(1), Duration::from_secs(2)).unwrap(),
       );
-    let (supervisor, ..) = supervisor_over(reference.clone(), config).await;
+    let peers = [101, 102, 103, 104, 105]
+      .map(|port| Endpoint::parse(&format!("wss://127.0.0.1:{port}")).unwrap());
+    let (supervisor, mut connects) = recording_supervisor(
+      reference.clone(),
+      config,
+      vec![peers[0].clone(), peers[2].clone()],
+    )
+    .await;
     for port in [101, 102, 103] {
       install_member(&supervisor, &reference, u64::from(port), &[port]).await;
     }
     install_member(&supervisor, &reference, 104, &[104, 105]).await;
-    let peers = [101, 102, 103, 104, 105]
-      .map(|port| Endpoint::parse(&format!("wss://127.0.0.1:{port}")).unwrap());
-    let mut ticks = supervisor.tick_state().unwrap();
-    let (attempts, mut connects) = tokio::sync::mpsc::unbounded_channel();
-    let mut extensions = crate::extension_registry::ExtensionRegistry::new();
-    extensions
-      .register_transport(
-        crate::TransportName::parse("wss").unwrap(),
-        Arc::new(MixedLatencyWire {
-          attempts,
-          slow: [peers[0].clone(), peers[2].clone()],
-        }),
-      )
-      .unwrap();
-    ticks.extensions = Arc::new(extensions);
+    let ticks = supervisor.tick_state().unwrap();
 
     let start = tokio::time::Instant::now();
     let clock = || 100 + start.elapsed().as_secs();
@@ -1638,45 +1647,26 @@ mod tests {
     .expect("recovery must keep dialing after a panicking transport");
   }
 
-  /// The outcome-weighted policy's observation wiring, through the real
-  /// dial path: a member whose first published endpoint (wss) refuses
-  /// connections marks that scheme failed when the dial settles, and the
-  /// member's next dial lands on its second, unobserved endpoint
-  /// (panicwire) once the observed refusal marks that scheme failed, so
-  /// the next dial leaves the failing scheme alone: the selector
-  /// reordered the validated candidate set from observed outcomes.
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  /// Observe actual connects one recovery tick at a time. The first WSS
+  /// failure promotes TCP above the second WSS address immediately; the
+  /// sweep must still finish that address before trying TCP again.
+  #[tokio::test]
   async fn an_observed_dial_failure_reorders_the_member_s_next_dial() {
-    let reference = Arc::new(crate::storage::contract::ReferenceFactory::new(
-      crate::storage::contract::required_capabilities(),
-    ));
-    let config = NodeConfig::new()
-      .with_dial_deadline(std::time::Duration::from_secs(5))
-      .unwrap()
-      .with_recovery_schedule("{*}-{*}-{*}T{*}:{*}:{*}Z")
-      .unwrap()
+    use std::time::Duration;
+
+    let (reference, config) = reference_and_config();
+    let config = config
       .with_endpoint_policy(crate::OutcomeWeightedPolicy::tag().unwrap())
       .with_recovery_policy(
-        crate::RecoveryConfig::new(
-          1,
-          std::time::Duration::from_secs(1),
-          std::time::Duration::from_secs(2),
-        )
-        .unwrap(),
+        crate::RecoveryConfig::new(1, Duration::from_secs(1), Duration::from_secs(2)).unwrap(),
       );
-    // The member's published order: the refusing wss endpoint first, the
-    // never-observed panicwire endpoint second.
-    let (refused_port, refused_holder) = refusing_peer().await;
-    let descriptor = crate::membership::NodeDescriptor::new(
-      member_id(101),
-      member_key(101),
-      vec![
-        Endpoint::parse(&format!("wss://127.0.0.1:{refused_port}")).unwrap(),
-        Endpoint::parse("panicwire://unreachable").unwrap(),
-      ],
-      1,
-      1,
-    );
+    let peers = [
+      Endpoint::parse("wss://127.0.0.1:101").unwrap(),
+      Endpoint::parse("wss://127.0.0.1:102").unwrap(),
+      Endpoint::parse("tcp://127.0.0.1:103").unwrap(),
+    ];
+    let descriptor =
+      crate::membership::NodeDescriptor::new(member_id(101), member_key(101), peers.to_vec(), 1, 1);
     let namespace =
       crate::storage::families::namespace(crate::membership::NODE_DESCRIPTOR_NAMESPACE).unwrap();
     let key = crate::StoreKey::new(Arc::from(member_id(101).as_str().as_bytes().to_vec()));
@@ -1696,28 +1686,18 @@ mod tests {
       binding.encode().unwrap(),
     );
 
-    let (_client, _connection_tasks, attempts) = supervised_runtime(reference, config).await;
+    let (supervisor, mut connects) = recording_supervisor(reference, config, vec![]).await;
+    let ticks = supervisor.tick_state().unwrap();
 
-    // Attempt 1 lands on the member's first published endpoint (wss,
-    // serial 1) and observes the refusal into the policy's scheme table;
-    // attempt 2 walks the rotation to panicwire, whose future panics
-    // mid-dial (observing nothing). The discriminator is attempt 3:
-    // published-order rotation would return to the wss endpoint, but the
-    // outcome-weighted policy has wss marked failed and panicwire still
-    // unobserved, so the member's candidate set reordered and attempt 3
-    // dials panicwire again: the panicking transport's attempt counter
-    // only reaches 2 when the observation path drove the reorder.
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-      loop {
-        if attempts.load(Ordering::Relaxed) >= 2 {
-          break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-      }
-    })
-    .await
-    .expect("attempt 3 must dial the unobserved scheme after the observed refusal");
-    refused_holder.abort();
+    // Wait for each failure to reach the selector before the next tick.
+    // After two WSS failures and one TCP failure, TCP opens sweep two.
+    for (now, expected) in [(100, 0), (102, 2), (104, 1), (106, 2)] {
+      ticks.recovery_tick_inner(|| now).await.unwrap();
+      let dial = ticks.connection_tasks().lock().unwrap().pop().unwrap();
+      dial.await.unwrap();
+      assert_eq!(connects.try_recv().unwrap(), peers[expected], "tick {now}");
+      assert!(connects.is_empty());
+    }
   }
 
   /// The bridge probe's landed edge is never reclaimed by the redundancy

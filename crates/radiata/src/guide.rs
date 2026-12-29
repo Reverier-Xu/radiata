@@ -175,9 +175,9 @@
 //! Which transport carries a route is never inferred: every dial and
 //! bind resolves its transport from the endpoint's scheme alone: the
 //! built-in `tls://`, `wss://`, and `tcp://` forms, or the registered
-//! scheme name of a custom transport provider. There is no automatic
-//! preference or scoring between transports; a multi-homed member's
-//! published endpoints rotate across successive dials, nothing more.
+//! scheme name of a custom transport provider. The default policy rotates
+//! in published order without scoring. An explicitly configured policy can
+//! prefer schemes or rank them by observed dial outcomes.
 //! The endpoints an integration publishes and dials are the explicit
 //! transport choice, and confidentiality rides the same choice: the
 //! session handshake always authenticates identities over whatever

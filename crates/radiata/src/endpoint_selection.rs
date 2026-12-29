@@ -24,16 +24,11 @@
 //!
 //! # Per-member rotation handle
 //!
-//! [`EndpointSelector`] owns the per-member dial serials shared by the
-//! three dial planes (recovery fan-out, degree deficit batch, bridge
-//! probe): each dial of a member advances that member's own serial,
-//! wrapping per member, and the dial lands on the serial's position in the
-//! policy-ordered candidates. Per-member serials decouple member selection
-//! from endpoint rotation (the failover liveness contract pinned by the
-//! recovery suite's exhaustive sweep test), and one shared serial map
-//! keeps the runtime dial planes rotating a member's endpoints together.
-//! Under the default [`PublishedOrderPolicy`] the ordering is the identity
-//! over the published list.
+//! [`EndpointSelector`] shares each member's sweep across recovery fan-out,
+//! degree deficit batches and bridge probes. Dials take the highest-ranked
+//! remaining candidate, not a moving position in a newly sorted list.
+//! With a stable published list and a policy returning permutations, every
+//! sweep visits every index once, even as feedback changes the ranking.
 
 use std::{
   collections::BTreeMap,
@@ -99,8 +94,8 @@ fn builtin_tag(
 }
 
 /// The default built-in: the published-order rotation. The ordering is the
-/// identity over the candidate list, so the selector's per-member serial
-/// lands each dial on `(serial - 1) mod len`. Registered under
+/// identity over the candidate list, so the selector sweeps the published
+/// indices in order and then wraps. Registered under
 /// [`Self::TAG`] by the default pass and resolved as the effective policy
 /// whenever the node configures no preference list and no explicit policy
 /// tag.
@@ -298,16 +293,41 @@ impl EndpointSelectionPolicy for OutcomeWeightedPolicy {
   }
 }
 
-/// The node's endpoint selector: the resolved policy plus the per-member
-/// rotation serials the dial planes share. One instance lives on the
-/// node's operation planes; every dial of a member (recovery fan-out,
-/// degree deficit batch, bridge probe) resolves through
-/// [`EndpointSelector::next_endpoint`], which advances that member's own
-/// serial and lands on the serial's position in the policy-ordered
-/// candidates.
+/// Count uses by published index, not by rank. Counts preserve a custom
+/// policy's repeated indices without retaining addresses or policy output.
+#[derive(Default)]
+struct Rotation {
+  used: Vec<usize>,
+}
+
+impl Rotation {
+  fn next(&mut self, count: usize, ranked: &[usize]) -> usize {
+    if self.used.len() != count {
+      self.used = vec![0; count];
+    }
+
+    // Match already-used occurrences against the latest ranking. Restore
+    // the matched prefix along with the new pick, without a scratch table.
+    for (offset, &index) in ranked.iter().enumerate() {
+      if self.used[index] == 0 {
+        for &picked in &ranked[..=offset] {
+          self.used[picked] += 1;
+        }
+        return index;
+      }
+      self.used[index] -= 1;
+    }
+    // Every currently eligible occurrence has been used. Start a new sweep.
+    self.used.fill(0);
+    self.used[ranked[0]] = 1;
+    ranked[0]
+  }
+}
+
+/// The resolved policy plus the per-member rotations the dial planes share.
 pub struct EndpointSelector {
   policy: Arc<dyn EndpointSelectionPolicy>,
-  serials: Mutex<BTreeMap<NodeId, u64>>,
+  rotations: Mutex<BTreeMap<NodeId, Rotation>>,
 }
 
 impl fmt::Debug for EndpointSelector {
@@ -324,39 +344,40 @@ impl EndpointSelector {
   pub fn new(policy: Arc<dyn EndpointSelectionPolicy>) -> Self {
     Self {
       policy,
-      serials: Mutex::new(BTreeMap::new()),
+      rotations: Mutex::new(BTreeMap::new()),
     }
   }
 
-  /// The endpoint one dial of `member` lands on: advances the member's
-  /// own rotation serial (first dial = serial 1 = the policy's first
-  /// candidate), ranks the validated candidates through the policy, and
-  /// selects the serial's position in that order, wrapping per member.
+  /// Takes the highest-ranked unused candidate in `member`'s current
+  /// sweep. A fixed ordering rotates in order, starting at its head.
+  /// An empty ordering or a change in candidate count resets the sweep.
   ///
   /// `candidates` must be the member's published endpoints exactly as the
   /// authoritative descriptor carries them; the fail-closed index filter
   /// below makes any policy output outside that set undialable. A
-  /// poisoned serial table or an empty (or fully filtered-out) ordering
+  /// poisoned rotation table or an empty (or fully filtered-out) ordering
   /// skips the dial: the member stays a candidate for a later tick.
   pub fn next_endpoint(&self, member: &NodeId, candidates: &[Endpoint]) -> Option<Endpoint> {
-    let serial = {
-      let mut serials = self.serials.lock().ok()?;
-      let serial = serials.entry(member.clone()).or_insert(0);
-      *serial = serial.wrapping_add(1);
-      *serial
+    // Run caller code outside the rotation lock. Only the current validated
+    // indices are eligible, even when a policy changes its filter.
+    let mut ranked = if candidates.is_empty() {
+      Vec::new()
+    } else {
+      self.policy.rank_candidates(member, candidates)
     };
-    if candidates.is_empty() {
-      return None;
-    }
-    // Fail-closed candidate validation: a policy ordering may only name
-    // candidates the caller validated against the member's descriptor.
-    let mut ranked = self.policy.rank_candidates(member, candidates);
     ranked.retain(|index| *index < candidates.len());
-    if ranked.is_empty() {
-      return None;
-    }
-    let index = (serial.saturating_sub(1) as usize) % ranked.len();
-    Some(candidates[ranked[index]].clone())
+    let index = {
+      let mut rotations = self.rotations.lock().ok()?;
+      if ranked.is_empty() {
+        rotations.remove(member);
+        return None;
+      }
+      rotations
+        .entry(member.clone())
+        .or_default()
+        .next(candidates.len(), &ranked)
+    };
+    Some(candidates[index].clone())
   }
 
   /// Feeds one dial outcome to the policy (an observant policy learns
@@ -366,14 +387,10 @@ impl EndpointSelector {
     self.policy.observe_outcome(&endpoint.selector(), outcome);
   }
 
-  /// Drops the rotation serials of members outside `keep`: a serial for
-  /// a member that left the member table is dead
-  /// rotation phase. The recovery tick retains the live member universe
-  /// through this each tick, keeping the serial map bounded by the live
-  /// member universe.
+  /// The recovery tick drops rotation state for departed members.
   pub(crate) fn retain_members(&self, keep: impl Fn(&NodeId) -> bool) {
-    if let Ok(mut serials) = self.serials.lock() {
-      serials.retain(|member, _| keep(member));
+    if let Ok(mut rotations) = self.rotations.lock() {
+      rotations.retain(|member, _| keep(member));
     }
   }
 }
@@ -394,6 +411,42 @@ mod tests {
     NodeId::parse(&format!("node-{value:021}")).unwrap()
   }
 
+  #[test]
+  fn weighted_rotation_tries_the_alternate_after_a_failure() {
+    let selector = EndpointSelector::new(std::sync::Arc::new(OutcomeWeightedPolicy::default()));
+    let peers = [endpoint("tcp://10.0.0.1:1"), endpoint("wss://10.0.0.1:2")];
+    let first = selector.next_endpoint(&node(1), &peers).unwrap();
+    assert_eq!(first, peers[0]);
+    selector.observe_outcome(&first, DialObservation::Failed);
+    assert_eq!(
+      selector.next_endpoint(&node(1), &peers),
+      Some(peers[1].clone())
+    );
+  }
+
+  #[test]
+  fn weighted_rotation_reaches_the_only_usable_address_under_shared_scheme_feedback() {
+    let selector = EndpointSelector::new(std::sync::Arc::new(OutcomeWeightedPolicy::default()));
+    let peers = [endpoint("tcp://10.0.0.1:1"), endpoint("wss://10.0.0.1:2")];
+    assert_eq!(
+      selector.next_endpoint(&node(1), &peers),
+      Some(peers[0].clone())
+    );
+    // Another member's failure changes the global TCP rank while the
+    // first member is still mid-sweep. Fresh members now prefer WSS.
+    let other = endpoint("tcp://10.0.0.2:1");
+    let dialed = selector.next_endpoint(&node(2), &[other]).unwrap();
+    selector.observe_outcome(&dialed, DialObservation::Failed);
+    assert_eq!(
+      selector.next_endpoint(&node(3), &peers),
+      Some(peers[1].clone())
+    );
+    assert_eq!(
+      selector.next_endpoint(&node(1), &peers),
+      Some(peers[1].clone())
+    );
+  }
+
   /// A custom policy that names a fixed index ordering, including
   /// out-of-range garbage, to pin the fail-closed filter.
   #[derive(Debug)]
@@ -407,7 +460,7 @@ mod tests {
 
   /// The default policy rotates published endpoints: the first dial of a
   /// member lands on its first published endpoint, every further dial
-  /// advances that member's own serial, and the rotation wraps per member,
+  /// advances that member's sweep, and the rotation wraps per member,
   /// independent of every other member's cursor.
   #[test]
   fn published_order_rotates_per_member_and_wraps() {
@@ -446,9 +499,8 @@ mod tests {
       "wss://10.0.0.2:9001"
     );
 
-    // An empty candidate set advances nothing dialable: the dial is
-    // skipped, and the member's next real dial continues its rotation
-    // (five dials in, the sixth real dial wraps to the first endpoint).
+    // An empty candidate set skips this dial and resets the sweep:
+    // the member's next real dial starts at the first endpoint again.
     assert!(selector.next_endpoint(&member, &[]).is_none());
     assert_eq!(
       selector
@@ -456,6 +508,11 @@ mod tests {
         .unwrap()
         .to_string(),
       "wss://10.0.0.1:9001"
+    );
+    assert_eq!(
+      selector.next_endpoint(&member, &candidates[..2]),
+      Some(candidates[0].clone()),
+      "a changed candidate count also starts a new sweep"
     );
   }
 
@@ -557,6 +614,38 @@ mod tests {
       DialObservation::Failed,
     );
     assert_eq!(order_of(&policy), ["wss", "tcp"]);
+  }
+
+  #[test]
+  fn rotation_honors_current_filters_and_repeated_indices() {
+    #[derive(Debug)]
+    struct FilteredOrder(std::sync::Mutex<Vec<usize>>);
+
+    impl EndpointSelectionPolicy for FilteredOrder {
+      fn rank_candidates(&self, _: &NodeId, _: &[Endpoint]) -> Vec<usize> {
+        self.0.lock().unwrap().clone()
+      }
+    }
+
+    let policy = std::sync::Arc::new(FilteredOrder(std::sync::Mutex::new(vec![0, 1, 2])));
+    let selector = EndpointSelector::new(policy.clone());
+    let candidates = [
+      endpoint("wss://10.0.0.1:1"),
+      endpoint("tcp://10.0.0.1:2"),
+      endpoint("tls://10.0.0.1:3"),
+    ];
+    let dial = || selector.next_endpoint(&node(1), &candidates).unwrap();
+    assert_eq!(dial(), candidates[0]);
+    assert_eq!(dial(), candidates[1]);
+    *policy.0.lock().unwrap() = vec![0, 2];
+    assert_eq!(dial(), candidates[2]);
+    *policy.0.lock().unwrap() = vec![99, 1];
+    assert_eq!(dial(), candidates[1]);
+    *policy.0.lock().unwrap() = vec![1, 1, 0];
+    selector.retain_members(|_| false);
+    assert_eq!(dial(), candidates[1]);
+    assert_eq!(dial(), candidates[1]);
+    assert_eq!(dial(), candidates[0]);
   }
 
   /// The fail-closed filter: an ordering that names indices outside the
