@@ -252,18 +252,13 @@ fn controller_view(recovery: &Arc<Mutex<RecoveryController>>) -> RecoveryView {
   }
 }
 
-/// The full recovery universe with EVERY published endpoint per
+/// The active member count (including self) for degree planning and
+/// the full recovery universe with EVERY published endpoint per
 /// member: a multi-homed member's later endpoints stay dial candidates,
-/// and both dial planes rotate through them per member: one serial per
-/// member, advanced once per dial of that member (endpoint-level
-/// failover), so a member whose first endpoint is unreachable is still
-/// reached on the others. The degree plane
-/// consumes the SAME full endpoint lists and the SAME per-member
-/// rotation (see `runtime/degree.rs`), so no plane carries a
-/// first-endpoint-only projection.
+/// and recovery and degree maintenance share the same per-member sweep.
 pub(super) async fn known_online_member_endpoints(
   cache: &ExclusionCache, store: &MetadataStore, local: &NodeId,
-) -> Result<BTreeMap<NodeId, Vec<Endpoint>>> {
+) -> Result<(usize, BTreeMap<NodeId, Vec<Endpoint>>)> {
   // Departed identities (left or cleaned) are no longer cluster
   // members: they never enter the member table, so the recovery plane
   // cannot count one as pending: that would keep the controller
@@ -280,6 +275,8 @@ pub(super) async fn known_online_member_endpoints(
   let bindings = trusted_bindings_in(snapshot.as_ref()).await?;
   let namespace = descriptor_namespace()?;
   let mut scan = snapshot.scan_from(&namespace, &[], None).await?;
+  // Count self once even before the local descriptor is published.
+  let mut active_members = 1_usize;
   let mut known_members: BTreeMap<NodeId, Vec<Endpoint>> = BTreeMap::new();
   while let Some(entry) = scan.next().await? {
     let decoded = decode_stored_row(entry.value().as_bytes());
@@ -299,6 +296,7 @@ pub(super) async fn known_online_member_endpoints(
     {
       continue;
     }
+    active_members = active_members.saturating_add(1);
     if descriptor.endpoints().is_empty() {
       // No published endpoint: recovery stays best-effort, and the
       // skip is visible in diagnostics.
@@ -307,7 +305,7 @@ pub(super) async fn known_online_member_endpoints(
     }
     known_members.insert(node, descriptor.endpoints().to_vec());
   }
-  Ok(known_members)
+  Ok((active_members, known_members))
 }
 
 impl TickState {
@@ -342,14 +340,10 @@ impl TickState {
     }
     let store = self.context().store();
     let local = self.context().identity().node().clone();
-    let known_members =
+    let (_, known_members) =
       known_online_member_endpoints(self.exclusion_cache(), store, &local).await?;
     let known: BTreeSet<NodeId> = known_members.keys().cloned().collect();
-    // Bounded endpoint-rotation state: a serial for a member that left
-    // the member table is dead rotation phase. Drop such entries each
-    // tick so the selector's per-member serial map tracks the live
-    // member universe, not the node's dial history (the maintenance
-    // worker rotates serials of members of this same universe).
+    // Bound rotation state to current dial candidates, not dial history.
     self
       .endpoint_selector()
       .retain_members(|member| known_members.contains_key(member));

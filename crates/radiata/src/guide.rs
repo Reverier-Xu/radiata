@@ -140,6 +140,12 @@
 //! receiver-evidenced exchanges hop by hop, so a wider topology only
 //! shortens paths; it is never a convergence requirement.
 //!
+//! A member can publish no endpoints and still participate via outbound
+//! sessions. It counts towards the degree target but is not a dial candidate.
+//! Recovery, degree maintenance and bridge probes share one endpoint sweep
+//! per member. For a stable published list, every built-in policy tries each
+//! address once per sweep, even if feedback changes their preference order.
+//!
 //! The **connection-degree maintenance plane** complements that
 //! contract: while a node's live session count sits below its target
 //! degree, a periodic tick (30 seconds, purely local) dials uniformly

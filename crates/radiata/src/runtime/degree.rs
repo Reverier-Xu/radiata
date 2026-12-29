@@ -118,7 +118,7 @@ impl TickState {
   pub(super) async fn maintenance_tick(&self) -> Result<()> {
     let store = self.context().store();
     let local = self.context().identity().node().clone();
-    let members =
+    let (active_members, members) =
       super::recovery::known_online_member_endpoints(self.exclusion_cache(), store, &local).await?;
     let connected: BTreeSet<NodeId> = self
       .sessions()
@@ -128,9 +128,8 @@ impl TickState {
       .filter(|(_, entry)| entry.alive())
       .map(|(peer, _)| peer.clone())
       .collect();
-    // The cluster size includes this node; the universe map excludes it.
     let plan = crate::membership::degree::degree_plan(
-      members.len().saturating_add(1),
+      active_members,
       self.config().connection_degree(),
       connected.len(),
     );
@@ -340,7 +339,7 @@ impl Supervisor {
   pub(super) async fn connection_degree_view(&self) -> Result<crate::ConnectionDegreeView> {
     let context = self.context()?;
     let local = context.identity().node().clone();
-    let members = super::recovery::known_online_member_endpoints(
+    let (active_members, _) = super::recovery::known_online_member_endpoints(
       &self.exclusion_cache,
       context.store(),
       &local,
@@ -355,7 +354,7 @@ impl Supervisor {
       .filter(|entry| entry.alive())
       .count();
     let plan = crate::membership::degree::degree_plan(
-      members.len().saturating_add(1),
+      active_members,
       self.dependencies.config.connection_degree(),
       sessions,
     );
@@ -375,6 +374,10 @@ mod tests {
   };
 
   use crate::{
+    identity::{
+      cleanup::{persist_cleanup_record, sign_cleanup_record},
+      lifecycle::ensure_self_binding,
+    },
     runtime::supervisor::test_support::{
       self, insert_live_session, install_member, member_id, member_key, refusing_peer, silent_peer,
       supervisor_over,
@@ -438,6 +441,68 @@ mod tests {
         panic!("the custom transport's connect future panics mid-dial");
       })
     }
+  }
+
+  #[tokio::test]
+  async fn endpointless_member_counts_toward_degree_with_or_without_a_local_descriptor() {
+    let (reference, config) = test_support::reference_and_config();
+    let (supervisor, entropy, _) = supervisor_over(reference.clone(), config).await;
+    install_member(&supervisor, &reference, 101, &[]).await;
+
+    let view = supervisor.connection_degree_view().await.unwrap();
+    assert_eq!(view.target(), 1);
+    assert_eq!(view.state(), crate::ConnectionDegreeState::Unhealthy);
+
+    let context = supervisor.context().unwrap();
+    ensure_self_binding(&context, entropy.as_ref())
+      .await
+      .unwrap();
+    crate::membership::store::ensure_local_descriptor(
+      context.store(),
+      entropy.as_ref(),
+      context.identity().node(),
+      context.identity().public_key(),
+      None,
+    )
+    .await
+    .unwrap();
+    let view = supervisor.connection_degree_view().await.unwrap();
+    assert_eq!(view.target(), 1);
+
+    let record = sign_cleanup_record(&context, context.keys(), &member_id(101))
+      .await
+      .unwrap();
+    persist_cleanup_record(context.store(), entropy.as_ref(), &record)
+      .await
+      .unwrap();
+    let view = supervisor.connection_degree_view().await.unwrap();
+    assert_eq!(view.target(), 0);
+    assert_eq!(view.state(), crate::ConnectionDegreeState::Healthy);
+  }
+
+  #[tokio::test]
+  async fn endpointless_inbound_peer_leaves_a_deficit_for_the_dialable_member() {
+    let (reference, config) = test_support::reference_and_config();
+    let (supervisor, entropy, sessions) = supervisor_over(reference.clone(), config).await;
+    let ticks = supervisor.tick_state().unwrap();
+    let (port, _connections, holder) = silent_peer().await;
+    install_member(&supervisor, &reference, 101, &[]).await;
+    install_member(&supervisor, &reference, 102, &[port]).await;
+    insert_live_session(
+      &sessions,
+      member_id(101),
+      entropy.as_ref(),
+      DialClass::Caller,
+    );
+
+    // The first tick is too early for a bridge probe. Only a deficit
+    // dial to member 102 can occupy a maintenance slot.
+    ticks.maintenance_tick().await.unwrap();
+    assert_eq!(ticks.maintenance_pending.load(Ordering::Relaxed), 1);
+    let view = supervisor.connection_degree_view().await.unwrap();
+    assert_eq!(view.target(), 2);
+    assert_eq!(view.state(), crate::ConnectionDegreeState::Unhealthy);
+    holder.abort();
   }
 
   /// The maintenance tick's wiring: with one live session and four
