@@ -14,35 +14,6 @@ use crate::{
   protocol::{CONTROL_CBOR_LIMITS, decode_canonical_strict},
 };
 
-/// One bounded batch of unique node descriptors.
-#[derive(Debug)]
-pub(crate) struct MembershipPage {
-  descriptors: Vec<NodeDescriptor>,
-}
-
-impl MembershipPage {
-  pub(crate) fn new(descriptors: Vec<NodeDescriptor>) -> Result<Self> {
-    crate::paging::check_page_shape(descriptors.len(), MAX_PAGE_DESCRIPTORS, "membership page")?;
-    // One page carries at most one row per node: the page is the apply
-    // unit, and a duplicate node would make the batch's installed/refused
-    // split ambiguous (the caller maps the split back by node id). The
-    // reconciliation plane dedups wire rows with the shared page-order
-    // contest before it builds a page.
-    let mut seen = std::collections::BTreeSet::new();
-    if descriptors
-      .iter()
-      .any(|descriptor| !seen.insert(descriptor.node()))
-    {
-      return Err(Error::invalid_input("membership page"));
-    }
-    Ok(Self { descriptors })
-  }
-
-  pub(crate) fn descriptors(&self) -> &[NodeDescriptor] {
-    &self.descriptors
-  }
-}
-
 /// Decodes one stored descriptor row: the row envelope's payload element
 /// is the canonical record bytes the wire codec decodes. The single
 /// stored-row decoder, so every stored-row reader (the register read
@@ -115,7 +86,7 @@ pub(crate) fn decode_descriptor(bytes: &[u8]) -> Result<NodeDescriptor> {
 mod tests {
   use std::sync::Arc;
 
-  use super::MembershipPage;
+  use super::NodeDescriptor;
   use crate::{Endpoint, NodeId, provider::StorageFactory};
 
   fn node(value: u8) -> NodeId {
@@ -148,7 +119,7 @@ mod tests {
   /// One batched transaction for the whole page, so a page costs one
   /// durable commit. Returns the installed descriptor count.
   async fn apply_page(
-    factory: &Arc<dyn StorageFactory>, page: &MembershipPage,
+    factory: &Arc<dyn StorageFactory>, page: &[NodeDescriptor],
   ) -> crate::Result<usize> {
     let store = crate::membership::testing::open_store(factory).await?;
     Ok(
@@ -168,7 +139,7 @@ mod tests {
     crate::membership::testing::store_descriptor(&receiver, &descriptor(1, 1, "one"))
       .await
       .unwrap();
-    let page = MembershipPage::new(vec![descriptor(1, 2, "one-updated")]).unwrap();
+    let page = [descriptor(1, 2, "one-updated")];
     // The repair slice: the page repairs the stale receiver exactly
     // once (the row applies), and re-applying is idempotent: no
     // downgrade, no duplicate install.
@@ -189,19 +160,28 @@ mod tests {
     assert_eq!(current.revision(), 2);
   }
 
-  #[test]
-  fn membership_page_enforces_capacity_and_unique_nodes() {
+  #[tokio::test]
+  async fn membership_batch_enforces_capacity_and_installs_only_one_row_per_node() {
+    let receiver = factory();
     let mut descriptors: Vec<_> = (1..=super::MAX_PAGE_DESCRIPTORS)
       .map(|index| descriptor(u8::try_from(index).unwrap(), 1, "x"))
       .collect();
-    MembershipPage::new(descriptors.clone()).unwrap();
+    assert_eq!(
+      apply_page(&receiver, &descriptors).await.unwrap(),
+      descriptors.len()
+    );
     descriptors.push(descriptor(0, 1, "x"));
-    let error = MembershipPage::new(descriptors).unwrap_err();
+    let error = apply_page(&receiver, &descriptors).await.unwrap_err();
     assert_eq!(error.kind(), crate::ErrorKind::ResourceExhausted);
 
-    let duplicate = vec![descriptor(1, 1, "one"), descriptor(1, 2, "one-again")];
-    let error = MembershipPage::new(duplicate).unwrap_err();
-    assert_eq!(error.kind(), crate::ErrorKind::InvalidInput);
+    let repeated = [descriptor(1, 2, "one"), descriptor(1, 3, "one-again")];
+    assert_eq!(apply_page(&receiver, &repeated).await.unwrap(), 1);
+    assert_eq!(
+      crate::membership::testing::read_descriptor(&receiver, &node(1))
+        .await
+        .unwrap(),
+      Some(repeated[1].clone())
+    );
   }
 }
 
@@ -261,7 +241,7 @@ mod label_fixture_tests {
     use crate::{
       ErrorKind, StoreExpectation, StoreKey, StoreOperation, TransactionId,
       api::SystemEntropy,
-      membership::{descriptor_namespace, page::MembershipPage, store, testing},
+      membership::{descriptor_namespace, store, testing},
       storage::{RowEnvelope, RowVersion},
     };
 
@@ -313,7 +293,7 @@ mod label_fixture_tests {
         )
         .unwrap();
       store.commit(transaction).await.unwrap();
-      let page = MembershipPage::new(vec![incoming.clone()]).unwrap();
+      let page = [incoming.clone()];
       assert_eq!(
         store::store_descriptor(&store, &SystemEntropy, &incoming)
           .await

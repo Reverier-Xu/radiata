@@ -4,9 +4,9 @@
 //! owning node's `NodeId` marking, its endpoint candidates, a strictly
 //! increasing revision, and its capability labels. Entries are trusted
 //! through the authenticated session that delivered them, so they carry
-//! no per-entry signatures. Core accepts an update only at a strictly
-//! higher revision; stale and repeated revisions cannot replace the
-//! current record. Departure is not expressed here: a leaving node is
+//! no per-entry signatures. A durable binding fixes the owner whose
+//! revisions compete: a different key's record cannot block or replace
+//! that owner's descriptor. Departure is not expressed here: a leaving node is
 //! recorded by its signed leave and cleanup tombstones.
 //!
 //! Both write paths repair corrupt descriptors through an exact-CAS Put,
@@ -501,6 +501,10 @@ impl NodeDescriptor {
     &self.public_key
   }
 
+  fn belongs_to(&self, node: &NodeId, key: &PublicKey) -> bool {
+    self.node() == node && self.public_key() == key
+  }
+
   pub(crate) fn endpoints(&self) -> &[Endpoint] {
     &self.endpoints
   }
@@ -660,11 +664,11 @@ pub(crate) mod store {
 
   use super::{NODE_DESCRIPTOR_NAMESPACE, NodeDescriptor, page};
   use crate::{
-    CommitOutcome, Endpoint, Error, LabelSet, NodeId, PublicKey, Result, StoreKey, StoreOperation,
-    StoreValue, TransactionId,
+    CommitOutcome, Endpoint, Error, LabelSet, NodeId, PublicKey, Result, StoreExpectation,
+    StoreKey, StoreNamespace, StoreOperation, StoreValue, TransactionId,
     api::Entropy,
-    identity::records::identity_binding_key,
-    provider::{commit_verdict, snapshot_expectation},
+    identity::records::{IdentityBinding, identity_binding_key},
+    provider::{StoreSnapshot, commit_verdict},
     storage::{MetadataStore, RowEnvelope, RowVersion},
   };
 
@@ -684,7 +688,7 @@ pub(crate) mod store {
       return Ok(None);
     };
     let descriptor = page::decode_stored_row(stored.as_bytes())?;
-    if descriptor.node() != node || descriptor.public_key() != owner {
+    if !descriptor.belongs_to(node, owner) {
       return Ok(None);
     }
     Ok(Some(StoreOperation::Delete {
@@ -732,64 +736,70 @@ pub(crate) mod store {
     }
   }
 
-  /// Stores one descriptor over the running node's metadata store. A
-  /// record is replaced only by a strictly higher revision; the first
-  /// record starts at revision 1. Same-revision and stale (lower)
-  /// revisions are rejected. A skipped intermediate revision replaces the
-  /// record, so anti-entropy heals a lost delivery; this includes a first
-  /// install at a higher revision for a node whose trusted binding already
-  /// exists (the member updated its labels before its first descriptor
-  /// page arrived here).
-  ///
-  /// Corrupt rows are repaired against the raw value's digest; unsupported
-  /// versions are refused, just as for the page batch.
-  pub(crate) async fn store_descriptor(
-    store: &MetadataStore, entropy: &dyn Entropy, descriptor: &NodeDescriptor,
-  ) -> Result<()> {
-    let _permit = store.write_permit().await?;
-    let namespace = super::descriptor_namespace()?;
-    let key = descriptor_key(descriptor.node());
-    let snapshot = store.snapshot().await?;
-    let existing =
-      decode_stored_descriptor(snapshot.get(&namespace, &key).await?, descriptor.node())?;
-    // The adopted-binding probe only matters for a skipped-revision
-    // first install (see `descriptor_skip_reason`).
-    let adopted = if existing.is_none() && descriptor.revision() > 1 {
-      let (binding_namespace, binding_key) = identity_binding_key(descriptor.node())?;
-      snapshot
-        .get(&binding_namespace, &binding_key)
-        .await?
-        .is_some()
-    } else {
-      false
+  /// Use the durable owner, not the session admission gate: a departed
+  /// member's descriptor remains evidence until checkpoint collection.
+  async fn descriptor_binding(
+    snapshot: &dyn StoreSnapshot, node: &NodeId,
+  ) -> Result<Option<IdentityBinding>> {
+    let (namespace, key) = identity_binding_key(node)?;
+    let Some(value) = snapshot.get(&namespace, &key).await? else {
+      return Ok(None);
     };
-    if let Some(reason) = descriptor_skip_reason(existing.as_ref(), descriptor, adopted) {
-      return Err(Error::conflict(reason));
+    let binding = IdentityBinding::decode(&RowEnvelope::open(value.as_bytes())?)?;
+    if binding.node() != node {
+      return Err(Error::invalid_input("descriptor identity binding"));
     }
-    // One snapshot view for both the per-key expectation and the CAS
-    // revision, so a concurrent writer cannot make them disagree.
-    let expected = snapshot_expectation(snapshot.as_ref(), &namespace, &key).await?;
+    Ok(Some(binding))
+  }
+
+  /// Both writers decide against the same snapshot as the binding. Reuse
+  /// the raw digest for exact CAS even when repairing a corrupt incumbent.
+  async fn descriptor_put(
+    snapshot: &dyn StoreSnapshot, namespace: &StoreNamespace, descriptor: &NodeDescriptor,
+    binding: Option<&IdentityBinding>,
+  ) -> Result<Option<StoreOperation>> {
+    let key = descriptor_key(descriptor.node());
+    let stored = snapshot.get(namespace, &key).await?;
+    let expected = StoreExpectation::from_snapshot_value(stored.as_ref());
+    let existing = decode_stored_descriptor(stored, descriptor.node())?;
+    if let Some(reason) = descriptor_skip_reason(existing.as_ref(), descriptor, binding) {
+      tracing::debug!(node = %descriptor.node(), revision = descriptor.revision(), reason, "descriptor skipped");
+      return Ok(None);
+    }
     // The persisted body is the row envelope: the record bytes ride as
     // the payload element with the descriptor's own label vocabulary
     // beside them. The envelope version is the descriptor's own record
     // revision (the family's monotone-max ordering element), so a
     // converged descriptor row is byte-identical on every replica.
     let value = RowEnvelope::seal_versioned(
-      &namespace,
+      namespace,
       &key,
       RowVersion::record_revision(descriptor.revision()),
       descriptor.labels(),
       Arc::from(descriptor.encode()?),
     )?;
+    Ok(Some(StoreOperation::Put {
+      namespace: namespace.clone(),
+      key,
+      expected,
+      value,
+    }))
+  }
+
+  pub(crate) async fn store_descriptor(
+    store: &MetadataStore, entropy: &dyn Entropy, descriptor: &NodeDescriptor,
+  ) -> Result<()> {
+    let _permit = store.write_permit().await?;
+    let namespace = super::descriptor_namespace()?;
+    let snapshot = store.snapshot().await?;
+    let binding = descriptor_binding(snapshot.as_ref(), descriptor.node()).await?;
+    let put = descriptor_put(snapshot.as_ref(), &namespace, descriptor, binding.as_ref())
+      .await?
+      .ok_or_else(|| Error::conflict("node descriptor owner or revision"))?;
     let transaction = store.prepare_core_verb_transaction(
       TransactionId::generate(entropy)?,
       snapshot.revision().clone(),
-      vec![StoreOperation::Put {
-        namespace,
-        key,
-        expected,
-        value,
-      }],
+      vec![put],
     )?;
     // A discarded commit outcome would silently drop the descriptor: a
     // Conflict (the register moved under the CAS) or an Aborted commit
@@ -802,29 +812,28 @@ pub(crate) mod store {
     Ok(())
   }
 
-  /// Why a page apply skips one descriptor. The reason strings are the
-  /// single-record conflict contexts, so both apply paths report
-  /// identical refusals: the single-record path maps `Some` to its typed
-  /// conflict, the page batch maps it to a skip: the rules live here and
-  /// only here.
-  ///
-  /// - an equal or higher stored revision wins (the register accepts only a
-  ///   strictly greater revision, so skipped revisions heal);
-  /// - the descriptor register starts at revision 1: a zero-revision descriptor
-  ///   is never a legal first install, not even for a node whose binding is
-  ///   already adopted;
-  /// - a first install at a revision above 1 is only healable when the node is
-  ///   already trusted (its adopted binding exists): the page arrived over an
-  ///   authenticated session from a trusted member, so the skipped revisions
-  ///   are lost deliveries, never fabrications.
+  /// An unrelated key has no comparable revision once the owner is known.
+  fn owner_revision(row: &NodeDescriptor, binding: Option<&IdentityBinding>) -> Option<u64> {
+    binding
+      .is_none_or(|owner| row.belongs_to(owner.node(), owner.public_key()))
+      .then_some(row.revision())
+  }
+
+  /// Before adoption the register starts at one and advances by revision.
+  /// Once bound, the owner may heal missed revisions, including replacing
+  /// a pre-binding descriptor whose unrelated revision is not a floor.
   fn descriptor_skip_reason(
-    existing: Option<&NodeDescriptor>, descriptor: &NodeDescriptor, adopted_binding: bool,
+    existing: Option<&NodeDescriptor>, descriptor: &NodeDescriptor,
+    binding: Option<&IdentityBinding>,
   ) -> Option<&'static str> {
-    if let Some(existing) = existing {
-      if descriptor.revision() <= existing.revision() {
-        return Some("node descriptor revision");
-      }
-    } else if descriptor.revision() == 0 || (descriptor.revision() > 1 && !adopted_binding) {
+    let Some(revision) = owner_revision(descriptor, binding) else {
+      return Some("node descriptor owner");
+    };
+    let incumbent = existing.and_then(|row| owner_revision(row, binding));
+    if revision == 0
+      || incumbent.is_some_and(|current| revision <= current)
+      || (incumbent.is_none() && binding.is_none() && revision > 1)
+    {
       return Some("node descriptor revision");
     }
     None
@@ -848,7 +857,11 @@ pub(crate) mod store {
     store: &MetadataStore, entropy: &dyn Entropy, node: &NodeId, public_key: &PublicKey,
     endpoints: Option<&[Endpoint]>,
   ) -> Result<bool> {
-    let existing = read_descriptor(store, node).await?;
+    // Startup established this exact self binding. A prior owner's row
+    // supplies neither a publication acknowledgement nor labels to carry.
+    let existing = read_descriptor(store, node)
+      .await?
+      .filter(|row| row.belongs_to(node, public_key));
     if let Some(current) = &existing
       && endpoints.is_none_or(|set| set == current.endpoints())
     {
@@ -897,7 +910,8 @@ pub(crate) mod store {
       // A one-shot withdrawal must stay pending if a racing metadata
       // patch won without dropping the endpoints. Unlike bound listeners,
       // it has no periodic rewrite once acknowledged.
-      if current.revision() < descriptor_revision
+      if !current.belongs_to(node, public_key)
+        || current.revision() < descriptor_revision
         || (withdrawing && !current.endpoints().is_empty())
       {
         return Err(error);
@@ -913,111 +927,73 @@ pub(crate) mod store {
     Ok(true)
   }
 
-  /// The same-key page-order contest over one descriptor batch: per
-  /// node, only a strictly greater revision displaces the incumbent and
-  /// the first among equals stays: the exact ordering the single-record
-  /// apply produces. Returns the winner positions in first-seen order and
-  /// the loser positions in decision order (an arriving stale-or-equal
-  /// row refuses at arrival; a displaced incumbent refuses when
-  /// displaced).
-  pub(crate) fn contest_descriptors<'a>(
-    descriptors: impl ExactSizeIterator<Item = &'a NodeDescriptor>,
-  ) -> (Vec<usize>, Vec<usize>) {
-    let mut winners = Vec::with_capacity(descriptors.len());
+  /// Preserve first-seen node order and first among equals. Read each
+  /// binding once for both the wire contest and the stored incumbent.
+  pub(super) async fn contest_descriptors(
+    snapshot: &dyn StoreSnapshot, descriptors: &[NodeDescriptor],
+  ) -> Result<(Vec<(usize, Option<IdentityBinding>)>, Vec<usize>)> {
+    let mut winners: Vec<(usize, Option<IdentityBinding>)> = Vec::with_capacity(descriptors.len());
     let mut losers = Vec::new();
-    let mut by_node: HashMap<&NodeId, (usize, u64)> = HashMap::with_capacity(descriptors.len());
-    for (position, descriptor) in descriptors.enumerate() {
-      match by_node.get_mut(descriptor.node()) {
-        Some((index, revision)) if descriptor.revision() > *revision => {
-          losers.push(winners[*index]);
-          winners[*index] = position;
-          *revision = descriptor.revision();
+    let mut by_node: HashMap<&NodeId, usize> = HashMap::with_capacity(descriptors.len());
+    for (position, descriptor) in descriptors.iter().enumerate() {
+      if let Some(&index) = by_node.get(descriptor.node()) {
+        let (winner, binding) = &mut winners[index];
+        if owner_revision(descriptor, binding.as_ref())
+          > owner_revision(&descriptors[*winner], binding.as_ref())
+        {
+          losers.push(*winner);
+          *winner = position;
+        } else {
+          losers.push(position);
         }
-        Some(_) => losers.push(position),
-        None => {
-          by_node.insert(descriptor.node(), (winners.len(), descriptor.revision()));
-          winners.push(position);
-        }
+      } else {
+        by_node.insert(descriptor.node(), winners.len());
+        winners.push((
+          position,
+          descriptor_binding(snapshot, descriptor.node()).await?,
+        ));
       }
     }
-    (winners, losers)
+    Ok((winners, losers))
   }
 
   /// Applies one received descriptor page as ONE durable transaction: the
-  /// per-descriptor decisions mirror [`store_descriptor`] exactly
-  /// (older revisions, illegal first revisions, and
-  /// unadopted skipped-revision installs skip; everything else
-  /// installs), and the page costs one permit hold, one snapshot, and one
+  /// per-descriptor decisions mirror [`store_descriptor`] exactly,
+  /// and the page costs one permit hold, one snapshot, and one
   /// fsync-bound commit. At join fan-out a leaf applies hundreds of
   /// descriptors, so per-row commits through the single-commit state
   /// machine stretch roster convergence into a minutes-long tail. Returns
-  /// the installed node ids and the refused node ids (the deterministic
-  /// skips above: the caller needs the split to gate its derived view,
-  /// because a row the store refuses must not enter it or the refusal
-  /// re-delivers forever); a raced register (a non-permit writer moved
-  /// under one of the batch's CAS expectations) landed nothing and retries
-  /// once from a fresh snapshot before failing the page to the anti-entropy
-  /// cadence.
+  /// the installed and refused row positions so the caller can keep
+  /// refusals out of the derived view. A raced register (a non-permit writer
+  /// moved under one of the batch's CAS expectations) landed nothing and
+  /// retries once from a fresh snapshot before failing the page to the
+  /// anti-entropy cadence.
   pub(crate) async fn apply_descriptor_batch(
-    store: &MetadataStore, entropy: &dyn Entropy, page: &super::page::MembershipPage,
-  ) -> Result<(Vec<NodeId>, Vec<NodeId>)> {
+    store: &MetadataStore, entropy: &dyn Entropy, descriptors: &[NodeDescriptor],
+  ) -> Result<(Vec<usize>, Vec<usize>)> {
+    crate::paging::check_page_shape(
+      descriptors.len(),
+      page::MAX_PAGE_DESCRIPTORS,
+      "membership page",
+    )?;
     let _permit = store.write_permit().await?;
     let namespace = super::descriptor_namespace()?;
     let mut attempt = 0_u8;
     loop {
       let snapshot = store.snapshot().await?;
+      let (winners, mut skipped) = contest_descriptors(snapshot.as_ref(), descriptors).await?;
       let mut operations = Vec::new();
       let mut applied = Vec::new();
-      let mut skipped = Vec::new();
-      for descriptor in page.descriptors() {
-        let key = descriptor_key(descriptor.node());
-        // A corrupt stored descriptor reads as absent, so the verified
-        // incoming descriptor installs over it (see
-        // `decode_stored_descriptor`).
-        let existing =
-          decode_stored_descriptor(snapshot.get(&namespace, &key).await?, descriptor.node())?;
-        // The adopted-binding probe only matters for a skipped-revision
-        // first install (see `descriptor_skip_reason`).
-        let adopted = if existing.is_none() && descriptor.revision() > 1 {
-          let (binding_namespace, binding_key) = identity_binding_key(descriptor.node())?;
-          snapshot
-            .get(&binding_namespace, &binding_key)
-            .await?
-            .is_some()
+      for (index, binding) in winners {
+        let descriptor = &descriptors[index];
+        if let Some(put) =
+          descriptor_put(snapshot.as_ref(), &namespace, descriptor, binding.as_ref()).await?
+        {
+          operations.push(put);
+          applied.push(index);
         } else {
-          false
-        };
-        if let Some(reason) = descriptor_skip_reason(existing.as_ref(), descriptor, adopted) {
-          tracing::debug!(
-            node = %descriptor.node(),
-            revision = descriptor.revision(),
-            reason,
-            "membership page descriptor skipped"
-          );
-          skipped.push(descriptor.node().clone());
-          continue;
+          skipped.push(index);
         }
-        let expected = snapshot_expectation(snapshot.as_ref(), &namespace, &key).await?;
-        // The persisted body is the row envelope: the record bytes ride
-        // as the payload element with the descriptor's own label
-        // vocabulary beside them. The envelope version is the
-        // descriptor's own record revision (the family's monotone-max
-        // ordering element), so a converged descriptor row is
-        // byte-identical on every replica.
-        let value = RowEnvelope::seal_versioned(
-          &namespace,
-          &key,
-          RowVersion::record_revision(descriptor.revision()),
-          descriptor.labels(),
-          Arc::from(descriptor.encode()?),
-        )?;
-        operations.push(StoreOperation::Put {
-          namespace: namespace.clone(),
-          key,
-          expected,
-          value,
-        });
-        applied.push(descriptor.node().clone());
       }
       if operations.is_empty() {
         return Ok((applied, skipped));
@@ -1095,6 +1071,8 @@ mod tests {
   use crate::{
     BoxFuture, CommitOutcome, Endpoint, ErrorKind, NodeId, ReconcileOutcome, StoreCapabilities,
     StoreRequirements, StoreTransaction,
+    api::SystemEntropy,
+    identity::trust::store::adopt_binding,
     provider::{Storage, StorageFactory, StoreSnapshot},
   };
 
@@ -1191,8 +1169,8 @@ mod tests {
   /// revision displaces the incumbent, the first among equals stays,
   /// and nodes keep their first-seen order: the ruleset both the
   /// register's page batch and the reconcile plane's row apply commit.
-  #[test]
-  fn descriptor_contest_picks_first_seen_strictly_greater_winners() {
+  #[tokio::test]
+  async fn descriptor_contest_picks_first_seen_strictly_greater_winners() {
     let rows = [
       descriptor(1, 1, vec!["one.example"]),
       descriptor(3, 2, vec!["two.example"]),
@@ -1202,7 +1180,12 @@ mod tests {
       descriptor(5, 3, vec!["three.example"]),
       descriptor(5, 3, vec!["three-equal.example"]),
     ];
-    let (winners, losers) = store::contest_descriptors(rows.iter());
+    let store = testing::open_store(&factory()).await.unwrap();
+    let snapshot = store.snapshot().await.unwrap();
+    let (winners, losers) = store::contest_descriptors(snapshot.as_ref(), &rows)
+      .await
+      .unwrap();
+    let winners: Vec<_> = winners.into_iter().map(|(i, _)| i).collect();
     assert_eq!(winners, vec![4, 1, 5], "winners in first-seen node order");
     assert_eq!(losers, vec![0, 3, 2, 6], "losers in decision order");
     assert_eq!(
@@ -1254,6 +1237,142 @@ mod tests {
     );
   }
 
+  #[tokio::test]
+  async fn descriptor_binding_refuses_a_late_higher_revision_from_another_key() {
+    let store = testing::open_store(&factory()).await.unwrap();
+    adopt_binding(&store, &SystemEntropy, &node(1), &key(1))
+      .await
+      .unwrap();
+    let current = descriptor(1, 1, vec![]);
+    let late = NodeDescriptor::new(node(1), key(2), vec![], 9, 1);
+    store::store_descriptor(&store, &SystemEntropy, &current)
+      .await
+      .unwrap();
+    let page = [late.clone()];
+    assert_eq!(
+      store::apply_descriptor_batch(&store, &SystemEntropy, &page)
+        .await
+        .unwrap(),
+      (vec![], vec![0])
+    );
+    assert_eq!(
+      store::store_descriptor(&store, &SystemEntropy, &late)
+        .await
+        .unwrap_err()
+        .kind(),
+      ErrorKind::Conflict
+    );
+    assert_eq!(
+      store::read_descriptor(&store, &node(1)).await.unwrap(),
+      Some(current)
+    );
+  }
+
+  #[tokio::test]
+  async fn descriptor_binding_corrects_a_pre_binding_incumbent_on_redelivery() {
+    let store = testing::open_store(&factory()).await.unwrap();
+    // Without a binding the first install still requires revision one,
+    // and subsequent rows compete by revision alone.
+    let old = NodeDescriptor::new(node(1), key(2), vec![], 9, 1);
+    assert!(
+      store::store_descriptor(&store, &SystemEntropy, &old)
+        .await
+        .is_err()
+    );
+    let current = descriptor(1, 1, vec![]);
+    store::store_descriptor(&store, &SystemEntropy, &current)
+      .await
+      .unwrap();
+    store::store_descriptor(&store, &SystemEntropy, &old)
+      .await
+      .unwrap();
+    adopt_binding(&store, &SystemEntropy, &node(1), &key(1))
+      .await
+      .unwrap();
+    let page = [current.clone()];
+    assert_eq!(
+      store::apply_descriptor_batch(&store, &SystemEntropy, &page)
+        .await
+        .unwrap(),
+      (vec![0], vec![])
+    );
+    assert_eq!(
+      store::read_descriptor(&store, &node(1)).await.unwrap(),
+      Some(current)
+    );
+  }
+
+  #[tokio::test]
+  async fn ensure_local_descriptor_does_not_reuse_another_owners_labels_or_revision() {
+    use crate::{LabelKey, LabelSet, LabelValue};
+
+    let store = testing::open_store(&factory()).await.unwrap();
+    let labels = LabelSet::new()
+      .insert(
+        LabelKey::parse("example.org/labels/tier").unwrap(),
+        LabelValue::parse("gold").unwrap(),
+      )
+      .unwrap();
+    let old = NodeDescriptor::new(node(1), key(2), vec![], 1, 1).with_labels(labels);
+    store::store_descriptor(&store, &SystemEntropy, &old)
+      .await
+      .unwrap();
+    adopt_binding(&store, &SystemEntropy, &node(1), &key(1))
+      .await
+      .unwrap();
+    assert!(
+      store::ensure_local_descriptor(&store, &SystemEntropy, &node(1), &key(1), None)
+        .await
+        .unwrap()
+    );
+    assert_eq!(
+      store::read_descriptor(&store, &node(1)).await.unwrap(),
+      Some(descriptor(1, 1, vec![]))
+    );
+  }
+
+  #[tokio::test]
+  async fn descriptor_binding_selects_the_owner_before_comparing_wire_revisions() {
+    let store = testing::open_store(&factory()).await.unwrap();
+    adopt_binding(&store, &SystemEntropy, &node(1), &key(1))
+      .await
+      .unwrap();
+    let old = NodeDescriptor::new(node(1), key(2), vec![], 9, 1);
+    let first = descriptor(1, 1, vec![]);
+    let second = descriptor(2, 1, vec![]);
+    let rows = [old.clone(), first, second.clone(), old];
+    let (installed, refused) = store::apply_descriptor_batch(&store, &SystemEntropy, &rows)
+      .await
+      .unwrap();
+    assert_eq!(installed, vec![2]);
+    assert_eq!(refused, vec![0, 1, 3]);
+    assert_eq!(
+      store::read_descriptor(&store, &node(1)).await.unwrap(),
+      Some(second)
+    );
+  }
+
+  #[tokio::test]
+  async fn descriptor_binding_checks_the_key_even_before_first_install() {
+    let store = testing::open_store(&factory()).await.unwrap();
+    adopt_binding(&store, &SystemEntropy, &node(1), &key(1))
+      .await
+      .unwrap();
+    for revision in [1, 9] {
+      let wrong = NodeDescriptor::new(node(1), key(2), vec![], revision, 1);
+      assert_eq!(
+        store::store_descriptor(&store, &SystemEntropy, &wrong)
+          .await
+          .unwrap_err()
+          .kind(),
+        ErrorKind::Conflict
+      );
+    }
+    store::store_descriptor(&store, &SystemEntropy, &descriptor(9, 1, vec![]))
+      .await
+      .unwrap();
+  }
+
   /// A corrupt stored descriptor is non-evidence: the verified incoming
   /// descriptor installs over it through the normal exact CAS, so the
   /// lane self-heals (a skip would leave the receiver's fingerprint
@@ -1293,12 +1412,12 @@ mod tests {
     store.commit(transaction).await.unwrap();
 
     let incoming = descriptor(2, 1, vec!["one.example"]);
-    let page = crate::membership::page::MembershipPage::new(vec![incoming.clone()]).unwrap();
+    let page = [incoming.clone()];
     let (applied, skipped) =
       store::apply_descriptor_batch(&store, &crate::api::SystemEntropy, &page)
         .await
         .unwrap();
-    assert_eq!(applied, vec![node(1)]);
+    assert_eq!(applied, vec![0]);
     assert!(skipped.is_empty(), "the corrupt incumbent is not a skip");
 
     // The corrupt incumbent is replaced by the verified descriptor; the

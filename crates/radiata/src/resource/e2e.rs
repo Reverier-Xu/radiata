@@ -148,9 +148,8 @@ async fn converge(sides: [&MetadataStore; 2]) -> ConvergeStats {
         }
       }
       for chunk in descriptors.chunks(16) {
-        let page = member_page::MembershipPage::new(chunk.to_vec()).unwrap();
         total.visited += chunk.len();
-        applied += descriptor_store::apply_descriptor_batch(receiver, &SystemEntropy, &page)
+        applied += descriptor_store::apply_descriptor_batch(receiver, &SystemEntropy, chunk)
           .await
           .unwrap()
           .0

@@ -90,7 +90,7 @@
 //!
 //! Rows carry each lane's merge state in their content and apply through
 //! the lane's merge semantics: descriptors batch into one
-//! [`crate::membership::page::MembershipPage`] commit, trust bindings
+//! [`crate::membership::store::apply_descriptor_batch`] commit, trust bindings
 //! adopt per record, resource records apply in a batch without waiting
 //! for writer descriptors, and tombstones verify against the trusted-binding
 //! set exactly as the announcement plane does. The cleanup checkpoint GC is

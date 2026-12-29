@@ -16,7 +16,7 @@ use crate::{
   provider::StoreSnapshot,
   reconcile::{
     lane::{Lane, LaneContext, LaneOutcome, LaneRows, decode_identified, scan_namespaces},
-    wire::LaneId,
+    wire::{LaneId, MAX_ROWS_PER_MESSAGE},
   },
   runtime::RuntimeClient,
   session::stream::{AuthorizationBoundary, SessionTable},
@@ -80,33 +80,20 @@ impl Lane for DescriptorsLane {
         decode_identified(rows, "descriptor", page::decode_descriptor, |descriptor| {
           descriptor.node().as_str().as_bytes()
         });
-      // Decide repeated nodes before chunking, retaining first-seen node
-      // order for the winners and original wire rows for refusals.
-      let (winner_rows, loser_rows) =
-        store::contest_descriptors(decoded.iter().map(|(_, descriptor)| descriptor));
-      for index in loser_rows {
-        refused.push(rows[decoded[index].0].clone());
-      }
-      for chunk in winner_rows.chunks(PAGE_MAX_ITEMS) {
-        let page = page::MembershipPage::new(
-          chunk
-            .iter()
-            .map(|index| decoded[*index].1.clone())
-            .collect(),
-        )?;
+      // A wire message fits one page. Keep competing keys together so
+      // the write snapshot decides both the winner and its admission.
+      const { assert!(MAX_ROWS_PER_MESSAGE <= PAGE_MAX_ITEMS) };
+      if !decoded.is_empty() {
+        let (positions, descriptors): (Vec<_>, Vec<_>) = decoded.into_iter().unzip();
         let (installed, skipped) =
-          store::apply_descriptor_batch(store, lane.entropy.as_ref(), &page).await?;
-        for index in chunk {
-          let (row, descriptor) = &decoded[*index];
-          if skipped.contains(descriptor.node()) {
-            refused.push(rows[*row].clone());
-          } else if installed.contains(descriptor.node()) {
-            // The audit event is the propagation path proof: a
-            // descriptor exists on this peer only because these rows
-            // carried it.
-            descriptor_installed(descriptor.node().as_str(), descriptor.revision());
-            sync::member_changed(lane.events, lane.revision, descriptor.node().clone());
-          }
+          store::apply_descriptor_batch(store, lane.entropy.as_ref(), &descriptors).await?;
+        for index in skipped {
+          refused.push(rows[positions[index]].clone());
+        }
+        for index in installed {
+          let descriptor = &descriptors[index];
+          descriptor_installed(descriptor.node().as_str(), descriptor.revision());
+          sync::member_changed(lane.events, lane.revision, descriptor.node().clone());
         }
       }
       Ok(LaneOutcome { refused })
