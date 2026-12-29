@@ -18,7 +18,7 @@
 //! storage backup restore), so the revocation record must live as long as
 //! the binding it constrains.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use minicbor::{Decode, Encode, bytes::ByteVec};
 
@@ -124,7 +124,7 @@ use crate::{
   StoreOperation, TaskOutput, TransactionId,
   api::Entropy,
   identity::{records, signature::verify_strict, trust::store::trusted_bindings},
-  provider::KeyProvider,
+  provider::{KeyProvider, StoreSnapshot},
   storage::{MetadataStore, RowEnvelope},
   task::output::{decode, decode_field, encode},
 };
@@ -500,11 +500,15 @@ pub(crate) async fn revoked_subject_key(
   let Some(value) = snapshot.get(&namespace, &key).await? else {
     return Ok(None);
   };
-  Ok(Some(
-    RevocationRecord::decode(&RowEnvelope::open(value.as_bytes())?)?
-      .subject_key()
-      .clone(),
-  ))
+  Ok(Some(revoked_key_at(subject, value.as_bytes())?))
+}
+
+fn revoked_key_at(subject: &NodeId, bytes: &[u8]) -> Result<PublicKey> {
+  let record = RevocationRecord::decode(&RowEnvelope::open(bytes)?)?;
+  if record.subject() != subject {
+    return Err(Error::invalid_input("revocation subject"));
+  }
+  Ok(record.subject_key().clone())
 }
 
 /// Whether `subject` is locally revoked under exactly `key` (the session
@@ -513,6 +517,36 @@ pub(crate) async fn is_revoked(
   store: &MetadataStore, subject: &NodeId, key: &PublicKey,
 ) -> Result<bool> {
   Ok(revoked_subject_key(store, subject).await?.as_ref() == Some(key))
+}
+
+/// Filter a dialer's copy, never the retained trust evidence. Stream the
+/// revocation family once instead of looking up each member individually.
+pub(crate) async fn exclude_revoked_bindings(
+  snapshot: &dyn StoreSnapshot, bindings: &mut BTreeMap<NodeId, PublicKey>,
+) -> Result<()> {
+  let namespace = namespace()?;
+  let mut rows = snapshot.scan(&namespace, &[]).await?;
+  while let Some(row) = rows.next().await? {
+    let Some(subject) = std::str::from_utf8(row.key().as_bytes())
+      .ok()
+      .and_then(|text| NodeId::parse(text).ok())
+    else {
+      // A non-node key cannot be the revocation slot of any binding.
+      continue;
+    };
+    let Some(bound) = bindings.get(&subject) else {
+      continue;
+    };
+    match revoked_key_at(&subject, row.value().as_bytes()) {
+      Ok(key) if &key != bound => continue,
+      Ok(_) => {}
+      Err(error) => {
+        tracing::warn!(peer = %subject, kind = ?error.kind(), "skipping peer with unreadable revocation")
+      }
+    }
+    bindings.remove(&subject);
+  }
+  Ok(())
 }
 
 /// Explicitly clears the local revocation record for `subject`:
@@ -731,11 +765,19 @@ mod tests {
     );
     assert!(is_revoked(&store, &subject(), &key(7)).await.unwrap());
     assert!(!is_revoked(&store, &subject(), &key(8)).await.unwrap());
+    let snapshot = store.snapshot().await.unwrap();
+    for (candidate, eligible) in [(key(7), false), (key(8), true)] {
+      let mut bindings = std::collections::BTreeMap::from([(subject(), candidate)]);
+      super::exclude_revoked_bindings(snapshot.as_ref(), &mut bindings)
+        .await
+        .unwrap();
+      assert_eq!(bindings.contains_key(&subject()), eligible);
+    }
     // The committed record is the family's whole content: the shared
     // namespace scan decodes it back, and (permanent records being exempt
     // from every GC pass) it is the only entry the scan finds.
     let known = records::scan_decoded_records(
-      store.snapshot().await.unwrap().as_ref(),
+      snapshot.as_ref(),
       super::namespace().unwrap(),
       64,
       records::skip_none,

@@ -23,7 +23,10 @@ use super::{
 use crate::{
   DialObservation, Endpoint, Error, MemberStatus, NodeId, Result, SessionChanged, StoreRevision,
   TaskOutput,
-  identity::{cleanup::cleaned_nodes, leave::left_nodes, trust::store::trusted_bindings_in},
+  identity::{
+    cleanup::cleaned_nodes, leave::left_nodes, revocation::exclude_revoked_bindings,
+    trust::store::trusted_bindings_in,
+  },
   membership::{
     descriptor_namespace, member_status,
     page::decode_stored_row,
@@ -272,7 +275,8 @@ pub(super) async fn known_online_member_endpoints(
   // (not once at startup) is what lets a first-join leaf (whose
   // descriptor table filled only after its first recovery tick)
   // still dial a different member after its bootstrap dies.
-  let bindings = trusted_bindings_in(snapshot.as_ref()).await?;
+  let mut bindings = trusted_bindings_in(snapshot.as_ref()).await?;
+  exclude_revoked_bindings(snapshot.as_ref(), &mut bindings).await?;
   let namespace = descriptor_namespace()?;
   let mut scan = snapshot.scan_from(&namespace, &[], None).await?;
   // Count self once even before the local descriptor is published.
@@ -1682,6 +1686,111 @@ mod tests {
     })
     .await
     .expect("recovery must keep dialing after a panicking transport");
+  }
+
+  #[tokio::test]
+  async fn revocation_excludes_the_peer_from_recovery_degree_and_probes_until_purged() {
+    use crate::identity::revocation::{
+      is_revoked, purge_revocation_record, revoke_trusted_binding, sign_revocation_record,
+    };
+
+    // No session: recovery. One session: exercise the derived target,
+    // a healthy bridge probe (1) and an explicit deficit (2).
+    for (connected, target) in [(false, 0), (true, 0), (true, 1), (true, 2)] {
+      let (reference, config) = reference_and_config();
+      let (supervisor, mut connects) = recording_supervisor(
+        reference.clone(),
+        config.with_connection_degree(target),
+        vec![],
+      )
+      .await;
+      let ticks = supervisor.tick_state().unwrap();
+      let context = ticks.context();
+      let peer = member_id(101);
+      install_member(&supervisor, &reference, 101, &[101]).await;
+      if connected {
+        install_member(&supervisor, &reference, 102, &[]).await;
+        insert_live_session(
+          ticks.sessions(),
+          member_id(102),
+          ticks.entropy().as_ref(),
+          DialClass::Caller,
+        );
+      }
+      let record = sign_revocation_record(context, context.keys(), &peer, &member_key(101))
+        .await
+        .unwrap();
+      revoke_trusted_binding(context.store(), ticks.entropy().as_ref(), &record)
+        .await
+        .unwrap();
+      assert!(
+        is_revoked(context.store(), &peer, &member_key(101))
+          .await
+          .unwrap()
+      );
+      for now in [100, 1000, 2000, 3000] {
+        let purged = now == 3000;
+        if purged {
+          purge_revocation_record(context.store(), ticks.entropy().as_ref(), &peer)
+            .await
+            .unwrap();
+        }
+        if connected {
+          ticks.bridge_probe_ticks.store(1, Ordering::Relaxed);
+          ticks.maintenance_tick().await.unwrap();
+        } else {
+          ticks.recovery_tick_inner(|| now).await.unwrap();
+        }
+        let tasks = std::mem::take(&mut *ticks.connection_tasks().lock().unwrap());
+        for task in tasks {
+          task.await.unwrap();
+        }
+        if purged {
+          assert_eq!(connects.try_recv().unwrap().as_str(), "wss://127.0.0.1:101");
+        }
+        assert!(
+          connects.is_empty(),
+          "unexpected dial: connected={connected}, target={target}, tick={now}"
+        );
+        let degree = supervisor.connection_degree_view().await.unwrap();
+        assert_eq!(
+          degree.target(),
+          if target != 0 {
+            target
+          } else {
+            usize::from(connected) + usize::from(purged)
+          }
+        );
+      }
+    }
+  }
+
+  #[tokio::test]
+  async fn unreadable_revocation_excludes_only_its_own_peer() {
+    use crate::identity::revocation::{REVOCATION_NAMESPACE, revocation_key};
+    let (reference, config) = reference_and_config();
+    let (supervisor, mut connects) = recording_supervisor(reference.clone(), config, vec![]).await;
+    for port in [101_u16, 102] {
+      install_member(&supervisor, &reference, port.into(), &[port]).await;
+    }
+    crate::identity::testing::inject_enveloped_entry(
+      &reference,
+      &crate::storage::families::namespace(REVOCATION_NAMESPACE).unwrap(),
+      &revocation_key(&member_id(101)),
+      vec![0xFF],
+    );
+    let ticks = supervisor.tick_state().unwrap();
+    ticks.recovery_tick_inner(|| 100).await.unwrap();
+    let tasks = std::mem::take(&mut *ticks.connection_tasks().lock().unwrap());
+    for task in tasks {
+      task.await.unwrap();
+    }
+    assert_eq!(connects.try_recv().unwrap().as_str(), "wss://127.0.0.1:102");
+    assert!(connects.is_empty());
+    assert_eq!(
+      supervisor.connection_degree_view().await.unwrap().target(),
+      1
+    );
   }
 
   /// Observe actual connects one recovery tick at a time. The first WSS

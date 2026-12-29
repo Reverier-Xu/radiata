@@ -142,6 +142,9 @@
 //!
 //! A member can publish no endpoints and still participate via outbound
 //! sessions. It counts towards the degree target but is not a dial candidate.
+//! A planning snapshot that contains a local revocation retains the binding
+//! as evidence but excludes it from the derived degree target and automatic
+//! dialing. This does not cancel a connection attempt already dispatched.
 //! Recovery, degree maintenance and bridge probes share one endpoint sweep
 //! per member. For a stable published list, every built-in policy tries each
 //! address once per sweep, even if feedback changes their preference order.
