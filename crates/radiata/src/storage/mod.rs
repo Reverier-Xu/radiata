@@ -465,6 +465,37 @@ impl MetadataStore {
     }
   }
 
+  /// Commit a conditional sweep of register rows. A conflict leaves work
+  /// for the next pass. An indeterminate delete may already be visible,
+  /// so rescan its namespaces without reporting a confirmed deletion.
+  pub(crate) async fn commit_sweep_deletes(
+    &self, transaction: PreparedTransaction,
+  ) -> Result<bool> {
+    let mut namespaces = Vec::new();
+    for operation in transaction.0.operations() {
+      if let crate::StoreOperation::Delete { namespace, .. } = operation
+        && !namespaces.contains(namespace)
+      {
+        namespaces.push(namespace.clone());
+      }
+    }
+    let verdict = match self.commit(transaction).await {
+      Ok(CommitOutcome::Conflict | CommitOutcome::Aborted) => return Ok(false),
+      Ok(outcome) => crate::provider::commit_verdict(outcome, "metadata sweep"),
+      Err(error) => Err(error),
+    };
+    if verdict.is_ok()
+      || verdict
+        .as_ref()
+        .is_err_and(|error| error.kind() == ErrorKind::CommitUnknown)
+    {
+      for namespace in namespaces {
+        self.note_local_write_in(&namespace);
+      }
+    }
+    verdict.map(|_| true)
+  }
+
   pub(crate) async fn reconcile(&self) -> Result<ReconcileOutcome> {
     let target = self
       .reconcile_target()?

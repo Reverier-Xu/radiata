@@ -46,14 +46,14 @@ use super::{
   leave::{
     LEAVE_NAMESPACE, LeaveRecord, discover_leave_intent_in, intent_key_skip, leave_record_key,
   },
-  records::{self, IDENTITY_BINDING_NAMESPACE},
+  records,
   revocation::{REVOCATION_NAMESPACE, revocation_key},
 };
 use crate::{
-  CommitOutcome, Digest, LabelKey, NodeId, PublicKey, Result, StoreKey, StoreNamespace,
-  StoreOperation, TransactionId,
+  Digest, LabelKey, NodeId, PublicKey, Result, StoreKey, StoreNamespace, StoreOperation,
+  TransactionId,
   api::Entropy,
-  membership::{NODE_DESCRIPTOR_NAMESPACE, store::descriptor_retirement},
+  membership::store::descriptor_retirement,
   provider::StoreSnapshot,
   storage::{
     MetadataStore, RowEnvelope,
@@ -366,19 +366,15 @@ async fn collect_row(
   // Descriptor visibility is independent of trust retention: revocation
   // can pin a key, and a terminal record can arrive ahead of its binding.
   // Neither makes the corresponding descriptor an active member again.
-  let mut retired_descriptor = false;
-  let mut retired_binding = false;
   if !pending_leaver {
     if let Some(retire) =
       descriptor_retirement(snapshot.as_ref(), &row.subject, &row.pinned_key).await?
     {
-      retired_descriptor = true;
       operations.push(retire);
     }
     if let Some(retire) =
       pinned_binding_retirement(retirement, store, snapshot.as_ref(), row, probes).await?
     {
-      retired_binding = true;
       operations.push(retire);
     }
   }
@@ -386,27 +382,7 @@ async fn collect_row(
   drop(snapshot);
   let transaction =
     store.prepare_core_verb_transaction(TransactionId::generate(entropy)?, revision, operations)?;
-  let verdict = match store.commit(transaction).await {
-    Ok(CommitOutcome::Conflict | CommitOutcome::Aborted) => return Ok(false),
-    Ok(outcome) => crate::provider::commit_verdict(outcome, "checkpoint collection"),
-    Err(error) => Err(error),
-  };
-  // A possibly committed delete needs a rescan even if the next sweep
-  // finds no tombstone. Only a confirmed commit counts as collected.
-  if verdict.is_ok()
-    || verdict
-      .as_ref()
-      .is_err_and(|error| error.kind() == crate::ErrorKind::CommitUnknown)
-  {
-    store.note_local_write_in(&family.namespace);
-    if retired_descriptor {
-      store.note_local_write_tag(NODE_DESCRIPTOR_NAMESPACE);
-    }
-    if retired_binding {
-      store.note_local_write_tag(IDENTITY_BINDING_NAMESPACE);
-    }
-  }
-  verdict.map(|_| true)
+  store.commit_sweep_deletes(transaction).await
 }
 
 /// The declared binding retirement for one collected row: the
@@ -869,7 +845,7 @@ mod tests {
         assert_eq!(result.unwrap_err().kind(), ErrorKind::CommitUnknown);
         let outcome = store.reconcile().await.unwrap();
         let changes = store.dirty_namespaces_since(epoch);
-        let bindings = families::namespace(IDENTITY_BINDING_NAMESPACE).unwrap();
+        let bindings = families::namespace(records::IDENTITY_BINDING_NAMESPACE).unwrap();
         assert!(changes.namespaces.contains(&bindings));
         assert!(
           changes

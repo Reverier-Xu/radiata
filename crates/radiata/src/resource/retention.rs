@@ -19,15 +19,14 @@ use std::{
 };
 
 use crate::{
-  CommitOutcome, Digest, Result, StoreKey, StoreOperation, TransactionId,
+  Digest, Result, StoreKey, StoreOperation, TransactionId,
   storage::{MetadataStore, deterministic_transaction_value, receipt::RETENTION_SWEEP_BOUND},
   time::WallClock,
 };
 
 /// The shipped default removal-evidence retention window: a removal
 /// record survives this long after its own timestamp before the
-/// ordinary retention pass may drop it. Mirrors the trace-metadata
-/// default. The window is configurable
+/// ordinary retention pass may drop it. The window is configurable
 /// ([`crate::NodeConfig::with_resource_removal_retention`]) because it is
 /// also the reconcile plane's reclaimed-knowledge basis; see that
 /// setter for the cluster-wide contract.
@@ -129,8 +128,7 @@ impl Ord for RemovalCandidate {
 /// when `cap > 0`: with `cap == 0` the candidate heap stays empty and the
 /// population bound never evicts.
 ///
-/// Live records are never evicted, matching the trace lane's active-record
-/// rule. Returns the number of removal records actually cleaned.
+/// Live records are never evicted. Returns the number of confirmed deletions.
 pub(crate) async fn sweep_removed(
   store: &MetadataStore, clock: &dyn WallClock, retention: Duration, cap: usize,
 ) -> Result<usize> {
@@ -234,25 +232,11 @@ pub(crate) async fn sweep_removed(
   )?)?;
   let removed = due.len();
   let transaction = store.prepare_transaction(transaction, snapshot.revision().clone(), due)?;
-  match store.commit(transaction).await? {
-    CommitOutcome::Committed(_) => {
-      // The next resources-lane scan prunes evicted keys from every
-      // engine, whether the window or the capacity bound removed them.
-      store.note_local_write_tag(super::store::RESOURCE_RECORD_NAMESPACE);
-      Ok(removed)
-    }
-    // A conflict or abort mutates nothing: the newer winner (or the
-    // moved base revision) stays untouched, and the next bounded pass
-    // retries the whole batch.
-    CommitOutcome::Conflict | CommitOutcome::Aborted => Ok(0),
-    CommitOutcome::Unknown { .. } => {
-      // The pending identity is discoverable through the store's
-      // recovery surface; leave the records in place and let the next
-      // pass finish the job.
-      tracing::debug!("resource removal sweep ended indeterminate; retried next pass");
-      Ok(0)
-    }
-  }
+  Ok(if store.commit_sweep_deletes(transaction).await? {
+    removed
+  } else {
+    0
+  })
 }
 #[cfg(test)]
 mod tests {
@@ -318,6 +302,61 @@ mod tests {
     {
       crate::resource::store::ResourceCommitOutcome::Installed => {}
       other => panic!("install must commit, got {other:?}"),
+    }
+  }
+
+  #[tokio::test]
+  async fn sweep_removed_distinguishes_unknown_from_rejection() {
+    use crate::{
+      ErrorKind, ReconcileOutcome,
+      identity::testing::{CommitFault, FaultingFactory, fresh_reference},
+    };
+
+    for fault in [
+      CommitFault::UnknownApplied,
+      CommitFault::ErrorUnknownApplied,
+      CommitFault::UnknownNotApplied,
+      CommitFault::PureConflict,
+      CommitFault::PureAborted,
+    ] {
+      let (reference, _) = fresh_reference();
+      let factory = FaultingFactory::new(&reference, vec![]);
+      let store = MetadataStore::open(&factory.as_factory(), Duration::from_secs(10))
+        .await
+        .unwrap();
+      install(&store, &record(&name(1), 8_000, true, "file:///gone")).await;
+      let clock = ManualClock::new(UNIX_EPOCH + Duration::from_secs(10_000));
+      let epoch = store.register_epoch();
+      let commits = factory.committed_ops().len();
+      factory.push_commit_fault(fault);
+      let result = sweep_removed(&store, &clock, Duration::from_secs(1_000), 128).await;
+      assert_eq!(factory.committed_ops().len(), commits + 1);
+      let applied = matches!(
+        fault,
+        CommitFault::UnknownApplied | CommitFault::ErrorUnknownApplied
+      );
+      assert_eq!(
+        crate::resource::store::read_record(&store, &name(1))
+          .await
+          .unwrap()
+          .is_none(),
+        applied
+      );
+      if matches!(fault, CommitFault::PureConflict | CommitFault::PureAborted) {
+        assert_eq!(result.unwrap(), 0);
+        assert_eq!(store.register_epoch(), epoch);
+      } else {
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::CommitUnknown);
+        let namespace = crate::resource::store::namespace().unwrap();
+        let changes = store.dirty_namespaces_since(epoch);
+        assert!(changes.namespaces.contains(&namespace));
+        let outcome = store.reconcile().await.unwrap();
+        if applied {
+          assert!(matches!(outcome, ReconcileOutcome::Committed(_)));
+        } else {
+          assert_eq!(outcome, ReconcileOutcome::Aborted);
+        }
+      }
     }
   }
 
