@@ -33,7 +33,7 @@ use crate::{
   node::{EventHub, MemberRevisionSignal},
   provider::StoreSnapshot,
   reconcile::{
-    lane::{Lane, LaneContext, LaneOutcome, LaneRows, SweptBasis},
+    lane::{Lane, LaneContext, LaneOutcome, LaneRows},
     wire::{LaneId, TombstoneKind},
   },
   runtime::RuntimeClient,
@@ -648,8 +648,7 @@ impl Lane for TombstonesLane {
   }
 
   fn reclaimed(
-    &self, _key_present: bool, key: &[u8], content: &[u8], _basis: &SweptBasis,
-    checkpoint: Option<i64>,
+    &self, _key_present: bool, key: &[u8], content: &[u8], checkpoint: Option<i64>,
   ) -> bool {
     collected_row(checkpoint, key, content)
   }
@@ -659,14 +658,14 @@ impl Lane for TombstonesLane {
   }
 
   fn receive<'a>(
-    &self, lane: &'a LaneContext<'a>, _basis: &'a SweptBasis, rows: &'a mut LaneRows,
+    &self, store: &'a MetadataStore, rows: &'a mut LaneRows,
   ) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
       // The collected-row receive filter: a leave or cleanup record at or
       // before the local checkpoint watermark never enters an engine (its
       // fingerprints, its fan-out, and its repair-set candidacy alike), so
       // collected evidence cannot re-propagate forever.
-      let checkpoint = latest_checkpoint_millis(lane.identity.store()).await?;
+      let checkpoint = latest_checkpoint_millis(store).await?;
       rows.retain(|(key, content)| !collected_row(checkpoint, key, content));
       Ok(())
     })
@@ -1381,6 +1380,7 @@ mod tests {
       entropy: &entropy,
       events: &events,
       revision: &revision,
+      resource_removal_retention: crate::resource::retention::RESOURCE_REMOVAL_RETENTION,
     };
     let outcome = crate::reconcile::wire::LaneId::Tombstones
       .policy()

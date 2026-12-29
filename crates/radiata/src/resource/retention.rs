@@ -64,23 +64,14 @@ pub(crate) fn removal_retention_elapsed(
     .is_ok_and(|age| age >= retention)
 }
 
-/// Whether one resources-lane row's own record is an expired removal at
-/// `now`, independent of the local store's key: the sweep's per-record
-/// half of the reclaim predicate.
-pub(crate) fn removal_expired(content: &[u8], now: SystemTime, retention: Duration) -> bool {
-  super::ResourceRecord::decode(content)
-    .ok()
-    .is_some_and(|record| record.removed() && removal_retention_elapsed(&record, now, retention))
-}
-
 /// Reject expired removals for absent keys on receipt. A peer's fresh
 /// deletion can be new evidence, unlike a locally cached row: the latter
 /// already passed through the register, so the scan can discard it after
 /// either kind of eviction without keeping a history of evicted keys.
 pub(crate) fn reclaimed(
-  key_present: bool, content: &[u8], now: SystemTime, retention: Duration,
+  key_present: bool, record: &super::ResourceRecord, now: SystemTime, retention: Duration,
 ) -> bool {
-  !key_present && removal_expired(content, now, retention)
+  !key_present && record.removed() && removal_retention_elapsed(record, now, retention)
 }
 
 /// One fresh removal seen during the scan, ordered by timestamp so a

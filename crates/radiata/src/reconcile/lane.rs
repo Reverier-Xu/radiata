@@ -13,11 +13,7 @@
 //! plan derives a dirty namespace's lane from it, and each lane's scan
 //! derives its namespaces from the same list.
 
-use std::{
-  fmt::Debug,
-  sync::Arc,
-  time::{Duration, SystemTime},
-};
+use std::{fmt::Debug, sync::Arc, time::Duration};
 
 use super::wire::LaneId;
 use crate::{
@@ -30,19 +26,11 @@ use crate::{
   resource::lane::ResourcesLane,
   runtime::RuntimeClient,
   session::stream::{AuthorizationBoundary, SessionTable},
-  storage::families,
+  storage::{MetadataStore, families},
 };
 
 /// One lane's canonical rows: `(key, content)` pairs in scan order.
 pub(crate) type LaneRows = Vec<(Vec<u8>, Vec<u8>)>;
-
-/// The resources lane's receive filter judges every inbound row against
-/// one host-clock instant and the sweep's configured retention window.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct SweptBasis {
-  pub(crate) swept_at: SystemTime,
-  pub(crate) removal_retention: Duration,
-}
 
 /// Rows to exclude from engine admission, including deterministic
 /// refusals and writes not confirmed by a store-authoritative lane.
@@ -50,19 +38,15 @@ pub(crate) struct LaneOutcome {
   pub(crate) refused: LaneRows,
 }
 
-/// The lane-agnostic collaborators one apply or receive filter needs:
-/// the node's identity context (upgraded from the plane's weak handle),
-/// the entropy source, and the event/revision handles the row
-/// application reports through. Per-lane inputs are deliberately not
-/// unioned in here: the session/authorization pair rides the apply hook
-/// as explicit parameters, the resources lane's swept basis rides
-/// [`SweptBasis`], and the tombstones lane self-serves its checkpoint
-/// watermark from its own scan snapshot.
+/// The node's live context and configuration for a lane operation.
+/// Store-dependent decisions, including resource removal expiry, are
+/// made by the owning lane against its own snapshot.
 pub(crate) struct LaneContext<'a> {
   pub(crate) identity: &'a Arc<LocalIdentityContext>,
   pub(crate) entropy: &'a Arc<dyn Entropy>,
   pub(crate) events: &'a Arc<EventHub>,
   pub(crate) revision: &'a MemberRevisionSignal,
+  pub(crate) resource_removal_retention: Duration,
 }
 
 /// One reconciliation lane's policy, implemented next to the module that
@@ -91,8 +75,7 @@ pub(crate) trait Lane: Debug + Send + Sync + 'static {
   /// The prune and repair passes both read this policy. Other lanes can
   /// reclaim specific rows, e.g. by a tombstone checkpoint.
   fn reclaimed(
-    &self, key_present: bool, _key: &[u8], _content: &[u8], _basis: &SweptBasis,
-    _checkpoint: Option<i64>,
+    &self, key_present: bool, _key: &[u8], _content: &[u8], _checkpoint: Option<i64>,
   ) -> bool {
     !key_present && self.store_authoritative()
   }
@@ -107,10 +90,8 @@ pub(crate) trait Lane: Debug + Send + Sync + 'static {
 
   /// The receive filter: drops the rows of one inbound message that must
   /// never enter an engine (reclaimed evidence a peer re-delivered).
-  /// `basis` is the pass's swept-predicate basis, one instant for every
-  /// row the filter judges.
   fn receive<'a>(
-    &self, _lane: &'a LaneContext<'a>, _basis: &'a SweptBasis, _rows: &'a mut LaneRows,
+    &self, _store: &'a MetadataStore, _rows: &'a mut LaneRows,
   ) -> BoxFuture<'a, Result<()>> {
     Box::pin(async { Ok(()) })
   }
@@ -292,7 +273,7 @@ pub(crate) fn decode_identified<T>(
 mod tests {
   use std::time::SystemTime;
 
-  use super::{LANES, LaneId, SweptBasis};
+  use super::{LANES, LaneId};
 
   /// The lane registry rows align with the [`LaneId`] discriminants: the
   /// row order is the variant order: the total-indexing contract the
@@ -339,10 +320,6 @@ mod tests {
   fn each_lane_reports_its_owning_modules_reclaim_predicate() {
     let now = SystemTime::now();
     let retention = crate::resource::retention::RESOURCE_REMOVAL_RETENTION;
-    let basis = SweptBasis {
-      swept_at: now,
-      removal_retention: retention,
-    };
     let name = crate::ResourceName::parse("radiata.woooo.tech/resources/lane").unwrap();
     let fresh = crate::resource::ResourceRecord::new(
       name,
@@ -354,23 +331,22 @@ mod tests {
       1,
       true,
     )
-    .unwrap()
-    .encode()
     .unwrap();
     assert!(
       !crate::resource::retention::reclaimed(false, &fresh, now, retention),
       "a fresh inbound deletion may be unseen"
     );
+    let fresh = fresh.encode().unwrap();
     assert!(
       LaneId::Resources
         .policy()
-        .reclaimed(false, b"key", &fresh, &basis, None),
+        .reclaimed(false, b"key", &fresh, None),
       "the same deletion in a local engine may have been evicted by capacity"
     );
     assert!(
       !LaneId::Resources
         .policy()
-        .reclaimed(true, b"key", &fresh, &basis, None)
+        .reclaimed(true, b"key", &fresh, None)
     );
 
     // A collected leave row: the checkpoint watermark sits past the
@@ -382,21 +358,21 @@ mod tests {
     assert_eq!(
       LaneId::Tombstones
         .policy()
-        .reclaimed(false, &key, &content, &basis, Some(stamp)),
+        .reclaimed(false, &key, &content, Some(stamp)),
       crate::membership::tombstone::collected_row(Some(stamp), &key, &content)
     );
     // An undecodable row is never collected evidence.
     assert!(
       !LaneId::Tombstones
         .policy()
-        .reclaimed(false, &key, &content, &basis, Some(stamp))
+        .reclaimed(false, &key, &content, Some(stamp))
     );
 
     // A checkpoint can collect the descriptor and binding with their
     // terminal record, without leaving a marker in either namespace.
     for lane in [LaneId::Trust, LaneId::Descriptors] {
-      assert!(lane.policy().reclaimed(false, b"key", &fresh, &basis, None));
-      assert!(!lane.policy().reclaimed(true, b"key", &fresh, &basis, None));
+      assert!(lane.policy().reclaimed(false, b"key", &fresh, None));
+      assert!(!lane.policy().reclaimed(true, b"key", &fresh, None));
     }
   }
 }

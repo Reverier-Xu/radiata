@@ -10,21 +10,17 @@
 //! wire, only expired deletions for absent keys are filtered, so a fresh
 //! deletion stays legitimate evidence on a node that never held the key.
 
-use std::sync::Arc;
-
 use crate::{
-  NodeId, ResourceChanged, ResourceOrigin, Result, StoreKey,
+  NodeId, ResourceChanged, ResourceOrigin, Result,
   api::BoxFuture,
   audit::resource_pass_settled,
   paging::PAGE_MAX_ITEMS,
   provider::StoreSnapshot,
   reconcile::{
-    lane::{
-      Lane, LaneContext, LaneOutcome, LaneRows, SweptBasis, decode_identified, scan_namespaces,
-    },
+    lane::{Lane, LaneContext, LaneOutcome, LaneRows, decode_identified, scan_namespaces},
     wire::LaneId,
   },
-  resource::{ResourceRecord, page, retention::reclaimed, store},
+  resource::{ResourceRecord, store},
   runtime::RuntimeClient,
   session::stream::{AuthorizationBoundary, SessionTable},
   storage::RowEnvelope,
@@ -68,35 +64,6 @@ impl Lane for ResourcesLane {
     true
   }
 
-  fn receive<'a>(
-    &self, lane: &'a LaneContext<'a>, basis: &'a SweptBasis, rows: &'a mut LaneRows,
-  ) -> BoxFuture<'a, Result<()>> {
-    Box::pin(async move {
-      // Unlike the local derived view, a peer may know a deletion we
-      // have never seen. Key absence alone cannot reject it.
-      let store = lane.identity.store();
-      let namespace = store::namespace()?;
-      let snapshot = store.snapshot().await?;
-      let mut retained = LaneRows::with_capacity(rows.len());
-      for (key, content) in rows.drain(..) {
-        let key_present = snapshot
-          .get(&namespace, &StoreKey::new(Arc::from(key.clone())))
-          .await?
-          .is_some();
-        if !reclaimed(
-          key_present,
-          &content,
-          basis.swept_at,
-          basis.removal_retention,
-        ) {
-          retained.push((key, content));
-        }
-      }
-      *rows = retained;
-      Ok(())
-    })
-  }
-
   fn apply<'a>(
     &self, lane: &'a LaneContext<'a>, rows: &'a LaneRows, _source: Option<&'a NodeId>,
     _runtime: Option<&'a RuntimeClient>, _sessions: &'a SessionTable,
@@ -113,7 +80,13 @@ impl Lane for ResourcesLane {
         });
       for chunk in decoded.chunks(PAGE_MAX_ITEMS) {
         let records = chunk.iter().map(|(_, record)| record);
-        let installed = page::sync::apply_page(store, lane.entropy.as_ref(), records).await?;
+        let installed = store::commit_page_batch(
+          store,
+          lane.entropy.as_ref(),
+          records,
+          lane.resource_removal_retention,
+        )
+        .await?;
         // Only installed winners are news. The store scan already owns
         // duplicates, and a losing tuple must not propagate as a winner.
         for (index, record) in chunk {

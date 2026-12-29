@@ -1,5 +1,5 @@
-//! Bounded resource apply batches. Only convergence tests page a store
-//! by cursor; production receives decoded rows from the reconcile lane.
+//! Convergence fixtures: page a store by cursor and apply batches without
+//! expiring the synthetic timestamps. Production takes rows from the lane.
 
 use super::ResourceRecord;
 
@@ -37,21 +37,12 @@ pub(crate) mod sync {
     .await
   }
 
-  /// Applies one received page over the running node's metadata store and
-  /// reports the committed records: the form the reconciliation plane's
-  /// resources arm and the test harnesses both consume.
-  ///
-  /// The row is trusted through the authenticated session that delivered
-  /// it, the same stance member descriptors take: there is no per-record
-  /// signature to check and no writer descriptor to resolve. Installation
-  /// goes through the conditional register commit, so stale, duplicated,
-  /// and losing permutations cannot replace a greater stored winner.
+  /// Exercise the actual page commit with an unbounded test window.
   pub(crate) async fn apply_page<'a>(
     store: &MetadataStore, entropy: &dyn Entropy,
-    records: impl ExactSizeIterator<Item = &'a ResourceRecord>,
+    records: impl ExactSizeIterator<Item = &'a ResourceRecord> + Clone,
   ) -> Result<Vec<ResourceRecord>> {
-    crate::paging::check_page_shape(records.len(), super::MAX_PAGE_RECORDS, "resource page")?;
-    super::super::store::commit_page_batch(store, entropy, records).await
+    super::super::store::commit_page_batch(store, entropy, records, std::time::Duration::MAX).await
   }
 }
 

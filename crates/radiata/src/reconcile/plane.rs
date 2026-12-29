@@ -110,7 +110,7 @@ use minicbor::bytes::ByteVec;
 
 use super::{
   engine::{Drive, Engine},
-  lane::{LaneContext, LaneOutcome, LaneRows, SweptBasis},
+  lane::{LaneContext, LaneOutcome, LaneRows},
   wire::{self, LaneId, Message},
 };
 use crate::{
@@ -130,7 +130,6 @@ use crate::{
     DETECTION_CADENCE_TICKS, alive_peers, decode_plain_sync_envelope, delivered_within_bound,
     drain_body, encode_sync_envelope, rotation_window, send_payload,
   },
-  time::now,
 };
 
 /// The canonical protocol tag of the reconciliation stream.
@@ -468,8 +467,7 @@ pub(crate) struct PlaneShared {
   /// applies serializes against a finishing handshake's publication
   /// exactly like the local revoke effect does.
   authorization: AuthorizationBoundary,
-  /// The receive filter uses the same resource removal-evidence window
-  /// as the periodic sweep.
+  /// Inbound resource commits use the same expiry window as the sweep.
   resource_removal_retention: Duration,
   state: Mutex<PlaneState>,
 }
@@ -557,12 +555,7 @@ impl ReconcilePlane {
       return Ok(());
     };
     let mut plan = self.scan_plan(store, &peers)?;
-    // Pass one consistent basis to prune and repair. Fetch the cleanup
-    // checkpoint only when a planned lane needs the watermark.
-    let basis = SweptBasis {
-      swept_at: now(),
-      removal_retention: self.shared.resource_removal_retention,
-    };
+    // Fetch one checkpoint for pruning and repair when a lane needs it.
     let checkpoint = if plan
       .lanes
       .iter()
@@ -593,7 +586,6 @@ impl ReconcilePlane {
         &rows,
         &plan.lanes,
         &listed,
-        &basis,
         checkpoint,
       ));
       if !plan.lanes.is_empty() {
@@ -602,7 +594,6 @@ impl ReconcilePlane {
           &mut plane.repair_pending,
           &plan.lanes,
           &listed,
-          &basis,
           checkpoint,
         );
       }
@@ -740,34 +731,20 @@ impl ReconcilePlane {
     Ok(())
   }
 
-  /// The receive-filter phase: the rows a peer re-delivered that must
-  /// never enter an engine (collected tombstones, retention-swept
-  /// removals) leave here, before any fingerprint, fan-out, or
-  /// repair-set candidacy. The swept basis is one instant for every row
-  /// the filter judges.
+  /// Exclude already collected membership evidence before apply. Resource
+  /// removals depend on key presence and are judged at the write snapshot.
   async fn receive_filter(&self, lane: &LaneId, rows: &mut LaneRows) -> Result<()> {
     if rows.is_empty() {
       return Ok(());
     }
     let context = self.shared.context()?;
-    let lane_context = LaneContext {
-      identity: &context,
-      entropy: &self.shared.entropy,
-      events: &self.shared.events,
-      revision: &self.shared.revision,
-    };
-    let basis = SweptBasis {
-      swept_at: now(),
-      removal_retention: self.shared.resource_removal_retention,
-    };
-    lane.policy().receive(&lane_context, &basis, rows).await
+    lane.policy().receive(context.store(), rows).await
   }
 
   /// The apply-boundary phase: the store decides before any engine
   /// does. Rows apply through the lane's merge semantics FIRST, and the
   /// rows the lane deterministically refused never reach the derived
-  /// view, the same receive-boundary discipline the
-  /// collected-tombstone and swept-resource filters enforce before it.
+  /// view.
   /// Without this gate a refused row (a stale descriptor revision, a
   /// binding for a revoked subject) enters the engine anyway, the epoch
   /// pass prunes it as superseded, the prune's hint re-announces the
@@ -1017,12 +994,10 @@ fn scan_view(
 /// over the full set (deferring lanes still negotiating elsewhere),
 /// and every primed peer drives its local
 /// changes and prunes the engine rows the store scan superseded or
-/// collected. `basis` and `checkpoint` are the pass's reclaim bases (the
-/// swept predicate's clock and retention window, the tombstone watermark),
-/// the same values the repair set judges against.
+/// collected, using the same checkpoint as the repair pass.
 fn drive_peers(
   plane: &mut PlaneState, peers: &[NodeId], rows: &LaneScan, plan: &BTreeSet<LaneId>,
-  listed: &LaneListed, basis: &SweptBasis, checkpoint: Option<i64>,
+  listed: &LaneListed, checkpoint: Option<i64>,
 ) -> Outbound {
   let mut outbound: Outbound = Vec::new();
   for peer in peers {
@@ -1112,10 +1087,9 @@ fn drive_peers(
         if identities.contains(&identity) {
           continue;
         }
-        let reclaimed =
-          lane
-            .policy()
-            .reclaimed(keys.contains(key), key, content, basis, checkpoint);
+        let reclaimed = lane
+          .policy()
+          .reclaimed(keys.contains(key), key, content, checkpoint);
         let key_present = keys.contains(key);
         if reclaimed || key_present {
           prune.push((key.to_vec(), content.to_vec()));
@@ -1141,12 +1115,10 @@ fn drive_peers(
 /// store holds under other content are not repair work: the first two
 /// would resurrect reclaimed evidence, the third is a decided loss.
 /// Lanes outside this pass's plan keep their marks: a narrow plan must
-/// not erase another lane's pending repair. `basis` and `checkpoint` are
-/// the pass's reclaim bases, so the repair set judges every row against
-/// the same instant the prune did.
+/// not erase another lane's pending repair.
 fn repair_index(
   peers: &BTreeMap<NodeId, PeerState>, repair_pending: &mut BTreeSet<LaneId>,
-  plan: &BTreeSet<LaneId>, listed: &LaneListed, basis: &SweptBasis, checkpoint: Option<i64>,
+  plan: &BTreeSet<LaneId>, listed: &LaneListed, checkpoint: Option<i64>,
 ) -> LaneScan {
   let mut pending: RepairIndex = BTreeMap::new();
   for state in peers.values() {
@@ -1167,7 +1139,7 @@ fn repair_index(
         let key_present = keys.contains(key);
         if lane
           .policy()
-          .reclaimed(key_present, key, content, basis, checkpoint)
+          .reclaimed(key_present, key, content, checkpoint)
         {
           continue;
         }
@@ -1489,6 +1461,7 @@ async fn apply_rows(
     entropy: &shared.entropy,
     events: &shared.events,
     revision: &shared.revision,
+    resource_removal_retention: shared.resource_removal_retention,
   };
   lane
     .policy()
@@ -2983,11 +2956,28 @@ mod tests {
       "the removal row enters the engine while the store holds it"
     );
 
+    // A received batch passed the receive filter while the key existed.
+    // Delay its apply until the sweep has removed the incumbent.
+    let mut pending = vec![(name.as_str().as_bytes().to_vec(), encoded.clone())];
+    plane
+      .receive_filter(&LaneId::Resources, &mut pending)
+      .await
+      .unwrap();
+    assert_eq!(pending.len(), 1);
+
     // The retention sweep reclaims it (zero window, immediate).
     let swept = sweep_removed(context.store(), &HostWallClock, Duration::ZERO, 0)
       .await
       .unwrap();
     assert_eq!(swept, 1, "the removal swept");
+    let epoch = context.store().register_epoch();
+    plane
+      .apply_received(&LaneId::Resources, &peer, &runtime, &mut pending)
+      .await
+      .unwrap();
+    assert!(pending.is_empty(), "a swept removal passed the page commit");
+    assert_eq!(context.store().register_epoch(), epoch);
+    assert!(read_record(context.store(), &name).await.unwrap().is_none());
     // The sweep-noted epoch pass prunes the row out of the engines:
     // the repair set never sees it.
     plane.tick(&runtime).await.unwrap();
@@ -3059,6 +3049,43 @@ mod tests {
     )
     .unwrap();
     (name.as_str().as_bytes().to_vec(), record.encode().unwrap())
+  }
+
+  #[tokio::test]
+  async fn an_expired_removal_cannot_displace_or_reorder_eligible_page_rows() {
+    for expired_first in [true, false] {
+      let context = context_with_bindings(&[101, 102]).await;
+      let shared = plane_shared(&context).await;
+      let (peer, runtime) = live_peer(&shared);
+      let mut events = shared
+        .events
+        .subscribe::<ResourceChanged>(EventOptions::new());
+      let plane = super::ReconcilePlane { shared };
+      let a = ResourceName::parse("example.org/resources/a").unwrap();
+      let b = ResourceName::parse("example.org/resources/b").unwrap();
+      let live = vec![
+        resource_row(&b, 761, 1_000, false),
+        resource_row(&a, 761, 1_000, false),
+      ];
+      let mut rows = live.clone();
+      rows.insert(
+        if expired_first { 0 } else { 2 },
+        resource_row(&a, 761, 2_000, true),
+      );
+      plane
+        .apply_received(&LaneId::Resources, &peer, &runtime, &mut rows)
+        .await
+        .unwrap();
+      assert_eq!(rows, live);
+      for name in [&b, &a] {
+        let EventReceive::Item(event) = events.try_recv().unwrap() else {
+          panic!("missing change")
+        };
+        assert_eq!(event.resource(), name);
+        assert!(!event.removal());
+      }
+      assert!(matches!(events.try_recv().unwrap(), EventReceive::Empty));
+    }
   }
 
   /// A peer-converged resource row is a commit too: the reconcile
@@ -3142,8 +3169,14 @@ mod tests {
     let (_key, fresh_removal) = resource_row(&name, 721, fresh_stamp, true);
     let (_, expired_removal) = resource_row(&name, 721, expired_stamp, true);
     let (_, live_row) = resource_row(&name, 721, fresh_stamp, false);
-    let reclaimed =
-      |key_present: bool, content: &[u8]| reclaimed(key_present, content, now, retention);
+    let reclaimed = |key_present: bool, content: &[u8]| {
+      reclaimed(
+        key_present,
+        &crate::resource::ResourceRecord::decode(content).unwrap(),
+        now,
+        retention,
+      )
+    };
     // An absent key with a fresh removal is an unseen resource: the
     // deletion evidence stays legitimate within the retention contract.
     assert!(
@@ -3170,11 +3203,11 @@ mod tests {
 
   /// The reclaimed-knowledge window is the caller's configured policy:
   /// the same expired removal is admitted under the default month-long
-  /// window and dropped at the receive filter under an hour-long one, so
+  /// window and dropped at commit under an hour-long one, so
   /// the predicate reads
   /// [`super::PlaneShared::resource_removal_retention`].
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn the_receive_filter_reads_the_configured_removal_window() {
+  async fn the_page_commit_reads_the_configured_removal_window() {
     let name = ResourceName::parse("radiata.woooo.tech/resources/configured-window").unwrap();
     // Stamped an hour ago: inside the shipped month, outside an hour.
     let stamp = now_millis().saturating_sub(60 * 60 * 1_000);

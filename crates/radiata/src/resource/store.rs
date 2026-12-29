@@ -11,7 +11,7 @@
 //! concurrent exact-version writes resolve to typed conflicts or one
 //! commit.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use super::{ResourceName, ResourceRecord, ResourceVersion};
 /// The durable namespace holding one register per resource name.
@@ -224,50 +224,52 @@ pub(crate) async fn commit_expected_record(
 /// cadence. Corrupt rows can be repaired by exact CAS; an unsupported
 /// format aborts the batch before any record or feed entry is written.
 pub(crate) async fn commit_page_batch<'a>(
-  store: &MetadataStore, entropy: &dyn Entropy, records: impl Iterator<Item = &'a ResourceRecord>,
+  store: &MetadataStore, entropy: &dyn Entropy,
+  records: impl ExactSizeIterator<Item = &'a ResourceRecord> + Clone, retention: Duration,
 ) -> Result<Vec<ResourceRecord>> {
-  let _permit = store.write_permit().await?;
+  crate::paging::check_page_shape(
+    records.len(),
+    crate::paging::PAGE_MAX_ITEMS,
+    "resource page",
+  )?;
   let namespace = namespace()?;
-  // Same-key page-order contest: within one page, the last record that
-  // wins over its incumbent sibling represents the key. A store scan
-  // never repeats a key; the dedup guards reassembly paths so a batched
-  // put can never overwrite a winner with a loser.
-  let mut order: Vec<StoreKey> = Vec::new();
-  let mut by_key: HashMap<StoreKey, &ResourceRecord> = HashMap::new();
-  for record in records {
-    let key = record_key(record.name());
-    match by_key.get(&key) {
-      Some(incumbent) if !record.wins_over(incumbent) => continue,
-      _ => {
-        if !by_key.contains_key(&key) {
-          order.push(key.clone());
-        }
-        by_key.insert(key, record);
-      }
-    }
-  }
+  let _permit = store.write_permit().await?;
   let mut attempt = 0_u8;
   loop {
     let snapshot = store.snapshot().await?;
+    // Re-evaluate expiry and key presence on every commit snapshot. Only
+    // eligible contenders can claim a position in the feed or win a key.
+    let now = crate::time::now();
+    let mut positions = HashMap::<&ResourceName, usize>::new();
+    let mut winners = Vec::<(StoreKey, Option<StoreValue>, &ResourceRecord)>::new();
+    for record in records.clone() {
+      let key = record_key(record.name());
+      let stored = snapshot.get(&namespace, &key).await?;
+      if super::retention::reclaimed(stored.is_some(), record, now, retention) {
+        continue;
+      }
+      if let Some(&index) = positions.get(record.name()) {
+        let (_, _, winner) = &mut winners[index];
+        if record.wins_over(winner) {
+          *winner = record;
+        }
+      } else {
+        positions.insert(record.name(), winners.len());
+        winners.push((key, stored, record));
+      }
+    }
     let mut operations = Vec::new();
     let mut installed = Vec::new();
-    for key in &order {
-      let record = by_key[key];
-      let incumbent = decode_or_absent(snapshot.get(&namespace, key).await?, record.name())?;
+    for (key, stored, record) in winners {
+      let expected = StoreExpectation::from_snapshot_value(stored.as_ref());
+      let incumbent = decode_or_absent(stored, record.name())?;
       if let Some(incumbent) = incumbent
         && !record.wins_over(&incumbent)
       {
         // Superseded by the stored winner: the register keeps it.
         continue;
       }
-      let expected =
-        crate::provider::snapshot_expectation(snapshot.as_ref(), &namespace, key).await?;
-      operations.push(record_put(
-        namespace.clone(),
-        key.clone(),
-        expected,
-        record,
-      )?);
+      operations.push(record_put(namespace.clone(), key, expected, record)?);
       installed.push(record.clone());
     }
     if operations.is_empty() {
@@ -560,8 +562,13 @@ mod tests {
       let put = commit_expected_record(&store, &SystemEntropy, &incoming, None).await;
       let after_put = unchanged().await;
       inject();
-      let batch =
-        super::commit_page_batch(&store, &SystemEntropy, std::iter::once(&incoming)).await;
+      let batch = super::commit_page_batch(
+        &store,
+        &SystemEntropy,
+        std::iter::once(&incoming),
+        Duration::MAX,
+      )
+      .await;
       assert_eq!(
         (read.kind(), after_put, unchanged().await),
         (ErrorKind::UnsupportedSchema, true, true)
@@ -671,9 +678,14 @@ mod tests {
       .unwrap();
 
     let record = put(1_000, "file:///page-batch");
-    let error = super::commit_page_batch(&store, &SystemEntropy, std::iter::once(&record))
-      .await
-      .unwrap_err();
+    let error = super::commit_page_batch(
+      &store,
+      &SystemEntropy,
+      std::iter::once(&record),
+      Duration::MAX,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.kind(), crate::ErrorKind::CommitUnknown);
     assert_eq!(
       commit_calls.load(Ordering::SeqCst),
