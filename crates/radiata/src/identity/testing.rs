@@ -499,6 +499,7 @@ pub(crate) enum CommitFault {
   /// pre-commit conflict that leaves every record absent.
   PureConflict,
   UnknownApplied,
+  ErrorUnknownApplied,
   UnknownNotApplied,
   HangApplied,
 }
@@ -540,6 +541,10 @@ impl FaultingFactory {
 
   pub(crate) fn fail_next_get(&self, location: (StoreNamespace, StoreKey)) {
     *self.read_fault.lock().unwrap() = Some(location);
+  }
+
+  pub(crate) fn push_commit_fault(&self, fault: CommitFault) {
+    self.script.lock().unwrap().push_back(fault);
   }
 
   pub(crate) fn push_reconcile_fault(&self, outcome: ReconcileOutcome) {
@@ -691,11 +696,17 @@ impl Storage for FaultingStorage {
           transaction: id,
           operation_digest: digest,
         }),
-        CommitFault::UnknownApplied => {
+        CommitFault::UnknownApplied | CommitFault::ErrorUnknownApplied => {
           assert!(matches!(
             self.reference.commit(transaction).await?,
             CommitOutcome::Committed(_)
           ));
+          if fault == CommitFault::ErrorUnknownApplied {
+            return Err(Error::provider(
+              ProviderErrorKind::CommitUnknown,
+              ProviderErrorContext::StorageCommit,
+            ));
+          }
           Ok(CommitOutcome::Unknown {
             transaction: id,
             operation_digest: digest,

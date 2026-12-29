@@ -644,22 +644,26 @@ pub(crate) enum CommitWithReconcile {
 }
 
 /// Commits one prepared transaction and reconciles an indeterminate
-/// outcome against the provider. Every identity write site shares this
-/// control flow so the digest-conflict and unknown-reconciliation handling
-/// cannot diverge between lanes; callers keep their own committed/aborted
-/// follow-up logic.
+/// outcome once, without replaying the write. Both forms of uncertainty
+/// freeze the slot on the submitted identity. Keep the writer permit until
+/// the provider has classified it and the caller can apply its follow-up.
 pub(crate) async fn commit_with_reconcile(
   _permit: &WriterPermit<'_>, store: &MetadataStore, prepared: PreparedTransaction,
 ) -> Result<CommitWithReconcile> {
-  match store.commit(prepared).await? {
-    CommitOutcome::Committed(_) => Ok(CommitWithReconcile::Committed),
-    CommitOutcome::Aborted | CommitOutcome::Conflict => Ok(CommitWithReconcile::Aborted),
-    CommitOutcome::Unknown { .. } => match store.reconcile().await? {
-      ReconcileOutcome::Committed(_) => Ok(CommitWithReconcile::Committed),
-      ReconcileOutcome::Aborted => Ok(CommitWithReconcile::Aborted),
-      ReconcileOutcome::DigestConflict => Err(reconcile_corrupt()),
-      ReconcileOutcome::Unknown => Err(reconcile_unknown()),
-    },
+  match store.commit(prepared).await {
+    Ok(CommitOutcome::Committed(_)) => return Ok(CommitWithReconcile::Committed),
+    Ok(CommitOutcome::Aborted | CommitOutcome::Conflict) => {
+      return Ok(CommitWithReconcile::Aborted);
+    }
+    Ok(CommitOutcome::Unknown { .. }) => {}
+    Err(error) if error.kind() == crate::ErrorKind::CommitUnknown => {}
+    Err(error) => return Err(error),
+  }
+  match store.reconcile().await? {
+    ReconcileOutcome::Committed(_) => Ok(CommitWithReconcile::Committed),
+    ReconcileOutcome::Aborted => Ok(CommitWithReconcile::Aborted),
+    ReconcileOutcome::DigestConflict => Err(reconcile_corrupt()),
+    ReconcileOutcome::Unknown => Err(reconcile_unknown()),
   }
 }
 

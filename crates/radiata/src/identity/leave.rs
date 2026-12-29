@@ -378,7 +378,7 @@ pub(crate) fn leave_record_key(node: &NodeId) -> StoreKey {
 pub(crate) async fn persist_leave_record(
   store: &MetadataStore, entropy: &dyn Entropy, record: &LeaveRecord,
 ) -> Result<records::TerminalInstall> {
-  let _permit = store.write_permit().await?;
+  let permit = store.write_permit().await?;
   record.verify_with(store.crypto())?;
   let (binding_namespace, binding_key) = records::identity_binding_key(record.node())?;
   let snapshot = store.snapshot().await?;
@@ -394,12 +394,13 @@ pub(crate) async fn persist_leave_record(
   }
   drop(snapshot);
   records::persist_terminal_record(
+    &permit,
     store,
     entropy,
-    leave_namespace()?,
-    leave_record_key(record.node()),
+    (leave_namespace()?, leave_record_key(record.node())),
     Arc::from(record.encode()?),
     "leave record",
+    None,
   )
   .await
 }

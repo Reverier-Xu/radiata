@@ -5,7 +5,7 @@ use minicbor::{Decode, Encode, bytes::ByteVec};
 use super::{
   canonical::canonical_record,
   credential::GenerationId,
-  lifecycle::LocalIdentityContext,
+  lifecycle::{CommitWithReconcile, LocalIdentityContext, commit_with_reconcile},
   merge::MergeId,
   signature::{MERGE_GRANT_DOMAIN, signature_message, verify_strict},
 };
@@ -18,7 +18,7 @@ use crate::{
   protocol::{CborLimits, MAX_BODY_BYTES, signature::body_digest},
   provider::KeyProvider,
   storage::{
-    MetadataStore, RowEnvelope, families,
+    MetadataStore, RowEnvelope, WriterPermit, families,
     pending::{MAX_PURPOSE_LEN, validate_purpose},
     receipt::{ReceiptIdentity, ReceiptReferenceToken, recover_self_referenced_transaction},
   },
@@ -284,43 +284,6 @@ pub(crate) fn key_handle_fresh_checks(handle: &KeyHandle) -> Result<[StoreOperat
   }))
 }
 
-/// The shared idempotent install for one terminal tombstone record whose
-/// family holds exactly one legitimate record per subject
-/// (`LeaveRecord`): a snapshot-identical record is a no-op, any
-/// divergence conflicts, and a fresh record installs through one
-/// conditional Absent put. The caller holds the store's writer permit and
-/// has already verified the record against the retained bindings; `label`
-/// names the family in the conflict error.
-pub(crate) async fn persist_terminal_record(
-  store: &MetadataStore, entropy: &dyn Entropy, namespace: StoreNamespace, key: StoreKey,
-  encoded: Arc<[u8]>, label: &'static str,
-) -> Result<TerminalInstall> {
-  // The family's declared contest must be the guarded single-record
-  // install: a family whose slot merges divergent evidence never installs
-  // through this path.
-  require_contest(
-    &namespace,
-    crate::storage::families::FamilyContest::GuardedSingleRecord,
-  )?;
-  let snapshot = store.snapshot().await?;
-  let expected = match snapshot.get(&namespace, &key).await? {
-    Some(existing) => {
-      if RowEnvelope::open(existing.as_bytes())?.as_slice() == encoded.as_ref() {
-        return Ok(TerminalInstall::Unchanged);
-      }
-      return Err(Error::conflict(label));
-    }
-    None => StoreExpectation::Absent,
-  };
-  let revision = snapshot.revision().clone();
-  drop(snapshot);
-  install_terminal_record(
-    store, entropy, &namespace, key, encoded, expected, revision, label,
-  )
-  .await?;
-  Ok(TerminalInstall::Installed)
-}
-
 /// The deterministic canonical-winner verdict of one terminal tombstone
 /// family's merge decision: which of two verified records over the same
 /// subject wins the family's single store slot. The family's decider owns
@@ -350,30 +313,24 @@ pub(crate) enum TerminalInstall {
   Unchanged,
 }
 
-/// The convergent install shared by the terminal tombstone families that
-/// admit divergent-but-valid evidence for one subject (`CleanupRecord`,
-/// `RevocationRecord`): a snapshot-identical record is a no-op, a fresh
-/// record installs through one conditional Absent put, and a divergent
-/// record competes through `decides` (the family's binding check plus
-/// canonical total order), so two partitioned members that legitimately
-/// revoked or cleaned the same binding converge on the same winner after
-/// reconnect. The replacement is one conditional put pinning the stored
-/// record's exact digest; the caller holds the store's writer permit and
-/// has already verified the fresh record against the retained bindings;
-/// `label` names the family in the conflict error. The verdict tells the
-/// caller whether this call changed the family's slot.
-pub(crate) async fn persist_convergent_terminal_record(
-  store: &MetadataStore, entropy: &dyn Entropy, namespace: StoreNamespace, key: StoreKey,
-  encoded: Arc<[u8]>, label: &'static str, decides: fn(&[u8], &[u8]) -> Result<TerminalWinner>,
+type TerminalDecision = fn(&[u8], &[u8]) -> Result<TerminalWinner>;
+
+/// Install verified terminal evidence under the writer permit that covered
+/// its binding checks. A divergent leave conflicts; cleanup and revocation
+/// supply their own canonical-winner rules. Only an authoritative commit
+/// can advance the sync epoch and let the caller publish a change.
+pub(crate) async fn persist_terminal_record(
+  permit: &WriterPermit<'_>, store: &MetadataStore, entropy: &dyn Entropy,
+  (namespace, key): (StoreNamespace, StoreKey), encoded: Arc<[u8]>, label: &'static str,
+  decides: Option<TerminalDecision>,
 ) -> Result<TerminalInstall> {
-  // The family's declared contest must be the canonical-winner merge: the
-  // decider implements the family's declared competition, and only a
-  // family whose catalog row declares the canonical-winner contest may
-  // converge divergent evidence into its slot.
-  require_contest(
-    &namespace,
-    crate::storage::families::FamilyContest::CanonicalWinner,
-  )?;
+  use families::FamilyContest::{CanonicalWinner, GuardedSingleRecord};
+  if !matches!(
+    (families::family_policy(&namespace)?.contest(), decides),
+    (GuardedSingleRecord, None) | (CanonicalWinner, Some(_))
+  ) {
+    return Err(Error::invalid_input("metadata family contest"));
+  }
   let snapshot = store.snapshot().await?;
   let expected = match snapshot.get(&namespace, &key).await? {
     Some(existing) => {
@@ -381,7 +338,8 @@ pub(crate) async fn persist_convergent_terminal_record(
       if stored_payload.as_slice() == encoded.as_ref() {
         return Ok(TerminalInstall::Unchanged);
       }
-      match decides(&stored_payload, encoded.as_ref())? {
+      let decide = decides.ok_or_else(|| Error::conflict(label))?;
+      match decide(&stored_payload, encoded.as_ref())? {
         TerminalWinner::Stored => return Ok(TerminalInstall::Unchanged),
         TerminalWinner::Fresh => StoreExpectation::Exact(existing.digest().clone()),
       }
@@ -390,60 +348,28 @@ pub(crate) async fn persist_convergent_terminal_record(
   };
   let revision = snapshot.revision().clone();
   drop(snapshot);
-  install_terminal_record(
-    store, entropy, &namespace, key, encoded, expected, revision, label,
-  )
-  .await?;
-  Ok(TerminalInstall::Installed)
-}
-
-/// Enforces one family's declared contest: the install helpers replace
-/// implicit behavior with the catalog's declarations, so a helper only
-/// runs against a family whose catalog row declares the contest it
-/// implements.
-fn require_contest(
-  namespace: &StoreNamespace, expected: crate::storage::families::FamilyContest,
-) -> Result<()> {
-  let policy = crate::storage::families::family_policy(namespace)?;
-  if policy.contest() != expected {
-    return Err(Error::invalid_input("metadata family contest"));
-  }
-  Ok(())
-}
-
-/// The commit tail both terminal-record install paths share: one
-/// conditional `Put` under `expected`, prepared against the snapshot's
-/// CAS revision (the snapshot is released before the commit), committed
-/// through the fail-closed verdict, with the register-write epoch armed
-/// so the tombstones lane observes the change.
-#[allow(clippy::too_many_arguments)]
-async fn install_terminal_record(
-  store: &MetadataStore, entropy: &dyn Entropy, namespace: &StoreNamespace, key: StoreKey,
-  encoded: Arc<[u8]>, expected: StoreExpectation, revision: StoreRevision, label: &'static str,
-) -> Result<()> {
+  let value = RowEnvelope::seal(
+    &namespace,
+    &key,
+    &revision,
+    &crate::LabelSet::new(),
+    encoded,
+  )?;
   let transaction = store.prepare_core_verb_transaction(
     TransactionId::generate(entropy)?,
-    revision.clone(),
+    revision,
     vec![StoreOperation::Put {
       namespace: namespace.clone(),
-      key: key.clone(),
+      key,
       expected,
-      // The persisted body is the row envelope: the record bytes ride as
-      // the payload element, versioned by the preparing CAS revision.
-      value: RowEnvelope::seal(namespace, &key, &revision, &crate::LabelSet::new(), encoded)?,
+      value,
     }],
   )?;
-  // A discarded commit outcome would silently drop the tombstone: a
-  // Conflict or Aborted commit definitively did not land, and an Unknown
-  // leaves durability indeterminate; the caller must never report a
-  // terminal record as persisted without a committed outcome.
-  crate::provider::commit_verdict(store.commit(transaction).await?, label)?;
-  // The register-write epoch is the reconciliation plane's local-write
-  // trigger: a persisted terminal record (leave, cleanup, revocation)
-  // enters the tombstones lane on the next rescan, so the write must
-  // arm it exactly like every other store write.
-  store.note_local_write_in(namespace);
-  Ok(())
+  if commit_with_reconcile(permit, store, transaction).await? == CommitWithReconcile::Aborted {
+    return Err(Error::conflict(label));
+  }
+  store.note_local_write_in(&namespace);
+  Ok(TerminalInstall::Installed)
 }
 
 /// The scan skip predicate for families whose namespace carries no extra
@@ -1899,15 +1825,16 @@ mod tests {
     let namespace = families::namespace(crate::identity::revocation::REVOCATION_NAMESPACE).unwrap();
     let key = store_key(b"subject");
 
+    let permit = store.write_permit().await.unwrap();
     let install = |encoded: Vec<u8>| {
-      persist_convergent_terminal_record(
+      persist_terminal_record(
+        &permit,
         &store,
         &SystemEntropy,
-        namespace.clone(),
-        key.clone(),
+        (namespace.clone(), key.clone()),
         Arc::from(encoded),
         "test terminal record",
-        decides,
+        Some(decides),
       )
     };
     let stored = || async {

@@ -264,17 +264,20 @@ pub(crate) async fn sign_cleanup_record(
 pub(crate) async fn persist_cleanup_record(
   store: &MetadataStore, entropy: &dyn Entropy, record: &CleanupRecord,
 ) -> Result<records::TerminalInstall> {
-  let _permit = store.write_permit().await?;
+  let permit = store.write_permit().await?;
   records::verify_retained_bindings(store, record, "cleanup issuer", "cleanup subject binding")
     .await?;
-  records::persist_convergent_terminal_record(
+  records::persist_terminal_record(
+    &permit,
     store,
     entropy,
-    families::namespace(CLEANUP_NAMESPACE)?,
-    cleanup_key(record.subject()),
+    (
+      families::namespace(CLEANUP_NAMESPACE)?,
+      cleanup_key(record.subject()),
+    ),
     Arc::from(record.encode()?),
     "cleanup record",
-    cleanup_merge,
+    Some(cleanup_merge),
   )
   .await
 }

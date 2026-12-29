@@ -135,10 +135,15 @@ pub(super) async fn apply_leave_record(
     leave_record_persisted(record.node().as_str());
     member_changed(events, revision, record.node().clone());
   }
-  // A replay still confirms durability if the first receipt was lost.
   let (Some(source), Some(runtime)) = (source, runtime) else {
     return Ok(());
   };
+  // An exact replay usually replaces a lost receipt. During a freeze the
+  // visible row may itself be the unconfirmed write, not proof of durability.
+  if install == TerminalInstall::Unchanged && store.is_blocked()? {
+    tracing::debug!(node = %record.node(), "leave receipt withheld while storage is frozen");
+    return Ok(());
+  }
   let receipt = SyncPayload::LeaveApplied {
     node: record.node().clone(),
   }
@@ -734,13 +739,52 @@ mod tests {
 
   #[tokio::test]
   async fn replayed_leave_record_confirms_again_without_notifying_twice() {
+    use crate::identity::testing::CommitFault;
+    for fault in [
+      CommitFault::Pass,
+      CommitFault::UnknownApplied,
+      CommitFault::ErrorUnknownApplied,
+    ] {
+      check_leave_install(fault, None, Ok(())).await;
+    }
+  }
+
+  #[tokio::test]
+  async fn unconfirmed_leave_sends_neither_receipt_nor_notification() {
+    use crate::{ErrorKind, ReconcileOutcome, identity::testing::CommitFault};
+    check_leave_install(
+      CommitFault::UnknownNotApplied,
+      None,
+      Err(ErrorKind::Conflict),
+    )
+    .await;
+    check_leave_install(
+      CommitFault::UnknownApplied,
+      Some(ReconcileOutcome::Unknown),
+      Err(ErrorKind::CommitUnknown),
+    )
+    .await;
+    check_leave_install(
+      CommitFault::UnknownApplied,
+      Some(ReconcileOutcome::DigestConflict),
+      Err(ErrorKind::StorageCorrupt),
+    )
+    .await;
+  }
+
+  async fn check_leave_install(
+    fault: crate::identity::testing::CommitFault, reconcile: Option<crate::ReconcileOutcome>,
+    expected: Result<(), crate::ErrorKind>,
+  ) {
     use crate::identity::{
       leave::LEAVE_RECORD_DOMAIN,
       signature::signature_message,
       testing::{ScriptedKeys, SequenceEntropy, fresh_reference, open_context, scripted_signing},
     };
 
-    let (_reference, factory) = fresh_reference();
+    let (reference, _) = fresh_reference();
+    let faults = crate::identity::testing::FaultingFactory::new(&reference, vec![]);
+    let factory = faults.as_factory();
     let keys = ScriptedKeys::full_at(9_800);
     let entropy = Arc::new(SequenceEntropy::default());
     let context = open_context(&factory, &keys, &entropy).await.unwrap();
@@ -762,7 +806,13 @@ mod tests {
     let (packet, mut receipts) = tokio::sync::mpsc::channel(2);
     let runtime = RuntimeClient::routing_only(packet, crate::routing::RouteTable::default(), 2);
 
-    for expected_events in [1, 0] {
+    let epoch = store.register_epoch();
+    let commits = faults.committed_ops().len();
+    faults.push_commit_fault(fault);
+    if let Some(outcome) = reconcile {
+      faults.push_reconcile_fault(outcome);
+    }
+    let deliver = || {
       apply_leave_record(
         store,
         &entropy,
@@ -773,8 +823,36 @@ mod tests {
         Some(&leaver),
         Some(&runtime),
       )
-      .await
-      .unwrap();
+    };
+    for expected_events in [1, 0] {
+      let result = deliver().await;
+      assert_eq!(result.map_err(|error| error.kind()), expected, "{fault:?}");
+      assert_eq!(
+        faults.committed_ops().len(),
+        commits + 1,
+        "never repeat the write"
+      );
+      if let Err(kind) = expected {
+        assert!(receipts.is_empty());
+        if kind != crate::ErrorKind::Conflict {
+          assert!(store.is_blocked().unwrap());
+          // Even an exact replay cannot confirm an unresolved transaction.
+          deliver().await.unwrap();
+          assert!(store.is_blocked().unwrap());
+          assert!(
+            receipts.is_empty(),
+            "replay acknowledged a still-frozen install"
+          );
+          assert_eq!(faults.committed_ops().len(), commits + 1);
+        }
+        assert_eq!(
+          (event_count(&mut member_events), *revision_rx.borrow()),
+          (0, 0)
+        );
+        assert_eq!(store.register_epoch(), epoch);
+        return;
+      }
+      assert_eq!(store.register_epoch(), epoch + 1);
       assert!(receipts.try_recv().is_ok(), "each delivery gets a receipt");
       assert_eq!(
         (event_count(&mut member_events), *revision_rx.borrow()),

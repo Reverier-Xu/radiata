@@ -459,7 +459,7 @@ pub(crate) async fn revoke_trusted_binding(
 pub(crate) async fn persist_revocation_record(
   store: &MetadataStore, entropy: &dyn Entropy, record: &RevocationRecord,
 ) -> Result<RevocationTransition> {
-  let _permit = store.write_permit().await?;
+  let permit = store.write_permit().await?;
   records::verify_retained_bindings(
     store,
     record,
@@ -471,14 +471,14 @@ pub(crate) async fn persist_revocation_record(
   // so the first-revocation verdict cannot race a concurrent record.
   let already_revoked =
     revoked_subject_key(store, record.subject()).await?.as_ref() == Some(record.subject_key());
-  let install = records::persist_convergent_terminal_record(
+  let install = records::persist_terminal_record(
+    &permit,
     store,
     entropy,
-    namespace()?,
-    revocation_key(record.subject()),
+    (namespace()?, revocation_key(record.subject())),
     Arc::from(record.encode()?),
     "revocation record",
-    revocation_merge,
+    Some(revocation_merge),
   )
   .await?;
   Ok(match install {
