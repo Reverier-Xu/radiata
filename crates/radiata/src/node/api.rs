@@ -510,7 +510,10 @@ impl Tasks {
 /// Time and event triggers share a limit of 256 distinct names per node.
 /// At capacity, registering a new name fails on the returned task's `wait()`
 /// with [`crate::ErrorKind::ResourceExhausted`]. Existing names can still
-/// be replaced or removed.
+/// be replaced or removed. All names due in one window are considered
+/// for admission. A name with an active task is skipped, and ordinary
+/// task overload can still refuse a fire. Neither case is replayed.
+/// [`crate::TriggerFired`] reports admissions, not completions.
 ///
 /// Schedule expressions are forwarded to `sched` as written: `Z`, a
 /// fixed offset, or an IANA zone selects the time zone explicitly.

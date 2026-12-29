@@ -1,8 +1,7 @@
 //! The trigger dispatch engine: one long-lived task that is the single
 //! dispatch point for trigger fires. It drives the shared `sched` task
 //! table (sleeping until the soonest registered time-trigger window,
-//! then firing the due tick), drains the bounded fire queue the table's
-//! callbacks enqueue into, and matches the live resource-change stream
+//! then admitting the due batch), and matches the live resource-change stream
 //! against the event-trigger cache the evaluation pass refreshes,
 //! reusing the emit-side predicate evaluation (one matching path, never
 //! a second one). Each fire admits its target through the
@@ -12,8 +11,7 @@
 //!
 //! Shutdown: the engine observes the incarnation's shutdown signal and
 //! exits; it is one task for the node's lifetime (bounded accounting),
-//! never one per fire. The `sched` runs it spawned (empty callback
-//! futures) are aborted and awaited with it.
+//! never one per fire.
 //!
 //! Event-trigger delivery follows the transient change-stream contract:
 //! a lagged engine warns and moves on (the predicate is a pure function
@@ -23,8 +21,6 @@
 //! was down is skipped, never replayed.
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
-
-use tokio::{sync::mpsc, task::JoinSet};
 
 use super::task_effects::OperationDeps;
 use crate::{
@@ -53,32 +49,17 @@ fn overlaps(in_flight: &mut InFlight, name: &str, table: &TaskTable) -> bool {
   }
 }
 
-/// Runs the engine until the incarnation shuts down (or the fire
-/// queue's senders are all gone). Before the loop, one evaluation pass
-/// loads the event-trigger cache and the `sched` time-trigger table
-/// immediately (the table's callbacks enqueue into the queue this loop
-/// drains); a startup failure is a warn, and the next controller pass
-/// refreshes both halves anyway.
+/// The evaluation worker owns both startup and periodic refreshes. This
+/// engine only dispatches from the installed table and the live stream.
 pub(super) async fn run_trigger_engine(
   deps: Arc<OperationDeps>, tasks: super::task_manager::TaskClient, handle: NodeHandle,
-  mut fires: mpsc::Receiver<TriggerFire>, mut shutdown: tokio::sync::watch::Receiver<()>,
+  mut shutdown: tokio::sync::watch::Receiver<()>,
 ) {
-  if let Err(error) = trigger::evaluate_pass(deps.planes().context.store(), deps.triggers()).await {
-    tracing::warn!(kind = ?error.kind(), "the trigger engine's startup pass failed");
-  }
   let mut events = deps
     .events()
     .subscribe::<ResourceChanged>(EventOptions::new());
   let mut in_flight = InFlight::new();
-  let mut runs = JoinSet::new();
   loop {
-    // Reap finished sched runs so the set stays bounded, then compute
-    // the soonest pending window from the current table.
-    while let Some(result) = runs.try_join_next() {
-      if let Err(error) = result {
-        tracing::warn!(%error, "a scheduled trigger run failed");
-      }
-    }
     let now = trigger::timestamp_now();
     let next = deps.triggers().next_fire(now);
     let wait = next.map(|at| trigger::wait_until(now, at));
@@ -92,15 +73,9 @@ pub(super) async fn run_trigger_engine(
           continue;
         };
         let started_at = trigger::timestamp_now();
-        for run in deps.triggers().fire_due(scheduled_at, started_at) {
-          runs.spawn(run);
+        for fire in deps.triggers().fire_due(scheduled_at, started_at) {
+          dispatch_fire(&deps, &tasks, &handle, &mut in_flight, fire).await;
         }
-      }
-      fire = fires.recv() => {
-        let Some(fire) = fire else {
-          break;
-        };
-        dispatch_fire(&deps, &tasks, &handle, &mut in_flight, fire).await;
       }
       received = events.recv() => {
         match received {
@@ -125,9 +100,6 @@ pub(super) async fn run_trigger_engine(
       }
     }
   }
-  // The scheduled runs are empty callback futures; shutting the set
-  // down only clears the table's in-flight flags.
-  runs.shutdown().await;
 }
 
 /// Matches one live resource change against the cached event triggers:

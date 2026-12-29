@@ -54,7 +54,6 @@ use crate::{
     },
   },
   time::HostWallClock,
-  trigger::{TRIGGER_FIRE_QUEUE, TriggerState},
 };
 
 /// The control channel backpressures senders at this depth. Separately,
@@ -249,11 +248,6 @@ pub(crate) struct RuntimeDependencies {
   /// the trigger evaluation pass) read it. A fixture-built supervisor
   /// without a manager carries `None` and its sweeps run inline.
   pub(crate) tasks: Option<TaskClient>,
-  /// The trigger engine's shared state, installed by `spawn_runtime`:
-  /// the event-trigger cache the evaluation pass refreshes and the
-  /// bounded fire queue the dispatch engine drains. Fixture-built
-  /// dependencies carry `None` (the default state, closed queue).
-  pub(crate) triggers: Option<TriggerState>,
   /// The node-shared operation handles: the session driver, packet
   /// context, shutdown signal, and the effect-side collaborators every
   /// mutating verb reads. Built here (one construction site)
@@ -370,11 +364,6 @@ pub(crate) async fn spawn_runtime(
   // teardown that already began (see `LeaveSignal`). The effect's half
   // rides the operation planes, so it is created before them.
   let (leave_signal, leave_signals) = mpsc::channel(LEAVE_SIGNAL_CAPACITY);
-  // The trigger engine's shared state is installed before the operation
-  // planes are built: the evaluation pass reaches the fire queue through
-  // them, and the dispatch engine owns the receiving end.
-  let (trigger_fires, trigger_fires_rx) = tokio::sync::mpsc::channel(TRIGGER_FIRE_QUEUE);
-  dependencies.triggers = Some(TriggerState::new(trigger_fires));
   // The node-shared operation handles are built here, ahead of the
   // supervisor: the supervisor's own fields, the verb effects, and
   // every node handle must read the same session driver (one credential
@@ -408,7 +397,7 @@ pub(crate) async fn spawn_runtime(
     packet_tx.clone(),
     Some(task_client.clone()),
   );
-  // The trigger dispatch engine: one long-lived task over the fire queue
+  // The trigger dispatch engine: one long-lived task over the scheduler
   // and the live change stream, exiting on the incarnation's shutdown
   // signal. Its reconciler contexts ride an ordinary public node handle
   // over the internal engine client: a weak node-command sender, so holding
@@ -428,7 +417,6 @@ pub(crate) async fn spawn_runtime(
       dependencies.events.clone(),
       dependencies.member_revision.subscribe(),
     ),
-    trigger_fires_rx,
     trigger_shutdown,
   ));
   if let Ok(mut handles) = dependencies.connection_tasks.lock() {
@@ -1310,7 +1298,6 @@ mod receipt_retention_sweep_tests {
       listeners: Default::default(),
       task_manager: None,
       tasks: None,
-      triggers: None,
       operations: None,
       runtime_seed: None,
     };
@@ -1333,6 +1320,39 @@ mod receipt_retention_sweep_tests {
       Err(boxed) => panic!("supervisor construction failed: {}", boxed.0),
     };
     (supervisor, reference, entropy)
+  }
+
+  #[tokio::test]
+  async fn the_evaluation_worker_loads_declarations_before_its_first_tick() {
+    use crate::trigger::{prepare_event_trigger, put_trigger_row, remove_trigger_row};
+
+    let (supervisor, _, entropy) = sweep_supervisor(Duration::from_secs(60)).await;
+    let ticks = Arc::new(supervisor.tick_state().unwrap());
+    let store = ticks.context().store();
+    let target = crate::QualifiedTag::parse("example.com/tasks/probe").unwrap();
+    let row =
+      prepare_event_trigger("boot", crate::SubscriptionPredicate::new(), target.clone()).unwrap();
+    put_trigger_row(store, entropy.as_ref(), &row)
+      .await
+      .unwrap();
+
+    // The reference store is synchronous. With no dispatch engine and no
+    // clock advance the worker itself must finish the initial read.
+    let mut worker = std::pin::pin!(super::super::retention::run_trigger_evaluation_worker(
+      ticks.clone()
+    ));
+    assert!(futures_util::poll!(worker.as_mut()).is_pending());
+    let triggers = ticks.operations.triggers();
+    assert_eq!(triggers.event_rows()["boot"].target, target);
+    assert!(futures_util::poll!(std::pin::pin!(triggers.changed())).is_ready());
+    remove_trigger_row(store, entropy.as_ref(), "boot")
+      .await
+      .unwrap();
+    tokio::select! {
+      _ = &mut worker => panic!("worker exited before refresh"),
+      _ = triggers.changed() => assert!(triggers.event_rows().is_empty()),
+      _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("no refresh after startup"),
+    }
   }
 
   fn test_namespace() -> Result<StoreNamespace> {
@@ -2397,7 +2417,6 @@ pub(crate) mod test_support {
       listeners: Default::default(),
       task_manager: None,
       tasks: None,
-      triggers: None,
       operations: None,
       runtime_seed: None,
     };

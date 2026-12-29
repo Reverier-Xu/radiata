@@ -105,7 +105,6 @@ impl NodeBuilder {
           listeners: Default::default(),
           task_manager: None,
           tasks: None,
-          triggers: None,
           operations: None,
           runtime_seed: None,
         },

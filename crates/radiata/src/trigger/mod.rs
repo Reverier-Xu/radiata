@@ -25,14 +25,14 @@
 //! zone). Without an explicit zone, `sched` uses the device-local zone.
 
 use std::{
-  collections::{BTreeMap, BTreeSet},
-  sync::{Arc, Mutex},
+  collections::{BTreeMap, HashMap},
+  sync::{Arc, Mutex, MutexGuard},
   time::Duration,
 };
 
 use minicbor::{Decode, Encode};
 use sched::{Schedule, TaskId, Timestamp};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::Notify;
 
 use crate::{
   CommitOutcome, Error, ProviderErrorContext, ProviderErrorKind, ResourceChanged, ResourceName,
@@ -171,11 +171,6 @@ const TRIGGER_LIMITS: CborLimits = CborLimits::new(4, 64, 8 * 1024);
 /// Maximum distinct trigger names per node, shared by time and event triggers.
 pub(crate) const TRIGGER_ROW_CAP: usize = 256;
 
-/// The depth of the fire queue between the evaluation pass (and the
-/// event path) and the dispatch engine: a full queue drops the fire
-/// with a warn: the overlap policy is skip, never queue.
-pub(crate) const TRIGGER_FIRE_QUEUE: usize = 64;
-
 /// The bound on a trigger's caller-chosen name: a non-empty bounded
 /// UTF-8 store key, no grammar beyond the store key's own byte rules.
 const TRIGGER_NAME_MAX_BYTES: usize = 128;
@@ -190,7 +185,7 @@ pub(crate) enum TriggerSource {
   Event { predicate: SubscriptionPredicate },
 }
 
-/// One trigger fire enqueued for dispatch: the trigger that fired, the
+/// One trigger fire ready for dispatch: the trigger that fired, the
 /// matching change (absent for time triggers), and the target to admit.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct TriggerFire {
@@ -208,90 +203,60 @@ pub(crate) struct EventTrigger {
   pub(crate) target: QualifiedTag,
 }
 
-/// The trigger engine's shared state: the event-trigger cache the
-/// evaluation pass refreshes, the bounded fire queue the dispatch
-/// engine drains, and the `sched` task table that drives time triggers.
-/// All three halves are available wherever the operation planes are;
-/// the default state has a closed fire queue (no engine, so enqueued
-/// fires drop with a warn) and an empty scheduler.
-#[derive(Clone)]
-pub(crate) struct TriggerState {
-  event_rows: Arc<Mutex<BTreeMap<String, EventTrigger>>>,
-  fires: mpsc::Sender<TriggerFire>,
-  scheduler: Arc<Mutex<TriggerScheduler>>,
-  wake: Arc<Notify>,
-}
-
-/// The `sched` task table plus the declaration each task was registered
-/// from: the evaluation pass replaces a task when its declaration
-/// changes, and the dispatch engine drives the table's next-fire
-/// computation.
+/// An evaluation installs time and event declarations together, including
+/// replacements that change a trigger's source.
 #[derive(Default)]
-struct TriggerScheduler {
+pub(crate) struct TriggerState {
+  table: Mutex<TriggerTable>,
+  wake: Notify,
+}
+
+#[derive(Default)]
+struct TriggerTable {
+  events: BTreeMap<String, EventTrigger>,
   trigger: sched::Trigger,
-  registered: BTreeMap<String, RegisteredTime>,
-}
-
-/// One registered time-trigger task: the `sched` handle plus the
-/// declaration signature the registration was built from.
-struct RegisteredTime {
-  task: TaskId,
-  pattern: String,
-  target: QualifiedTag,
-}
-
-impl Default for TriggerState {
-  fn default() -> Self {
-    // The default fire queue is closed: with no dispatch engine, every
-    // enqueue fails and the caller's drop path (warn) is the behavior.
-    let (fires, _receiver) = mpsc::channel(TRIGGER_FIRE_QUEUE);
-    Self::new(fires)
-  }
+  registered: HashMap<TaskId, TriggerRow>,
 }
 
 impl TriggerState {
-  /// Builds the live state: `fires` is the queue half the dispatch
-  /// engine owns the receiving end of.
-  pub(crate) fn new(fires: mpsc::Sender<TriggerFire>) -> Self {
-    Self {
-      event_rows: Arc::new(Mutex::new(BTreeMap::new())),
-      fires,
-      scheduler: Arc::new(Mutex::new(TriggerScheduler::default())),
-      wake: Arc::new(Notify::new()),
-    }
-  }
-
-  /// Replaces the event-trigger cache with one decoded per pass.
-  fn replace_event_rows(&self, rows: BTreeMap<String, EventTrigger>) {
-    if let Ok(mut guard) = self.event_rows.lock() {
-      *guard = rows;
-    }
+  fn table(&self) -> MutexGuard<'_, TriggerTable> {
+    self.table.lock().unwrap_or_else(|poisoned| {
+      tracing::warn!("the trigger scheduler lock was poisoned; recovering");
+      poisoned.into_inner()
+    })
   }
 
   /// A snapshot of the cached event triggers: the live change stream
   /// evaluates against this view, never against the store per event.
   pub(crate) fn event_rows(&self) -> BTreeMap<String, EventTrigger> {
-    self
-      .event_rows
-      .lock()
-      .map(|guard| guard.clone())
-      .unwrap_or_default()
+    self.table().events.clone()
   }
 
-  /// The soonest pending time-trigger instant, if any. Computes each
-  /// registered task's next occurrence lazily; the returned instant may
-  /// already be in the past when the dispatch engine is late.
+  /// The soonest pending instant may already be in the past when late.
   pub(crate) fn next_fire(&self, now: Timestamp) -> Option<Timestamp> {
-    self.with_scheduler(|scheduler| scheduler.trigger.next(now))
+    self.table().trigger.next(now)
   }
 
-  /// Fires the `sched` tick scheduled for `scheduled_at` and returns the
-  /// pending runs. Only the tick the engine waited for may fire; a stale
-  /// tick is skipped, never replayed.
+  /// `sched` selects the due, non-stale runs. Their callbacks are empty:
+  /// resolve each generation-tagged id against this same table and drop
+  /// the run here. The engine tracks overlap of the actual admitted tasks.
   pub(crate) fn fire_due(
     &self, scheduled_at: Timestamp, started_at: Timestamp,
-  ) -> Vec<sched::TaskRun> {
-    self.with_scheduler(|scheduler| scheduler.trigger.fire_due(scheduled_at, started_at))
+  ) -> Vec<TriggerFire> {
+    let mut table = self.table();
+    table
+      .trigger
+      .fire_due(scheduled_at, started_at)
+      .into_iter()
+      .map(|run| {
+        let row = &table.registered[&run.id()];
+        TriggerFire {
+          trigger: row.name.clone(),
+          resource_change: None,
+          target: row.target.clone(),
+        }
+      })
+      .collect()
   }
 
   /// Resolves when the declaration set changed: the evaluation pass
@@ -299,19 +264,6 @@ impl TriggerState {
   /// next instant and never sleeps on a stale table.
   pub(crate) async fn changed(&self) {
     self.wake.notified().await;
-  }
-
-  /// Runs one closure over the scheduler table, recovering a poisoned
-  /// lock: a panicking callback must not wedge the trigger engine.
-  fn with_scheduler<R>(&self, f: impl FnOnce(&mut TriggerScheduler) -> R) -> R {
-    let mut scheduler = match self.scheduler.lock() {
-      Ok(guard) => guard,
-      Err(poisoned) => {
-        tracing::warn!("the trigger scheduler lock was poisoned; recovering");
-        poisoned.into_inner()
-      }
-    };
-    f(&mut scheduler)
   }
 }
 
@@ -376,10 +328,6 @@ impl TriggerRow {
 
   pub(crate) const fn source(&self) -> &TriggerSource {
     &self.source
-  }
-
-  pub(crate) const fn target(&self) -> &QualifiedTag {
-    &self.target
   }
 
   /// The row's stored bytes: the canonical record body.
@@ -479,7 +427,7 @@ pub(crate) fn validate_trigger_target(
 pub(crate) fn prepare_time_trigger(
   name: &str, pattern: &str, target: QualifiedTag,
 ) -> Result<TriggerRow> {
-  validate_time_pattern(pattern)?;
+  parse_time_pattern(pattern)?;
   TriggerRow::new(
     name.to_owned(),
     TriggerSource::Time {
@@ -503,12 +451,12 @@ pub(crate) fn prepare_event_trigger(
 /// resolution. The bind also proves an IANA name exists; the first
 /// lookup may read the timezone database, so callers on an async
 /// runtime run this through the blocking pool.
-fn validate_time_pattern(pattern: &str) -> Result<()> {
+fn parse_time_pattern(pattern: &str) -> Result<Schedule> {
   let schedule = Schedule::parse(pattern).map_err(|_| Error::invalid_input("trigger pattern"))?;
   schedule
     .bind()
-    .map(|_| ())
-    .map_err(|_| Error::invalid_input("trigger pattern frame"))
+    .map_err(|_| Error::invalid_input("trigger pattern frame"))?;
+  Ok(schedule)
 }
 
 /// The host wall clock as a `sched` instant. The crate's [`crate::time`]
@@ -706,165 +654,94 @@ pub(crate) async fn list_trigger_rows(store: &MetadataStore) -> Result<Vec<Trigg
 /// while the node was down is not replayed (the `sched` stale-tick
 /// policy).
 pub(crate) async fn evaluate_pass(store: &MetadataStore, state: &TriggerState) -> Result<()> {
-  let rows = list_trigger_rows(store).await?;
-  let mut event_rows = BTreeMap::new();
-  let mut time_rows = Vec::new();
-  for row in rows {
-    match row.source() {
+  let mut events = BTreeMap::new();
+  let mut changed = BTreeMap::new();
+  for row in list_trigger_rows(store).await? {
+    match row.source {
       TriggerSource::Event { predicate } => {
-        event_rows.insert(
-          row.name().to_owned(),
+        events.insert(
+          row.name,
           EventTrigger {
-            predicate: predicate.clone(),
-            target: row.target().clone(),
+            predicate,
+            target: row.target,
           },
         );
       }
-      TriggerSource::Time { .. } => time_rows.push(row),
+      TriggerSource::Time { .. } => {
+        changed.insert(row.name.clone(), row);
+      }
     }
   }
-  state.replace_event_rows(event_rows);
-  state.sync_time_rows(time_rows).await;
-  Ok(())
-}
 
-impl TriggerState {
-  /// Synchronizes the `sched` task table with the stored time-trigger
-  /// declarations. The change plan is computed under a short table lock,
-  /// the potentially blocking schedule validation runs on the blocking
-  /// pool, and the table mutations land under a second short lock.
-  async fn sync_time_rows(&self, rows: Vec<TriggerRow>) {
-    // The plan: which registered names left, and which rows are new or
-    // changed. Unchanged rows keep their task (and its pending window).
-    let (stale, changed) = self.with_scheduler(|scheduler| {
-      let names: BTreeSet<String> = rows.iter().map(|row| row.name().to_owned()).collect();
-      let stale: Vec<String> = scheduler
-        .registered
-        .keys()
-        .filter(|name| !names.contains(*name))
-        .cloned()
-        .collect();
-      let changed: Vec<TriggerRow> = rows
-        .into_iter()
-        .filter(|row| {
-          let TriggerSource::Time { pattern } = row.source() else {
-            return false;
-          };
-          !scheduler
-            .registered
-            .get(row.name())
-            .is_some_and(|entry| entry.pattern == *pattern && entry.target == *row.target())
-        })
-        .collect();
-      (stale, changed)
-    });
-    // Validate the changed schedules off the async worker: the first
-    // IANA lookup may read the timezone database.
-    let (valid, invalid) = if changed.is_empty() {
-      (Vec::new(), Vec::new())
+  // Only the evaluation worker changes registrations. Unchanged rows keep
+  // their sched task and its pending window while changed rows are prepared.
+  let mut stale = Vec::new();
+  for (&task, row) in &state.table().registered {
+    if changed.get(row.name()) == Some(row) {
+      changed.remove(row.name());
     } else {
-      match tokio::task::spawn_blocking(move || {
-        let mut valid = Vec::new();
-        let mut invalid = Vec::new();
-        for row in changed {
-          let TriggerSource::Time { pattern } = row.source() else {
-            continue;
-          };
-          match validate_time_pattern(pattern) {
-            Ok(()) => valid.push(row),
-            Err(error) => {
-              tracing::warn!(
-                trigger = row.name(),
-                kind = ?error.kind(),
-                "trigger row skipped: unparsable schedule"
-              );
-              invalid.push(row.name().to_owned());
-            }
-          }
-        }
-        (valid, invalid)
-      })
-      .await
-      {
-        Ok(plan) => plan,
-        Err(error) => {
-          tracing::warn!(%error, "the trigger schedule validation task failed");
-          return;
-        }
-      }
-    };
-    // Apply under the table lock: deregister the departed and invalid
-    // rows, then replace the changed ones. `register` binds the schedule
-    // again; the validation above warmed the timezone database cache, so
-    // the bind is a cache hit.
-    self.with_scheduler(|scheduler| {
-      for name in stale.into_iter().chain(invalid) {
-        if let Some(entry) = scheduler.registered.remove(&name) {
-          scheduler.trigger.deregister(entry.task);
-        }
-      }
-      for row in valid {
+      stale.push(task);
+    }
+  }
+  // Validate the changed schedules off the async worker: the first
+  // IANA lookup may read the timezone database.
+  let valid = if changed.is_empty() {
+    Vec::new()
+  } else {
+    tokio::task::spawn_blocking(move || {
+      let mut valid = Vec::new();
+      for row in changed.into_values() {
         let TriggerSource::Time { pattern } = row.source() else {
           continue;
         };
-        if let Some(entry) = scheduler.registered.remove(row.name()) {
-          scheduler.trigger.deregister(entry.task);
-        }
-        // The scheduler owns this callback: capturing the state would
-        // keep the scheduler alive after the node shuts down.
-        let fires = self.fires.clone();
-        let name = row.name().to_owned();
-        let target = row.target().clone();
-        let callback = move |_scheduled_at: Timestamp| {
-          if fires
-            .try_send(TriggerFire {
-              trigger: name.clone(),
-              resource_change: None,
-              target: target.clone(),
-            })
-            .is_err()
-          {
-            tracing::warn!(
-              trigger = %name,
-              "trigger fire dropped: the dispatch queue is full or closed"
-            );
-          }
-          async {}
-        };
-        match scheduler
-          .trigger
-          .register_at(timestamp_now(), pattern, callback)
-        {
-          Ok(task) => {
-            scheduler.registered.insert(
-              row.name().to_owned(),
-              RegisteredTime {
-                task,
-                pattern: pattern.clone(),
-                target: row.target().clone(),
-              },
-            );
-          }
-          Err(error) => {
-            tracing::warn!(
-              trigger = row.name(),
-              %error,
-              "trigger registration failed"
-            );
-          }
+        match parse_time_pattern(pattern) {
+          Ok(schedule) => valid.push((row, schedule)),
+          Err(error) => tracing::warn!(
+            trigger = row.name(), kind = ?error.kind(),
+            "trigger row skipped: unparsable schedule"
+          ),
         }
       }
-    });
-    // The table may have gained or lost a task: wake the dispatch engine
-    // so it recomputes its next instant and never sleeps on a stale
-    // one.
-    self.wake.notify_one();
+      valid
+    })
+    .await
+    .map_err(|_| Error::internal("trigger schedule validation"))?
+  };
+  // Register the whole batch relative to the same instant, even when
+  // the wall clock crosses a schedule boundary during registration.
+  {
+    let mut table = state.table();
+    table.events = events;
+    for task in stale {
+      table.trigger.deregister(task);
+      table.registered.remove(&task);
+    }
+    let now = timestamp_now();
+    for (row, schedule) in valid {
+      match table
+        .trigger
+        .register_schedule_at(now, schedule, |_| async {})
+      {
+        Ok(task) => {
+          table.registered.insert(task, row);
+        }
+        Err(error) => {
+          tracing::warn!(
+            trigger = row.name(),
+            %error,
+            "trigger registration failed"
+          );
+        }
+      }
+    }
   }
+  state.wake.notify_one();
+  Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-  use std::time::Duration;
+  use std::{collections::BTreeSet, time::Duration};
 
   use super::*;
   use crate::{
@@ -1258,19 +1135,32 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn dropping_trigger_state_releases_registered_callbacks() {
-    let (fires, rx) = mpsc::channel(TRIGGER_FIRE_QUEUE);
-    let state = TriggerState::new(fires);
-    let row = prepare_time_trigger("tick", EVERY_TEST_SECOND, target()).expect("row");
-    state.sync_time_rows(vec![row]).await;
-    assert!(state.next_fire(timestamp_now()).is_some());
-    drop(state);
-    assert!(rx.is_closed(), "the scheduler must drop its fire sender");
+  async fn a_full_window_yields_one_admission_candidate_per_name() {
+    let store = store().await;
+    let entropy = entropy();
+    let state = TriggerState::default();
+    let expected: BTreeSet<_> = (0..TRIGGER_ROW_CAP).map(|i| format!("timer-{i}")).collect();
+    for name in &expected {
+      let row = prepare_time_trigger(name, EVERY_TEST_SECOND, target()).unwrap();
+      put_trigger_row(&store, &entropy, &row).await.unwrap();
+    }
+    evaluate_pass(&store, &state).await.unwrap();
+    let next = state.next_fire(timestamp_now()).unwrap();
+    let fires = state.fire_due(next, next);
+    assert_eq!(fires.len(), TRIGGER_ROW_CAP);
+    assert_eq!(
+      fires
+        .into_iter()
+        .map(|fire| fire.trigger)
+        .collect::<BTreeSet<_>>(),
+      expected
+    );
+    assert!(state.fire_due(next, next).is_empty());
   }
 
   /// The evaluation pass rebuilds the `sched` table from the durable
   /// rows: a registered time trigger has a pending window, firing it
-  /// enqueues the declared fire, and removing the row leaves the table
+  /// returns the declared fire, and removing the row leaves the table
   /// empty.
   #[tokio::test]
   async fn the_sched_table_follows_the_rows() {
@@ -1289,8 +1179,7 @@ mod tests {
     )
     .await
     .expect("register");
-    let (fires, mut rx) = mpsc::channel(TRIGGER_FIRE_QUEUE);
-    let state = TriggerState::new(fires);
+    let state = TriggerState::default();
     evaluate_pass(&store, &state).await.expect("pass");
 
     let now = timestamp_now();
@@ -1298,19 +1187,22 @@ mod tests {
     // A delayed dispatch across multiple windows skips the whole backlog.
     let resumed = Timestamp::from_millisecond(missed.as_millisecond() + 3_000).unwrap();
     assert!(state.fire_due(missed, resumed).is_empty());
-    assert!(rx.is_empty());
     let next = state.next_fire(resumed).expect("next valid window");
     assert_eq!(next.as_millisecond(), resumed.as_millisecond() + 1_000);
-    // The dispatch round starts at the window it waited for (the engine
-    // captures the dispatch start after sleeping); the callback enqueues
-    // synchronously and returns an empty future.
-    drop(state.fire_due(next, next));
-    let fire = rx.try_recv().expect("the fire is enqueued");
+    evaluate_pass(&store, &state).await.unwrap();
+    assert_eq!(
+      state.next_fire(resumed),
+      Some(next),
+      "unchanged schedules keep their window"
+    );
+    let fires = state.fire_due(next, next);
+    let [fire] = fires.as_slice() else {
+      panic!("expected just one fire")
+    };
     assert_eq!(fire.trigger, "every-second");
     assert!(fire.resource_change.is_none());
     assert_eq!(fire.target, target());
     assert!(state.fire_due(next, next).is_empty());
-    assert!(rx.is_empty(), "only one admission request per window");
 
     remove_trigger_row(&store, &entropy, "every-second")
       .await
@@ -1320,6 +1212,37 @@ mod tests {
       state.next_fire(timestamp_now()).is_none(),
       "the removed declaration leaves the sched table"
     );
+  }
+
+  #[tokio::test]
+  async fn replacement_changes_the_scheduled_target_and_switches_sources() {
+    let store = store().await;
+    let entropy = entropy();
+    let state = TriggerState::default();
+    let first = prepare_time_trigger("job", EVERY_TEST_SECOND, target()).unwrap();
+    let other = QualifiedTag::parse("example.com/tasks/v1/other").unwrap();
+    let second = prepare_time_trigger("job", EVERY_TEST_SECOND, other.clone()).unwrap();
+    let event = prepare_event_trigger("job", SubscriptionPredicate::new(), target()).unwrap();
+    for row in [&first, &second, &event, &first] {
+      put_trigger_row(&store, &entropy, row).await.unwrap();
+      evaluate_pass(&store, &state).await.unwrap();
+      let window = state.next_fire(timestamp_now());
+      if row == &event {
+        assert!(window.is_none());
+        assert_eq!(state.event_rows()["job"].target, target());
+      } else {
+        assert!(state.event_rows().is_empty());
+        let at = window.unwrap();
+        assert_eq!(
+          state.fire_due(at, at),
+          [TriggerFire {
+            trigger: "job".into(),
+            target: row.target.clone(),
+            resource_change: None,
+          }]
+        );
+      }
+    }
   }
 
   /// The event-trigger cache refresh: the pass loads every event row
@@ -1344,8 +1267,7 @@ mod tests {
     )
     .await
     .expect("register");
-    let (fires, _rx) = mpsc::channel(TRIGGER_FIRE_QUEUE);
-    let state = TriggerState::new(fires);
+    let state = TriggerState::default();
     evaluate_pass(&store, &state).await.expect("pass");
     assert_eq!(state.event_rows().len(), 1);
 

@@ -161,9 +161,7 @@ pub(crate) struct OperationDeps {
   /// drain. The manager keeps the runner handles, so this half never
   /// pins the lanes' lifetime.
   observation_lanes: OnceLock<ObservationScheduler>,
-  /// The trigger engine's shared state (see [`Self::triggers`]). The
-  /// default state has a closed fire queue: a fixture-built dependency
-  /// set without the runtime's engine drops enqueued fires with a warn.
+  /// The evaluation worker and dispatch engine share this one table.
   triggers: TriggerState,
 }
 
@@ -179,7 +177,7 @@ impl OperationDeps {
       events: Arc::clone(&dependencies.events),
       extensions: Arc::clone(&dependencies.extensions),
       observation_lanes: OnceLock::new(),
-      triggers: dependencies.triggers.clone().unwrap_or_default(),
+      triggers: TriggerState::default(),
       planes: EffectPlanes {
         context: dependencies
           .context
@@ -231,9 +229,7 @@ impl OperationDeps {
     &self.planes
   }
 
-  /// The trigger engine's shared state: the event-trigger cache the
-  /// evaluation pass refreshes and the bounded fire queue the dispatch
-  /// engine drains (see `TriggerState`).
+  /// The node's time and event triggers.
   pub(super) fn triggers(&self) -> &TriggerState {
     &self.triggers
   }
@@ -585,7 +581,6 @@ mod lazy_publication_shutdown_tests {
         listeners: Default::default(),
         task_manager: None,
         tasks: None,
-        triggers: None,
         operations: None,
         runtime_seed: None,
       },

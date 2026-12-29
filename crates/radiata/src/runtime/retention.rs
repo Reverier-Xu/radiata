@@ -37,13 +37,13 @@ pub(super) const TRIGGER_EVALUATION_SCHEDULE: &str = "{*}-{*}-{*}T{*}:{*}:{*}Z";
 
 /// Runs the trigger evaluation worker: one `sched`-driven task that
 /// refreshes the event-trigger cache and synchronizes the time-trigger
-/// table every second. The body is the `trigger_evaluation_sweep` the
-/// recovery tick runs.
+/// table every second. Complete the initial load here, before starting
+/// the cadence: a slow startup snapshot must never overwrite a later pass.
 pub(super) async fn run_trigger_evaluation_worker(state: Arc<TickState>) {
   let shutdown = state.shutdown.clone();
-  let body_state = Arc::clone(&state);
+  state.load_triggers().await;
   super::cadence::run(TRIGGER_EVALUATION_SCHEDULE, shutdown, move || {
-    let state = Arc::clone(&body_state);
+    let state = Arc::clone(&state);
     async move { state.trigger_evaluation_sweep().await }
   })
   .await;
@@ -147,16 +147,17 @@ impl TickState {
     }
   }
 
-  /// One trigger evaluation pass: the durable trigger rows are scanned,
-  /// due time triggers coalesce to one fire each, and the event-trigger
-  /// cache is refreshed. The pass's engine lives in `crate::trigger`;
-  /// the routing here is the same controller-vs-inline split as the
-  /// retention sweeps.
-  pub(super) async fn trigger_evaluation_sweep(&self) {
+  async fn trigger_evaluation_sweep(&self) {
     if let Some(tasks) = self.tasks() {
       run_controller_task(tasks, TaskKind::TRIGGER_EVALUATION).await;
-      return;
+    } else {
+      self.load_triggers().await;
     }
+  }
+
+  /// Startup and fixtures refresh directly; periodic passes run as
+  /// observable controller tasks on a node with a manager.
+  async fn load_triggers(&self) {
     if let Err(error) = evaluate_pass(self.context().store(), self.operations.triggers()).await {
       tracing::warn!(kind = ?error.kind(), "trigger evaluation pass failed");
     }

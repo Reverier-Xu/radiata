@@ -979,7 +979,7 @@
 //!
 //! The three compose: a caller may wait on the tasks it admitted while a
 //! node-local observer watches `TaskChanged` for the operator surface,
-//! and a caller that restarted can re-read `tasks().get` for any task
+//! and a caller that resubscribed can re-read `tasks().get` for any task
 //! still inside the bounded terminal history.
 //!
 //! All of that observes memory, deliberately: the task table, the
@@ -998,6 +998,17 @@
 //! qualified tag, then submit it through `node.tasks().submit`; the
 //! returned `Task<()>` waits exactly like a core kind. The reserved
 //! builtin domain is refused, so custom kinds never shadow core ones.
+//! Keep an external node handle while work should run. The handle passed
+//! to a reconciler can query the node and submit core operations, but
+//! cloning it does not keep the node running. Use an external handle for
+//! [`shutdown()`](crate::NodeHandle::shutdown).
+//!
+//! A [`Triggers`](crate::Triggers) declaration can target the same kind by
+//! schedule or on a matching local resource change. A time window is a
+//! batch of admission attempts, not a guarantee of execution. Overlap for
+//! the same name is skipped, and ordinary task admission limits still
+//! apply. [`TriggerFired`](crate::TriggerFired) identifies each admitted
+//! task; use its task id to check the result.
 //!
 //! ## Publishing your own events
 //!
