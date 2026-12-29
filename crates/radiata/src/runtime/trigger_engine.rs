@@ -254,11 +254,7 @@ mod tests {
       ));
       if index != 0 {
         table
-          .update(&id, |entry| {
-            entry
-              .status
-              .send_modify(|record| record.phase = TaskPhase::Succeeded);
-          })
+          .update(&id, |record| record.phase = TaskPhase::Succeeded)
           .unwrap()
           .unwrap();
       }

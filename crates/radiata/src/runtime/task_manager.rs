@@ -498,16 +498,10 @@ impl ManagerShared {
   /// observation. Returns whether the entry was live; a missing entry
   /// (evicted) needs no further work.
   fn publish_running(&self, id: &TaskId, kind: &TaskKind, attempt: u32) -> bool {
-    let previous = self.table.update(id, |entry| {
-      let from = entry.status.borrow().phase;
-      let mut record = entry.status.borrow().clone();
+    let previous = self.table.update(id, |record| {
+      record.started.get_or_insert_with(|| self.clock.now());
       record.phase = TaskPhase::Running;
       record.attempts = attempt;
-      if record.started.is_none() {
-        record.started = Some(self.clock.now());
-      }
-      entry.status.send_replace(record);
-      from
     });
     match previous {
       Ok(Some(from)) => {
@@ -525,13 +519,9 @@ impl ManagerShared {
     &self, id: &TaskId, kind: &TaskKind, output: TaskOutput, secret: Option<IssuedMergeCredential>,
   ) {
     let finished = self.clock.now();
-    let previous = self.table.update(id, |entry| {
-      let from = entry.status.borrow().phase;
-      let mut record = entry.status.borrow().clone();
-      record.succeed(finished, output, secret);
-      entry.status.send_replace(record);
-      from
-    });
+    let previous = self
+      .table
+      .update(id, |record| record.succeed(finished, output, secret));
     if let Ok(Some(from)) = previous {
       self.observe(id, kind, from, TaskPhase::Succeeded);
     }
@@ -579,21 +569,15 @@ impl ManagerShared {
   fn record_failure(&self, id: &TaskId, error: Error) -> Option<TaskPhase> {
     let failure = TaskError::from_error(error);
     let finished = self.clock.now();
-    match self.table.update(id, |entry| {
-      let from = entry.status.borrow().phase;
-      if from.is_terminal() {
-        return None;
-      }
-      let mut record = entry.status.borrow().clone();
-      record.phase = TaskPhase::Failed;
-      record.error = Some(failure);
-      record.finished = Some(finished);
-      entry.status.send_replace(record);
-      Some(from)
-    }) {
-      Ok(Some(from)) => from,
-      Ok(None) | Err(_) => None,
-    }
+    self
+      .table
+      .update(id, |record| {
+        record.phase = TaskPhase::Failed;
+        record.error = Some(failure);
+        record.finished = Some(finished);
+      })
+      .ok()
+      .flatten()
   }
 
   /// The transition observation, in the design's order: the typed event

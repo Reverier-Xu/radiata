@@ -638,9 +638,9 @@ impl TaskStatusRecord {
 
 /// One task-table entry: the admission-resolved policy and the watch
 /// that publishes each transition together with its payload.
-pub(crate) struct TaskEntry {
-  pub(crate) policy: TaskReconcilePolicy,
-  pub(crate) status: watch::Sender<TaskStatusRecord>,
+struct TaskEntry {
+  policy: TaskReconcilePolicy,
+  status: watch::Sender<TaskStatusRecord>,
 }
 
 impl Debug for TaskEntry {
@@ -754,14 +754,31 @@ impl TaskTable {
     finish_page(paged, TaskPage::new)
   }
 
-  /// Runs one mutation over the entry: the single lock discipline for
-  /// the manager's transitions. `Ok(None)` when the id is unknown
-  /// (evicted); a poisoned lock is the typed internal error.
-  pub(crate) fn update<R>(
-    &self, id: &TaskId, mutate: impl FnOnce(&mut TaskEntry) -> R,
-  ) -> Result<Option<R>> {
-    let mut inner = self.lock()?;
-    Ok(inner.entries.get_mut(id).map(mutate))
+  /// Returns the previous phase, or `None` for a missing or terminal task.
+  /// Clone only the sender under the table lock: watch can synchronously
+  /// wake a waiter that reads this table. Only terminal tasks can be
+  /// evicted, so checking terminality under the watch write lock also
+  /// protects a retained sender from overwriting an evicted outcome.
+  pub(crate) fn update(
+    &self, id: &TaskId, mutate: impl FnOnce(&mut TaskStatusRecord),
+  ) -> Result<Option<TaskPhase>> {
+    let status = {
+      let inner = self.lock()?;
+      let Some(entry) = inner.entries.get(id) else {
+        return Ok(None);
+      };
+      entry.status.clone()
+    };
+    let mut previous = None;
+    status.send_if_modified(|record| {
+      if record.phase.is_terminal() {
+        return false;
+      }
+      previous = Some(record.phase);
+      mutate(record);
+      true
+    });
+    Ok(previous)
   }
 
   /// Whether any non-terminal (admitted, unsettled) task of `kind` is
@@ -1918,6 +1935,60 @@ mod tests {
     );
   }
 
+  #[test]
+  fn task_wait_wakes_outside_the_table_lock() {
+    use std::task::{Context, Wake, Waker};
+
+    struct CheckOnWake(TaskTable, AtomicBool);
+    impl Wake for CheckOnWake {
+      fn wake(self: Arc<Self>) {
+        assert!(self.0.inner.try_lock().is_ok(), "table locked during wake");
+        self.1.store(true, Ordering::Relaxed);
+      }
+    }
+
+    let mut harness = Harness::new();
+    let id = harness.admit(TaskKind::SYNC_ROUND);
+    let (_stop, stop) = tokio::sync::watch::channel(false);
+    let observer = super::TaskObserver {
+      table: harness.table,
+      stop,
+    };
+    let probe = Arc::new(CheckOnWake(observer.table.clone(), AtomicBool::new(false)));
+    let waker = Waker::from(probe.clone());
+    let mut wait = std::pin::pin!(observer.await_terminal(&id));
+    assert!(
+      wait
+        .as_mut()
+        .poll(&mut Context::from_waker(&waker))
+        .is_pending()
+    );
+
+    let from = observer
+      .table
+      .update(&id, |record| record.phase = TaskPhase::Succeeded)
+      .expect("update");
+    assert_eq!(from, Some(TaskPhase::Pending));
+    assert!(probe.1.load(Ordering::Relaxed));
+  }
+
+  #[test]
+  fn late_task_update_preserves_terminal_outcome_without_notifying_again() {
+    let mut harness = Harness::new();
+    let id = harness.admit(TaskKind::SYNC_ROUND);
+    let table = harness.table;
+    table
+      .update(&id, |record| record.phase = TaskPhase::Succeeded)
+      .expect("success");
+    let (status, _) = table.subscribe(&id).expect("subscribe");
+    let from = table
+      .update(&id, |record| record.phase = TaskPhase::Failed)
+      .expect("late failure");
+    assert_eq!(from, None);
+    assert_eq!(status.borrow().phase, TaskPhase::Succeeded);
+    assert!(!status.has_changed().expect("watch open"));
+  }
+
   /// Paging and terminal-history eviction follow the admission ordinal,
   /// not the id's lexicographic order: ids are opaque identities.
   #[test]
@@ -1952,11 +2023,7 @@ mod tests {
 
     for id in [&older, &newer] {
       table
-        .update(id, |entry| {
-          entry
-            .status
-            .send_modify(|record| record.phase = TaskPhase::Succeeded);
-        })
+        .update(id, |record| record.phase = TaskPhase::Succeeded)
         .expect("update")
         .expect("present entry");
     }
