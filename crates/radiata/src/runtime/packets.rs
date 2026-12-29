@@ -289,8 +289,8 @@ impl PacketAdmission {
   }
 
   /// Validates one caller-named path at admission: the shape again (the
-  /// request may be built internally), every hop a known member, and the
-  /// first hop a live session this node can actually send over. The
+  /// request may be built internally), every hop a known remote member,
+  /// and the first hop a live session this node can actually send over. The
   /// remaining hops are the caller's claim; each is checked by the node
   /// that has to forward to it.
   async fn caller_route(
@@ -298,6 +298,9 @@ impl PacketAdmission {
     max_hops: u32,
   ) -> Result<Vec<NodeId>> {
     validate_caller_path(destination, path, max_hops)?;
+    if path.contains(&self.local) {
+      return Err(Error::invalid_input("stream path"));
+    }
     let Some(first) = path.first() else {
       return Err(Error::invalid_input("stream path"));
     };
@@ -674,6 +677,51 @@ mod tests {
       assert_eq!(route.path, expected);
       assert!(route.fallback.is_some());
     }
+  }
+
+  #[tokio::test]
+  async fn caller_path_cannot_return_to_the_origin() {
+    let (reference, config) = reference_and_config();
+    let (supervisor, entropy, sessions) = supervisor_over(reference.clone(), config).await;
+    let context = supervisor.context().unwrap();
+    let admission = PacketAdmission::new(&supervisor);
+    membership_store::ensure_local_descriptor(
+      context.store(),
+      entropy.as_ref(),
+      &admission.local,
+      context.identity().public_key(),
+      None,
+    )
+    .await
+    .unwrap();
+    for seed in [2, 3, 4] {
+      install_member(&supervisor, &reference, seed, &[9443]).await;
+    }
+    insert_live_session(&sessions, member_id(2), entropy.as_ref(), DialClass::Caller);
+
+    // A -> B -> A -> C -> D repeats only the implicit origin, not a named hop.
+    let (mut request, ack) = request(
+      &admission,
+      StreamTarget::Path {
+        destination: member_id(4),
+        path: vec![
+          member_id(2),
+          admission.local.clone(),
+          member_id(3),
+          member_id(4),
+        ],
+      },
+    );
+    request.load_balancer = None;
+    request.max_hops = 3;
+    assert!(
+      admission
+        .admit(&context, &supervisor.packet, request)
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert!(matches!(ack.await, Ok(Err(ErrorKind::InvalidInput))));
   }
 
   #[tokio::test]

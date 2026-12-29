@@ -51,10 +51,10 @@ impl NodeHandle {
   /// matching-node target requires one whose tag resolves in the node's
   /// [`ExtensionRegistry`]. A caller-named path is validated here for
   /// shape (non-empty, duplicate-free, inside the hop budget, ending at
-  /// the destination) and at admission for reachability. The routing
-  /// policy tag resolves in the same registry at admission (an
-  /// unregistered policy fails there), and the protocol tag must be
-  /// registered.
+  /// the destination). Admission rejects paths containing the origin and
+  /// checks reachability. The routing policy tag resolves in the same
+  /// registry at admission (an unregistered policy fails there), and the
+  /// protocol tag must be registered.
   pub fn open_stream(
     &self, target: StreamTarget, protocol: ProtocolTag, policy: StreamPolicy,
     metadata: StreamMetadata,
