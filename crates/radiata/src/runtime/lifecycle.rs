@@ -131,6 +131,15 @@ pub(crate) enum LeaveSignal {
   Fatal(ErrorKind),
 }
 
+impl LeaveSignal {
+  pub(super) fn reason(self) -> ShutdownReason {
+    match self {
+      Self::Complete => ShutdownReason::ActiveLeave,
+      Self::Fatal(kind) => ShutdownReason::Fatal(kind),
+    }
+  }
+}
+
 pub(crate) enum Control {
   Shutdown {
     reply: oneshot::Sender<ShutdownOutcome>,

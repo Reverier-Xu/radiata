@@ -152,7 +152,7 @@ pub(super) async fn finish_shutdown(
   drop(control);
   drop(dependencies);
 
-  lifecycle.stop(reason);
+  let reason = lifecycle.stop(reason);
   if let Some(reply) = first_reply {
     let _ = reply.send(ShutdownOutcome::new(reason));
   }

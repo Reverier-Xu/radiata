@@ -268,6 +268,45 @@ async fn leave_replaces_identity_and_shuts_down_with_active_leave() {
   assert_eq!(handle.status(), radiata::NodeStatus::Stopped);
 }
 
+#[tokio::test(start_paused = true)]
+async fn shutdown_draining_an_admitted_leave_reports_its_terminal_reason() {
+  for interrupted in [false, true] {
+    let storage = Arc::new(common::DelayingFactory::new(Arc::new(
+      common::MemoryStorageFactory::new(common::required_capabilities()),
+    )));
+    let keys = Arc::new(LeaveKeys {
+      unknown_after_delete: interrupted,
+      ..LeaveKeys::default()
+    });
+    let handle = NodeBuilder::new(storage.clone())
+      .keys(keys)
+      .start()
+      .await
+      .unwrap();
+    // Keep the journaled work in flight until shutdown starts draining.
+    storage.set_commit_delay(Duration::from_millis(10));
+    let leave = handle
+      .leave(ReplaceIdentityAndDeleteOldCoreMetadata::new())
+      .await
+      .unwrap();
+    let shutdown = handle.shutdown().await.unwrap();
+    let result = leave.wait().await;
+    let reason = if interrupted {
+      assert_eq!(
+        result.unwrap_err().kind(),
+        radiata::ErrorKind::CommitUnknown
+      );
+      ShutdownReason::Fatal(radiata::ErrorKind::CommitUnknown)
+    } else {
+      let outcome = result.unwrap();
+      assert_ne!(outcome.former_identity(), outcome.replacement_identity());
+      ShutdownReason::ActiveLeave
+    };
+    assert_eq!(shutdown.reason(), &reason);
+    assert_eq!(handle.wait_for_shutdown().await.unwrap(), reason);
+  }
+}
+
 async fn has_binding(node: &NodeHandle, member: &NodeId) -> bool {
   node
     .trust()

@@ -176,7 +176,9 @@ impl NodeHandle {
 
   /// Shuts the node down and returns the outcome. The stop is
   /// cooperative: every runtime plane observes the stop request and
-  /// completes before the outcome resolves.
+  /// completes before the outcome resolves. If an admitted leave completes
+  /// or fails after network teardown during this drain, its `ActiveLeave`
+  /// or `Fatal` reason takes precedence over `Explicit`.
   pub async fn shutdown(&self) -> Result<ShutdownOutcome> {
     self.runtime.shutdown().await
   }

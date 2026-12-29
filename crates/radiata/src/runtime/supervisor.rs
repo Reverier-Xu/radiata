@@ -152,24 +152,38 @@ pub(crate) type ListenerRegistry = Arc<Mutex<BTreeMap<ListenerId, ListenerEntry>
 
 pub(super) struct LifecyclePublisher {
   state: watch::Sender<LifecycleSnapshot>,
+  leave: mpsc::Receiver<LeaveSignal>,
   terminal: bool,
 }
 
 impl LifecyclePublisher {
-  pub(super) fn new(state: watch::Sender<LifecycleSnapshot>) -> Self {
+  pub(super) fn new(
+    state: watch::Sender<LifecycleSnapshot>, leave: mpsc::Receiver<LeaveSignal>,
+  ) -> Self {
     Self {
       state,
+      leave,
       terminal: false,
     }
   }
 
   pub(super) fn publish(&self, snapshot: LifecycleSnapshot) {
-    self.state.send_replace(snapshot);
+    self
+      .state
+      .send_if_modified(|current| std::mem::replace(current, snapshot) != snapshot);
   }
 
-  pub(super) fn stop(&mut self, reason: ShutdownReason) {
+  pub(super) fn stop(&mut self, mut reason: ShutdownReason) -> ShutdownReason {
+    // An admitted journaled leave can finish while explicit shutdown
+    // drains the manager. No further leave signals can arrive after drain.
+    if reason == ShutdownReason::Explicit
+      && let Ok(signal) = self.leave.try_recv()
+    {
+      reason = signal.reason();
+    }
     self.publish(LifecycleSnapshot::stopped(reason));
     self.terminal = true;
+    reason
   }
 }
 
@@ -456,8 +470,8 @@ struct RuntimeSignals {
   ready: oneshot::Sender<()>,
 }
 
-/// The terminal phase one select arm decides: the reason the one shared
-/// shutdown sequence answers with, and the shutdown reply that triggered
+/// The initial shutdown reason (a leave may still complete during the
+/// manager drain) and the shutdown reply that triggered
 /// it. Only the explicit `Shutdown` command carries a reply: the
 /// active-leave and control-channel-closed exits have no caller waiting on
 /// a `ShutdownOutcome`, so the reply stays `None` and no handle is left
@@ -477,13 +491,13 @@ async fn supervise(
 ) {
   let RuntimeSignals {
     mut control,
-    mut leave_signal,
+    leave_signal,
     state,
     ready,
   } = signals;
   let (packet_tx, mut packet_rx) = packets;
   let mut tasks = JoinSet::<()>::new();
-  let mut lifecycle = LifecyclePublisher::new(state);
+  let mut lifecycle = LifecyclePublisher::new(state, leave_signal);
   if !announce_running(&mut lifecycle, ready) {
     close_packet_queue(&mut packet_rx).await;
     finish_shutdown(
@@ -548,8 +562,8 @@ async fn supervise(
   }
   let terminal = run_control_loop(
     &mut supervisor,
+    &mut lifecycle,
     &mut control,
-    &mut leave_signal,
     &mut packet_rx,
     &mut tasks,
   )
@@ -557,8 +571,7 @@ async fn supervise(
   close_packet_queue(&mut packet_rx).await;
   // The one shutdown sequence runs here, once the loop has stopped serving
   // arms: the supervisor releases its planes first so the teardown below
-  // awaits them, and the reason the loop returned with is the reason every
-  // queued reply answers.
+  // awaits them. All callers receive the same final reason after drain.
   let (dependencies, drained) = supervisor.into_dependencies();
   finish_shutdown(
     control,
@@ -626,8 +639,8 @@ fn spawn_tick_workers(supervisor: &Supervisor) -> Result<Vec<tokio::task::JoinHa
 /// channel, and closed-channel flags are loop-local because they are this
 /// loop's own state machine, not the supervisor's.
 async fn run_control_loop(
-  supervisor: &mut Supervisor, control: &mut mpsc::Receiver<Control>,
-  leave_signal: &mut mpsc::Receiver<LeaveSignal>, packet_rx: &mut mpsc::Receiver<OutboundRequest>,
+  supervisor: &mut Supervisor, lifecycle: &mut LifecyclePublisher,
+  control: &mut mpsc::Receiver<Control>, packet_rx: &mut mpsc::Receiver<OutboundRequest>,
   tasks: &mut JoinSet<()>,
 ) -> TerminalPhase {
   // The packet admission plane: target
@@ -703,20 +716,9 @@ async fn run_control_loop(
       }
       Some(handoff) = pump_rx.recv() => pump_outbound(supervisor, tasks, handoff),
       finished = tasks.join_next(), if !tasks.is_empty() => reap_packet_task(finished),
-      signal = leave_signal.recv(), if leave_signals_open => {
+      signal = lifecycle.leave.recv(), if leave_signals_open => {
         match signal {
-          Some(LeaveSignal::Complete) => {
-            return TerminalPhase {
-              reason: ShutdownReason::ActiveLeave,
-              first_reply: None,
-            };
-          }
-          Some(LeaveSignal::Fatal(kind)) => {
-            return TerminalPhase {
-              reason: ShutdownReason::Fatal(kind),
-              first_reply: None,
-            };
-          }
+          Some(signal) => return TerminalPhase { reason: signal.reason(), first_reply: None },
           None => leave_signals_open = false,
         }
       }
@@ -1591,7 +1593,7 @@ mod shutdown_drain_tests {
 
     let (_control_tx, control_rx) = mpsc::channel(CONTROL_CAPACITY);
     let (state_tx, _state_rx) = watch::channel(LifecycleSnapshot::starting());
-    let mut lifecycle = LifecyclePublisher::new(state_tx);
+    let mut lifecycle = LifecyclePublisher::new(state_tx, mpsc::channel(1).1);
     let started = tokio::time::Instant::now();
     let (dependencies, drained) = supervisor.into_dependencies();
     finish_shutdown(
@@ -1647,7 +1649,7 @@ mod shutdown_drain_tests {
 
     let (_control_tx, control_rx) = mpsc::channel(CONTROL_CAPACITY);
     let (state_tx, _state_rx) = watch::channel(LifecycleSnapshot::starting());
-    let mut lifecycle = LifecyclePublisher::new(state_tx);
+    let mut lifecycle = LifecyclePublisher::new(state_tx, mpsc::channel(1).1);
     let (dependencies, drained) = supervisor.into_dependencies();
     let started = tokio::time::Instant::now();
     finish_shutdown(
@@ -1697,7 +1699,7 @@ mod shutdown_drain_tests {
 
     let (_control_tx, control_rx) = mpsc::channel(CONTROL_CAPACITY);
     let (state_tx, _state_rx) = watch::channel(LifecycleSnapshot::starting());
-    let mut lifecycle = LifecyclePublisher::new(state_tx);
+    let mut lifecycle = LifecyclePublisher::new(state_tx, mpsc::channel(1).1);
     let (dependencies, drained) = supervisor.into_dependencies();
     let mut finish = std::pin::pin!(finish_shutdown(
       control_rx,

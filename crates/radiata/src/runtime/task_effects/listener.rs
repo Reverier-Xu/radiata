@@ -472,7 +472,7 @@ mod listener_lifecycle_tests {
       tokio::task::JoinSet::new(),
       dependencies,
       Vec::new(),
-      &mut LifecyclePublisher::new(state),
+      &mut LifecyclePublisher::new(state, tokio::sync::mpsc::channel(1).1),
       None,
       ShutdownReason::Explicit,
     )
