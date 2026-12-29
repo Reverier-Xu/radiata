@@ -1,5 +1,4 @@
-//! Loopback tests for the framed TLS WebSocket connection. Every test uses
-//! a real `tokio::net::TcpListener` on 127.0.0.1 port 0.
+//! Loopback tests for framed TLS WebSocket and raw byte-stream connections.
 
 use std::sync::Arc;
 
@@ -665,6 +664,123 @@ async fn tls_transport_split_burst_after_round_trip_delivers_all_messages() {
     .expect_message();
     assert_eq!(received.body, expected.as_bytes());
   }
+}
+
+#[tokio::test]
+async fn websocket_split_answers_pings_without_a_raw_writer_wake() {
+  let (client, server) = loopback_pair().await;
+  let (mut client_writer, mut client_reader) = client.into_split();
+  let (mut server_writer, mut server_reader) = server.into_split();
+  client_writer.ping().await.unwrap();
+  tokio::time::timeout(std::time::Duration::from_secs(1), async {
+    let (message, ()) = tokio::join!(server_reader.receive_event(), async {
+      assert!(matches!(
+        client_reader.receive_event().await.unwrap(),
+        Some(super::Received::Pong)
+      ));
+      client_writer.send(1, b"after pong").await.unwrap();
+    });
+    assert_eq!(
+      message.unwrap().unwrap().expect_message().body,
+      b"after pong"
+    );
+    assert!(futures_util::poll!(std::pin::pin!(server_writer.next_pong())).is_pending());
+  })
+  .await
+  .expect("tungstenite answers pings without running the writer");
+}
+
+async fn raw_pair(capacity: usize) -> (Connection, Connection) {
+  use tokio::io::{duplex, split};
+
+  use crate::transport::TransportAdmission;
+
+  let (client, server) = duplex(capacity);
+  let (client_read, client_write) = split(client);
+  let (server_read, server_write) = split(server);
+  let binding = [0; CHANNEL_BINDING_LEN];
+  tokio::try_join!(
+    Connection::connect_raw(
+      Box::new(client_read),
+      Box::new(client_write),
+      binding,
+      rules()
+    ),
+    Connection::accept_raw(
+      Box::new(server_read),
+      Box::new(server_write),
+      binding,
+      rules(),
+      None,
+      TransportAdmission::Addressless,
+      None,
+    ),
+  )
+  .unwrap()
+}
+
+#[tokio::test]
+async fn raw_split_pings_do_not_block_bidirectional_data() {
+  for with_ping in [false, true] {
+    let (client, server) = raw_pair(64).await;
+    let (mut client_writer, mut client_reader) = client.into_split();
+    let (mut server_writer, mut server_reader) = server.into_split();
+    if with_ping {
+      client_writer.ping().await.unwrap();
+      server_writer.ping().await.unwrap();
+    }
+
+    // Fill both directions before either reader can answer a ping. Neither
+    // writer can finish its frame until the opposite reader consumes data.
+    let mut client_send = std::pin::pin!(client_writer.send(1, &[1; 256]));
+    let mut server_send = std::pin::pin!(server_writer.send(1, &[2; 256]));
+    assert!(futures_util::poll!(&mut client_send).is_pending());
+    assert!(futures_util::poll!(&mut server_send).is_pending());
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+      let ((), (), client_data, server_data) = tokio::try_join!(
+        client_send,
+        server_send,
+        client_reader.receive_event(),
+        server_reader.receive_event(),
+      )
+      .unwrap();
+      assert_eq!(client_data.unwrap().expect_message().body, [2; 256]);
+      assert_eq!(server_data.unwrap().expect_message().body, [1; 256]);
+      if with_ping {
+        let (client_pong, server_pong) =
+          tokio::try_join!(client_reader.receive_event(), server_reader.receive_event()).unwrap();
+        assert!(matches!(client_pong, Some(super::Received::Pong)));
+        assert!(matches!(server_pong, Some(super::Received::Pong)));
+      }
+    })
+    .await
+    .expect("both directions must make progress");
+  }
+}
+
+#[tokio::test]
+async fn raw_split_writer_answers_a_ping_after_the_reader_returns() {
+  let (client, server) = raw_pair(64).await;
+  let (mut client_writer, mut client_reader) = client.into_split();
+  let (mut server_writer, mut server_reader) = server.into_split();
+  client_writer.ping().await.unwrap();
+  client_writer.send(1, b"request").await.unwrap();
+  let mut send = std::pin::pin!(server_writer.send(1, &[2; 256]));
+  assert!(futures_util::poll!(&mut send).is_pending());
+  tokio::time::timeout(std::time::Duration::from_secs(1), async {
+    let request = server_reader.receive_event().await.unwrap().unwrap();
+    assert_eq!(request.expect_message().body, b"request");
+    // No further server read or write is started. The in-flight frame must
+    // carry the pending reply across the reader's return, at its boundary.
+    let ((), data) = tokio::try_join!(send, client_reader.receive_event()).unwrap();
+    assert_eq!(data.unwrap().expect_message().body, [2; 256]);
+    assert!(matches!(
+      client_reader.receive_event().await.unwrap(),
+      Some(super::Received::Pong)
+    ));
+  })
+  .await
+  .expect("a pending reply must not require another server read");
 }
 
 /// Pongs surface as keepalive wakes (never swallowed): the session read

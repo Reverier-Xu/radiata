@@ -11,8 +11,8 @@
 //!   frame rules *before* any body allocation, so a hostile declared length can
 //!   never reserve attacker-chosen memory.
 //! - `0x01` ping / `0x02` pong: keepalive control frames with no payload. A
-//!   received ping is answered by the framing layer itself through the stream's
-//!   shared write half, mirroring tungstenite's automatic WS-level answering; a
+//!   received ping is answered directly before the split and by the session
+//!   writer afterwards, mirroring tungstenite's automatic WS-level answering; a
 //!   received pong surfaces to the session's liveness clock exactly like a WS
 //!   pong.
 //! - `0x03` hint: `u16` big-endian payload length plus the listener's
@@ -27,11 +27,11 @@
 //! message ceiling, and the hint payload carries one present flag plus
 //! one canonical generation identifier text.
 
-use std::{io, sync::Arc};
+use std::io;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use super::connection::{FrameRules, Message, SharedWrite, encode_frame_into};
+use super::connection::{FrameRules, Message, encode_frame_into};
 use crate::{
   Error, ProviderErrorContext, ProviderErrorKind, Result,
   identity::credential::GenerationId,
@@ -123,15 +123,24 @@ where
   write_all(write, &bytes).await
 }
 
+/// Split readers never wait on outbound backpressure: only the writer
+/// consumes the single permit shared by outstanding payload-free pings.
+pub(super) enum PingResponse<'a> {
+  Direct(&'a mut (dyn AsyncWrite + Unpin + Send)),
+  Deferred(&'a tokio::sync::Notify),
+}
+
+pub(super) async fn write_pong(write: &mut (dyn AsyncWrite + Unpin + Send)) -> Result<()> {
+  write_all(write, &[TAG_PONG]).await
+}
+
 /// Reads one frame from a byte stream. `Ok(None)` on a clean EOF before
 /// the first byte of a frame. A received ping is answered inside the
 /// framing layer and the read continues: a keepalive must never surface
 /// as an orderly close, or every Raw-class session dies on its first
-/// keepalive round. A truncated frame fails closed. The shared write
-/// half answers pings, so the reader never needs the writer's exclusive
-/// attention.
-pub(crate) async fn read_frame(
-  read: &mut (dyn AsyncRead + Unpin + Send), pong_write: &SharedWrite, rules: FrameRules,
+/// keepalive round. A truncated frame fails closed.
+pub(super) async fn read_frame(
+  read: &mut (dyn AsyncRead + Unpin + Send), mut response: PingResponse<'_>, rules: FrameRules,
 ) -> Result<Option<RawFrame>> {
   loop {
     let tag = match read.read_u8().await {
@@ -149,14 +158,10 @@ pub(crate) async fn read_frame(
     match tag {
       TAG_DATA => return read_data(read, rules).await.map(Some),
       TAG_PONG => return Ok(Some(RawFrame::Pong)),
-      TAG_PING => {
-        let mut write = pong_write.lock().await;
-        write_all(&mut *write, &[TAG_PONG]).await?;
-        // Answered: keep reading. Returning here would surface the
-        // keepalive as an orderly peer close and tear down a healthy
-        // session.
-        continue;
-      }
+      TAG_PING => match &mut response {
+        PingResponse::Direct(write) => write_pong(*write).await?,
+        PingResponse::Deferred(pong) => pong.notify_one(),
+      },
       TAG_HINT => return read_hint(read).await.map(Some),
       _ => return Err(Error::invalid_input("wire frame tag")),
     }
@@ -215,13 +220,6 @@ async fn read_hint(read: &mut (dyn AsyncRead + Unpin + Send)) -> Result<RawFrame
   }
 }
 
-/// The boxed write half behind every byte-stream connection: data,
-/// keepalive, and hint writes serialize through one mutex, so the split
-/// reader can answer pings while the session writer sends frames.
-pub(crate) fn shared_write(write: Box<dyn AsyncWrite + Unpin + Send>) -> SharedWrite {
-  Arc::new(tokio::sync::Mutex::new(write))
-}
-
 async fn read_exact(read: &mut (dyn AsyncRead + Unpin + Send), buffer: &mut [u8]) -> Result<()> {
   read
     .read_exact(buffer)
@@ -232,7 +230,7 @@ async fn read_exact(read: &mut (dyn AsyncRead + Unpin + Send), buffer: &mut [u8]
 
 async fn write_all<Write>(write: &mut Write, bytes: &[u8]) -> Result<()>
 where
-  Write: AsyncWrite + Unpin + Send, {
+  Write: AsyncWrite + Unpin + Send + ?Sized, {
   write.write_all(bytes).await.map_err(send_io)?;
   write.flush().await.map_err(send_io)
 }
@@ -253,12 +251,10 @@ fn send_io(_: io::Error) -> Error {
 
 #[cfg(test)]
 mod tests {
-  use std::sync::Arc;
-
   use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex, split};
 
   use super::{
-    FrameRules, MergeHint, RawFrame, SharedWrite, read_frame, write_data, write_hint, write_ping,
+    FrameRules, MergeHint, PingResponse, RawFrame, read_frame, write_data, write_hint, write_ping,
   };
   use crate::{Result, identity::credential::GenerationId};
 
@@ -269,12 +265,6 @@ mod tests {
       receive_limit: 1_024,
       is_declared: |schema, kind| schema == 1 && kind == 7,
     }
-  }
-
-  fn shared(write: tokio::io::WriteHalf<tokio::io::DuplexStream>) -> SharedWrite {
-    Arc::new(tokio::sync::Mutex::new(
-      Box::new(write) as Box<dyn tokio::io::AsyncWrite + Unpin + Send>
-    ))
   }
 
   #[tokio::test]
@@ -296,7 +286,7 @@ mod tests {
       }
     }
 
-    let write = super::shared_write(Box::new(tokio::io::sink()));
+    let mut write = tokio::io::sink();
     let mut data = Vec::new();
     write_data(&mut data, rules(), 1, 7, 0, b"payload")
       .await
@@ -308,20 +298,24 @@ mod tests {
       &[super::TAG_HINT, 0, 2, 1],
     ] {
       let mut truncated = partial;
-      let truncated = read_frame(&mut truncated, &write, rules())
+      let truncated = read_frame(&mut truncated, PingResponse::Direct(&mut write), rules())
         .await
         .err()
         .unwrap();
       assert_eq!(truncated.kind(), crate::ErrorKind::InvalidInput);
-      let reset = read_frame(&mut partial.chain(Reset), &write, rules())
-        .await
-        .err()
-        .unwrap();
+      let reset = read_frame(
+        &mut partial.chain(Reset),
+        PingResponse::Direct(&mut write),
+        rules(),
+      )
+      .await
+      .err()
+      .unwrap();
       assert_eq!(reset.kind(), crate::ErrorKind::Io);
     }
   }
 
-  /// A received keepalive ping is answered on the shared write half and
+  /// A received keepalive ping is answered on the unsplit connection and
   /// the read CONTINUES to the next frame. The regression this guards is
   /// the ping surfacing as `Ok(None)` (the orderly-close value every
   /// caller maps to a peer close), which would tear down every Raw-class
@@ -329,24 +323,58 @@ mod tests {
   #[tokio::test]
   async fn a_ping_is_answered_and_the_read_continues_to_the_next_frame() -> Result<()> {
     let (mut client, server) = duplex(64);
-    let (server_read, server_write) = split(server);
-    let pong_write = shared(server_write);
+    let (mut read, mut write) = split(server);
 
     write_ping(&mut client).await?;
     write_data(&mut client, rules(), 1, 7, 0, b"payload").await?;
 
-    let mut read = server_read;
-    let frame = read_frame(&mut read, &pong_write, rules()).await?;
+    let frame = read_frame(&mut read, PingResponse::Direct(&mut write), rules()).await?;
     let Some(RawFrame::Data(message)) = frame else {
       panic!("the data frame after the answered ping must arrive");
     };
     assert_eq!(message.body, b"payload");
 
-    // The framing layer answered the ping on the shared write half: the
+    // The framing layer answered the ping on the write half: the
     // peer reads exactly one pong byte before any data.
     let mut pong = [0_u8; 1];
     client.read_exact(&mut pong).await.expect("pong byte");
     assert_eq!(pong[0], super::TAG_PONG);
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn a_blocked_pong_flush_resumes_without_repeating_the_byte() -> Result<()> {
+    let (mut client, server) = duplex(64);
+    let (mut read, mut write) = split(server);
+    // Fill the stream but leave room in the writer's own buffer: the pong
+    // byte is accepted immediately, only its flush is backpressured.
+    write.write_all(&[0; 64]).await.unwrap();
+    let mut write = tokio::io::BufWriter::new(write);
+    let pong = tokio::sync::Notify::new();
+    write_ping(&mut client).await?;
+    let mut receive = std::pin::pin!(read_frame(
+      &mut read,
+      PingResponse::Deferred(&pong),
+      rules()
+    ));
+    assert!(futures_util::poll!(&mut receive).is_pending());
+    assert!(futures_util::poll!(std::pin::pin!(pong.notified())).is_ready());
+    let mut reply = Box::pin(super::write_pong(&mut write));
+    assert!(futures_util::poll!(&mut reply).is_pending());
+    write_data(&mut client, rules(), 1, 7, 0, b"payload").await?;
+    assert!(matches!(
+      futures_util::poll!(&mut receive),
+      std::task::Poll::Ready(Ok(Some(RawFrame::Data(_))))
+    ));
+    client.read_exact(&mut [0; 64]).await.unwrap();
+    // Completing a read never cancels the writer's blocked flush.
+    reply.await?;
+    assert!(matches!(
+      futures_util::poll!(std::pin::pin!(client.read_u8())),
+      std::task::Poll::Ready(Ok(super::TAG_PONG))
+    ));
+    write_ping(&mut write).await?;
+    assert_eq!(client.read_u8().await.unwrap(), super::TAG_PING);
     Ok(())
   }
 
@@ -355,16 +383,14 @@ mod tests {
   #[tokio::test]
   async fn a_ping_before_a_clean_close_still_reads_as_orderly_eof() -> Result<()> {
     let (mut client, server) = duplex(64);
-    let (server_read, server_write) = split(server);
-    let pong_write = shared(server_write);
+    let (mut read, mut write) = split(server);
 
     write_ping(&mut client).await.expect("ping write");
     // Close the client's write half only: the pong answer below must
     // still be deliverable to the client's read half.
     client.shutdown().await.expect("orderly client shutdown");
 
-    let mut read = server_read;
-    let frame = read_frame(&mut read, &pong_write, rules()).await?;
+    let frame = read_frame(&mut read, PingResponse::Direct(&mut write), rules()).await?;
     assert!(
       frame.is_none(),
       "the close after the answered ping is orderly"
@@ -390,8 +416,8 @@ mod tests {
     assert_eq!(wire, expected);
 
     let mut read = wire.as_slice();
-    let pong_write: SharedWrite = Arc::new(tokio::sync::Mutex::new(Box::new(tokio::io::sink())));
-    match read_frame(&mut read, &pong_write, rules()).await? {
+    let mut write = tokio::io::sink();
+    match read_frame(&mut read, PingResponse::Direct(&mut write), rules()).await? {
       Some(RawFrame::Hint(Some(decoded))) => assert_eq!(decoded, hint),
       _ => panic!("the hint frame must decode to its generation"),
     }

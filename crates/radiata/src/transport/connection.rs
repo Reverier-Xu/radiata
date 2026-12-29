@@ -36,7 +36,7 @@
 use std::{net::SocketAddr, sync::Arc};
 
 use futures_util::{
-  SinkExt, StreamExt,
+  FutureExt, SinkExt, StreamExt,
   stream::{SplitSink, SplitStream},
 };
 use rustls::{ClientConfig, ConnectionCommon, ServerConfig, pki_types::ServerName};
@@ -44,6 +44,7 @@ use sha2::Digest;
 use tokio::{
   io::{AsyncRead, AsyncWrite, AsyncWriteExt},
   net::TcpStream,
+  sync::Notify,
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 use tokio_tungstenite::{
@@ -51,7 +52,11 @@ use tokio_tungstenite::{
   tungstenite::{Bytes as WsBytes, Message as WsMessage},
 };
 
-use super::{framing, framing::MergeHint, registry::TransportAdmission, ws_upgrade};
+use super::{
+  framing::{self, MergeHint, PingResponse},
+  registry::TransportAdmission,
+  ws_upgrade,
+};
 /// The local policy applied to every sent and received wire message
 /// (defined in the protocol domain; re-exported for connection callers).
 pub(crate) use crate::protocol::wire::FrameRules;
@@ -69,10 +74,8 @@ pub(crate) const CHANNEL_BINDING_LEN: usize = 32;
 /// The derivation label of every non-TLS channel-binding class constant.
 const CLASS_BINDING_LABEL: &str = "radiata:transport-binding:";
 
-/// The write half of a raw byte-stream connection behind one mutex, so
-/// data frames, keepalive answers, and hint writes serialize without
-/// exposing the writer to the reader half.
-pub(crate) type SharedWrite = Arc<tokio::sync::Mutex<Box<dyn AsyncWrite + Unpin + Send>>>;
+/// The raw byte-stream write half. After splitting only the writer owns it.
+type RawWrite = Box<dyn AsyncWrite + Unpin + Send>;
 
 /// The stream class one connection rides on.
 pub(crate) enum TransportIo {
@@ -82,7 +85,7 @@ pub(crate) enum TransportIo {
   /// transport stream).
   Raw {
     read: Box<dyn AsyncRead + Unpin + Send>,
-    write: SharedWrite,
+    write: RawWrite,
   },
 }
 
@@ -219,14 +222,11 @@ impl Connection {
   /// hint frame (empty when the listener cannot admit mergers) so the
   /// dialer's connect-time read always completes.
   pub(crate) async fn accept_raw(
-    read: Box<dyn AsyncRead + Unpin + Send>, write: SharedWrite,
+    read: Box<dyn AsyncRead + Unpin + Send>, mut write: RawWrite,
     channel_binding: [u8; CHANNEL_BINDING_LEN], rules: FrameRules, peer_addr: Option<SocketAddr>,
     admission: TransportAdmission, hint: Option<&MergeHint>,
   ) -> Result<Self> {
-    {
-      let mut write = write.lock().await;
-      framing::write_hint(&mut *write, hint).await?;
-    }
+    framing::write_hint(&mut write, hint).await?;
     let (peer_addr, attributable) = admission_parts(admission, peer_addr);
     Ok(Self {
       io: TransportIo::Raw { read, write },
@@ -243,15 +243,15 @@ impl Connection {
   /// join flow observes the same hint availability as the WebSocket
   /// class.
   pub(crate) async fn connect_raw(
-    mut read: Box<dyn AsyncRead + Unpin + Send>, write: SharedWrite,
+    mut read: Box<dyn AsyncRead + Unpin + Send>, mut write: RawWrite,
     channel_binding: [u8; CHANNEL_BINDING_LEN], rules: FrameRules,
   ) -> Result<Self> {
-    // No lock is held across the read: the framing layer locks the shared
-    // write half itself only when a ping must be answered.
-    let merge_hint = match framing::read_frame(&mut *read, &write, rules).await? {
-      Some(framing::RawFrame::Hint(hint)) => hint,
-      _ => return Err(Error::invalid_input("transport hint")),
-    };
+    // The framing layer handles keepalive traffic before the hint.
+    let merge_hint =
+      match framing::read_frame(&mut *read, PingResponse::Direct(&mut write), rules).await? {
+        Some(framing::RawFrame::Hint(hint)) => hint,
+        _ => return Err(Error::invalid_input("transport hint")),
+      };
     Ok(Self {
       io: TransportIo::Raw { read, write },
       rules,
@@ -288,8 +288,7 @@ impl Connection {
           .map_err(|_| Error::provider(ProviderErrorKind::Io, ProviderErrorContext::TransportSend))
       }
       TransportIo::Raw { write, .. } => {
-        let mut write = write.lock().await;
-        framing::write_data(&mut *write, self.rules, schema_id, kind_id, flags, body).await
+        framing::write_data(write, self.rules, schema_id, kind_id, flags, body).await
       }
     }
   }
@@ -312,7 +311,9 @@ impl Connection {
   async fn receive_once(&mut self) -> Result<Option<Received>> {
     match &mut self.io {
       TransportIo::Ws(stream) => next_message(stream, self.rules).await,
-      TransportIo::Raw { read, write } => next_raw_frame(&mut *read, write, self.rules).await,
+      TransportIo::Raw { read, write } => {
+        next_raw_frame(&mut *read, PingResponse::Direct(write), self.rules).await
+      }
     }
   }
 
@@ -340,17 +341,15 @@ impl Connection {
         .close(None)
         .await
         .map_err(|_| Error::provider(ProviderErrorKind::Io, ProviderErrorContext::TransportClose)),
-      TransportIo::Raw { write, .. } => {
-        let mut write = write.lock().await;
-        AsyncWriteExt::shutdown(&mut *write)
-          .await
-          .map_err(|_| Error::provider(ProviderErrorKind::Io, ProviderErrorContext::TransportClose))
-      }
+      TransportIo::Raw { write, .. } => AsyncWriteExt::shutdown(write)
+        .await
+        .map_err(|_| Error::provider(ProviderErrorKind::Io, ProviderErrorContext::TransportClose)),
     }
   }
 
   /// Splits the connection into independent writer and reader halves for
-  /// the post-authentication session phase.
+  /// the post-authentication session phase. Drive both halves: an idle raw
+  /// writer must also wait for [`ConnectionWriter::next_pong`].
   pub(crate) fn into_split(self) -> (ConnectionWriter, ConnectionReader) {
     match self.io {
       TransportIo::Ws(stream) => {
@@ -367,14 +366,17 @@ impl Connection {
         )
       }
       TransportIo::Raw { read, write } => {
-        let pong_write = std::sync::Arc::clone(&write);
+        let pong = Arc::new(Notify::new());
         (
           ConnectionWriter {
-            sink: WriterSink::Raw(write),
+            sink: WriterSink::Raw {
+              write,
+              pong: Arc::clone(&pong),
+            },
             rules: self.rules,
           },
           ConnectionReader {
-            source: ReaderSource::Raw { read, pong_write },
+            source: ReaderSource::Raw { read, pong },
             rules: self.rules,
           },
         )
@@ -397,20 +399,50 @@ pub(crate) struct ConnectionWriter {
 
 enum WriterSink {
   Ws(SplitSink<Box<WebSocketStream<TlsStream<TcpStream>>>, WsMessage>),
-  Raw(SharedWrite),
+  Raw { write: RawWrite, pong: Arc<Notify> },
+}
+
+/// A consumed ping notification. Only the wait belongs in a select; the
+/// actual frame write and flush must run to completion once selected.
+pub(crate) struct Pong<'a>(&'a mut RawWrite);
+
+impl Pong<'_> {
+  pub(crate) async fn send(self) -> Result<()> {
+    framing::write_pong(self.0).await
+  }
 }
 
 impl ConnectionWriter {
+  pub(crate) async fn next_pong(&mut self) -> Pong<'_> {
+    match &mut self.sink {
+      WriterSink::Ws(_) => std::future::pending().await,
+      WriterSink::Raw { write, pong } => {
+        pong.notified().await;
+        Pong(write)
+      }
+    }
+  }
+
+  /// Check the same single permit at frame boundaries, including when a
+  /// ping arrived during the last write and the caller starts no more I/O.
+  async fn answer_pending_ping(&mut self) -> Result<()> {
+    if let Some(pong) = self.next_pong().now_or_never() {
+      pong.send().await?;
+    }
+    Ok(())
+  }
+
   /// Sends one keepalive ping.
   pub(crate) async fn ping(&mut self) -> Result<()> {
+    self.answer_pending_ping().await?;
     match &mut self.sink {
       WriterSink::Ws(sink) => sink
         .send(WsMessage::Ping(WsBytes::new()))
         .await
         .map_err(|_| Error::provider(ProviderErrorKind::Io, ProviderErrorContext::TransportSend)),
-      WriterSink::Raw(write) => {
-        let mut write = write.lock().await;
-        framing::write_ping(&mut *write).await
+      WriterSink::Raw { write, .. } => {
+        framing::write_ping(write).await?;
+        self.answer_pending_ping().await
       }
     }
   }
@@ -418,6 +450,7 @@ impl ConnectionWriter {
   /// Sends one base-schema wire message of `kind_id` with no flags.
   pub(crate) async fn send(&mut self, kind_id: u16, body: &[u8]) -> Result<()> {
     tracing::trace!(kind_id, body_len = body.len(), "wire message sent");
+    self.answer_pending_ping().await?;
     match &mut self.sink {
       WriterSink::Ws(sink) => {
         let frame = encode_frame(self.rules, BASE_SCHEMA_ID, kind_id, 0, body)?;
@@ -426,9 +459,9 @@ impl ConnectionWriter {
           .await
           .map_err(|_| Error::provider(ProviderErrorKind::Io, ProviderErrorContext::TransportSend))
       }
-      WriterSink::Raw(write) => {
-        let mut write = write.lock().await;
-        framing::write_data(&mut *write, self.rules, BASE_SCHEMA_ID, kind_id, 0, body).await
+      WriterSink::Raw { write, .. } => {
+        framing::write_data(write, self.rules, BASE_SCHEMA_ID, kind_id, 0, body).await?;
+        self.answer_pending_ping().await
       }
     }
   }
@@ -445,7 +478,7 @@ enum ReaderSource {
   Ws(SplitStream<Box<WebSocketStream<TlsStream<TcpStream>>>>),
   Raw {
     read: Box<dyn AsyncRead + Unpin + Send>,
-    pong_write: SharedWrite,
+    pong: Arc<Notify>,
   },
 }
 
@@ -457,8 +490,8 @@ impl ConnectionReader {
   pub(crate) async fn receive_event(&mut self) -> Result<Option<Received>> {
     match &mut self.source {
       ReaderSource::Ws(stream) => next_message(stream, self.rules).await,
-      ReaderSource::Raw { read, pong_write } => {
-        next_raw_frame(&mut *read, pong_write, self.rules).await
+      ReaderSource::Raw { read, pong } => {
+        next_raw_frame(&mut *read, PingResponse::Deferred(pong), self.rules).await
       }
     }
   }
@@ -552,15 +585,13 @@ where
 
 /// The raw class's receive translation, shared by the unsplit
 /// connection and the split reader: one framed read mapped onto the
-/// receive-event vocabulary, a keepalive pong waking the caller. No lock
-/// is held across the read: the framing layer locks the shared write
-/// half itself only when a ping must be answered.
+/// receive-event vocabulary, a keepalive pong waking the caller.
 async fn next_raw_frame<R>(
-  read: &mut R, write: &SharedWrite, rules: FrameRules,
+  read: &mut R, response: PingResponse<'_>, rules: FrameRules,
 ) -> Result<Option<Received>>
 where
   R: AsyncRead + Send + Unpin, {
-  match framing::read_frame(&mut *read, write, rules).await? {
+  match framing::read_frame(&mut *read, response, rules).await? {
     Some(framing::RawFrame::Data(message)) => Ok(Some(Received::Message(message))),
     Some(framing::RawFrame::Pong) => {
       // The peer answered a keepalive ping; wake the caller so it can

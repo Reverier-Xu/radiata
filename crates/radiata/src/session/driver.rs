@@ -656,14 +656,14 @@ mod deadline_tests {
   }
 
   async fn raw_peer(address: Option<std::net::SocketAddr>) -> (Connection, Connection) {
-    use crate::transport::{TransportAdmission, framing::shared_write};
+    use crate::transport::TransportAdmission;
 
     let (client, server) = tokio::io::duplex(512);
     let (read, write) = tokio::io::split(server);
     let rules = connection_frame_rules().unwrap();
     let server = Connection::accept_raw(
       Box::new(read),
-      shared_write(Box::new(write)),
+      Box::new(write),
       [0; 32],
       rules,
       address,
@@ -673,14 +673,9 @@ mod deadline_tests {
     .await
     .unwrap();
     let (read, write) = tokio::io::split(client);
-    let client = Connection::connect_raw(
-      Box::new(read),
-      shared_write(Box::new(write)),
-      [0; 32],
-      rules,
-    )
-    .await
-    .unwrap();
+    let client = Connection::connect_raw(Box::new(read), Box::new(write), [0; 32], rules)
+      .await
+      .unwrap();
     (client, server)
   }
 

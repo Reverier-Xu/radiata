@@ -76,13 +76,7 @@ impl Transport for TcpTransport {
       let rules = connection_frame_rules()?;
       let channel_binding = plaintext_channel_binding()?;
       let (read, write) = tokio::io::split(tcp);
-      Connection::connect_raw(
-        Box::new(read),
-        super::framing::shared_write(Box::new(write)),
-        channel_binding,
-        rules,
-      )
-      .await
+      Connection::connect_raw(Box::new(read), Box::new(write), channel_binding, rules).await
     })
   }
 }
@@ -122,7 +116,7 @@ impl TransportListener for PlainListener {
       let (read, write) = tokio::io::split(tcp);
       Connection::accept_raw(
         Box::new(read),
-        super::framing::shared_write(Box::new(write)),
+        Box::new(write),
         channel_binding,
         rules,
         peer_addr,

@@ -78,13 +78,7 @@ impl Transport for TlsTransport {
       let rules = connection_frame_rules()?;
       let (tls_stream, channel_binding) = connect_tls_raw(tcp, config, server_name).await?;
       let (read, write) = tokio::io::split(tls_stream);
-      Connection::connect_raw(
-        Box::new(read),
-        super::framing::shared_write(Box::new(write)),
-        channel_binding,
-        rules,
-      )
-      .await
+      Connection::connect_raw(Box::new(read), Box::new(write), channel_binding, rules).await
     })
   }
 }
@@ -124,7 +118,7 @@ impl TransportListener for TlsListener {
       let hint = hint();
       Connection::accept_raw(
         Box::new(read),
-        super::framing::shared_write(Box::new(write)),
+        Box::new(write),
         channel_binding,
         rules,
         peer_addr,
@@ -149,9 +143,7 @@ mod tests {
 
   use super::*;
   use crate::{
-    identity::credential::MergeCredentialIssuer,
-    time::now,
-    transport::{framing::shared_write, testing::SeedEntropy},
+    identity::credential::MergeCredentialIssuer, time::now, transport::testing::SeedEntropy,
   };
 
   #[tokio::test]
@@ -184,7 +176,7 @@ mod tests {
       let (read, write) = tokio::io::split(handshake.await.unwrap());
       Connection::connect_raw(
         Box::new(read),
-        shared_write(Box::new(write)),
+        Box::new(write),
         [0; 32],
         connection_frame_rules()?,
       )

@@ -955,6 +955,12 @@ async fn run_writer(
   debug!("session writer started");
   loop {
     tokio::select! {
+      pong = writer.next_pong() => {
+        if pong.send().await.is_err() {
+          warn!("session keepalive pong failed");
+          return;
+        }
+      }
       frame = frames.recv() => {
         let Some(frame) = frame else {
           trace!("session writer channel closed");
@@ -1018,15 +1024,13 @@ pub(crate) fn test_entry(entropy: &dyn crate::api::Entropy) -> (SessionEntry, Bo
 
 #[cfg(test)]
 pub(super) async fn test_connection() -> (Connection, tokio::io::DuplexStream) {
-  use crate::transport::{
-    TransportAdmission, connection::CHANNEL_BINDING_LEN, framing::shared_write,
-  };
+  use crate::transport::{TransportAdmission, connection::CHANNEL_BINDING_LEN};
 
   let (io, peer) = tokio::io::duplex(128);
   let (read, write) = tokio::io::split(io);
   let connection = Connection::accept_raw(
     Box::new(read),
-    shared_write(Box::new(write)),
+    Box::new(write),
     [0; CHANNEL_BINDING_LEN],
     super::connection_frame_rules().unwrap(),
     None,
@@ -1036,6 +1040,71 @@ pub(super) async fn test_connection() -> (Connection, tokio::io::DuplexStream) {
   .await
   .unwrap();
   (connection, peer)
+}
+
+#[tokio::test]
+async fn idle_writer_answers_a_backpressured_ping_while_the_reader_handles_a_chunk() {
+  use futures_util::FutureExt;
+  use tokio::io::AsyncReadExt;
+
+  use crate::{
+    protocol::{PRELUDE_LEN, wire::BASE_SCHEMA_ID},
+    transport::framing::{TAG_PONG, write_data, write_ping},
+  };
+
+  let (connection, mut peer) = test_connection().await;
+  let (mut writer, mut reader) = connection.into_split();
+  let kind = PacketKind::Chunk.kind_id();
+  let chunk = |size| {
+    wire::encode_chunk(&wire::ChunkFrame {
+      trace_id: TraceId::parse("trace-000000000000000000001").unwrap(),
+      sequence: 8,
+      bytes: vec![1; size].into(),
+    })
+    .unwrap()
+  };
+  // Drain just enough of the hint and outbound frame to let send finish
+  // with the entire 128-byte outbound buffer still full.
+  let outbound = chunk(128);
+  let mut prefix = vec![0; 3 + 1 + PRELUDE_LEN + outbound.len() - 128];
+  tokio::try_join!(writer.send(kind, &outbound), async {
+    peer.read_exact(&mut prefix).await.unwrap();
+    Ok(())
+  })
+  .unwrap();
+  let (_frames, frames_rx) = test_queue(1, 4096);
+  let (_ping, ping_rx) = watch::channel(());
+  let mut task = std::pin::pin!(run_writer(writer, frames_rx, ping_rx));
+  assert!(futures_util::poll!(&mut task).is_pending());
+  write_ping(&mut peer).await.unwrap();
+  let inbound = chunk(1);
+  write_data(
+    &mut peer,
+    super::connection_frame_rules().unwrap(),
+    BASE_SCHEMA_ID,
+    kind,
+    0,
+    &inbound,
+  )
+  .await
+  .unwrap();
+  let message = reader
+    .receive_event()
+    .now_or_never()
+    .expect("a blocked pong must not hold up the chunk")
+    .unwrap()
+    .unwrap()
+    .expect_message();
+  assert_eq!(message.body, inbound);
+  // A full consumer window can now hold handle_chunk in reserve_many.
+  // Only the idle session writer is available to resume the reply.
+  assert!(futures_util::poll!(&mut task).is_pending());
+  peer.read_exact(&mut [0; 128]).await.unwrap();
+  assert!(futures_util::poll!(&mut task).is_pending());
+  assert!(matches!(
+    futures_util::poll!(std::pin::pin!(peer.read_u8())),
+    std::task::Poll::Ready(Ok(TAG_PONG))
+  ));
 }
 
 #[tokio::test]

@@ -69,7 +69,7 @@ use crate::{
     TransportName,
     connection::{CHANNEL_BINDING_LEN, Connection, custom_channel_binding},
     endpoint::TransportScheme,
-    framing::{MergeHint, shared_write},
+    framing::MergeHint,
     tcp::TcpTransport,
     tls::TlsTransport,
     wss::WssTransport,
@@ -334,13 +334,7 @@ impl Transport for TransportProviderAdapter {
       let stream = inner.connect(endpoint).await?;
       let rules = connection_frame_rules()?;
       let (read, write) = tokio::io::split(stream);
-      Connection::connect_raw(
-        Box::new(read),
-        shared_write(Box::new(write)),
-        binding,
-        rules,
-      )
-      .await
+      Connection::connect_raw(Box::new(read), Box::new(write), binding, rules).await
     })
   }
 }
@@ -382,7 +376,7 @@ impl TransportListener for ProviderListenerAdapter {
       let (read, write) = tokio::io::split(stream);
       Connection::accept_raw(
         Box::new(read),
-        shared_write(Box::new(write)),
+        Box::new(write),
         binding,
         rules,
         peer_addr,
