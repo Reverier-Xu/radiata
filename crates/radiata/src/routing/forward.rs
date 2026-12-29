@@ -362,10 +362,6 @@ pub(crate) async fn relay_chunk(
       .map_err(|_| ErrorKind::StreamInterrupted),
     Err(error) => Err(error.kind()),
   };
-  let failed = result
-    .err()
-    .and_then(|kind| take(table, &frame.trace_id, &owner).map(|hop| (hop, kind)));
-  drop(relay);
   if let Some(point) = downstream.point("relay", "out") {
     point.chunk(
       &frame.trace_id,
@@ -378,11 +374,19 @@ pub(crate) async fn relay_chunk(
       },
     );
   }
-  if let Some((hop, kind)) = failed {
-    warn!(?kind, trace_id = %frame.trace_id, "forwarded route interrupted");
-    hop
-      .upstream
-      .try_send_status(&frame.trace_id, AckStatus::from_kind(kind));
+  if let Err(kind) = result {
+    // Even when a chunk is too large for this writer, its End can fit.
+    // Keep the relay registered and ordered while waiting for that slot.
+    let end = EndFrame {
+      trace_id: frame.trace_id.clone(),
+      reason: EndReason::Interrupted,
+    };
+    let finished = finish_relay(table, &owner, &downstream, &end, "synthesized").await;
+    drop(relay);
+    if let Some((upstream, _)) = finished {
+      warn!(?kind, trace_id = %frame.trace_id, "forwarded route interrupted");
+      upstream.try_send_status(&frame.trace_id, AckStatus::from_kind(kind));
+    }
   }
   true
 }
@@ -404,8 +408,8 @@ pub(crate) async fn relay_end(
   true
 }
 
-/// A silent Open may already own a remote consumer. Cancel it without
-/// waiting past the admission budget. If this queue cannot carry the
+/// A forwarded Open may own a remote consumer even before admission.
+/// Cancel it without waiting for capacity. If this queue cannot carry the
 /// interruption, only teardown can reliably release the remote slot.
 pub(super) fn interrupt_open(
   downstream: &BoundedSender, pending: &PendingAdmissions, trace_id: &TraceId, role: &'static str,
@@ -433,7 +437,7 @@ pub(super) fn interrupt_open(
 async fn send_end(
   table: &ForwardingTable, owner: &RelayLock, frame: &EndFrame, stage: &str,
 ) -> bool {
-  let relay = owner.lock().await;
+  let _relay = owner.lock().await;
   let Some(downstream) = locked(table)
     .get(&frame.trace_id)
     .filter(|hop| Arc::ptr_eq(&hop.relay_lock, owner))
@@ -441,6 +445,17 @@ async fn send_end(
   else {
     return true;
   };
+  finish_relay(table, owner, &downstream, frame, stage)
+    .await
+    .is_none_or(|(_, queued)| queued)
+}
+
+/// Caller holds the per-hop relay lock. Only the owner that removes the
+/// registration may publish the terminal frame or report a failure.
+async fn finish_relay(
+  table: &ForwardingTable, owner: &RelayLock, downstream: &BoundedSender, frame: &EndFrame,
+  stage: &str,
+) -> Option<(BoundedSender, bool)> {
   let prepared = match wire::encode_end(frame) {
     Ok(body) => {
       downstream
@@ -449,11 +464,8 @@ async fn send_end(
     }
     Err(error) => Err(error),
   };
-  if take(table, &frame.trace_id, owner).is_none() {
-    return true;
-  }
+  let hop = take(table, &frame.trace_id, owner)?;
   let result = prepared.and_then(PreparedFrame::enqueue);
-  drop(relay);
   let queued = result.is_ok();
   if let Err(error) = result {
     warn!(kind = ?error.kind(), trace_id = %frame.trace_id, "end frame relay failed");
@@ -465,7 +477,7 @@ async fn send_end(
       if queued { stage } else { "failed" },
     );
   }
-  queued
+  Some((hop.upstream, queued))
 }
 
 /// The drained admission entries already own discovering hops' failure
@@ -1872,6 +1884,90 @@ mod retry_tests {
 
   async fn fail_attempt(table: &super::ForwardingTable, sessions: &SessionTable, budget: Duration) {
     answer_attempt(table, sessions, budget, super::AckStatus::NoBranch).await;
+  }
+
+  #[tokio::test]
+  async fn relay_chunk_over_queue_byte_limit_interrupts_the_admitted_stream_once() {
+    use crate::protocol::CONTROL_CBOR_LIMITS;
+
+    let sessions = SessionTable::default();
+    let table = new_table();
+    let (mut destination, _) = test_entry(entropy().as_ref());
+    // Open and End fit this live session, but a legal body chunk need not.
+    let (frames, mut writer) = test_queue(1, 512);
+    destination.frames = frames.clone();
+    sessions.lock().unwrap().insert(node(9), destination);
+    let (upstream, mut replies) = test_queue(2, usize::MAX);
+    let feeder = identity(1, 1);
+    let budget = Duration::from_secs(5);
+    let open = super::OpenFrame {
+      trace_id: trace(99),
+      source: node(1),
+      destination: node(9),
+      protocol: crate::ProtocolTag::parse("radiata.woooo.tech/protocols/test-echo").unwrap(),
+      metadata: crate::StreamMetadata::new(),
+      route: Some(crate::routing::HopState {
+        current: node(1),
+        visited: Vec::new(),
+        remaining_hops: 1,
+        path: vec![node(9)],
+      }),
+    };
+    assert!(
+      super::open(
+        &node(2),
+        feeder.peer(),
+        &feeder,
+        open,
+        &upstream,
+        &sessions,
+        &table,
+        &super::RoutingRegistry::new(),
+        &crate::routing::DefaultNextHop::tag().unwrap(),
+        1,
+        budget,
+      )
+      .await
+    );
+    let frame = writer.recv().now_or_never().flatten().unwrap();
+    assert_eq!(frame.kind, super::PacketKind::Open);
+    answer_attempt(&table, &sessions, budget, super::AckStatus::Admitted).await;
+    let frame = replies.recv().now_or_never().flatten().unwrap();
+    let ack = super::wire::decode_ack(&frame.body, CONTROL_CBOR_LIMITS).unwrap();
+    assert_eq!(ack.status, super::AckStatus::Admitted);
+
+    let chunk = super::ChunkFrame {
+      trace_id: trace(99),
+      sequence: 0,
+      bytes: vec![1; 1024].into(),
+    };
+    let body = super::wire::encode_chunk(&chunk).unwrap();
+    let chunk = super::wire::decode_chunk(&body, CONTROL_CBOR_LIMITS).unwrap();
+    // A temporary shortage of End capacity must not cost the whole session.
+    assert!(frames.try_send(super::SessionFrame::new(super::PacketKind::Ack, frame.body)));
+    let mut relay = std::pin::pin!(super::relay_chunk(&table, &feeder, &chunk));
+    assert!(futures_util::poll!(&mut relay).is_pending());
+    assert!(super::contains(&table, &trace(99)));
+    assert_eq!(writer.recv().await.unwrap().kind, super::PacketKind::Ack);
+    assert_eq!(relay.now_or_never(), Some(true));
+    drop(frames);
+    assert!(!super::contains(&table, &trace(99)));
+    super::close_for_session(&table, &feeder).await;
+    let frame = replies.recv().now_or_never().flatten().unwrap();
+    let ack = super::wire::decode_ack(&frame.body, CONTROL_CBOR_LIMITS).unwrap();
+    assert_eq!(ack.trace_id, trace(99));
+    assert_eq!(ack.status, super::AckStatus::Failed);
+    assert!(replies.recv().now_or_never().is_none());
+    let frame = writer
+      .recv()
+      .now_or_never()
+      .flatten()
+      .expect("missing downstream interruption");
+    assert_eq!(frame.kind, super::PacketKind::End);
+    let end = super::wire::decode_end(&frame.body, CONTROL_CBOR_LIMITS).unwrap();
+    assert_eq!(end.trace_id, trace(99));
+    assert_eq!(end.reason, super::EndReason::Interrupted);
+    assert!(writer.recv().now_or_never().is_none());
   }
 
   #[tokio::test]
