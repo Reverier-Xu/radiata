@@ -25,6 +25,7 @@
 
 use std::{future, sync::Arc};
 
+use futures_util::StreamExt;
 use minicbor::bytes::ByteVec;
 use tokio::{sync::oneshot, time::Instant};
 use tracing::{debug, info, instrument};
@@ -134,7 +135,9 @@ async fn pump_chunks(
 ) -> Result<(), ErrorKind> {
   let mut sequence = 0_u64;
   loop {
-    match future::poll_fn(|cx| body.as_mut().poll_next(cx)).await {
+    // A ready input may yield no wire chunks and thus never touch the
+    // queue. Bound both source polling and sending by Tokio's budget.
+    match tokio::task::coop::cooperative(body.next()).await {
       Some(Ok(bytes)) => {
         for slice in bytes.chunks(MAX_CHUNK_BYTES) {
           let chunk = ChunkFrame {
@@ -967,6 +970,14 @@ mod learned_topology_tests {
 
   #[tokio::test]
   async fn a_ready_source_still_observes_route_failure_before_exhausting_the_body() {
+    for bytes in [Arc::<[u8]>::from([7]), Arc::from([])] {
+      cancel_ready_source(bytes).await;
+    }
+  }
+
+  async fn cancel_ready_source(bytes: Arc<[u8]>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let (mut entry, _) = crate::session::stream::test_entry(&crate::api::SystemEntropy);
     let (sender, mut frames) = crate::session::stream::test_queue(1024, usize::MAX);
     entry.frames = sender;
@@ -976,14 +987,21 @@ mod learned_topology_tests {
     let mut req = request(id.clone(), &node(9));
     let failure = routes.clone();
     let trace = id.clone();
+    let pulls = Arc::new(AtomicUsize::new(0));
+    let count = pulls.clone();
     req.body = Box::pin(futures_util::stream::iter((0..512).map(move |index| {
+      count.fetch_add(1, Ordering::Relaxed);
       if index == 1 {
         update_route(&failure, &trace, |record| {
           record.update(RouteState::Failed(ErrorKind::StreamInterrupted))
         })
         .unwrap();
       }
-      Ok(Arc::<[u8]>::from([7]))
+      Ok(if index == 0 {
+        Arc::<[u8]>::from([7])
+      } else {
+        bytes.clone()
+      })
     })));
     let tracking = PumpTracking {
       routes,
@@ -999,6 +1017,11 @@ mod learned_topology_tests {
     frames.recv().await.unwrap();
     arm_admission(&entry, &id).await;
     pump.await.unwrap();
+    let polled = pulls.load(Ordering::Relaxed);
+    assert!(
+      (2..512).contains(&polled),
+      "polled {polled} items despite cancellation"
+    );
     let queued = entry.frames.queued_messages();
     assert!(
       (1..512).contains(&queued),
