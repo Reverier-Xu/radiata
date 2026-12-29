@@ -55,10 +55,10 @@ pub(crate) fn insert_route(
 fn insert_locked(
   table: &mut BTreeMap<TraceId, RouteRecord>, capacity: usize, record: RouteRecord,
 ) -> Result<()> {
-  // A derived reply can reuse a trace. Never grant a second pump
-  // ownership of a live record or silently accept a failed one.
+  // Delivered means the End was queued, not consumed. A late Failed ACK
+  // on the admitting session would resolve a new waiter for the same ID.
   if let Some(existing) = table.get(&record.trace_id) {
-    if !matches!(existing.state, RouteState::Delivered) {
+    if !matches!(existing.state, RouteState::Delivered) || existing.admitted_by.can_report() {
       return Err(Error::conflict("route trace"));
     }
   } else if table.len() >= capacity {

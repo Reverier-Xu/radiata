@@ -19,6 +19,7 @@ pub(crate) mod observe;
 pub(crate) mod wire;
 
 use std::{
+  cell::OnceCell,
   collections::BTreeMap,
   fmt, future,
   pin::Pin,
@@ -32,7 +33,7 @@ use std::{
 
 use futures_core::{Stream, stream::BoxStream};
 use futures_util::StreamExt as _;
-use tokio::sync::oneshot;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::{
@@ -311,6 +312,7 @@ pub struct OutboundStream {
   protocol: ProtocolTag,
   metadata: StreamMetadata,
   runtime: RuntimeClient,
+  return_slot: Option<Arc<Semaphore>>,
 }
 
 impl OutboundStream {
@@ -327,6 +329,7 @@ impl OutboundStream {
       protocol,
       metadata,
       runtime,
+      return_slot: None,
     }
   }
 
@@ -346,10 +349,13 @@ impl OutboundStream {
   pub fn send_sync<S>(self, body: S) -> BoxFuture<'static, Result<DeliveryAck>>
   where
     S: Stream<Item = Result<Arc<[u8]>>> + Send + 'static, {
-    let trace_id = self.trace_id.clone();
-    let (request, outcome) = self.into_request(Box::pin(body));
     Box::pin(async move {
+      let trace_id = self.trace_id.clone();
+      let (request, outcome) = self.into_request(Box::pin(body))?;
       request.runtime.send_packet(request.inner).await?;
+      if let Some(permit) = request.return_permit {
+        permit.forget();
+      }
       match outcome.await {
         Ok(Ok(admission)) => Ok(DeliveryAck::new(
           trace_id,
@@ -373,12 +379,25 @@ impl OutboundStream {
     let handle = RouteHandle {
       trace_id: self.trace_id.clone(),
     };
-    let (request, _) = self.into_request(Box::pin(body));
+    let (request, _) = self.into_request(Box::pin(body))?;
     request.runtime.try_send_packet(request.inner)?;
+    if let Some(permit) = request.return_permit {
+      permit.forget();
+    }
     Ok(handle)
   }
 
-  fn into_request(self, body: BodyStream) -> (SendRequest, oneshot::Receiver<RoutedAckOutcome>) {
+  fn into_request(
+    self, body: BodyStream,
+  ) -> Result<(SendRequest, oneshot::Receiver<RoutedAckOutcome>)> {
+    // An ACK identifies only the session and trace. The return right
+    // must outlive eviction of this trace from bounded route history.
+    // Cancelling or failing before publication releases the permit.
+    let return_permit = self
+      .return_slot
+      .map(Semaphore::try_acquire_owned)
+      .transpose()
+      .map_err(|_| Error::conflict("packet return stream"))?;
     let (notify, outcome) = oneshot::channel();
     let inner = OutboundRequest {
       trace_id: self.trace_id,
@@ -391,13 +410,14 @@ impl OutboundStream {
       body,
       ack_notify: notify,
     };
-    (
+    Ok((
       SendRequest {
         inner,
         runtime: self.runtime,
+        return_permit,
       },
       outcome,
-    )
+    ))
   }
 }
 
@@ -417,6 +437,7 @@ impl fmt::Debug for OutboundStream {
 struct SendRequest {
   inner: OutboundRequest,
   runtime: RuntimeClient,
+  return_permit: Option<OwnedSemaphorePermit>,
 }
 
 /// The reply context an admitted incoming stream needs to derive a
@@ -447,6 +468,7 @@ pub struct IncomingStream {
   metadata: StreamMetadata,
   body: BodyStream,
   reply: PacketReplyContext,
+  return_slot: OnceCell<Arc<Semaphore>>,
 }
 
 impl IncomingStream {
@@ -462,6 +484,7 @@ impl IncomingStream {
       metadata,
       body,
       reply,
+      return_slot: OnceCell::new(),
     }
   }
 
@@ -502,10 +525,13 @@ impl IncomingStream {
   /// the endpoints are swapped and the incoming `TraceId` is reused. Core
   /// assigns no return meaning, never completes another stream by
   /// correlation, and the derived stream targets the exact source node
-  /// with the caller-supplied protocol and metadata. Because both reply
-  /// variants reuse the trace, admission rejects a second send with
-  /// [`ErrorKind::Conflict`] while this node has an active or failed
-  /// route for it. Open a fresh stream for an independent retry.
+  /// with the caller-supplied protocol and metadata. Both reply variants
+  /// share **one submission per remote incoming stream**. A second send
+  /// conflicts even after delivery or eviction: late failures carry no
+  /// attempt identifier. Cancellation or rejection before local enqueue
+  /// leaves the slot available. A live, failed, or still ACK-addressable
+  /// outbound route also returns [`ErrorKind::Conflict`]. Use
+  /// [`crate::NodeHandle::open_stream`] for further messages or retries.
   ///
   /// The reply carries a single-hop budget: it is delivered directly
   /// whenever the source is directly connected, and it may pass through
@@ -525,7 +551,7 @@ impl IncomingStream {
   /// incoming `TraceId` is reused, and exactly like
   /// [`Self::derive_return_stream`] the caller owns every reply meaning:
   /// the protocol, the body, and any correlation between the two
-  /// directions.
+  /// directions. Both variants share the same remote submission slot.
   ///
   /// `max_hops` is the number of relays the reply may traverse (at least
   /// one, rejected as `InvalidInput` otherwise). The routing plane still
@@ -589,14 +615,20 @@ impl IncomingStream {
     if max_hops == 0 {
       return Err(Error::invalid_input("stream hop budget"));
     }
-    Ok(OutboundStream::new(
+    let mut reply = OutboundStream::new(
       self.trace_id.clone(),
       StreamTarget::Exact(self.source.clone()),
       StreamPolicy::direct(max_hops)?,
       protocol,
       metadata,
       self.reply.runtime.clone(),
-    ))
+    );
+    if self.source != self.destination {
+      reply.return_slot = Some(Arc::clone(
+        self.return_slot.get_or_init(|| Arc::new(Semaphore::new(1))),
+      ));
+    }
+    Ok(reply)
   }
 }
 
@@ -943,6 +975,79 @@ mod tests {
     }
     assert_eq!(direct.max_hops, 1);
     assert_eq!(budgeted.max_hops, 4);
+  }
+
+  #[tokio::test]
+  async fn a_second_return_cannot_reopen_an_evicted_wire_trace() {
+    let protocol = crate::ProtocolTag::parse("example.org/protocols/reply-test").unwrap();
+    let mut packet = incoming(&node(1), &node(2), &protocol);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let routes = crate::routing::RouteTable::default();
+    packet.reply.runtime = crate::runtime::RuntimeClient::routing_only(tx, routes.clone(), 1);
+    let first = packet
+      .derive_return_stream(protocol.clone(), StreamMetadata::new())
+      .unwrap();
+    let second = packet
+      .derive_return_stream_with_hops(protocol, StreamMetadata::new(), 4)
+      .unwrap();
+    let handle = first.send_async(futures_util::stream::empty()).unwrap();
+    let request = rx.try_recv().unwrap();
+    assert_eq!(request.trace_id, *handle.trace_id());
+    let session = crate::session::pending::PendingAdmissions::new(1);
+    crate::routing::update_route(&routes, handle.trace_id(), |record| {
+      record.admitted_by = session.source();
+      record.update(crate::RouteState::Delivered);
+    })
+    .unwrap();
+    let another = crate::TraceId::parse("trace-000000000000000000002").unwrap();
+    let mut replacement = super::RouteRecord::new(another, node(3));
+    replacement.update(crate::RouteState::Delivered);
+    crate::routing::insert_route(&routes, 1, replacement).unwrap();
+    assert!(!routes.lock().unwrap().contains_key(handle.trace_id()));
+    assert_eq!(
+      second
+        .send_async(futures_util::stream::empty())
+        .unwrap_err()
+        .kind(),
+      ErrorKind::Conflict
+    );
+    assert!(rx.try_recv().is_err());
+  }
+
+  #[tokio::test]
+  async fn unsuccessful_submission_does_not_consume_the_return_stream() {
+    let protocol = crate::ProtocolTag::parse("example.org/protocols/reply-test").unwrap();
+    let mut packet = incoming(&node(1), &node(2), &protocol);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let slot = tx.try_reserve().unwrap();
+    packet.reply.runtime =
+      crate::runtime::RuntimeClient::routing_only(tx.clone(), Default::default(), 1);
+    let reply = || {
+      packet
+        .derive_return_stream(protocol.clone(), StreamMetadata::new())
+        .unwrap()
+    };
+    assert_eq!(
+      reply()
+        .send_async(futures_util::stream::empty())
+        .unwrap_err()
+        .kind(),
+      ErrorKind::Overloaded
+    );
+    let mut waiting = reply().send_sync(futures_util::stream::empty());
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    drop(waiting);
+    drop(slot);
+    let sent = reply().send_async(futures_util::stream::empty()).unwrap();
+    assert_eq!(&rx.try_recv().unwrap().trace_id, sent.trace_id());
+    assert_eq!(
+      reply()
+        .send_sync(futures_util::stream::empty())
+        .await
+        .unwrap_err()
+        .kind(),
+      ErrorKind::Conflict
+    );
   }
 
   /// A zero-hop budget is not a routable reply: the explicit variant

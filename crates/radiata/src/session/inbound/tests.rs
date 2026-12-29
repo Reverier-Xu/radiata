@@ -901,6 +901,54 @@ mod ack_attribution_tests {
   }
 
   #[tokio::test]
+  async fn a_delivered_reply_still_owns_late_failures_from_its_live_session() {
+    use crate::{ErrorKind, RouteState, packet::RouteRecord, routing::insert_route};
+
+    let context = context();
+    let routes = &context.routing.routes;
+    let pending = PendingAdmissions::new(1);
+    let id = trace(42);
+    let mut first = RouteRecord::new(id.clone(), node(2));
+    first.admitted_by = pending.source();
+    first.forward(128);
+    first.update(RouteState::Delivered);
+    insert_route(routes, 1, first).unwrap();
+
+    // The destination can still reject data after our End was queued.
+    let second = insert_route(routes, 1, RouteRecord::new(id.clone(), node(2)));
+    let (notify, mut outcome) = tokio::sync::oneshot::channel();
+    if second.is_ok() {
+      pending
+        .try_reserve_admission(
+          &id,
+          PendingAck::Wait {
+            notify,
+            queued_at: 1,
+          },
+        )
+        .unwrap();
+    }
+    let body = crate::packet::wire::encode_ack(&AckFrame {
+      trace_id: id.clone(),
+      status: AckStatus::Failed,
+      admitted_at_millis: 0,
+    })
+    .unwrap();
+    deliver_ack(&grant(), &context, &pending, body).await;
+    assert!(
+      outcome.try_recv().is_err(),
+      "the first reply's failure reached a new waiter"
+    );
+    assert_eq!(second.unwrap_err().kind(), ErrorKind::Conflict);
+    let table = routes.lock().unwrap();
+    assert_eq!(
+      table[&id].state,
+      RouteState::Failed(ErrorKind::StreamInterrupted)
+    );
+    assert_eq!(table[&id].bytes_forwarded, 128);
+  }
+
+  #[tokio::test]
   async fn late_failure_from_the_admitting_session_overrides_streaming_and_delivered() {
     use crate::{ErrorKind, RouteState, packet::RouteRecord};
 

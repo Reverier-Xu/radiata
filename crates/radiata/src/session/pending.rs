@@ -39,6 +39,12 @@ pub(crate) struct PendingAdmissions {
 pub(crate) struct AdmissionSource(Weak<Mutex<Admissions>>);
 
 impl AdmissionSource {
+  /// A local delivery has no wire acknowledgements, and a session whose
+  /// last owner has gone can no longer report a late failure.
+  pub(crate) fn can_report(&self) -> bool {
+    self.0.strong_count() != 0
+  }
+
   pub(crate) fn matches(&self, acks: &PendingAdmissions) -> bool {
     self.0.ptr_eq(&Arc::downgrade(&acks.entries))
   }
