@@ -21,7 +21,7 @@ use minicbor::{
 };
 
 use super::{
-  CommitState, MetadataStore, PendingCommit,
+  CommitState, MetadataStore,
   receipt::{
     PreparedTransaction, ReceiptIdentity, ReceiptReferenceChange, ReceiptReferenceToken,
     extend_with_receipt_change_operations, internal_namespace, operation_uses_reserved_namespace,
@@ -627,28 +627,8 @@ impl MetadataStore {
     // discovered or replayed.
     let store =
       Self::open_with_state(factory, receipt_retention, clock, CommitState::Ready).await?;
-    let discovered = {
-      let snapshot = store.snapshot().await?;
-      discover_pending(snapshot.as_ref(), purpose).await?
-    };
-    let Some((stored, record)) = discovered else {
-      return Ok((store, None));
-    };
-    let identity = record.recover_identity(&stored)?;
-    tracing::warn!(
-      purpose,
-      transaction = %identity.transaction(),
-      "metadata store opens frozen on a recovered pending journal"
-    );
-    *store.lock_state()? = CommitState::Frozen {
-      pending: PendingCommit {
-        transaction: identity.transaction().clone(),
-        digest: identity.operation_digest().clone(),
-        journal_proven: true,
-      },
-      provider_call_active: false,
-    };
-    Ok((store, Some(identity)))
+    let recovered = store.recover_pending(purpose).await?;
+    Ok((store, recovered))
   }
 
   /// Recovers a pending journal for `purpose` on an already open store.

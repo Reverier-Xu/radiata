@@ -65,10 +65,19 @@ struct PendingCommit {
 #[derive(Debug)]
 enum CommitState {
   Ready,
-  Frozen {
+  Occupied {
     pending: PendingCommit,
-    provider_call_active: bool,
+    phase: CommitPhase,
   },
+}
+
+/// A commit takes the writer slot, but only an indeterminate outcome
+/// freezes admission. Starting reconciliation does not resolve it.
+#[derive(Debug, PartialEq, Eq)]
+enum CommitPhase {
+  Committing,
+  InDoubt,
+  Reconciling,
 }
 
 /// Publish a write and its namespace together. A scan must never claim
@@ -143,12 +152,9 @@ impl Drop for ProviderCall<'_> {
       return;
     }
     if let Ok(mut state) = self.store.state.lock()
-      && let CommitState::Frozen {
-        provider_call_active,
-        ..
-      } = &mut *state
+      && let CommitState::Occupied { phase, .. } = &mut *state
     {
-      *provider_call_active = false;
+      *phase = CommitPhase::InDoubt;
     }
     self.store.ready_notify.notify_waiters();
     tracing::warn!(
@@ -217,13 +223,13 @@ impl MetadataStore {
       factory,
       receipt_retention,
       clock,
-      CommitState::Frozen {
+      CommitState::Occupied {
         pending: PendingCommit {
           transaction,
           digest,
           journal_proven: false,
         },
-        provider_call_active: false,
+        phase: CommitPhase::InDoubt,
       },
     )
     .await
@@ -469,7 +475,7 @@ impl MetadataStore {
   fn reconcile_target(&self) -> Result<Option<PendingCommit>> {
     Ok(match &*self.lock_state()? {
       CommitState::Ready => None,
-      CommitState::Frozen { pending, .. } => Some(pending.clone()),
+      CommitState::Occupied { pending, .. } => Some(pending.clone()),
     })
   }
 
@@ -534,7 +540,7 @@ impl MetadataStore {
 
   /// Enters the commit slot, or waits while the slot is taken.
   ///
-  /// A settled freeze (`Frozen` with no provider call in flight) never
+  /// A settled freeze (`InDoubt`, no provider call in flight) never
   /// clears on its own, so the entry wait would park the whole bound with
   /// no diagnostic: name the pending transaction once per commit attempt
   /// (`settled_warned`), so the field report says which transaction needs
@@ -546,9 +552,9 @@ impl MetadataStore {
   ) -> Result<Option<ProviderCall<'_>>> {
     let mut state = self.lock_state()?;
     if !matches!(*state, CommitState::Ready) {
-      if let CommitState::Frozen {
+      if let CommitState::Occupied {
         pending: frozen,
-        provider_call_active: false,
+        phase: CommitPhase::InDoubt,
       } = &*state
         && !*settled_warned
       {
@@ -561,9 +567,9 @@ impl MetadataStore {
       }
       return Ok(None);
     }
-    *state = CommitState::Frozen {
+    *state = CommitState::Occupied {
       pending: pending.clone(),
-      provider_call_active: true,
+      phase: CommitPhase::Committing,
     };
     drop(state);
     Ok(Some(ProviderCall {
@@ -579,19 +585,16 @@ impl MetadataStore {
     let mut state = self.lock_state()?;
     let pending = match &mut *state {
       CommitState::Ready => return Err(Error::not_ready("metadata storage reconcile")),
-      CommitState::Frozen {
-        pending,
-        provider_call_active,
-      } => {
+      CommitState::Occupied { pending, phase } => {
         // The slot can be reused before a notified waiter runs. Bind to
         // the original identity but take the latest journal proof.
         if pending.transaction != target.transaction || pending.digest != target.digest {
           return Err(Error::not_ready("metadata storage reconcile"));
         }
-        if *provider_call_active {
+        if *phase != CommitPhase::InDoubt {
           return Ok(None);
         }
-        *provider_call_active = true;
+        *phase = CommitPhase::Reconciling;
         pending.clone()
       }
     };
@@ -613,14 +616,10 @@ impl MetadataStore {
 
   fn finish_frozen(&self, call: ProviderCall<'_>) -> Result<()> {
     let mut state = self.lock_state()?;
-    let CommitState::Frozen {
-      provider_call_active,
-      ..
-    } = &mut *state
-    else {
+    let CommitState::Occupied { phase, .. } = &mut *state else {
       return Err(Error::internal("metadata storage commit state"));
     };
-    *provider_call_active = false;
+    *phase = CommitPhase::InDoubt;
     drop(state);
     call.complete();
     self.ready_notify.notify_waiters();
@@ -654,24 +653,24 @@ impl MetadataStore {
           transaction = %identity.transaction(),
           "metadata store frozen on a recovered pending journal"
         );
-        *state = CommitState::Frozen {
+        *state = CommitState::Occupied {
           pending: PendingCommit {
             transaction: identity.transaction().clone(),
             digest: identity.operation_digest().clone(),
             journal_proven: true,
           },
-          provider_call_active: false,
+          phase: CommitPhase::InDoubt,
         };
         Ok(())
       }
-      CommitState::Frozen { pending, .. }
+      CommitState::Occupied { pending, .. }
         if pending.transaction == *identity.transaction()
           && pending.digest == *identity.operation_digest() =>
       {
         pending.journal_proven = true;
         Ok(())
       }
-      CommitState::Frozen { .. } => Err(Error::not_ready("metadata storage journal recovery")),
+      CommitState::Occupied { .. } => Err(Error::not_ready("metadata storage journal recovery")),
     }
   }
 
@@ -745,20 +744,16 @@ impl MetadataStore {
 
   /// Returns a frozen store recovered on journal evidence back to ready.
   ///
-  /// Permit-holding resolvers (see [`Self::resolve_pending_journal`])
-  /// still own the frozen slot when they unfreeze, so the identity
-  /// condition below always holds for them. The declared-uncommitted
-  /// command runs outside the writer permit by design, so its unfreeze
-  /// is conditioned on the slot still holding the exact resolved
-  /// identity: a slot that moved on during the delete await (unfrozen by
-  /// another resolver, or re-purposed by a new in-flight commit) keeps
-  /// its state, because clobbering it would break the
-  /// single-in-flight-commit invariant.
+  /// A journal evidence read does not own a provider slot. It may only
+  /// release the same settled freeze, never an active commit, reconcile
+  /// or operator resolution.
   fn finish_journal_recovery(&self, resolved: &PendingCommit) -> Result<()> {
     let mut state = self.lock_state()?;
     match &*state {
-      CommitState::Frozen { pending, .. }
-        if pending.transaction == resolved.transaction && pending.digest == resolved.digest => {}
+      CommitState::Occupied {
+        pending,
+        phase: CommitPhase::InDoubt,
+      } if pending.transaction == resolved.transaction && pending.digest == resolved.digest => {}
       // The slot moved on while this resolver was reading durable
       // evidence: the resolution outcome is classified from durable
       // evidence either way, so only the state write is skipped.
@@ -786,18 +781,8 @@ impl MetadataStore {
   /// only then unfreezes the store, so a crash at any point leaves the
   /// store either still frozen with its journal or cleanly unfrozen
   /// without one, never half-cleared. A restart after the delete
-  /// reopens ready with no pending journal. The unfreeze is conditioned
-  /// on the slot still holding the exact frozen identity (see
-  /// [`Self::finish_journal_recovery`]): a slot that moved on during the
-  /// delete await keeps its state, and the landed delete still stands.
-  ///
-  /// Writer gate: the frozen slot replaces the writer exclusion here.
-  /// While frozen, every normal commit path refuses at the slot, so this
-  /// direct provider commit is the only durable writer; operator
-  /// commands serialize on the supervisor's control loop, and the slot's
-  /// fate is mutated only under the state mutex through the same finish
-  /// path the normal resolver uses. The delete is re-anchored to the
-  /// still-frozen slot immediately before it commits.
+  /// reopens ready with no pending journal. The declaration claims the
+  /// exact frozen slot for its delete, exclusively with reconciliation.
   ///
   /// Typed rejections that change nothing: a ready store, an in-flight
   /// commit freeze, and a frozen slot matching no durable journal record
@@ -866,23 +851,19 @@ impl MetadataStore {
     )
     .await?;
     drop(snapshot);
-    // The slot must still be the exact frozen journal: nothing else may
-    // unfreeze between the evidence read and the delete, and a flipped
-    // slot means the premise broke while this resolution was reading.
-    let frozen_now = self.lock_frozen_slot()?;
-    if frozen_now.transaction != pending.transaction || frozen_now.digest != pending.digest {
-      return Err(Error::conflict("frozen journal resolution"));
-    }
-    drop(frozen_now);
     let prepared = prepare_internal_transaction(operation, base_revision, delete_operations)?;
-    // The delete bypasses the commit slot's state machine on purpose:
-    // the machine refuses any commit while frozen, and this delete is
-    // the resolution that ends the freeze. The frozen slot itself gates
-    // the writers: every normal commit path refuses while frozen.
-    self
-      .commit_frozen_journal_delete(&purpose, prepared)
-      .await?;
-    self.finish_journal_recovery(&pending)?;
+    // Recheck and claim in one critical section. A check alone would let
+    // a concurrent reconcile start while the provider deletes the journal.
+    let call = match self.begin_reconcile(&pending) {
+      Ok(Some((_, call))) => call,
+      Err(error) if error.kind() != ErrorKind::NotReady => return Err(error),
+      _ => return Err(Error::conflict("frozen journal resolution")),
+    };
+    if let Err(error) = self.commit_frozen_journal_delete(&purpose, prepared).await {
+      self.finish_frozen(call)?;
+      return Err(error);
+    }
+    self.finish_ready(call)?;
     let category = pending::purpose_category(&purpose);
     crate::audit::journal_declared_uncommitted(category);
     tracing::info!(
@@ -986,18 +967,14 @@ impl MetadataStore {
     }
   }
 
-  /// Whether the store is blocked on an indeterminate outcome: frozen and
-  /// no provider call in flight. A frozen state with an active provider
-  /// call is an ordinary in-flight commit that will complete momentarily;
-  /// it is not a block. While blocked, the runtime refuses new
-  /// admission-sensitive operations (credential rotation, reuse, signing,
-  /// and networking) until an authoritative reopen reconciles the exact
-  /// transaction or proves absence.
+  /// Admission-sensitive operations remain blocked from the first unknown
+  /// outcome until authoritative resolution, including while the provider
+  /// is reconciling. Ordinary in-flight writes do not block admission.
   pub(crate) fn is_blocked(&self) -> Result<bool> {
     Ok(matches!(
       *self.lock_state()?,
-      CommitState::Frozen {
-        provider_call_active: false,
+      CommitState::Occupied {
+        phase: CommitPhase::InDoubt | CommitPhase::Reconciling,
         ..
       }
     ))
@@ -1010,15 +987,13 @@ impl MetadataStore {
       .map_err(|_| Error::internal("metadata storage commit state"))
   }
 
-  /// Clones the frozen slot's pending identity while the slot is a
-  /// settled freeze (no provider call in flight); every other state is
-  /// not a resolvable frozen journal.
+  /// Only a settled freeze can be examined for operator resolution.
   fn lock_frozen_slot(&self) -> Result<PendingCommit> {
     let state = self.lock_state()?;
     match &*state {
-      CommitState::Frozen {
+      CommitState::Occupied {
         pending,
-        provider_call_active: false,
+        phase: CommitPhase::InDoubt,
       } => Ok(pending.clone()),
       _ => Err(Error::conflict("frozen journal resolution")),
     }

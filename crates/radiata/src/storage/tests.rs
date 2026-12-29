@@ -18,7 +18,7 @@ use crate::{
   provider::{Storage, StorageFactory, StoreScan, StoreSnapshot},
   resource::{feed::RESOURCE_CHANGE_FEED_NAMESPACE, store::RESOURCE_RECORD_NAMESPACE},
   storage::{
-    CommitState, MetadataStore, PendingCommit,
+    CommitPhase, CommitState, MetadataStore, PendingCommit,
     contract::{ReferenceFactory, helpers},
     families, migration,
     receipt::{PreparedTransaction, prepare_internal_transaction},
@@ -335,6 +335,7 @@ async fn reconcile_waiter_stops_when_commit_succeeds() {
   .await;
   let mut commit = pin::pin!(store.commit(submitted));
   assert!(futures_util::poll!(commit.as_mut()).is_pending());
+  assert!(!store.is_blocked().unwrap(), "ordinary commit in progress");
   let mut waiter = pin::pin!(store.reconcile());
   assert!(futures_util::poll!(waiter.as_mut()).is_pending());
   release.notify_one();
@@ -476,12 +477,19 @@ async fn storage_contract_engine_cancelled_reconcile_preserves_frozen_identity()
   store.commit(submitted).await.unwrap();
 
   let task_store = Arc::clone(&store);
+  assert!(store.is_blocked().unwrap());
   let task = tokio::spawn(async move { task_store.reconcile().await });
   while state.reconcile_calls.load(Ordering::SeqCst) == 0 {
     tokio::task::yield_now().await;
   }
+  assert!(
+    store.is_blocked().unwrap(),
+    "pending reconciliation reopened admission"
+  );
+  assert!(store.snapshot().await.is_ok());
   task.abort();
   assert!(task.await.unwrap_err().is_cancelled());
+  assert!(store.is_blocked().unwrap());
   assert_eq!(
     store.commit(transaction(1)).await.unwrap_err().kind(),
     ErrorKind::NotReady,
@@ -490,6 +498,7 @@ async fn storage_contract_engine_cancelled_reconcile_preserves_frozen_identity()
     store.reconcile().await.unwrap(),
     ReconcileOutcome::Committed(_)
   ));
+  assert!(!store.is_blocked().unwrap());
   assert_eq!(
     state.reconcile_arguments.lock().unwrap().as_slice(),
     &[
@@ -533,10 +542,12 @@ async fn storage_contract_engine_reconcile_retains_or_clears_freeze_exactly() {
     ReconcileOutcome::DigestConflict
   ));
   assert_eq!(store.reconcile().await.unwrap_err().kind(), ErrorKind::Io);
+  assert!(store.is_blocked().unwrap());
   assert!(matches!(
     store.reconcile().await.unwrap(),
     ReconcileOutcome::Aborted
   ));
+  assert!(!store.is_blocked().unwrap());
   assert!(matches!(
     store.commit(transaction(1)).await.unwrap(),
     CommitOutcome::Aborted
@@ -619,9 +630,9 @@ async fn journal_recovery_unfreeze_skips_a_slot_that_moved_on() {
   };
   {
     let mut state = store.lock_state().unwrap();
-    *state = CommitState::Frozen {
+    *state = CommitState::Occupied {
       pending: resolved.clone(),
-      provider_call_active: false,
+      phase: CommitPhase::InDoubt,
     };
   }
   store.finish_journal_recovery(&resolved).unwrap();
@@ -634,16 +645,16 @@ async fn journal_recovery_unfreeze_skips_a_slot_that_moved_on() {
   };
   {
     let mut state = store.lock_state().unwrap();
-    *state = CommitState::Frozen {
+    *state = CommitState::Occupied {
       pending: replaced,
-      provider_call_active: true,
+      phase: CommitPhase::Committing,
     };
   }
   store.finish_journal_recovery(&resolved).unwrap();
   assert!(matches!(
     *store.lock_state().unwrap(),
-    CommitState::Frozen {
-      provider_call_active: true,
+    CommitState::Occupied {
+      phase: CommitPhase::Committing,
       ..
     }
   ));
@@ -819,9 +830,9 @@ async fn settled_freeze_commit_entry_warns_once_and_surfaces_not_ready() {
   };
   {
     let mut slot = store.lock_state().unwrap();
-    *slot = CommitState::Frozen {
+    *slot = CommitState::Occupied {
       pending: settled.clone(),
-      provider_call_active: false,
+      phase: CommitPhase::InDoubt,
     };
   }
   let capture = LogCapture::default();
@@ -834,8 +845,8 @@ async fn settled_freeze_commit_entry_warns_once_and_surfaces_not_ready() {
   assert_eq!(state.commit_calls.load(Ordering::SeqCst), 0);
   assert!(matches!(
     *store.lock_state().unwrap(),
-    CommitState::Frozen {
-      provider_call_active: false,
+    CommitState::Occupied {
+      phase: CommitPhase::InDoubt,
       ..
     }
   ));

@@ -1236,12 +1236,26 @@ async fn identity_records_declared_uncommitted_unknown_delete_classifies_by_jour
   );
   drop(snapshot);
 
+  // While the resolution delete owns the provider call, a competing
+  // reconcile must not start a second classification of the same slot.
+  let store = Arc::new(store);
+  let other = store.clone();
+  let (checked, observed) = tokio::sync::oneshot::channel();
+  fault_factory.push_hook(Box::new(move || {
+    use futures_util::FutureExt;
+    assert!(other.is_blocked().unwrap());
+    checked.send(other.reconcile().now_or_never()).unwrap();
+  }));
   // The retried resolution (the fault script is exhausted) lands the
   // delete with its paired receipt cleanup and unfreezes the store.
   store
     .resolve_frozen_journal_uncommitted(contract_transaction_id(486))
     .await
     .unwrap();
+  assert!(
+    observed.await.unwrap().is_none(),
+    "competing reconcile reached the provider during journal deletion"
+  );
   assert!(!store.is_blocked().unwrap());
   let (_, _, pending_token) = journaled_tokens();
   let internal = internal_namespace().unwrap();
