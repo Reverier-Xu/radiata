@@ -1,7 +1,5 @@
 use std::{collections::BTreeMap, time::SystemTime};
 
-use tokio::task::JoinSet;
-
 use super::{super::supervisor::Supervisor, ObservabilityCounts};
 use crate::{Error, QualifiedTag, Result, storage::pending::pending_transaction_count, time::now};
 
@@ -96,7 +94,7 @@ impl Supervisor {
   /// carries no identity, address, path, selector, body, or credential
   /// material.
   pub(in crate::runtime) async fn observability_snapshot(
-    &mut self, tasks: &JoinSet<()>,
+    &self, packet_tasks: usize,
   ) -> Result<ObservabilitySnapshot> {
     let Some(context) = self.dependencies.context.clone() else {
       return Err(Error::not_ready("observability snapshot"));
@@ -128,7 +126,7 @@ impl Supervisor {
       .lock()
       .map_err(|_| Error::poisoned("connection tasks"))?
       .len();
-    let background_tasks = tasks.len()
+    let background_tasks = packet_tasks
       + connection_tasks
       + self.packet.live_consumers.in_use()
       + usize::from(self.sync_driver.is_some());
@@ -167,8 +165,6 @@ impl Supervisor {
 mod tests {
   use std::sync::Arc;
 
-  use tokio::task::JoinSet;
-
   use super::ObservabilitySnapshot;
   use crate::{
     ErrorKind, NodeConfig, QualifiedTag,
@@ -182,7 +178,7 @@ mod tests {
   #[tokio::test]
   async fn retired_sessions_stop_counting_but_their_queued_frames_count_until_drained() {
     let (factory, config) = reference_and_config();
-    let (mut supervisor, entropy, sessions) = supervisor_over(factory, config).await;
+    let (supervisor, entropy, sessions) = supervisor_over(factory, config).await;
     for peer in [member_id(101), member_id(102)] {
       insert_live_session(&sessions, peer, entropy.as_ref(), DialClass::Caller);
     }
@@ -200,13 +196,12 @@ mod tests {
     let live = QualifiedTag::parse(ObservabilitySnapshot::SESSIONS).unwrap();
     let messages = QualifiedTag::parse(ObservabilitySnapshot::QUEUED_SESSION_MESSAGES).unwrap();
     let queued = QualifiedTag::parse(ObservabilitySnapshot::QUEUED_SESSION_BYTES).unwrap();
-    let tasks = JoinSet::new();
-    let snapshot = supervisor.observability_snapshot(&tasks).await.unwrap();
+    let snapshot = supervisor.observability_snapshot(0).await.unwrap();
     assert_eq!(snapshot.counter(&live), Some(1));
     assert_eq!(snapshot.counter(&messages), Some(1));
     assert_eq!(snapshot.counter(&queued), Some(bytes));
     receiver.recv().await.unwrap();
-    let drained = supervisor.observability_snapshot(&tasks).await.unwrap();
+    let drained = supervisor.observability_snapshot(0).await.unwrap();
     assert_eq!(drained.counter(&messages), Some(0));
     assert_eq!(drained.counter(&queued), Some(0));
   }
@@ -214,11 +209,10 @@ mod tests {
   #[tokio::test]
   async fn background_tasks_count_live_consumers_but_not_unreaped_completions() {
     let (factory, config) = reference_and_config();
-    let (mut supervisor, ..) = supervisor_over(factory, config).await;
+    let (supervisor, ..) = supervisor_over(factory, config).await;
     let tag = QualifiedTag::parse(ObservabilitySnapshot::BACKGROUND_TASKS).unwrap();
-    let tasks = JoinSet::new();
     let baseline = supervisor
-      .observability_snapshot(&tasks)
+      .observability_snapshot(0)
       .await
       .unwrap()
       .counter(&tag)
@@ -238,7 +232,7 @@ mod tests {
       });
     assert_eq!(
       supervisor
-        .observability_snapshot(&tasks)
+        .observability_snapshot(0)
         .await
         .unwrap()
         .counter(&tag),
@@ -248,7 +242,7 @@ mod tests {
     finished.await.unwrap();
     assert_eq!(
       supervisor
-        .observability_snapshot(&tasks)
+        .observability_snapshot(0)
         .await
         .unwrap()
         .counter(&tag),
@@ -264,7 +258,7 @@ mod tests {
     let reference = Arc::new(crate::storage::contract::ReferenceFactory::new(
       crate::storage::contract::required_capabilities(),
     ));
-    let (mut supervisor, _entropy, _sessions) = supervisor_over(
+    let (supervisor, _entropy, _sessions) = supervisor_over(
       reference as Arc<dyn crate::provider::StorageFactory>,
       NodeConfig::new(),
     )
@@ -276,10 +270,7 @@ mod tests {
     })
     .join();
 
-    let error = supervisor
-      .observability_snapshot(&JoinSet::new())
-      .await
-      .unwrap_err();
+    let error = supervisor.observability_snapshot(0).await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Internal);
     assert_eq!(error.context(), "connection tasks");
   }

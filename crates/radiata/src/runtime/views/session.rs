@@ -8,9 +8,7 @@ use crate::{
 
 impl Supervisor {
   /// Pages the node's bound listeners in canonical id order.
-  pub(in crate::runtime) async fn page_listeners(
-    &mut self, page: PageSpec,
-  ) -> Result<ListenerPage> {
+  pub(in crate::runtime) fn page_listeners(&self, page: PageSpec) -> Result<ListenerPage> {
     let entries = self
       .dependencies
       .listeners
@@ -34,7 +32,7 @@ impl Supervisor {
   /// Pages the live authenticated sessions in canonical peer order;
   /// selected features resolve their exact definition digests at query
   /// time.
-  pub(in crate::runtime) async fn page_sessions(&mut self, page: PageSpec) -> Result<SessionPage> {
+  pub(in crate::runtime) fn page_sessions(&self, page: PageSpec) -> Result<SessionPage> {
     let connected = connected_peers(&self.dependencies.sessions)?;
     let entries: Vec<(Vec<u8>, SessionView)> = {
       let sessions = self
@@ -79,7 +77,7 @@ impl Supervisor {
     finish_page(paged, SessionPage::new)
   }
   /// Pages the authenticated sessions as directed topology edges.
-  pub(in crate::runtime) async fn page_topology(&mut self, page: PageSpec) -> Result<TopologyPage> {
+  pub(in crate::runtime) fn page_topology(&self, page: PageSpec) -> Result<TopologyPage> {
     // Build the edge list entirely under the lock (no await inside), so the
     // guard drops before the future completes.
     let context_node = self.context()?.identity().node().clone();

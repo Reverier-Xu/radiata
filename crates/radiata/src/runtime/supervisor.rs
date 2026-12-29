@@ -6,6 +6,7 @@ use std::{
   },
 };
 
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use tokio::{
   runtime::Handle,
   sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
@@ -56,18 +57,10 @@ use crate::{
   trigger::{TRIGGER_FIRE_QUEUE, TriggerState},
 };
 
-/// Depth of the node's control channel, the API verbs' command queue:
-/// every writer is a request/reply call on a node handle
-/// (`RuntimeClient::send_command`, including `shutdown`), each awaiting
-/// its oneshot before returning, and the supervisor's select loop
-/// answers one command inline per iteration. The depth is
-/// therefore the accepted number of concurrently unanswered control
-/// reads before a calling handle's `send_command` parks: no
-/// packet-admission path ever writes a control message and no control
-/// arm admits a packet, so it is independent of
-/// `ADMISSION_CONCURRENCY`. The shutdown path reuses it to pre-size the
-/// queued-reply drain, where it is a true bound: a closed bounded
-/// channel can hold no more queued messages than its capacity.
+/// The control channel backpressures senders at this depth. Separately,
+/// at most this many storage reads run alongside the loop. In-memory
+/// commands and shutdown never wait for a storage slot. Both limits are
+/// independent of packet admission.
 pub(super) const CONTROL_CAPACITY: usize = 32;
 
 /// The leave plane's signal depth: one leave per incarnation, and the
@@ -561,7 +554,7 @@ async fn supervise(
     }
   }
   let terminal = run_control_loop(
-    &mut supervisor,
+    &supervisor,
     &mut lifecycle,
     &mut control,
     &mut packet_rx,
@@ -639,7 +632,7 @@ fn spawn_tick_workers(supervisor: &Supervisor) -> Result<Vec<tokio::task::JoinHa
 /// channel, and closed-channel flags are loop-local because they are this
 /// loop's own state machine, not the supervisor's.
 async fn run_control_loop(
-  supervisor: &mut Supervisor, lifecycle: &mut LifecyclePublisher,
+  supervisor: &Supervisor, lifecycle: &mut LifecyclePublisher,
   control: &mut mpsc::Receiver<Control>, packet_rx: &mut mpsc::Receiver<OutboundRequest>,
   tasks: &mut JoinSet<()>,
 ) -> TerminalPhase {
@@ -669,7 +662,8 @@ async fn run_control_loop(
   // every sender (the manager and the operation planes) is gone, so the
   // arm is disabled.
   let mut leave_signals_open = true;
-  loop {
+  let mut reads = FuturesUnordered::new();
+  let terminal = loop {
     // Fill the packet arm's admission slot without awaiting: a saturated
     // pool leaves the arm disabled, and the bounded packet command
     // channel carries the backpressure.
@@ -681,15 +675,16 @@ async fn run_control_loop(
         let Some(message) = message else {
           // The control channel closed: every handle is gone, so the node
           // tears down with the explicit reason and no reply to answer.
-          return TerminalPhase {
+          break TerminalPhase {
             reason: ShutdownReason::Explicit,
             first_reply: None,
           };
         };
-        if let Some(terminal) = serve_control_command(supervisor, tasks, message).await {
-          return terminal;
+        if let Some(terminal) = serve_control_command(supervisor, tasks.len(), &reads, message) {
+          break terminal;
         }
       }
+      Some(()) = reads.next(), if !reads.is_empty() => {}
       request = packet_rx.recv(), if packets_open && packet_permit.is_some() => {
         let Some(request) = request else {
           // The command channel closed: stop polling the arm (a closed
@@ -718,21 +713,41 @@ async fn run_control_loop(
       finished = tasks.join_next(), if !tasks.is_empty() => reap_packet_task(finished),
       signal = lifecycle.leave.recv(), if leave_signals_open => {
         match signal {
-          Some(signal) => return TerminalPhase { reason: signal.reason(), first_reply: None },
+          Some(signal) => break TerminalPhase { reason: signal.reason(), first_reply: None },
           None => leave_signals_open = false,
         }
       }
     }
-  }
+  };
+  // Dropping pending reads closes their reply channels. Make the reason
+  // visible to the waiting clients before releasing those futures.
+  lifecycle.publish(LifecycleSnapshot::shutting_down());
+  terminal
 }
 
-/// Serves one control command inline, as the loop's contract requires: the
-/// calling handle awaits its oneshot before returning, so every command is
-/// answered before the loop takes its next arm. Returns the terminal phase
-/// only for `Shutdown`; every read verb answers its reply and returns
-/// `None`, leaving the loop serving.
-async fn serve_control_command(
-  supervisor: &mut Supervisor, tasks: &JoinSet<()>, message: Control,
+/// Poll storage reads alongside the control loop. They borrow the supervisor,
+/// never outlive shutdown, and release their slot when the caller cancels.
+/// A saturated store must not prevent receiving shutdown or in-memory reads.
+fn queue_read<'a, T: Send + 'a>(
+  reads: &FuturesUnordered<crate::BoxFuture<'a, ()>>, mut reply: oneshot::Sender<Result<T>>,
+  read: impl Future<Output = Result<T>> + Send + 'a,
+) {
+  if reads.len() >= CONTROL_CAPACITY {
+    let _ = reply.send(Err(Error::overloaded("node control reads")));
+    return;
+  }
+  reads.push(Box::pin(async move {
+    tokio::select! {
+      biased;
+      () = reply.closed() => {},
+      result = read => { let _ = reply.send(result); }
+    }
+  }));
+}
+
+fn serve_control_command<'a>(
+  supervisor: &'a Supervisor, packet_tasks: usize,
+  reads: &FuturesUnordered<crate::BoxFuture<'a, ()>>, message: Control,
 ) -> Option<TerminalPhase> {
   match message {
     Control::Shutdown { reply } => {
@@ -742,63 +757,69 @@ async fn serve_control_command(
       });
     }
     Control::GetLocalNode { reply } => {
-      let result = supervisor.local_node().await;
-      let _ = reply.send(result);
+      let _ = reply.send(supervisor.local_node());
     }
     Control::GetMember { node, reply } => {
-      let result = supervisor.member(node).await;
-      let _ = reply.send(result);
+      queue_read(reads, reply, supervisor.member(node));
     }
     Control::GetRecovery { reply } => {
       let _ = reply.send(Ok(supervisor.recovery_view()));
     }
     Control::GetConnectionDegree { reply } => {
-      let result = supervisor.connection_degree_view().await;
-      let _ = reply.send(result);
+      queue_read(reads, reply, supervisor.connection_degree_view());
     }
     Control::PageMembers { page, reply } => {
-      let result = supervisor.page_members(page).await;
-      let _ = reply.send(result);
+      queue_read(reads, reply, supervisor.page_members(page));
     }
     Control::SelectResources {
       selector,
       page,
       reply,
     } => {
-      let result = supervisor.select_resources(&selector, page).await;
-      let _ = reply.send(result);
+      queue_read(reads, reply, async move {
+        supervisor.select_resources(&selector, page).await
+      });
     }
     Control::GetResource { name, reply } => {
-      let result = supervisor.get_resource(&name).await;
-      let _ = reply.send(result);
+      queue_read(
+        reads,
+        reply,
+        async move { supervisor.get_resource(&name).await },
+      );
     }
     Control::PageResources { page, reply } => {
-      let result = supervisor.page_resources(page).await;
-      let _ = reply.send(result);
+      queue_read(reads, reply, supervisor.page_resources(page));
     }
     Control::WatchResources { options, reply } => {
-      let result = supervisor.watch_resources(options).await;
-      let _ = reply.send(result);
+      // Resuming at a known cursor needs no storage read.
+      if let Some(cursor) = options.resume() {
+        let _ = reply.send(
+          supervisor
+            .context()
+            .map(|context| crate::ResourceWatch::at(context.store_handle(), options, cursor)),
+        );
+      } else {
+        queue_read(reads, reply, supervisor.watch_resources(options));
+      }
     }
     Control::PageListeners { page, reply } => {
-      let result = supervisor.page_listeners(page).await;
-      let _ = reply.send(result);
+      let _ = reply.send(supervisor.page_listeners(page));
     }
     Control::PageSessions { page, reply } => {
-      let result = supervisor.page_sessions(page).await;
-      let _ = reply.send(result);
+      let _ = reply.send(supervisor.page_sessions(page));
     }
     Control::PageTopology { page, reply } => {
-      let result = supervisor.page_topology(page).await;
-      let _ = reply.send(result);
+      let _ = reply.send(supervisor.page_topology(page));
     }
     Control::PageTrust { page, reply } => {
-      let result = supervisor.page_trust(page).await;
-      let _ = reply.send(result);
+      queue_read(reads, reply, supervisor.page_trust(page));
     }
     Control::Observability { reply } => {
-      let result = supervisor.observability_snapshot(tasks).await;
-      let _ = reply.send(result);
+      queue_read(
+        reads,
+        reply,
+        supervisor.observability_snapshot(packet_tasks),
+      );
     }
   }
   None
@@ -835,8 +856,7 @@ fn admit_packet(
     match admission.admit(&context, &packet, request).await {
       // The recorded route returns to the loop, which owns the pump
       // `JoinSet` and spawns `run_outbound`. The handoff wait is bounded:
-      // the loop can be busy serving a control command inline for longer
-      // than a scheduling window, and this task holds its admission
+      // this task holds its admission
       // permit across the send, so an unbounded wait would wedge the
       // whole admission pool behind one stalled loop. Reserving a permit
       // first keeps the handoff owned here until it is actually sent, so
@@ -1775,6 +1795,51 @@ mod admission_loop_tests {
   const SHUTDOWN_BOX: Duration = Duration::from_secs(10);
   /// The tag the fixture config selects and the pending policy owns.
   const PENDING_POLICY: &str = "example.com/policies/pending-admission";
+
+  #[tokio::test]
+  async fn saturated_control_reads_release_capacity_on_caller_cancellation() {
+    use futures_util::{StreamExt, stream::FuturesUnordered};
+
+    let (factory, config) = test_support::reference_and_config();
+    let (supervisor, ..) = test_support::supervisor_over(factory, config).await;
+    let mut reads = FuturesUnordered::new();
+    let mut clients = Vec::new();
+    for _ in 0..CONTROL_CAPACITY {
+      let (reply, client) = oneshot::channel::<Result<()>>();
+      super::queue_read(&reads, reply, std::future::pending());
+      clients.push(client);
+    }
+    assert!(futures_util::poll!(reads.next()).is_pending());
+    let subscribe = |options| {
+      let (reply, response) = oneshot::channel();
+      assert!(
+        super::serve_control_command(
+          &supervisor,
+          0,
+          &reads,
+          Control::WatchResources { options, reply }
+        )
+        .is_none()
+      );
+      response
+    };
+    let resumed = subscribe(crate::ResourceWatchOptions::new().from(3));
+    assert!(resumed.await.unwrap().is_ok());
+    let at_head = subscribe(crate::ResourceWatchOptions::new());
+    assert_eq!(
+      at_head.await.unwrap().unwrap_err().kind(),
+      crate::ErrorKind::Overloaded
+    );
+    drop(clients.pop().unwrap());
+    tokio::time::timeout(PROBE_BOX, reads.next())
+      .await
+      .unwrap()
+      .unwrap();
+    let (reply, response) = oneshot::channel();
+    super::queue_read(&reads, reply, std::future::ready(Ok(())));
+    reads.next().await.unwrap();
+    response.await.unwrap().unwrap();
+  }
 
   /// A next-hop policy that never resolves: exactly the caller-supplied
   /// policy an admission must be able to await off the control loop.

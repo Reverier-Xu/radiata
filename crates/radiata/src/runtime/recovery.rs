@@ -864,6 +864,49 @@ mod tests {
     }
   }
 
+  #[tokio::test]
+  async fn a_stalled_control_read_does_not_block_recovery_status_or_shutdown() {
+    use crate::runtime::Control;
+
+    let gate = Arc::new(SnapshotGate {
+      hold: false.into(),
+      entered: 0.into(),
+      entries: watch::channel(0).0,
+    });
+    let factory = Arc::new(GatedFactory {
+      inner: crate::identity::testing::fresh_reference().1,
+      gate: gate.clone(),
+    });
+    let (client, ..) = supervised_runtime(factory, NodeConfig::new()).await;
+    let mut entries = gate.entries.subscribe();
+    gate.hold.store(true, Ordering::Relaxed);
+    let read = client.send_command(|reply| Control::GetResource {
+      name: crate::ResourceName::parse("example.org/resources/slow").unwrap(),
+      reply,
+    });
+    tokio::pin!(read);
+    let guard = std::time::Duration::from_secs(3);
+    tokio::select! {
+      result = &mut read => panic!("read was not gated: {result:?}"),
+      result = tokio::time::timeout(guard, entries.changed()) => result.unwrap().unwrap(),
+    }
+    tokio::time::timeout(
+      guard,
+      client.send_command(|reply| Control::GetRecovery { reply }),
+    )
+    .await
+    .expect("a snapshot must not block the recovery view")
+    .unwrap();
+    tokio::time::timeout(guard, client.shutdown())
+      .await
+      .expect("shutdown must cancel control reads")
+      .unwrap();
+    assert_eq!(
+      read.await.unwrap_err().kind(),
+      crate::ErrorKind::ShuttingDown
+    );
+  }
+
   /// Boundedness of the derived recovery tick:
   /// while one tick's storage IO never resolves, NO further tick work
   /// piles up behind it: after two more schedule deadlines fire, exactly
@@ -1090,7 +1133,7 @@ mod tests {
   /// shutdown path drains, so the test observes exactly the handles
   /// `into_dependencies` aborts and `finish_shutdown` awaits.
   async fn supervised_runtime(
-    reference: Arc<crate::storage::contract::ReferenceFactory>, config: NodeConfig,
+    reference: Arc<dyn StorageFactory>, config: NodeConfig,
   ) -> (
     crate::runtime::RuntimeClient,
     Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
@@ -1130,7 +1173,7 @@ mod tests {
       .unwrap();
     let client = crate::runtime::spawn_runtime(
       crate::runtime::RuntimeDependencies {
-        storage_factory: reference as Arc<dyn crate::provider::StorageFactory>,
+        storage_factory: reference,
         context: None,
         keys: Some(keys.as_provider()),
         config,

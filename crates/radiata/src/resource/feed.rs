@@ -408,13 +408,17 @@ impl ResourceWatch {
         read_head(snapshot.as_ref()).await?
       }
     };
-    Ok(Self {
+    Ok(Self::at(store, options, cursor))
+  }
+
+  pub(crate) fn at(store: Arc<MetadataStore>, options: ResourceWatchOptions, cursor: u64) -> Self {
+    Self {
       store,
       predicate: options.predicate,
       cursor,
       scan_cursor: cursor,
       buffered: VecDeque::new(),
-    })
+    }
   }
 
   /// The next committed change, in feed-version order.

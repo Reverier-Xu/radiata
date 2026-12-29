@@ -601,8 +601,10 @@ impl NodeHandle {
   /// [`crate::ResourceFeedError::Reset`] and re-lists from the reported
   /// head; a slow consumer never blocks a resource write.
   ///
-  /// The only failure is the command channel's own (a stopped node); feed
-  /// read failures surface from [`crate::ResourceWatch::next`]. The watch
+  /// A stopped node rejects subscriptions. Starting at the current head
+  /// also requires a storage read, which can fail or return `Overloaded`.
+  /// An explicit resume version avoids that read. Subsequent feed errors
+  /// surface from [`crate::ResourceWatch::next`]. The watch
   /// holds the store open, so drop it before reopening the same storage.
   pub async fn watch_resources(&self, from: Option<u64>) -> Result<ResourceWatch> {
     let options = match from {
@@ -620,7 +622,7 @@ impl NodeHandle {
   /// consumer processed is the exact resume point, and a filtered
   /// consumer resuming from it observes every later matching change.
   ///
-  /// The only failure is the command channel's own (a stopped node).
+  /// Startup errors are the same as for [`NodeHandle::watch_resources`].
   pub async fn watch_resources_with(&self, options: ResourceWatchOptions) -> Result<ResourceWatch> {
     self
       .runtime

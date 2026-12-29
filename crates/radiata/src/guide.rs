@@ -232,6 +232,12 @@
 //! # }
 //! ```
 //!
+//! Storage-backed queries through a node handle can complete out of order.
+//! At most 32 such reads are in flight per node. Further reads can return
+//! [`ErrorKind::Overloaded`](crate::ErrorKind::Overloaded). Cancelling a
+//! query releases its slot without waiting for the provider to finish.
+//! In-memory status queries and shutdown do not require a read slot.
+//!
 //! # 3. How state converges: the reconciliation contract
 //!
 //! Membership descriptors, issuer trust bindings, resource rows, and

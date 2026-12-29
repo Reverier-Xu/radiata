@@ -28,7 +28,7 @@ impl Supervisor {
   /// the session table. The removal status comes from the same memoized
   /// departed set the member page annotates with, so the exact lookup and
   /// the page agree.
-  pub(in crate::runtime) async fn member(&mut self, node: NodeId) -> Result<Option<MemberView>> {
+  pub(in crate::runtime) async fn member(&self, node: NodeId) -> Result<Option<MemberView>> {
     self.kick_self_descriptor();
     let connected = connected_peers(&self.dependencies.sessions)?.contains(&node);
     // The checkpoint can remove both records atomically. Never combine a
@@ -49,7 +49,7 @@ impl Supervisor {
   }
   /// Pages the signed descriptors, annotating connectivity from the
   /// session table.
-  pub(in crate::runtime) async fn page_members(&mut self, page: PageSpec) -> Result<MemberPage> {
+  pub(in crate::runtime) async fn page_members(&self, page: PageSpec) -> Result<MemberPage> {
     self.kick_self_descriptor();
     // Snapshot the connected set under the lock, then release it before
     // any await so the supervisor future stays `Send`.
@@ -96,7 +96,7 @@ mod connectivity_tests {
   #[tokio::test]
   async fn a_dead_session_entry_is_not_reported_connected() {
     let (reference, config) = reference_and_config();
-    let (mut supervisor, entropy, sessions) = supervisor_over(
+    let (supervisor, entropy, sessions) = supervisor_over(
       Arc::clone(&reference) as Arc<dyn crate::provider::StorageFactory>,
       config,
     )
