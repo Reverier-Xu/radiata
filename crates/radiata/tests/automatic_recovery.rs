@@ -6,9 +6,9 @@ use std::{sync::Arc, time::Duration};
 use futures_util::StreamExt;
 use radiata::{
   BoxFuture, Endpoint, ErrorKind, ExtensionRegistry, FeatureTag, IncomingStream, LabelValue,
-  MemberStatus, NodeBuilder, NodeHandle, NodeId, PacketConsumer, ProtocolDefinition, ProtocolTag,
-  ResourceLabels, ResourceName, ResourceUri, ResourceWrite, Result, StreamMetadata, StreamPolicy,
-  StreamTarget,
+  MemberStatus, NodeBuilder, NodeHandle, NodeId, PacketConsumer, PageSpec, ProtocolDefinition,
+  ProtocolTag, ResourceLabels, ResourceName, ResourceUri, ResourceWrite, Result, StreamMetadata,
+  StreamPolicy, StreamTarget,
 };
 use tokio::{sync::mpsc, time::timeout};
 
@@ -170,9 +170,23 @@ async fn exercise_recovery() {
 
   entry.shutdown().await.unwrap();
   entry.wait_for_shutdown().await.unwrap();
+  // Idle also reports disconnected, including before the first recovery
+  // tick. A send racing the old session's teardown can be interrupted;
+  // only an empty session table and active recovery prove isolation here.
+  let isolated = async |leaf: &NodeHandle| {
+    let recovery = leaf.recovery().await.unwrap();
+    !recovery.is_connected()
+      && recovery.next_attempt_at().is_some()
+      && leaf
+        .sessions()
+        .list(PageSpec::first(1).unwrap())
+        .await
+        .unwrap()
+        .items()
+        .is_empty()
+  };
   wait_for("both leaves isolated", async || {
-    !source.recovery().await.unwrap().is_connected()
-      && !target.recovery().await.unwrap().is_connected()
+    isolated(&source).await && isolated(&target).await
   })
   .await;
   timeout(Duration::from_secs(10), async {
