@@ -666,6 +666,25 @@ struct LogCapture {
   buffer: Arc<Mutex<Vec<u8>>>,
 }
 
+impl LogCapture {
+  fn subscribe(
+    &self, level: tracing::Level,
+  ) -> (tracing::subscriber::DefaultGuard, tracing::Dispatch) {
+    // Other tests can register the same callsites on threads without a
+    // subscriber. Keep both interests registered so their silence cannot
+    // be cached as the only filter for these events.
+    let silent = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let capture = tracing::subscriber::set_default(
+      tracing_subscriber::fmt()
+        .with_max_level(level)
+        .with_ansi(false)
+        .with_writer(self.clone())
+        .finish(),
+    );
+    (capture, silent)
+  }
+}
+
 impl io::Write for LogCapture {
   fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
     self
@@ -759,13 +778,7 @@ async fn legacy_key_deletion_journal_recovers_without_exposing_the_handle() {
     .unwrap();
   drop(snapshot);
   let capture = LogCapture::default();
-  let _guard = tracing::subscriber::set_default(
-    tracing_subscriber::fmt()
-      .with_max_level(tracing::Level::DEBUG)
-      .with_ansi(false)
-      .with_writer(capture.clone())
-      .finish(),
-  );
+  let _guard = capture.subscribe(tracing::Level::DEBUG);
   let calls = keys.all_calls();
   let permit = store.write_permit().await.unwrap();
   delete_unreferenced_key(
@@ -796,7 +809,7 @@ async fn legacy_key_deletion_journal_recovers_without_exposing_the_handle() {
 /// surfaces `NotReady`. The diagnostic names the pending transaction
 /// exactly once per commit attempt, so the field report says which
 /// transaction needs the reconcile.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn settled_freeze_commit_entry_warns_once_and_surfaces_not_ready() {
   let (store, state) = scripted(vec![], vec![]).await;
   let settled = PendingCommit {
@@ -812,16 +825,12 @@ async fn settled_freeze_commit_entry_warns_once_and_surfaces_not_ready() {
     };
   }
   let capture = LogCapture::default();
-  let _guard = tracing::subscriber::set_default(
-    tracing_subscriber::fmt()
-      .with_env_filter(tracing_subscriber::EnvFilter::new("radiata=warn"))
-      .with_ansi(false)
-      .with_writer(capture.clone())
-      .finish(),
-  );
+  let _guard = capture.subscribe(tracing::Level::WARN);
 
+  let started = tokio::time::Instant::now();
   let error = store.commit(transaction(1)).await.unwrap_err();
   assert_eq!(error.kind(), ErrorKind::NotReady);
+  assert!(started.elapsed() >= super::ENTRY_WAIT_BOUND);
   assert_eq!(state.commit_calls.load(Ordering::SeqCst), 0);
   assert!(matches!(
     *store.lock_state().unwrap(),
