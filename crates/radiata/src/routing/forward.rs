@@ -77,7 +77,7 @@ pub(crate) enum PendingAck {
 /// remainder; a failed subtree costs one re-dispatch here.
 #[derive(Clone)]
 pub(crate) struct RetryState {
-  /// Queueing and all branch attempts share the original hop budget.
+  /// Planning, queueing and all branch attempts share the original hop budget.
   pub(crate) started: tokio::time::Instant,
   pub(crate) open: OpenFrame,
   pub(crate) context: RouteContext,
@@ -247,6 +247,7 @@ pub(crate) async fn open(
       return true;
     }
   }
+  let started = tokio::time::Instant::now();
   let Ok(peers) = alive_peers(sessions) else {
     fail_upstream(upstream, &open.trace_id);
     return true;
@@ -266,7 +267,7 @@ pub(crate) async fn open(
   // fallback, and the alternative branch of a re-dispatch. A carried path
   // is followed without consulting any policy.
   let planned = if envelope.path().is_empty() {
-    plan_path(
+    let plan = plan_path(
       registry,
       route_policy,
       &open.trace_id,
@@ -274,9 +275,19 @@ pub(crate) async fn open(
       local,
       &candidates,
       envelope.remaining_hops(),
-    )
-    .await
-    .map(|mut path| {
+    );
+    // The session reader awaits this policy inline. A timeout is not
+    // evidence of an empty branch and must not trigger another attempt.
+    let remaining = relay_hop_deadline.saturating_sub(started.elapsed());
+    let result = match tokio::time::timeout(remaining, plan).await {
+      // Tokio polls the plan first when both it and the timer are ready.
+      Ok(result) if started.elapsed() < relay_hop_deadline => result,
+      _ => {
+        fail_upstream(upstream, &open.trace_id);
+        return true;
+      }
+    };
+    result.map(|mut path| {
       // A learned suffix is evidence for this choice, not a constraint
       // on the next relay, whose live neighbours may have changed.
       if explore {
@@ -299,6 +310,7 @@ pub(crate) async fn open(
         forwarding,
         forwarding_capacity,
         if explore { &candidates } else { &[] },
+        started,
         relay_hop_deadline,
       )
       .await;
@@ -556,9 +568,9 @@ fn registration_rejection(
 async fn relay_open(
   context: &RouteContext, next_hop: &NodeId, source: &SessionIdentity, open: &OpenFrame,
   upstream: &BoundedSender, sessions: &SessionTable, forwarding: &ForwardingTable,
-  forwarding_capacity: usize, candidates: &[NodeId], relay_hop_deadline: Duration,
+  forwarding_capacity: usize, candidates: &[NodeId], started: tokio::time::Instant,
+  relay_hop_deadline: Duration,
 ) {
-  let started = tokio::time::Instant::now();
   info!(target: TARGET, trace_id = %open.trace_id, node = %context.current(), role = "relay", %next_hop,
     stage = "selected", attempt = %next_hop, reason = if open.route.as_ref().is_some_and(|route| !route.path.is_empty()) { "carried" } else { "planned" },
     ?candidates, "relay leg selected");
@@ -2386,6 +2398,7 @@ mod retry_tests {
       &table,
       1,
       &candidates,
+      started,
       Duration::from_secs(5),
     ));
     assert!(dispatch.as_mut().now_or_never().is_none());
@@ -2442,6 +2455,7 @@ mod retry_tests {
         &table,
         capacity,
         &[],
+        tokio::time::Instant::now(),
         Duration::from_secs(5),
       ));
       assert!(parked.as_mut().now_or_never().is_none());
@@ -2558,6 +2572,7 @@ mod retry_tests {
       &forwarding,
       1,
       &[node(8)],
+      started,
       budget,
     )
     .await;
@@ -2894,5 +2909,99 @@ mod retry_tests {
       &live_acks,
       &trace(98)
     ));
+  }
+
+  async fn check_planning_budget(delay: Duration, path: Option<Vec<crate::NodeId>>) {
+    #[derive(Debug)]
+    struct SlowPolicy(Duration, Option<Vec<crate::NodeId>>);
+
+    impl crate::RouteNextHop for SlowPolicy {
+      fn plan<'a>(
+        &'a self, _: crate::NextHopView<'a>,
+      ) -> crate::BoxFuture<'a, crate::Result<Option<Vec<crate::NodeId>>>> {
+        Box::pin(async move {
+          tokio::time::sleep(self.0).await;
+          Ok(self.1.clone())
+        })
+      }
+    }
+
+    let tag = crate::QualifiedTag::parse("example.com/route-policies/slow").unwrap();
+    let mut registry = super::RoutingRegistry::new();
+    registry
+      .register_next_hop(tag.clone(), Arc::new(SlowPolicy(delay, path)))
+      .unwrap();
+    let sessions = SessionTable::default();
+    let (entry, mut writer) = test_entry(entropy().as_ref());
+    let pending = entry.pending_acks.clone();
+    sessions.lock().unwrap().insert(node(7), entry);
+    let table = new_table();
+    let (upstream, mut replies) = test_queue(8, usize::MAX);
+    let source = identity(1, 1);
+    let open = super::OpenFrame {
+      trace_id: trace(99),
+      source: node(1),
+      destination: node(9),
+      protocol: crate::ProtocolTag::parse("radiata.woooo.tech/protocols/test-echo").unwrap(),
+      metadata: crate::StreamMetadata::new(),
+      route: Some(crate::routing::HopState {
+        current: node(1),
+        visited: Vec::new(),
+        remaining_hops: 8,
+        path: Vec::new(),
+      }),
+    };
+    let budget = Duration::from_secs(5);
+    let started = tokio::time::Instant::now();
+    assert!(
+      super::open(
+        &node(2),
+        source.peer(),
+        &source,
+        open,
+        &upstream,
+        &sessions,
+        &table,
+        &registry,
+        &tag,
+        1,
+        budget,
+      )
+      .await
+    );
+    if delay < budget {
+      let frame = writer.recv().now_or_never().flatten().unwrap();
+      assert_eq!(frame.kind, super::PacketKind::Open);
+      assert!(pending.holds_relay(&trace(99)));
+    } else {
+      assert!(writer.recv().now_or_never().is_none());
+    }
+    let failure = replies.recv().await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+      (budget..Duration::from_millis(5100)).contains(&elapsed),
+      "{elapsed:?}"
+    );
+    let ack = super::wire::decode_ack(&failure.body, crate::protocol::CONTROL_CBOR_LIMITS).unwrap();
+    assert_eq!(ack.status, super::AckStatus::Failed);
+    assert_eq!(ack.trace_id, trace(99));
+    assert!(!super::contains(&table, &trace(99)));
+    assert!(pending.is_empty());
+    assert!(replies.recv().now_or_never().is_none());
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn open_planning_expires_before_publishing_a_late_plan() {
+    check_planning_budget(Duration::from_secs(30), Some(vec![node(7)])).await;
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn an_empty_plan_at_the_deadline_is_not_a_retryable_no_branch() {
+    check_planning_budget(Duration::from_secs(5), None).await;
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn open_planning_leaves_only_the_remaining_budget_for_admission() {
+    check_planning_budget(Duration::from_secs(3), Some(vec![node(7)])).await;
   }
 }
