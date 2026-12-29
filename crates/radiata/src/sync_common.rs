@@ -217,6 +217,7 @@ fn outbound_request(
 ) {
   let (ack_notify, ack_rx) = tokio::sync::oneshot::channel();
   let request = OutboundRequest {
+    replyable: false,
     trace_id,
     target: StreamTarget::Exact(peer.clone()),
     routing_policy: RoutingPolicy::DIRECT,

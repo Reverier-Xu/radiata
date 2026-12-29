@@ -8,10 +8,9 @@
 //! The registry publishes six authentication handshake kinds: positions
 //! one through five are the strict lockstep authentication exchange, and
 //! position six is the join-only post-authentication admission grant
-//! delivery. The four packet-stream kinds carry the opaque packet data
-//! plane over an established authenticated session: open (trace,
-//! endpoints, protocol tag, metadata), ordered chunks, end, and the
-//! current-process admission acknowledgement.
+//! delivery. The packet-stream kinds carry ordinary or request opens,
+//! ordered chunks, end, current-process admission acknowledgements, and
+//! topology updates over an established authenticated session.
 
 /// The deterministic-CBOR base schema ID.
 pub(crate) const BASE_SCHEMA_ID: u16 = 0x0001;
@@ -130,17 +129,21 @@ pub(crate) enum PacketKind {
   /// Current-process admission acknowledgement (or typed rejection) for an
   /// open stream. Never a durable-retention claim.
   Ack,
+  /// Uses the exact [`Self::Open`] body but requests a return stream.
+  /// Only valid on sessions that negotiated `return-stream`.
+  RequestOpen,
   /// Best-effort adjacency update on a link-state capable session.
   Topology,
 }
 
 impl PacketKind {
   /// Every published packet-stream kind, in wire order.
-  pub(crate) const ALL: [Self; 5] = [
+  pub(crate) const ALL: [Self; 6] = [
     Self::Open,
     Self::Chunk,
     Self::End,
     Self::Ack,
+    Self::RequestOpen,
     Self::Topology,
   ];
 
@@ -151,6 +154,7 @@ impl PacketKind {
       Self::Chunk => 0x0011,
       Self::End => 0x0012,
       Self::Ack => 0x0013,
+      Self::RequestOpen => 0x0014,
       Self::Topology => 0x0020,
     }
   }
@@ -221,6 +225,12 @@ mod tests {
 
   #[test]
   fn tls_transport_wire_packet_kinds_are_resolvable_and_declared() {
+    assert_eq!(PacketKind::Open.kind_id(), 0x0010);
+    assert_eq!(PacketKind::RequestOpen.kind_id(), 0x0014);
+    assert_eq!(
+      PacketKind::ALL.map(PacketKind::kind_id),
+      [0x0010, 0x0011, 0x0012, 0x0013, 0x0014, 0x0020]
+    );
     for kind in PacketKind::ALL {
       let kind_id = kind.kind_id();
       assert_eq!(lookup_packet(BASE_SCHEMA_ID, kind_id), Some(kind));
@@ -238,7 +248,7 @@ mod tests {
         "collision: {packet:?}"
       );
     }
-    for kind_id in [0x0000, 0x0007, 0x000F, 0x0014, 0x00FF, 0xFFFF] {
+    for kind_id in [0x0000, 0x0007, 0x000F, 0x0015, 0x00FF, 0xFFFF] {
       assert_eq!(lookup_packet(BASE_SCHEMA_ID, kind_id), None);
       assert!(
         !is_declared(BASE_SCHEMA_ID, kind_id),

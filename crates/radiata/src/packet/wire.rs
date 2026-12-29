@@ -1,7 +1,8 @@
 //! Packet-stream wire frames under base schema `0x0001`.
 //!
 //! Four deterministic-CBOR bodies ride the closed kind registry's packet
-//! kinds (`0x0010..=0x0013`): open carries the trace ID, both
+//! kinds (`0x0010..=0x0014`): Open and negotiated RequestOpen share
+//! an identical body carrying the trace ID, both
 //! session-authenticated endpoints, the protocol tag, and the bounded
 //! canonical metadata map; chunk carries an ordered sequence number and up
 //! to [`MAX_CHUNK_BYTES`] payload bytes; end terminates a stream; ack
@@ -87,9 +88,17 @@ impl AckStatus {
   }
 }
 
+pub(crate) fn returns_negotiated(features: &[crate::FeatureTag]) -> bool {
+  features
+    .iter()
+    .any(|feature| feature.as_str() == crate::protocol::feature::RETURN_STREAM)
+}
+
 /// A decoded packet-open frame.
 #[derive(Clone, Debug)]
 pub(crate) struct OpenFrame {
+  /// Carried by the negotiated frame kind, not the application metadata.
+  pub(crate) replyable: bool,
   pub(crate) trace_id: TraceId,
   pub(crate) source: NodeId,
   pub(crate) destination: NodeId,
@@ -302,6 +311,8 @@ fn open_from_wire(wire: OpenWire) -> Result<OpenFrame> {
     None => None,
   };
   Ok(OpenFrame {
+    // The body alone cannot grant the right to reuse a trace.
+    replyable: false,
     trace_id: wire.trace_id.parse()?,
     source: wire.source.parse()?,
     destination,
@@ -428,6 +439,7 @@ mod tests {
       )
       .unwrap();
     OpenFrame {
+      replyable: false,
       trace_id,
       source,
       destination,
@@ -657,6 +669,7 @@ mod route_tests {
   fn routed_open_frame_round_trips_canonically() {
     let (trace_id, source, destination, holder) = ids();
     let frame = OpenFrame {
+      replyable: false,
       trace_id,
       source: source.clone(),
       destination: destination.clone(),
@@ -690,6 +703,7 @@ mod route_tests {
   fn direct_open_frame_decodes_without_route_state() {
     let (trace_id, source, destination, _) = ids();
     let frame = OpenFrame {
+      replyable: false,
       trace_id,
       source: source.clone(),
       destination: destination.clone(),
@@ -743,6 +757,7 @@ mod route_tests {
 
     // Truncation and padding stay rejected on routed frames too.
     let frame = OpenFrame {
+      replyable: false,
       trace_id,
       source,
       destination,

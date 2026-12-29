@@ -189,12 +189,13 @@ mod tests {
     super::{
       feature::{
         AUTH_SIGNATURE_SESSION, DATA_MESSAGES, DIRECT_REQUEST, FeatureRegistry, LINK_STATE,
-        ROUTED_DELIVERY, SESSION_CORE, builtin_definitions,
+        RETURN_STREAM, ROUTED_DELIVERY, SESSION_CORE, builtin_definitions,
       },
       offer::{
         fixtures::{self, initiator_offer, responder_offer},
         node_offer,
       },
+      signature::body_digest,
     },
     *,
   };
@@ -235,6 +236,7 @@ mod tests {
         DATA_MESSAGES,
         DIRECT_REQUEST,
         LINK_STATE,
+        RETURN_STREAM,
         ROUTED_DELIVERY,
         SESSION_CORE,
       ]
@@ -260,6 +262,53 @@ mod tests {
     registry: &FeatureRegistry, local: &FeatureOffer, remote: &FeatureOffer,
   ) -> Selection {
     select(registry, local, remote, local.required(), remote.required()).unwrap()
+  }
+
+  #[test]
+  fn return_stream_preserves_the_prior_selection_in_both_roles() {
+    let registry = FeatureRegistry::builtin().unwrap();
+    let mut prior_definitions = builtin_definitions().unwrap();
+    prior_definitions.retain(|definition| definition.tag().as_str() != RETURN_STREAM);
+    let prior_registry = FeatureRegistry::build(prior_definitions).unwrap();
+    let current = node_offer(&registry, &BTreeSet::new()).unwrap();
+    let prior = node_offer(&prior_registry, &BTreeSet::new()).unwrap();
+    // Pin all six prior definition digests and the required set independently
+    // of the current registry, which supplies both offers in this test.
+    assert_eq!(
+      crate::hex::encode(body_digest(&prior.encode().unwrap()).as_bytes()),
+      "7fdf089a9d2baed12e4960a56f422181f90df5904cad5d6559f55a2fc4fe07e1"
+    );
+    assert_eq!(current.required(), prior.required());
+
+    let local = select_pair(&registry, &current, &prior);
+    let remote = select_pair(&prior_registry, &prior, &current);
+    assert_eq!(local, remote);
+    assert_eq!(
+      local
+        .features()
+        .iter()
+        .map(FeatureTag::as_str)
+        .collect::<Vec<_>>(),
+      [
+        AUTH_SIGNATURE_SESSION,
+        DATA_MESSAGES,
+        DIRECT_REQUEST,
+        LINK_STATE,
+        ROUTED_DELIVERY,
+        SESSION_CORE,
+      ]
+    );
+  }
+
+  #[test]
+  fn return_stream_is_pruned_without_data_messages() {
+    let registry = FeatureRegistry::builtin().unwrap();
+    let current = node_offer(&registry, &BTreeSet::new()).unwrap();
+    let mut supported = current.supported().to_vec();
+    supported.retain(|(tag, _)| tag.as_str() != DATA_MESSAGES);
+    let partial = FeatureOffer::new(supported, current.required().to_vec()).unwrap();
+    let selection = select_pair(&registry, &current, &partial);
+    assert_eq!(selection.features(), current.required());
   }
 
   #[test]

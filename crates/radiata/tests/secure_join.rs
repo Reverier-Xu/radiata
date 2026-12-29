@@ -780,11 +780,24 @@ impl radiata::PacketConsumer for RecordingConsumer {
   }
 }
 
-/// A consumer that derives a caller-owned return packet (endpoint swap,
-/// trace-id reuse) and sends it back to the authenticated source.
+/// Hand both drained streams to the test so it checks derivation itself.
 #[derive(Debug, Default)]
 struct ReplyConsumer {
-  pings: StdMutex<Vec<(String, Vec<u8>)>>,
+  packets: StdMutex<Vec<(IncomingStream, Vec<u8>)>>,
+}
+
+impl ReplyConsumer {
+  async fn take_one(&self) -> (IncomingStream, Vec<u8>) {
+    wait_for(
+      || !self.packets.lock().unwrap().is_empty(),
+      Duration::from_secs(10),
+      "one ordered packet must arrive",
+    )
+    .await;
+    let mut packets = self.packets.lock().unwrap();
+    assert_eq!(packets.len(), 1, "one ordered packet must arrive");
+    packets.pop().unwrap()
+  }
 }
 
 impl radiata::PacketConsumer for ReplyConsumer {
@@ -798,20 +811,7 @@ impl radiata::PacketConsumer for ReplyConsumer {
       {
         body.extend_from_slice(&chunk);
       }
-      let trace = packet.trace_id().clone();
-      self.pings.lock().unwrap().push((trace.to_string(), body));
-      let reply = packet
-        .derive_return_stream(
-          ProtocolTag::parse("example.org/protocols/test-echo").unwrap(),
-          StreamMetadata::new(),
-        )
-        .unwrap();
-      assert_eq!(
-        reply.trace_id(),
-        &trace,
-        "derived reply reuses the trace id"
-      );
-      reply.send_sync(VecBody::new(vec![b"reply"])).await?;
+      self.packets.lock().unwrap().push((packet, body));
       Ok(())
     })
   }
@@ -848,8 +848,8 @@ async fn start_with_reply_consumer(
     .unwrap()
 }
 
-async fn round_trip_to(
-  sender: &NodeHandle, target: &radiata::NodeId, body: &[&'static [u8]], collector: &Arc<Collector>,
+async fn send_to(
+  sender: &NodeHandle, target: &radiata::NodeId, body: &[&'static [u8]],
 ) -> radiata::TraceId {
   let packet = sender
     .open_stream(
@@ -861,6 +861,13 @@ async fn round_trip_to(
     .unwrap();
   let trace = packet.trace_id().clone();
   packet.send_sync(VecBody::new(body.to_vec())).await.unwrap();
+  trace
+}
+
+async fn round_trip_to(
+  sender: &NodeHandle, target: &radiata::NodeId, body: &[&'static [u8]], collector: &Arc<Collector>,
+) -> radiata::TraceId {
+  let trace = send_to(sender, target, body).await;
   wait_for(
     || !collector.packets.lock().unwrap().is_empty(),
     Duration::from_secs(10),
@@ -951,12 +958,12 @@ async fn secure_join_packets_flow_concurrently_in_both_directions() {
   receiver.handle.shutdown().await.unwrap();
 }
 
-/// A caller derives a return packet by swapping endpoints and reusing the
-/// incoming trace id; core assigns no return meaning.
+/// A request permits a return with swapped endpoints and the original
+/// trace id, but the received return cannot itself be answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn secure_join_derived_return_stream_reuses_trace_id() {
   let reply_consumer = Arc::new(ReplyConsumer::default());
-  let reply_collector = Arc::new(Collector::default());
+  let reply_collector = Arc::new(ReplyConsumer::default());
   let receiver = Node {
     handle: start_with_reply_consumer(
       Arc::new(MemoryStorageFactory::new(common::required_capabilities())),
@@ -966,7 +973,7 @@ async fn secure_join_derived_return_stream_reuses_trace_id() {
     )
     .await,
   };
-  let joiner_handle = start_with_protocol(
+  let joiner_handle = start_with_reply_consumer(
     Arc::new(MemoryStorageFactory::new(common::required_capabilities())),
     Arc::new(ScriptedKeys::full_at(111_000)),
     protocol("test-echo"),
@@ -997,25 +1004,50 @@ async fn secure_join_derived_return_stream_reuses_trace_id() {
   };
   let receiver_view = receiver.handle.local_node().await.unwrap();
   let receiver_id = receiver_view.node_id().clone();
-  let _joiner_id = merge.node().clone();
-
-  let trace = round_trip_to(&joiner_handle, &receiver_id, &[b"ping"], &reply_collector).await;
-  let pings = reply_consumer.pings.lock().unwrap().clone();
+  let trace = send_to(&joiner_handle, &receiver_id, &[b"ping"]).await;
+  let (ping, body) = reply_consumer.take_one().await;
+  assert_eq!(ping.trace_id(), &trace, "trace id preserved inbound");
+  assert_eq!(ping.source(), merge.node());
+  assert_eq!(ping.destination(), &receiver_id);
+  assert_eq!(ping.metadata(), &metadata());
+  assert_eq!(body, b"ping");
+  let protocol = ping.protocol().clone();
+  let reply = ping
+    .derive_return_stream(protocol.clone(), StreamMetadata::new())
+    .unwrap();
   assert_eq!(
-    pings.len(),
-    1,
-    "receiver consumer must see the original ping"
-  );
-  assert_eq!(pings[0].0, trace.to_string(), "trace id preserved inbound");
-  assert_eq!(pings[0].1, b"ping");
-  let replies = reply_collector.packets.lock().unwrap().clone();
-  assert_eq!(replies.len(), 1);
-  assert_eq!(
-    replies[0].0,
-    trace.to_string(),
+    reply.trace_id(),
+    &trace,
     "derived reply reuses the trace id"
   );
-  assert_eq!(replies[0].1, b"reply");
+  reply.send_sync(VecBody::new(vec![b"reply"])).await.unwrap();
+
+  let (returned, body) = reply_collector.take_one().await;
+  assert!(
+    reply_consumer.packets.lock().unwrap().is_empty(),
+    "duplicate ping"
+  );
+  assert_eq!(returned.trace_id(), &trace);
+  assert_eq!(returned.source(), &receiver_id);
+  assert_eq!(returned.destination(), merge.node());
+  assert_eq!(returned.metadata(), &StreamMetadata::new());
+  assert_eq!(body, b"reply");
+  let direct = returned.derive_return_stream(protocol.clone(), StreamMetadata::new());
+  let routed = returned.derive_return_stream_with_hops(protocol.clone(), StreamMetadata::new(), 4);
+  assert_eq!(
+    [direct, routed].map(|result| result.map(drop).map_err(|error| error.kind())),
+    [Err(ErrorKind::Conflict); 2]
+  );
+
+  // The restriction belongs to this trace, not the connection.
+  let next = send_to(&joiner_handle, &receiver_id, &[b"next"]).await;
+  assert_ne!(next, trace);
+  let (fresh, body) = reply_consumer.take_one().await;
+  assert_eq!(fresh.trace_id(), &next);
+  assert_eq!(body, b"next");
+  fresh
+    .derive_return_stream(protocol, StreamMetadata::new())
+    .unwrap();
 
   joiner_handle.shutdown().await.unwrap();
   receiver.handle.shutdown().await.unwrap();

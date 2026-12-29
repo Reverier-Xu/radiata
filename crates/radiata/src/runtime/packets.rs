@@ -467,6 +467,7 @@ mod tests {
   ) -> (OutboundRequest, oneshot::Receiver<RoutedAckOutcome>) {
     let (ack_notify, ack) = oneshot::channel();
     let request = OutboundRequest {
+      replyable: true,
       trace_id: TraceId::generate(&SystemEntropy).unwrap(),
       target,
       routing_policy: RoutingPolicy::DIRECT,

@@ -400,6 +400,7 @@ impl OutboundStream {
       .map_err(|_| Error::conflict("packet return stream"))?;
     let (notify, outcome) = oneshot::channel();
     let inner = OutboundRequest {
+      replyable: return_permit.is_none(),
       trace_id: self.trace_id,
       target: self.target,
       routing_policy: self.routing_policy,
@@ -443,15 +444,21 @@ struct SendRequest {
 /// The reply context an admitted incoming stream needs to derive a
 /// caller-owned return stream: the registry that gates protocol labels and
 /// the runtime client that routes outbound streams.
-#[derive(Clone)]
 pub(crate) struct PacketReplyContext {
   registry: Arc<ExtensionRegistry>,
   runtime: RuntimeClient,
+  slot: Option<OnceCell<Arc<Semaphore>>>,
 }
 
 impl PacketReplyContext {
-  pub(crate) const fn new(registry: Arc<ExtensionRegistry>, runtime: RuntimeClient) -> Self {
-    Self { registry, runtime }
+  pub(crate) fn new(
+    registry: Arc<ExtensionRegistry>, runtime: RuntimeClient, replyable: bool,
+  ) -> Self {
+    Self {
+      registry,
+      runtime,
+      slot: replyable.then(OnceCell::new),
+    }
   }
 }
 
@@ -468,7 +475,6 @@ pub struct IncomingStream {
   metadata: StreamMetadata,
   body: BodyStream,
   reply: PacketReplyContext,
-  return_slot: OnceCell<Arc<Semaphore>>,
 }
 
 impl IncomingStream {
@@ -484,7 +490,6 @@ impl IncomingStream {
       metadata,
       body,
       reply,
-      return_slot: OnceCell::new(),
     }
   }
 
@@ -526,12 +531,14 @@ impl IncomingStream {
   /// assigns no return meaning, never completes another stream by
   /// correlation, and the derived stream targets the exact source node
   /// with the caller-supplied protocol and metadata. Both reply variants
-  /// share **one submission per remote incoming stream**. A second send
-  /// conflicts even after delivery or eviction: late failures carry no
-  /// attempt identifier. Cancellation or rejection before local enqueue
-  /// leaves the slot available. A live, failed, or still ACK-addressable
-  /// outbound route also returns [`ErrorKind::Conflict`]. Use
-  /// [`crate::NodeHandle::open_stream`] for further messages or retries.
+  /// share **one submission per request**. A second send conflicts even
+  /// after delivery or eviction: late failures carry no attempt identifier.
+  /// Cancellation or rejection before local enqueue leaves the slot available.
+  /// A return stream cannot itself be answered with the same trace. Neither
+  /// can an unmarked stream received via a hop that did not negotiate the
+  /// return-stream feature. Derivation then returns [`ErrorKind::Conflict`].
+  /// A live, failed, or still ACK-addressable outbound route also conflicts.
+  /// Use [`crate::NodeHandle::open_stream`] for further messages or retries.
   ///
   /// The reply carries a single-hop budget: it is delivered directly
   /// whenever the source is directly connected, and it may pass through
@@ -551,7 +558,7 @@ impl IncomingStream {
   /// incoming `TraceId` is reused, and exactly like
   /// [`Self::derive_return_stream`] the caller owns every reply meaning:
   /// the protocol, the body, and any correlation between the two
-  /// directions. Both variants share the same remote submission slot.
+  /// directions. Both variants share the same single submission slot.
   ///
   /// `max_hops` is the number of relays the reply may traverse (at least
   /// one, rejected as `InvalidInput` otherwise). The routing plane still
@@ -575,15 +582,20 @@ impl IncomingStream {
   /// to confirm consumption. See the [`guide`](crate::guide).
   ///
   /// ```
+  /// use futures_util::StreamExt;
   /// use radiata::{BoxFuture, IncomingStream, PacketConsumer, Result, StreamMetadata};
   ///
-  /// /// Answers every admitted stream with a reply that may cross relays.
+  /// /// A consumer for an application request protocol.
   /// #[derive(Debug)]
   /// struct Replying;
   ///
   /// impl PacketConsumer for Replying {
-  ///     fn accept<'a>(&'a self, packet: IncomingStream) -> BoxFuture<'a, Result<()>> {
+  ///     fn accept<'a>(&'a self, mut packet: IncomingStream) -> BoxFuture<'a, Result<()>> {
   ///         Box::pin(async move {
+  ///             // Finish the request before sending a return through its relays.
+  ///             while let Some(chunk) = packet.body().next().await {
+  ///                 let _bytes = chunk?;
+  ///             }
   ///             let reply = packet.derive_return_stream_with_hops(
   ///                 packet.protocol().clone(),
   ///                 StreamMetadata::new(),
@@ -609,6 +621,11 @@ impl IncomingStream {
   fn derive_reply(
     &self, protocol: ProtocolTag, metadata: StreamMetadata, max_hops: u32,
   ) -> Result<OutboundStream> {
+    let slot = self
+      .reply
+      .slot
+      .as_ref()
+      .ok_or_else(|| Error::conflict("packet return stream"))?;
     if !self.reply.registry.has_protocol(&protocol)? {
       return Err(Error::unsupported("packet protocol"));
     }
@@ -623,11 +640,7 @@ impl IncomingStream {
       metadata,
       self.reply.runtime.clone(),
     );
-    if self.source != self.destination {
-      reply.return_slot = Some(Arc::clone(
-        self.return_slot.get_or_init(|| Arc::new(Semaphore::new(1))),
-      ));
-    }
+    reply.return_slot = Some(Arc::clone(slot.get_or_init(|| Arc::new(Semaphore::new(1)))));
     Ok(reply)
   }
 }
@@ -759,6 +772,7 @@ pub(crate) type RoutedAckOutcome = Result<RoutedAck, ErrorKind>;
 
 /// One outbound send request flowing from the facade to the supervisor.
 pub(crate) struct OutboundRequest {
+  pub(crate) replyable: bool,
   pub(crate) trace_id: TraceId,
   pub(crate) target: StreamTarget,
   /// The stream's routing policy tag: resolved in the extension registry
@@ -949,7 +963,7 @@ mod tests {
       protocol.clone(),
       StreamMetadata::new(),
       channel_body(body),
-      PacketReplyContext::new(Arc::new(registry), runtime),
+      PacketReplyContext::new(Arc::new(registry), runtime, true),
     )
   }
 

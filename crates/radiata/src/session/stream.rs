@@ -561,6 +561,17 @@ pub(crate) struct SessionEntry {
 }
 
 impl SessionEntry {
+  /// Only preserve a return right across a hop that negotiated it. A
+  /// plain Open (return, internal or legacy) is never promoted by a relay.
+  pub(crate) fn open_frame(&self, open: &wire::OpenFrame) -> crate::Result<SessionFrame> {
+    let kind = if open.replyable && wire::returns_negotiated(&self.meta.features) {
+      PacketKind::RequestOpen
+    } else {
+      PacketKind::Open
+    };
+    Ok(SessionFrame::new(kind, wire::encode_open(open)?))
+  }
+
   /// Whether the session's reader loop is still serving the connection.
   pub(crate) fn alive(&self) -> bool {
     self.alive.load(Ordering::SeqCst)
@@ -1413,6 +1424,7 @@ mod pending_admission_tests {
     let entry = saturated_entry(4);
     let (ack_tx, ack_rx) = oneshot::channel();
     let request = crate::packet::OutboundRequest {
+      replyable: true,
       trace_id: TraceId::parse("trace-000000000000000000099").unwrap(),
       target: StreamTarget::Exact(node(2)),
       routing_policy: crate::RoutingPolicy::DIRECT,

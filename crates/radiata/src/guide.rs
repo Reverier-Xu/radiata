@@ -608,6 +608,23 @@
 //! admitted the stream. If your application sends again, use an
 //! idempotent operation or reconcile the result first.
 //!
+//! ## Returning a stream
+//!
+//! A fresh stream can carry one return on its original trace. Use
+//! [`IncomingStream::derive_return_stream`](crate::IncomingStream::derive_return_stream)
+//! or its explicit-hop variant. Both share one successful local submission;
+//! a return cannot itself be answered on that trace. Open a fresh stream for
+//! subsequent messages and carry any application correlation in metadata.
+//! Drain the request before replying through its relays: until the End passes,
+//! a relay can still own the trace and refuse a second Open.
+//!
+//! The optional `return-stream` feature must be negotiated on every hop of
+//! the request. A hop without it keeps the original Open format and still
+//! forwards the body. An unmarked Open cannot be distinguished from a
+//! return, so this receiver does not grant a same-trace reply for it.
+//! Derivation fails with [`ErrorKind::Conflict`](crate::ErrorKind::Conflict)
+//! even when the original route has already left the bounded history.
+//!
 //! ## Inspecting a route
 //!
 //! Capture the stream's `trace_id` before sending so failures can also be

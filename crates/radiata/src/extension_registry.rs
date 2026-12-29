@@ -187,7 +187,9 @@ impl ExtensionRegistry {
   /// contract fingerprint joins the node's negotiation registry, so its
   /// exact digest is offered and intersected at handshake time. A
   /// duplicate tag is a conflict; the built-in domain stays reserved for
-  /// the builtin definitions the default path installs.
+  /// the builtin definitions the default path installs. The handshake
+  /// offer holds at most 128 supported features in total, including the
+  /// seven built-ins. Adding a built-in reduces the remaining space.
   pub fn register_feature(&mut self, value: FeatureDefinition) -> Result<&mut Self> {
     require_caller_domain(
       value.tag().domain(),

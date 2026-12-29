@@ -37,16 +37,20 @@ pub(crate) const ROUTED_DELIVERY: &str = "radiata.woooo.tech/features/routed-del
 /// negotiate both this feature and routed delivery.
 pub(crate) const LINK_STATE: &str = "radiata.woooo.tech/features/link-state";
 
+/// Enables request opens with a return stream on a data-messages session.
+pub(crate) const RETURN_STREAM: &str = "radiata.woooo.tech/features/return-stream";
+
 /// Built-in labels in declaration order. Append new labels so existing
 /// feature-selection fuzz inputs retain their bit assignments.
 #[cfg(any(test, fuzzing))]
-pub(crate) const BUILTIN_FEATURE_LABELS: [&str; 6] = [
+pub(crate) const BUILTIN_FEATURE_LABELS: [&str; 7] = [
   AUTH_SIGNATURE_SESSION,
   SESSION_CORE,
   DATA_MESSAGES,
   DIRECT_REQUEST,
   ROUTED_DELIVERY,
   LINK_STATE,
+  RETURN_STREAM,
 ];
 pub(crate) const DIRECT_REQUEST_PROTOCOL: &str = "radiata.woooo.tech/protocols/v1/direct-request";
 
@@ -313,7 +317,16 @@ pub(crate) fn builtin_definitions() -> Result<Vec<FeatureDefinition>> {
     .protocol(ProtocolTag::parse(DIRECT_REQUEST_PROTOCOL)?)?;
   let routed = builtin(ROUTED_DELIVERY)?.dependency(FeatureTag::parse(DATA_MESSAGES)?)?;
   let link_state = builtin(LINK_STATE)?.dependency(FeatureTag::parse(ROUTED_DELIVERY)?)?;
-  Ok(vec![auth, session, data, direct, routed, link_state])
+  let return_stream = builtin(RETURN_STREAM)?.dependency(FeatureTag::parse(DATA_MESSAGES)?)?;
+  Ok(vec![
+    auth,
+    session,
+    data,
+    direct,
+    routed,
+    link_state,
+    return_stream,
+  ])
 }
 
 fn builtin(tag: &str) -> Result<FeatureDefinition> {
@@ -336,6 +349,22 @@ mod tests {
     ErrorKind, QualifiedTag,
     protocol::offer::fixtures::{extension_feature, extension_tag},
   };
+
+  #[test]
+  fn return_stream_definition_matches_the_wire_contract() {
+    let registry = FeatureRegistry::builtin().unwrap();
+    let definition = registry
+      .get(&FeatureTag::parse(RETURN_STREAM).unwrap())
+      .unwrap();
+    assert_eq!(
+      definition.dependencies(),
+      &[FeatureTag::parse(DATA_MESSAGES).unwrap()]
+    );
+    assert_eq!(
+      crate::hex::encode(definition.definition_digest().unwrap().as_bytes()),
+      "e1661a48105612186d0ece75a1e029fd7207934d5341c690747ec92360d59258"
+    );
+  }
 
   #[test]
   fn handshake_feature_registry_rejects_invalid_graphs() {

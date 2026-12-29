@@ -443,6 +443,7 @@ mod ack_attribution_tests {
       phase: HopPhase::Discovering(Box::new(RetryState {
         started: tokio::time::Instant::now(),
         open: OpenFrame {
+          replyable: false,
           trace_id: trace_id.clone(),
           source: node(3),
           destination: node(9),
@@ -1077,6 +1078,7 @@ mod slow_consumer_tests {
       kind_id: PacketKind::Open.kind_id(),
       flags: 0,
       body: crate::packet::wire::encode_open(&OpenFrame {
+        replyable: false,
         trace_id: trace(seed),
         source: node(2),
         destination: node(1),
@@ -1254,7 +1256,7 @@ mod slow_consumer_tests {
     for state in [RouteState::Streaming, RouteState::Delivered] {
       let before = routes.lock().unwrap()[&trace(1)].view();
       assert_eq!(before.state(), &state);
-      assert!(handle_open(&open.body, &grant, &context, &frames, &mut incoming).await);
+      assert!(handle_open(&open, &grant, &context, &frames, &mut incoming).await);
       let reply = replies.recv().await.unwrap();
       let ack = crate::packet::wire::decode_ack(&reply.body, CONTROL_CBOR_LIMITS).unwrap();
       assert_eq!(ack.status, AckStatus::Unsupported);
@@ -1280,10 +1282,10 @@ mod slow_consumer_tests {
     let (frames, mut replies) = test_queue(1, 4096);
     let first = open_frame(1);
     let second = open_frame(2);
-    assert!(handle_open(&first.body, &grant, &context, &frames, &mut incoming).await);
+    assert!(handle_open(&first, &grant, &context, &frames, &mut incoming).await);
     {
       let mut pending = std::pin::pin!(handle_open(
-        &second.body,
+        &second,
         &grant,
         &context,
         &frames,
@@ -1307,10 +1309,10 @@ mod slow_consumer_tests {
     assert!(incoming.contains_key(&trace(1)));
 
     // A permanently stalled writer still terminates the session.
-    assert!(handle_open(&first.body, &grant, &context, &frames, &mut incoming).await);
+    assert!(handle_open(&first, &grant, &context, &frames, &mut incoming).await);
     let deadline = context.routing.relay_hop_deadline();
     let started = tokio::time::Instant::now();
-    let stalled = handle_open(&second.body, &grant, &context, &frames, &mut incoming);
+    let stalled = handle_open(&second, &grant, &context, &frames, &mut incoming);
     // Allow one timer tick of rounding on the paused clock.
     assert!(
       !tokio::time::timeout(deadline + Duration::from_millis(1), stalled)
@@ -1335,12 +1337,12 @@ mod slow_consumer_tests {
     let (frames, _replies) = test_queue(1, 4096);
     let open = open_frame(1);
     for retired in [replaced, signalled] {
-      assert!(!handle_open(&open.body, &retired, &context, &frames, &mut incoming).await);
+      assert!(!handle_open(&open, &retired, &context, &frames, &mut incoming).await);
     }
     assert!(incoming.is_empty());
     assert_eq!(context.live_consumers.in_use(), 0);
     assert_eq!(frames.queued_messages(), 0);
-    assert!(handle_open(&open.body, &grant(), &context, &frames, &mut incoming).await);
+    assert!(handle_open(&open, &grant(), &context, &frames, &mut incoming).await);
     assert_eq!(context.live_consumers.in_use(), 1);
   }
 
@@ -1374,6 +1376,7 @@ mod slow_consumer_tests {
     };
     let (ack_notify, result) = tokio::sync::oneshot::channel();
     let request = OutboundRequest {
+      replyable: true,
       trace_id: trace(1),
       target: StreamTarget::Exact(node(1)),
       routing_policy: crate::RoutingPolicy::DIRECT,
@@ -1394,8 +1397,19 @@ mod slow_consumer_tests {
       Some(plan),
     ));
     assert!(futures_util::poll!(&mut pump).is_pending());
-    let open = wire.recv().await.unwrap();
-    assert!(handle_open(&open.body, &grant, &context, &frames, &mut incoming).await);
+    let frame = wire.recv().await.unwrap();
+    assert_eq!(
+      frame.kind,
+      PacketKind::Open,
+      "no return feature on this link"
+    );
+    let open = Message {
+      schema_id: BASE_SCHEMA_ID,
+      kind_id: frame.kind.kind_id(),
+      flags: 0,
+      body: frame.body,
+    };
+    assert!(handle_open(&open, &grant, &context, &frames, &mut incoming).await);
     let lost = replies.recv().await.unwrap();
     let ack = crate::packet::wire::decode_ack(&lost.body, CONTROL_CBOR_LIMITS).unwrap();
     assert_eq!(ack.status, AckStatus::Admitted);
@@ -1422,6 +1436,53 @@ mod slow_consumer_tests {
   }
 
   #[tokio::test]
+  async fn a_return_right_is_never_inferred_or_restored_across_a_legacy_hop() {
+    use crate::session::{inbound::handle_open, stream::test_entry};
+
+    let feature = FeatureTag::parse(crate::protocol::feature::RETURN_STREAM).unwrap();
+    let (mut entry, _rx) = test_entry(&crate::api::SystemEntropy);
+    let mut message = open_frame(1);
+    let mut request = crate::packet::wire::decode_open(&message.body, CONTROL_CBOR_LIMITS).unwrap();
+    request.replyable = true;
+    let legacy = entry.open_frame(&request).unwrap();
+    assert_eq!(legacy.kind, PacketKind::Open);
+    assert_eq!(legacy.body, message.body);
+    Arc::make_mut(&mut entry.meta)
+      .features
+      .push(feature.clone());
+    let marked = entry.open_frame(&request).unwrap();
+    assert_eq!(marked.kind, PacketKind::RequestOpen);
+    assert_eq!(marked.body, legacy.body);
+    let downgraded = crate::packet::wire::decode_open(&legacy.body, CONTROL_CBOR_LIMITS).unwrap();
+    assert_eq!(
+      entry.open_frame(&downgraded).unwrap().kind,
+      PacketKind::Open
+    );
+
+    let context = session_for(Arc::new(DrainingConsumer::new(None)));
+    let mut grant = grant();
+    let (frames, mut replies) = test_queue(2, 4096);
+    let mut incoming = std::collections::HashMap::new();
+    message.kind_id = marked.kind.kind_id();
+    assert!(!handle_open(&message, &grant, &context, &frames, &mut incoming).await);
+    assert!(incoming.is_empty());
+    grant.selected_features.push(feature);
+    assert!(handle_open(&message, &grant, &context, &frames, &mut incoming).await);
+    // Changing only the return right is not an identical retransmission.
+    message.kind_id = PacketKind::Open.kind_id();
+    assert!(handle_open(&message, &grant, &context, &frames, &mut incoming).await);
+    for expected in [AckStatus::Admitted, AckStatus::Unsupported] {
+      let ack = replies.recv().await.unwrap();
+      assert_eq!(
+        crate::packet::wire::decode_ack(&ack.body, CONTROL_CBOR_LIMITS)
+          .unwrap()
+          .status,
+        expected
+      );
+    }
+  }
+
+  #[tokio::test]
   async fn duplicate_open_acks_share_the_original_admission_clock_sample() {
     use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -1444,7 +1505,7 @@ mod slow_consumer_tests {
     let mut incoming = std::collections::HashMap::new();
     let (frames, mut acks) = test_queue(2, usize::MAX);
     for _ in 0..2 {
-      assert!(handle_open(&open.body, &grant, &context, &frames, &mut incoming).await);
+      assert!(handle_open(&open, &grant, &context, &frames, &mut incoming).await);
       assert_eq!(frames.queued_messages(), 1);
       let frame = acks.recv().await.unwrap();
       let ack = crate::packet::wire::decode_ack(&frame.body, CONTROL_CBOR_LIMITS).unwrap();
@@ -1639,6 +1700,7 @@ mod slow_consumer_tests {
     // window.
     leg
       .deliver_open(OpenFrame {
+        replyable: false,
         trace_id: trace(seed),
         source: node(2),
         destination: node(1),
@@ -2165,6 +2227,7 @@ mod consumer_lifecycle_tests {
       kind_id: PacketKind::Open.kind_id(),
       flags: 0,
       body: crate::packet::wire::encode_open(&OpenFrame {
+        replyable: false,
         trace_id: trace(seed),
         source: node(peer),
         destination: node(1),

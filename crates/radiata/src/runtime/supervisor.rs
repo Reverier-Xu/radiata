@@ -1806,6 +1806,7 @@ mod admission_loop_tests {
   ) -> (OutboundRequest, oneshot::Receiver<RoutedAckOutcome>) {
     let (ack_notify, ack) = oneshot::channel();
     let request = OutboundRequest {
+      replyable: true,
       trace_id,
       target,
       routing_policy,

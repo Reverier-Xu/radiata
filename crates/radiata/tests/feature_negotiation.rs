@@ -325,11 +325,21 @@ async fn assert_identical_pair_scoped_selection(issuer: &Node, member: &Node) {
     issuer_features,
     "both binaries must expose the identical pair-scoped selection"
   );
-  assert_eq!(issuer_features.len(), 6, "only the shared built-ins");
-  assert!(
+  assert_eq!(
     issuer_features
       .iter()
-      .any(|view| view.feature().as_str() == "radiata.woooo.tech/features/link-state")
+      .map(|view| view.feature().as_str())
+      .collect::<Vec<_>>(),
+    [
+      "radiata.woooo.tech/features/auth-signature-session",
+      "radiata.woooo.tech/features/data-messages",
+      "radiata.woooo.tech/features/direct-request",
+      "radiata.woooo.tech/features/link-state",
+      "radiata.woooo.tech/features/return-stream",
+      "radiata.woooo.tech/features/routed-delivery",
+      "radiata.woooo.tech/features/session-core",
+    ],
+    "only the shared built-ins, in canonical order"
   );
 }
 

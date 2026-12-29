@@ -44,7 +44,10 @@ use crate::{
   },
   session::pending::PendingAdmissions,
   time::{WallClock, from_millis, to_millis},
-  transport::{Received, connection::ConnectionReader},
+  transport::{
+    Received,
+    connection::{ConnectionReader, Message},
+  },
 };
 
 /// The number of body chunks buffered per admitted incoming stream: the
@@ -113,7 +116,7 @@ struct AdmittedStream {
   stream: mpsc::Sender<StreamItem>,
   next_sequence: u64,
   queued_bytes: u64,
-  context: Digest,
+  context: (Digest, bool),
   admitted_at_millis: i64,
 }
 
@@ -200,8 +203,8 @@ pub(super) async fn read_loop(
     };
     trace!(kind = ?kind, "session frame received");
     let open_session = match kind {
-      PacketKind::Open => {
-        handle_open(&message.body, grant, context, frames, &mut incoming.streams).await
+      PacketKind::Open | PacketKind::RequestOpen => {
+        handle_open(&message, grant, context, frames, &mut incoming.streams).await
       }
       PacketKind::Chunk => {
         handle_chunk(
@@ -248,13 +251,19 @@ type FrameVerdict = bool;
 /// everything else goes through the local admission path. A malformed
 /// open closes the session.
 async fn handle_open(
-  body: &[u8], grant: &SessionGrant, context: &SessionPacketContext, frames: &BoundedSender,
+  message: &Message, grant: &SessionGrant, context: &SessionPacketContext, frames: &BoundedSender,
   incoming: &mut HashMap<TraceId, AdmittedStream>,
 ) -> FrameVerdict {
-  let Ok(open) = wire::decode_open(body, context.parser_limits()) else {
+  let replyable = message.kind_id == PacketKind::RequestOpen.kind_id();
+  if replyable && !wire::returns_negotiated(grant.selected_features()) {
+    warn!("unnegotiated request open");
+    return false;
+  }
+  let Ok(mut open) = wire::decode_open(&message.body, context.parser_limits()) else {
     warn!("malformed packet open frame");
     return false;
   };
+  open.replyable = replyable;
   let routed = open.destination != *context.local() && open.route.is_some();
   Point::new(
     context.local(),
@@ -516,14 +525,17 @@ fn admit_stream(
     // The immutable opening context decides duplicate handling: an
     // identical retransmission reports the current admission status
     // without invoking the consumer twice; a conflicting one fails closed.
-    let context_digest = opening_context_digest(
-      &open.source,
-      &open.destination,
-      &open.protocol,
-      &open.metadata,
+    let opening = (
+      opening_context_digest(
+        &open.source,
+        &open.destination,
+        &open.protocol,
+        &open.metadata,
+      ),
+      open.replyable,
     );
     match incoming.get(&trace_id) {
-      Some(admitted) if admitted.context == context_digest => {
+      Some(admitted) if admitted.context == opening => {
         return Ok(StreamAdmission {
           status: AckStatus::Admitted,
           admitted_at_millis: admitted.admitted_at_millis,
@@ -560,7 +572,7 @@ fn admit_stream(
             stream,
             next_sequence: 0,
             queued_bytes: 0,
-            context: context_digest,
+            context: opening,
             admitted_at_millis,
           },
         );
@@ -571,7 +583,11 @@ fn admit_stream(
           open.protocol,
           open.metadata,
           channel_body(body),
-          PacketReplyContext::new(context.registry.clone(), context.runtime.clone()),
+          PacketReplyContext::new(
+            context.registry.clone(),
+            context.runtime.clone(),
+            open.replyable,
+          ),
         );
         let consumer = Arc::clone(&registration.consumer);
         let consumer_trace = trace_id.clone();
@@ -1035,10 +1051,10 @@ impl DeliveryLeg {
     match self {
       Self::Session(entry) => {
         let sent = async {
-          let body = wire::encode_open(&open).map_err(|error| error.kind())?;
+          let frame = entry.open_frame(&open).map_err(|error| error.kind())?;
           entry
             .frames
-            .send(SessionFrame::new(PacketKind::Open, body))
+            .send(frame)
             .await
             .map_err(|error| match error.kind() {
               // A closed queue proves the Open was never enqueued. Do not

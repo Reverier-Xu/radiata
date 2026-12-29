@@ -732,14 +732,7 @@ async fn dispatch_open(
     };
     // Alternatives plan their own remainder without charging another hop.
     retry.context = retry.context.replanned();
-    let prepared = prepare_open(
-      &entry.frames,
-      &entry.pending_acks,
-      &outgoing,
-      started,
-      relay_hop_deadline,
-    )
-    .await;
+    let prepared = prepare_open(&entry, &outgoing, started, relay_hop_deadline).await;
     let (reservation, frame) = match prepared {
       Ok(pair) => pair,
       Err(kind) => {
@@ -1108,12 +1101,12 @@ pub(crate) fn register(
 
 /// Reserve capacity without exposing a frame to the downstream writer.
 async fn prepare_open<'a>(
-  frames: &'a BoundedSender, pending: &'a PendingAdmissions, open: &'a OpenFrame,
+  entry: &'a crate::session::stream::SessionEntry, open: &'a OpenFrame,
   started: tokio::time::Instant, budget: Duration,
 ) -> Result<(RelayReservation<'a>, PreparedFrame<'a>), ErrorKind> {
-  let reservation = pending.reserve_relay(&open.trace_id)?;
-  let body = wire::encode_open(open).map_err(|error| error.kind())?;
-  let send = frames.prepare_send(SessionFrame::new(PacketKind::Open, body));
+  let reservation = entry.pending_acks.reserve_relay(&open.trace_id)?;
+  let frame = entry.open_frame(open).map_err(|error| error.kind())?;
+  let send = entry.frames.prepare_send(frame);
   let frame = tokio::time::timeout(budget.saturating_sub(started.elapsed()), send)
     .await
     .map_err(|_| ErrorKind::StreamInterrupted)?
@@ -1290,6 +1283,7 @@ mod tests {
     ] {
       let (upstream, mut replies) = crate::session::stream::test_queue(1, usize::MAX);
       let open = super::OpenFrame {
+        replyable: false,
         trace_id: trace(1),
         source: node(1),
         destination: node(9),
@@ -1864,6 +1858,7 @@ mod retry_tests {
       phase: super::HopPhase::Discovering(Box::new(RetryState {
         started: tokio::time::Instant::now(),
         open: crate::packet::wire::OpenFrame {
+          replyable: false,
           trace_id: trace_id.clone(),
           source: node(1),
           destination: node(9),
@@ -1919,6 +1914,7 @@ mod retry_tests {
     let feeder = identity(1, 1);
     let budget = Duration::from_secs(5);
     let open = super::OpenFrame {
+      replyable: false,
       trace_id: trace(99),
       source: node(1),
       destination: node(9),
@@ -2204,6 +2200,7 @@ mod retry_tests {
       let table = new_table();
       let (upstream, mut replies) = test_queue(1, usize::MAX);
       let open = super::OpenFrame {
+        replyable: false,
         trace_id: trace(99),
         source: node(1),
         destination: node(9),
@@ -2638,6 +2635,7 @@ mod retry_tests {
     let context =
       crate::routing::RouteContext::new(trace_id.clone(), node(1), node(9), Vec::new(), 8);
     let open = crate::packet::wire::OpenFrame {
+      replyable: false,
       trace_id: trace_id.clone(),
       source: node(1),
       destination: node(9),
@@ -3024,6 +3022,7 @@ mod retry_tests {
     let (upstream, mut replies) = test_queue(8, usize::MAX);
     let source = identity(1, 1);
     let open = super::OpenFrame {
+      replyable: false,
       trace_id: trace(99),
       source: node(1),
       destination: node(9),

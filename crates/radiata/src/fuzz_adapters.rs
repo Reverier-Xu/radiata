@@ -612,6 +612,7 @@ mod replay_tests {
     assert!(wire_decode(&[0, 1, 0, 1]).is_empty());
 
     let frame = wire::OpenFrame {
+      replyable: false,
       trace_id: TraceId::parse("trace-000000000000000000001").unwrap(),
       source: NodeId::parse("node-000000000000000000001").unwrap(),
       destination: NodeId::parse("node-000000000000000000002").unwrap(),

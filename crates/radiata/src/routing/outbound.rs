@@ -271,6 +271,7 @@ pub(crate) async fn run_outbound(
         None => None,
       };
       let open = OpenFrame {
+        replyable: request.replyable,
         trace_id: trace_id.clone(),
         source: source.clone(),
         destination: destination.clone(),
@@ -581,6 +582,7 @@ mod pump_tail_tests {
       max_hops: 1,
       protocol: crate::ProtocolTag::parse("radiata.woooo.tech/protocols/test-echo").unwrap(),
       metadata: crate::StreamMetadata::new(),
+      replyable: true,
       body: Box::pin(StaticBody::new(Arc::from(&b"tail"[..]))),
       ack_notify: ack_tx,
     };
@@ -624,6 +626,7 @@ mod pump_tail_tests {
       max_hops: 1,
       protocol: crate::ProtocolTag::parse("radiata.woooo.tech/protocols/test-echo").unwrap(),
       metadata: crate::StreamMetadata::new(),
+      replyable: true,
       body: Box::pin(StaticBody::new(Arc::from(&b"ok"[..]))),
       ack_notify: ack_tx,
     };
@@ -697,6 +700,7 @@ mod body_failure_tests {
       max_hops: 1,
       protocol: crate::ProtocolTag::parse("radiata.woooo.tech/protocols/test-echo").unwrap(),
       metadata: crate::StreamMetadata::new(),
+      replyable: true,
       body: Box::pin(body),
       ack_notify: ack_tx,
     };
@@ -758,6 +762,7 @@ mod body_failure_tests {
     crate::routing::insert_route(routes, 8, RouteRecord::new(trace_id.clone(), node(2))).unwrap();
     let (ack_notify, _ack_rx) = oneshot::channel();
     let request = OutboundRequest {
+      replyable: true,
       trace_id: trace_id.clone(),
       target: StreamTarget::Exact(node(2)),
       routing_policy: crate::RoutingPolicy::DIRECT,
@@ -947,6 +952,7 @@ mod learned_topology_tests {
   fn request(trace_id: TraceId, destination: &NodeId) -> OutboundRequest {
     let (ack_notify, _ack_rx) = oneshot::channel();
     OutboundRequest {
+      replyable: true,
       trace_id,
       target: crate::packet::StreamTarget::Exact(destination.clone()),
       routing_policy: crate::RoutingPolicy::DIRECT,

@@ -43,9 +43,9 @@ fn single_chunk_body(
 /// How a receiving node answers an admitted stream, if at all.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum ReplyMode {
-  /// Record the stream only.
+  /// Check both derivations without sending a stream.
   #[default]
-  Silent,
+  Probe,
   /// The single-hop convenience reply.
   Direct,
   /// The explicit-budget reply.
@@ -55,6 +55,10 @@ enum ReplyMode {
 /// The observed result of one derived reply.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReplyOutcome {
+  /// The origin tried both reply variants on the received return.
+  Probed([std::result::Result<(), ErrorKind>; 2]),
+  /// No reply was available to send.
+  DerivationFailed(ErrorKind),
   /// The reply's admission acknowledgement reached its sender.
   Delivered,
   /// The reply ended with a typed delivery failure at its sender.
@@ -108,7 +112,18 @@ impl PacketConsumer for Collector {
 
       let protocol = packet.protocol().clone();
       let reply = match *self.reply_mode.lock().unwrap() {
-        ReplyMode::Silent => return Ok(()),
+        ReplyMode::Probe => {
+          let direct = packet.derive_return_stream(protocol.clone(), StreamMetadata::new());
+          let routed = packet.derive_return_stream_with_hops(protocol, StreamMetadata::new(), 4);
+          let results =
+            [direct, routed].map(|result| result.map(drop).map_err(|error| error.kind()));
+          self
+            .reply_outcomes
+            .lock()
+            .unwrap()
+            .push((trace, ReplyOutcome::Probed(results)));
+          return Ok(());
+        }
         ReplyMode::Direct => packet.derive_return_stream(protocol, StreamMetadata::new()),
         ReplyMode::Routed { max_hops } => {
           packet.derive_return_stream_with_hops(protocol, StreamMetadata::new(), max_hops)
@@ -119,7 +134,7 @@ impl PacketConsumer for Collector {
           Ok(_) => ReplyOutcome::Delivered,
           Err(error) => ReplyOutcome::Failed(error.kind()),
         },
-        Err(error) => ReplyOutcome::Failed(error.kind()),
+        Err(error) => ReplyOutcome::DerivationFailed(error.kind()),
       };
       self.reply_outcomes.lock().unwrap().push((trace, outcome));
       Ok(())
@@ -440,18 +455,25 @@ async fn a_budgeted_reply_crosses_two_relays_back_to_the_origin() {
     "the budgeted reply must be admitted at its origin"
   );
 
+  assert_eq!(
+    nodes[3].collector.received(),
+    [(trace.clone(), REQUEST_BODY.to_vec())]
+  );
   wait_for(
-    || {
-      nodes[0]
-        .collector
-        .received()
-        .iter()
-        .any(|(seen, body)| seen == &trace && body == REPLY_BODY)
-    },
+    || nodes[0].collector.reply_outcome(&trace).is_some(),
     Duration::from_secs(30),
-    "the reply must reach the origin across two relays",
+    "the origin must check both derivations on the returned stream",
   )
   .await;
+  assert_eq!(
+    nodes[0].collector.received(),
+    [(trace.clone(), REPLY_BODY.to_vec())],
+    "the reply must reach the origin across two relays"
+  );
+  assert_eq!(
+    nodes[0].collector.reply_outcome(&trace),
+    Some(ReplyOutcome::Probed([Err(ErrorKind::Conflict); 2]))
+  );
 
   // Only the two endpoints consumed a stream: relays never admit.
   for node in &nodes[1..3] {
