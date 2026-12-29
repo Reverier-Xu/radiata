@@ -11,7 +11,7 @@ use tempfile::TempDir;
 use super::{RedbStoreFactory, store};
 use crate::{
   CommitOutcome, Digest, ErrorKind, ReconcileOutcome, StoreExpectation, StoreNamespace,
-  StoreOperation, StoreRequirements, StoreRevision, StoreTransaction, StoreValue, TransactionId,
+  StoreOperation, StoreRequirements, StoreTransaction, StoreValue, TransactionId,
   contract::run_storage_contract,
   provider::{Storage, StorageFactory},
   storage::{MetadataStore, receipt, test_util},
@@ -369,53 +369,6 @@ async fn redb_adapter_outcome_unknown_commit_failure_freezes_the_store() {
     ReconcileOutcome::Aborted
   ));
   assert!(!store.is_blocked().unwrap());
-}
-
-/// A persisted revision row that is not the 8-byte big-endian
-/// generation is on-disk corruption, never caller input:
-/// every reader that reaches the decoder from persisted data (here
-/// the snapshot revision and the commit precheck) must surface
-/// `StorageCorrupt` and fail closed.
-#[tokio::test]
-async fn redb_adapter_corrupted_persisted_revision_surfaces_storage_corrupt() {
-  let directory = TempDir::new().unwrap();
-  let path = directory.path().join("store.redb");
-  {
-    // Inject the corruption through the real meta table before the
-    // store ever opens, so the malformed row is genuine on-disk state
-    // and no injected fault.
-    let database = redb::Database::create(&path).unwrap();
-    let write = database.begin_write().unwrap();
-    {
-      let mut meta = write.open_table(store::META_TABLE).unwrap();
-      meta
-        .insert(store::REVISION_META_KEY.as_bytes(), b"malformed".as_slice())
-        .unwrap();
-    }
-    write.commit().unwrap();
-  }
-  let factory = factory(&directory);
-  let storage = factory.open(StoreRequirements::metadata()).await.unwrap();
-
-  let error = storage.snapshot().await.unwrap_err();
-  assert_eq!(error.kind(), ErrorKind::StorageCorrupt);
-
-  // The commit path's precheck decodes the same persisted revision row
-  // and must fail closed the same way.
-  let base = StoreRevision::new(Arc::from(0_u64.to_be_bytes())).unwrap();
-  let transaction = StoreTransaction::new(
-    test_util::transaction_id(9004),
-    base,
-    vec![StoreOperation::Put {
-      namespace: test_util::namespace("redb-revision-corrupt"),
-      key: test_util::key(b"never-written"),
-      expected: StoreExpectation::Absent,
-      value: test_util::value(b"never-lands"),
-    }],
-  )
-  .unwrap();
-  let error = storage.commit(transaction).await.unwrap_err();
-  assert_eq!(error.kind(), ErrorKind::StorageCorrupt);
 }
 
 /// A definite-abort commit failure (here a poisoned transaction)

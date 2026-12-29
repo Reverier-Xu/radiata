@@ -18,9 +18,7 @@
 
 use std::{fmt, path::PathBuf, sync::Arc};
 
-use redb::{
-  Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
-};
+use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
 
 use crate::{
   BoxFuture, CommitOutcome, CommitReceipt, Digest, DurabilityLevel, Error, ProviderErrorContext,
@@ -36,10 +34,8 @@ const ENTRIES_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("relay
 const DIGESTS_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("relay-digests-v1");
 const RECEIPTS_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("relay-receipts-v1");
 const VALUE_DIGEST_BYTES: usize = 32;
-// Visible to the adapter's test module so corruption tests inject
-// malformed rows through the real tables.
-pub(super) const META_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("relay-meta-v1");
-pub(super) const REVISION_META_KEY: &str = "revision";
+const META_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("relay-meta-v1");
+const REVISION_META_KEY: &str = "revision";
 const RECEIPT_VALUE_BYTES: usize = 40;
 
 /// Test-only crash injection for the subprocess durability matrix.
@@ -981,7 +977,7 @@ fn snapshot_revision(transaction: &redb::ReadTransaction) -> Result<StoreRevisio
 /// read-only preflight transaction: the schema rows (the meta revision
 /// and the four tables) and every entry's value-digest sidecar row.
 struct OpenWrite {
-  /// The meta revision row or one of the tables is missing.
+  /// A fresh database or an upgrade from before the digest sidecar.
   initialize: bool,
   /// At least one entry has no persisted value-digest sidecar row.
   backfill: bool,
@@ -1026,29 +1022,21 @@ fn open_write_steps(database: &Database) -> Result<Option<OpenWrite>> {
   let entries = open(ENTRIES_TABLE)?;
   let digests = open(DIGESTS_TABLE)?;
   let receipts = open(RECEIPTS_TABLE)?;
-  let has_revision = match meta {
-    Some(meta) => meta
-      .get(REVISION_META_KEY.as_bytes())
-      .map_err(|error| map_storage_error(error, ProviderErrorContext::StorageOpen))?
-      .is_some(),
-    None => false,
-  };
-  if !has_revision {
-    // Initialization creates the digest table and revision atomically.
-    // Even before digests, a receipt proves a commit; entries alone do not.
-    let has_receipts = match &receipts {
-      Some(receipts) => !receipts
-        .is_empty()
-        .map_err(|error| map_storage_error(error, ProviderErrorContext::StorageOpen))?,
-      None => false,
-    };
-    if digests.is_some() || has_receipts {
+  // Only a fresh or entries-only file can start at generation zero.
+  // The original layout already created meta, entries and receipts in
+  // one transaction. Only the digest sidecar can be rebuilt from them.
+  match (&meta, &entries, &receipts, &digests) {
+    (None, _, None, None) => {}
+    (Some(meta), Some(_), Some(_), _) => {
+      current_generation(meta, ProviderErrorContext::StorageOpen)?;
+    }
+    _ => {
       return Err(super::super::storage_corrupt(
         ProviderErrorContext::StorageOpen,
       ));
     }
   }
-  let initialize = !has_revision || entries.is_none() || digests.is_none() || receipts.is_none();
+  let initialize = digests.is_none();
   // The first entry without a sidecar row settles the verdict: a
   // complete file is scanned once, read-only, and a file needing the
   // upgrade never scans past its first gap.
@@ -1532,6 +1520,126 @@ mod followup_tests {
     }
   }
 
+  /// Exercise corruption both on an open adapter (snapshot and commit
+  /// must fail closed) and on a subsequent open (no attempted upgrade).
+  #[tokio::test]
+  async fn redb_adapter_corrupted_persisted_revision_surfaces_storage_corrupt() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("store.redb");
+    {
+      let database = Arc::new(redb::Database::create(&path).unwrap());
+      super::initialize(&database).unwrap();
+      let storage: Arc<dyn Storage> = Arc::new(super::RedbStorage {
+        database: database.clone(),
+        detached: Arc::default(),
+        readers: Arc::default(),
+      });
+      let transaction = put(&storage, 9004, b"never-written", b"never-lands").await;
+      let write = database.begin_write().unwrap();
+      write
+        .open_table(super::META_TABLE)
+        .unwrap()
+        .insert(super::REVISION_META_KEY.as_bytes(), b"malformed".as_slice())
+        .unwrap();
+      write.commit().unwrap();
+      assert_eq!(
+        storage.snapshot().await.unwrap_err().kind(),
+        ErrorKind::StorageCorrupt
+      );
+      assert_eq!(
+        storage.commit(transaction).await.unwrap_err().kind(),
+        ErrorKind::StorageCorrupt
+      );
+    }
+    let factory = RedbStoreFactory::new(path);
+    assert_eq!(
+      factory
+        .open(StoreRequirements::metadata())
+        .await
+        .unwrap_err()
+        .kind(),
+      ErrorKind::StorageCorrupt
+    );
+    assert_eq!(factory.open_write_transactions(), 0);
+  }
+
+  #[tokio::test]
+  async fn missing_authoritative_tables_are_not_recreated_on_open() {
+    for missing in [ENTRIES_TABLE, super::RECEIPTS_TABLE] {
+      let directory = TempDir::new().unwrap();
+      let path = directory.path().join("store.redb");
+      let factory = RedbStoreFactory::new(path.clone());
+      let storage: Arc<dyn Storage> = factory
+        .open(StoreRequirements::metadata())
+        .await
+        .unwrap()
+        .into();
+      let transaction = put(&storage, 67, b"first", b"committed").await;
+      assert!(matches!(
+        storage.commit(transaction).await.unwrap(),
+        CommitOutcome::Committed(_)
+      ));
+      drop(storage);
+      {
+        let database = redb::Database::open(&path).unwrap();
+        let write = database.begin_write().unwrap();
+        assert!(write.delete_table(missing).unwrap());
+        write.commit().unwrap();
+      }
+      let error = factory
+        .open(StoreRequirements::metadata())
+        .await
+        .unwrap_err();
+      assert_eq!(error.kind(), ErrorKind::StorageCorrupt);
+      assert_eq!(error.context(), "storage open");
+      assert_eq!(factory.open_write_transactions(), 1);
+    }
+  }
+
+  #[tokio::test]
+  async fn a_pre_digest_store_preserves_the_revision_receipt_and_entry() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("store.redb");
+    let factory = RedbStoreFactory::new(path.clone());
+    let storage: Arc<dyn Storage> = factory
+      .open(StoreRequirements::metadata())
+      .await
+      .unwrap()
+      .into();
+    let transaction = put(&storage, 68, b"first", b"committed").await;
+    let CommitOutcome::Committed(receipt) = storage.commit(transaction).await.unwrap() else {
+      panic!("commit")
+    };
+    let revision = storage.snapshot().await.unwrap().revision().clone();
+    drop(storage);
+    {
+      let database = redb::Database::open(&path).unwrap();
+      let write = database.begin_write().unwrap();
+      assert!(write.delete_table(DIGESTS_TABLE).unwrap());
+      write.commit().unwrap();
+    }
+    let storage = factory.open(StoreRequirements::metadata()).await.unwrap();
+    let snapshot = storage.snapshot().await.unwrap();
+    assert_eq!(snapshot.revision(), &revision);
+    assert_eq!(
+      snapshot
+        .get(
+          &test_util::namespace(PUT_NAMESPACE),
+          &test_util::key(b"first")
+        )
+        .await
+        .unwrap(),
+      Some(test_util::value(b"committed"))
+    );
+    assert_eq!(
+      storage
+        .reconcile(receipt.transaction(), receipt.operation_digest())
+        .await
+        .unwrap(),
+      ReconcileOutcome::Committed(receipt)
+    );
+  }
+
   #[tokio::test]
   async fn missing_revision_after_commit_fails_open_without_resetting_the_generation() {
     let directory = TempDir::new().unwrap();
@@ -1640,13 +1748,15 @@ mod followup_tests {
     );
   }
 
+  const PUT_NAMESPACE: &str = "redb-flush-barrier";
+
   /// Prepares one absent-put transaction over the store's current
   /// revision: the tests that need a real committed-eligible shape use
   /// it.
   async fn put(
     storage: &Arc<dyn Storage>, index: u64, key: &[u8], value: &[u8],
   ) -> StoreTransaction {
-    let namespace = test_util::namespace("redb-flush-barrier");
+    let namespace = test_util::namespace(PUT_NAMESPACE);
     let base = storage.snapshot().await.unwrap().revision().clone();
     StoreTransaction::new(
       test_util::transaction_id(index),
