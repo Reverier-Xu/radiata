@@ -323,7 +323,7 @@ impl TickState {
   /// supervisor's select loop.
   pub(super) async fn recovery_tick(&self) -> Result<()> {
     let before = controller_view(self.recovery());
-    let result = self.recovery_tick_inner().await;
+    let result = self.recovery_tick_inner(now_seconds).await;
     let after = controller_view(self.recovery());
     if after != before {
       self.events.emit(RecoveryChanged::new(after));
@@ -331,7 +331,7 @@ impl TickState {
     result
   }
 
-  pub(super) async fn recovery_tick_inner(&self) -> Result<()> {
+  async fn recovery_tick_inner(&self, clock: impl FnOnce() -> u64) -> Result<()> {
     // Finished connection tasks keep their JoinHandles until reaped, so a
     // long-lived listener would otherwise grow one dead handle per ever
     // accepted connection and inflate the observability counts. Reaping
@@ -361,7 +361,7 @@ impl TickState {
     self
       .endpoint_selector()
       .retain_members(|member| known_members.contains_key(member));
-    let now = now_seconds();
+    let now = clock();
     let dial_due = {
       let mut controller = self
         .recovery()
@@ -371,14 +371,12 @@ impl TickState {
       controller.state() == RecoveryState::Recovering && controller.due(now)
     };
     self.maybe_prune_recovery_edges(&direct)?;
-    // The documented in-flight bound (the counter bounds in-flight
-    // dials, not lifetime volume): checked here to skip the whole step
-    // when already full, and re-checked before EVERY spawn below:
-    // slots held by previous ticks' dials free up between ticks, so a
-    // pre-batch check alone would admit up to `2*fan_out - 1`
-    // concurrent dials.
+    // Size the window before advancing the cursor. A dial from a prior
+    // tick can still hold a slot; truncating a full window afterwards
+    // would repeatedly skip its tail. No slot means no backoff step.
     let fan_out = self.config().recovery().fan_out().max(1);
-    if !dial_due || self.recovery_pending.load(Ordering::Relaxed) >= fan_out {
+    let available = fan_out.saturating_sub(self.recovery_pending.load(Ordering::Relaxed));
+    if !dial_due || available == 0 {
       return Ok(());
     }
     // The node is fully isolated: retry every table member it is not
@@ -396,18 +394,16 @@ impl TickState {
         .recovery()
         .lock()
         .map_err(|_| Error::poisoned("recovery controller"))?;
-      controller.next_step(
+      controller.next_step_with_budget(
         now,
         &candidates.keys().cloned().collect(),
+        available,
         self.entropy().as_ref(),
       )
     };
     for member in step.targets {
-      // Bound re-check per spawn: the counter only
-      // ever decrements when a dial completes, so the check immediately
-      // before the spawn below (which acquires the slot) holds the
-      // in-flight count at the bound; the truncated targets stay
-      // candidates for the controller's rotating cursor on a later step.
+      // Keep the per-spawn guard. Only this worker takes recovery slots;
+      // concurrent completions can only increase the available budget.
       if self.recovery_pending.load(Ordering::Relaxed) >= fan_out {
         debug!("recovery step truncated at the in-flight fan-out bound");
         break;
@@ -813,7 +809,8 @@ mod tests {
             crate::EndpointSelector::new(std::sync::Arc::new(crate::PublishedOrderPolicy));
           let mut dialed: BTreeMap<crate::NodeId, BTreeSet<usize>> = BTreeMap::new();
           for step in 0..candidate_count * endpoint_count {
-            let decision = controller.next_step(step as u64, &candidates, &entropy);
+            let decision =
+              controller.next_step_with_budget(step as u64, &candidates, fan_out, &entropy);
             for target in decision.targets {
               let index = selector
                 .next_endpoint(&target, &endpoints[&target])
@@ -1470,6 +1467,102 @@ mod tests {
     first_holder.abort();
     second_holder.abort();
     refused_holder.abort();
+  }
+
+  #[derive(Debug)]
+  struct MixedLatencyWire {
+    attempts: tokio::sync::mpsc::UnboundedSender<Endpoint>,
+    slow: [Endpoint; 2],
+  }
+
+  impl crate::TransportProvider for MixedLatencyWire {
+    fn bind(
+      &self, _endpoint: Endpoint,
+    ) -> BoxFuture<'static, crate::Result<Box<dyn crate::ProviderListener>>> {
+      Box::pin(async { Err(crate::Error::not_found("listener")) })
+    }
+
+    fn connect(
+      &self, endpoint: Endpoint,
+    ) -> BoxFuture<'static, crate::Result<Box<dyn crate::TransportStream>>> {
+      let attempts = self.attempts.clone();
+      let slow = self.slow.contains(&endpoint);
+      Box::pin(async move {
+        attempts.send(endpoint).unwrap();
+        if slow {
+          std::future::pending::<()>().await;
+        }
+        Err(crate::Error::not_found("peer"))
+      })
+    }
+  }
+
+  /// A and C time out after 15s; B and D fail immediately so isolation
+  /// persists across sweeps. Count only polled transport connects, not
+  /// planned targets or spawned tasks. Drive wall and dial time together.
+  #[tokio::test(start_paused = true)]
+  async fn partial_recovery_slots_do_not_skip_the_last_member() {
+    use std::time::Duration;
+
+    let (reference, config) = reference_and_config();
+    let config = config
+      .with_dial_deadline(Duration::from_secs(15))
+      .unwrap()
+      .with_recovery_policy(
+        crate::RecoveryConfig::new(2, Duration::from_secs(1), Duration::from_secs(2)).unwrap(),
+      );
+    let (supervisor, ..) = supervisor_over(reference.clone(), config).await;
+    for port in [101, 102, 103] {
+      install_member(&supervisor, &reference, u64::from(port), &[port]).await;
+    }
+    install_member(&supervisor, &reference, 104, &[104, 105]).await;
+    let peers = [101, 102, 103, 104, 105]
+      .map(|port| Endpoint::parse(&format!("wss://127.0.0.1:{port}")).unwrap());
+    let mut ticks = supervisor.tick_state().unwrap();
+    let (attempts, mut connects) = tokio::sync::mpsc::unbounded_channel();
+    let mut extensions = crate::extension_registry::ExtensionRegistry::new();
+    extensions
+      .register_transport(
+        crate::TransportName::parse("wss").unwrap(),
+        Arc::new(MixedLatencyWire {
+          attempts,
+          slow: [peers[0].clone(), peers[2].clone()],
+        }),
+      )
+      .unwrap();
+    ticks.extensions = Arc::new(extensions);
+
+    let start = tokio::time::Instant::now();
+    let clock = || 100 + start.elapsed().as_secs();
+    // D must get its first endpoint on the first sweep and its second
+    // on the next: a truncated target must not rotate its endpoint.
+    for last in [&peers[3..4], &peers[4..]] {
+      for expected in [&peers[..2], &peers[2..3], last] {
+        let now = clock();
+        ticks.recovery_tick_inner(clock).await.unwrap();
+        assert_eq!(ticks.recovery_pending.load(Ordering::Relaxed), 2);
+        assert!(!ticks.recovery().lock().unwrap().due(now + 1));
+        let mut actual = Vec::new();
+        for _ in expected {
+          actual.push(
+            tokio::time::timeout(Duration::from_secs(1), connects.recv())
+              .await
+              .unwrap()
+              .unwrap(),
+          );
+        }
+        actual.sort();
+        assert_eq!(actual, expected, "actual connects at {now}");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if expected == &peers[2..3] {
+          // Both slow dials are still active. A due tick cannot consume
+          // the retry or move the cursor until one of them completes.
+          ticks.recovery_tick_inner(clock).await.unwrap();
+          assert!(ticks.recovery().lock().unwrap().due(clock()));
+        }
+        tokio::time::sleep(Duration::from_secs(8)).await;
+      }
+    }
   }
 
   /// The scoped permit is the dial slot's mechanism: whichever way the dial

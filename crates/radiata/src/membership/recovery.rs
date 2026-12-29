@@ -77,7 +77,7 @@ pub(crate) struct RecoveryController {
   /// same sampled value. `None` before the first step of a schedule.
   scheduled_backoff: Option<u64>,
   pending: BTreeSet<NodeId>,
-  /// The rotating candidate window: each step takes the next `fan_out`
+  /// The rotating candidate window: each step takes at most `fan_out`
   /// candidates starting at this offset (modulo the candidate count), so
   /// an isolated node sweeps its whole member table across successive
   /// attempts.
@@ -157,8 +157,16 @@ impl RecoveryController {
     }
   }
 
+  /// A step with every slot available for controller tests and simulations.
+  #[cfg(test)]
+  fn next_step(
+    &mut self, now: u64, candidates: &BTreeSet<NodeId>, entropy: &dyn Entropy,
+  ) -> RecoveryStep {
+    self.next_step_with_budget(now, candidates, usize::MAX, entropy)
+  }
+
   /// Computes the next recovery step: a bounded set of targets within the
-  /// configured fan-out, plus the wall-clock wait this attempt schedules:
+  /// available fan-out, plus the wall-clock wait this attempt schedules:
   /// the next doubling's base with the sampled jitter applied
   /// (rollback/freeze delays it, a forward jump makes it due and the
   /// returned wait collapses to zero). The first attempt runs immediately
@@ -169,10 +177,10 @@ impl RecoveryController {
   /// taken, so consecutive steps cover disjoint members until the sweep
   /// wraps and a prefix of permanently-down members cannot starve the
   /// rest of the table.
-  pub(crate) fn next_step(
-    &mut self, now: u64, candidates: &BTreeSet<NodeId>, entropy: &dyn Entropy,
+  pub(crate) fn next_step_with_budget(
+    &mut self, now: u64, candidates: &BTreeSet<NodeId>, available: usize, entropy: &dyn Entropy,
   ) -> RecoveryStep {
-    let fan_out = self.policy.fan_out.max(1);
+    let fan_out = self.policy.fan_out.max(1).min(available);
     let ordered: Vec<NodeId> = candidates.iter().cloned().collect();
     let count = ordered.len();
     let take = fan_out.min(count);
