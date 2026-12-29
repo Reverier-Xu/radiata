@@ -153,38 +153,24 @@
 //! maintenance target: below target everything
 //! keeps working, the maintenance plane itself never prunes, and only a
 //! fully offline node falls back to the recovery plane's high-frequency
-//! backoff. One deliberate exception keeps the contract honest across
-//! a partition: a healthy node that still has unconnected members and
-//! holds no bridge edge of its own maintains a low-frequency bridge probe
-//! (at most one dial of a uniformly random unconnected member per five
-//! minutes), because two sub-partitions each already meshed at or above
-//! target have a zero deficit budget and a quiesced recovery plane, and
-//! that probe is the only automatic re-bridge attempt.
+//! backoff. **Healthy is a local observation**, not a guarantee of
+//! cluster connectivity. Both sides of a partition can meet their degree
+//! targets, leaving neither a deficit to fill nor an offline node to
+//! recover. A healthy node can therefore probe a uniformly random
+//! unconnected member at most once per five minutes.
 //!
-//! A bridge that lands is a one-shot edge, deliberately: the probe dials
-//! through the same maintenance path as a deficit batch but carries its
-//! own edge class, and the plane probes no further while a probe edge is
-//! live, so a node dials at most **one** bridge edge at a time. The pick
-//! is uniformly random among unconnected
-//! members, so the one shot can land on a same-side peer; that edge is
-//! still kept (a cut would re-split what it joined), and the node does not
-//! probe again until it retires. An operator that must guarantee a
-//! cross-partition bridge steers the dial explicitly with `node.connect`.
-//! The edge is never reclaimed by the recovery plane's redundancy
-//! pruning: it is the route across the partition it healed, so a cut
-//! would re-split what the probe just joined. It retires with its
-//! session, peer offline, teardown, or node shutdown, and the next
-//! eligible tick probes again.
+//! A node keeps at most **two locally initiated probe sessions**. After
+//! the normal five-minute interval, a lone probe session must survive
+//! another 120 eligible maintenance ticks (about an hour) before the
+//! node can try a second. A failed attempt can be retried after the
+//! usual interval. Neither age nor a successful second dial proves an
+//! alternate path to the first peer, so neither the maintenance nor the
+//! recovery plane prunes probe sessions.
 //!
-//! The one-edge cap is bounded in time, because a same-side landing would
-//! otherwise spend the node's only probe for its whole lifetime: after an
-//! hour the probe plane reclaims its own edge and re-probes in the same
-//! tick, skipping the peer it just released. That rotation cannot cost a
-//! real bridge: while the probe edge is the node's only cross-partition
-//! link, every remaining unconnected member is on the far side, so the
-//! replacement lands on one of them. A stable cluster therefore keeps
-//! its steady-state session count at the degree
-//! target plus the caller's own topology, plus at most that one bridge.
+//! With both slots occupied, probing stops until a session ends. Both
+//! peers may be on the same side of a partition, so this bounded probe
+//! cannot guarantee continued discovery or reconnection. To target a
+//! known peer on the other side, use `node.connect`.
 //!
 //! Which transport carries a route is never inferred: every dial and
 //! bind resolves its transport from the endpoint's scheme alone: the
@@ -1030,18 +1016,14 @@
 //! - **Memory** is roughly `queue bytes * live sessions` plus local diagnostics
 //!   and storage. The degree target shapes the steady-state count: about `k(n)`
 //!   maintenance sessions (seven at 64 members, growing with the logarithm of
-//!   the cluster), plus at most one bridge-probe session (it retires with its
-//!   session, or is reclaimed by the probe plane itself after an hour so the
-//!   probe keeps rotating): the probe is a one-shot bridge attempt, the plane
-//!   stops probing while a probe edge is live and that edge retires, so the
-//!   count never drifts toward a full mesh. Application-initiated and inbound
-//!   (hub-side) sessions stay on top of that. Plan against `k(n) + 1` sessions
-//!   of queue bytes plus the caller's own edges, and, for the live number, the
-//!   session count
+//!   the cluster), plus at most two locally initiated bridge-probe sessions.
+//!   Application-initiated and inbound (hub-side) sessions stay on top of that.
+//!   Plan against `k(n) + 2` sessions of queue bytes plus the caller's own
+//!   edges, and, for the live number, the session count
 //!   [`node.connection_degree()`](crate::NodeHandle::connection_degree)
 //!   reports: a 64-node member at the defaults holds roughly `8 MiB` of
-//!   outbound queue capacity per live session, so the typical count (seven
-//!   maintenance sessions plus one bridge) holds about `64 MiB`, more on a hub.
+//!   outbound queue capacity per live session, so seven maintenance sessions
+//!   plus two probes hold about `72 MiB`, more on a hub.
 //!   [`with_session_queue_limits`](crate::NodeConfig::with_session_queue_limits)
 //!   and the degree override are the two knobs that change it materially.
 //! - **Background load** is the reconciliation plane ([chapter
@@ -1061,11 +1043,10 @@
 //!   path, so a hub's per-tick hold-down stays at the dispatch cost. The
 //!   degree-maintenance tick adds bounded work on two cadences: one
 //!   deficit-sized dial batch per 30 seconds while a node heals below target,
-//!   and (healthy, not fully meshed, and holding no probe edge) at most one
-//!   bridge-probe dial per five minutes (the one-shot re-bridge path of
-//!   [chapter 2](#2-the-any-one-route-connectivity-contract)); a fully
-//!   connected node spends nothing, and a node already holding its bridge edge
-//!   spends nothing either.
+//!   and at most one bridge-probe dial per five minutes while healthy and
+//!   eligible (see [chapter 2](#2-the-any-one-route-connectivity-contract)). A
+//!   fully connected node or one with both probe slots occupied makes no
+//!   bridge-probe dials.
 //!
 //! Delivery across restarts stays the application's job (the data
 //! plane is at-most-once): a `Failed` or interrupted stream is a

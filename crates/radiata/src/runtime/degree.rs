@@ -21,7 +21,7 @@
 //! the others.
 //!
 //! The one deliberate exception to "healthy means dial nothing" is the
-//! bridge probe: EVERY healthy node that still has unconnected members
+//! bridge probe: healthy nodes that still have unconnected members
 //! (two sub-partitions each internally meshed at or above the degree
 //! target, including nodes holding surplus app-initiated sessions above
 //! the target) would otherwise never re-bridge, because the deficit
@@ -34,33 +34,16 @@
 //! peer is the probe's expected outcome while a partition persists,
 //! never an error condition.
 //!
-//! The probe is a one-shot bridge attempt, not a densification loop: the
-//! plane probes only while the node holds NO live probe edge, so a landed
-//! bridge caps the node at one probe edge (`k(n) + 1` sessions plus the
-//! caller's own topology, never a full mesh). That edge is never reclaimed
-//! by the recovery plane's redundancy pruning (a cut would re-split the
-//! partition it healed); it retires with its session (peer offline,
-//! teardown, or shutdown), and the next interval's tick probes again.
-//!
-//! The one-edge cap is bounded in TIME
-//! ([`BRIDGE_PROBE_EDGE_LIFETIME_TICKS`]). The probe picks uniformly
-//! among unconnected members, so a pick that lands on the same side of a
-//! partition bridges nothing while still consuming the node's single
-//! edge, and because probe edges are never pruned, that one unlucky pick
-//! would spend the probe for the node's whole lifetime. After the
-//! lifetime the plane reclaims its own edge and re-probes in the same
-//! tick, skipping the peer it just released so the rotation advances.
-//!
-//! Reclaiming a real bridge is safe by construction: while the probe edge
-//! is the node's only cross-partition link, every remaining unconnected
-//! member is on the far side, so the replacement probe lands on one of
-//! them. Only a same-side edge can be followed by another same-side pick,
-//! and that is exactly the case the rotation exists to escape. The steady
-//! state stays `k(n) + 1`.
+//! Neither age nor a successful dial proves an alternate path to a
+//! bridge peer. Keep the first probe session and, once it has aged,
+//! allow a second to give a same-side landing another chance. With two
+//! live locally initiated probes, stop until a session ends. Both may
+//! be on the same side; this is bounded exploration, not a guarantee
+//! that every partition will heal.
 
 use std::{
   collections::{BTreeMap, BTreeSet},
-  sync::Arc,
+  sync::{Arc, Weak},
 };
 
 use tracing::debug;
@@ -79,35 +62,20 @@ pub(super) const DEGREE_MAINTENANCE_TICK_PERIOD: std::time::Duration =
 
 /// The bridge-probe cadence, in maintenance ticks: a healthy node with
 /// unconnected members may dial one of them at most once per this many
-/// eligible ticks (10 x 30s = 5 minutes, pinned by
-/// `bridge_probe_interval_is_five_minutes`). The bracket is the sole
-/// storm bound: even a permanently partitioned cluster issues one
-/// probe per node per five minutes, whatever the session count.
+/// eligible ticks (10 x 30s = 5 minutes), even if every dial fails.
 pub(super) const BRIDGE_PROBE_INTERVAL_TICKS: u32 = 10;
 
-/// The bounded lifetime of one bridge-probe edge, in maintenance ticks
-/// (120 x 30 s = one hour). The probe plane reclaims its own edge after
-/// this long so a landing on the same side of a partition cannot spend
-/// the node's only probe for the rest of its life; because the
-/// replacement probe is issued in the same tick, a real bridge is
-/// re-reached within one dial (see the module
-/// doc for why the replacement is guaranteed to cross).
-///
-/// The unit is ticks, not intervals: while a probe edge is live the
-/// cadence bracket stays at its firing value (the probe is suppressed
-/// before the bracket is re-armed, which is what makes the plane probe
-/// again on the very first tick after the edge retires), so the gate,
-/// and this age, advances once per maintenance tick.
-pub(super) const BRIDGE_PROBE_EDGE_LIFETIME_TICKS: u32 = 120;
+/// Once the cadence bracket opens, a lone probe must survive this many
+/// eligible maintenance ticks (120 x 30 s = one hour) before a second
+/// probe is allowed. A failed follow-up only re-arms the cadence.
+const FOLLOW_UP_PROBE_TICKS: u32 = 120;
 
-/// The bridge-probe plane's own bookkeeping: the edge it is currently
-/// holding (with its age in probe intervals) and the peer it just
-/// released, which the replacement probe skips so the rotation advances
-/// past the edge it just cut.
+/// Track the exact session without keeping it alive. Even a reconnect
+/// to the same peer starts its own wait for a second probe.
 #[derive(Debug, Default)]
 pub(super) struct ProbeLedger {
-  edge: Option<(NodeId, u32)>,
-  retired: Option<NodeId>,
+  edge: Weak<crate::session::stream::SessionMeta>,
+  age: u32,
 }
 
 /// Runs the degree-maintenance worker: one long-lived task that owns the
@@ -235,39 +203,14 @@ impl TickState {
     Ok(())
   }
 
-  /// One bridge-probe decision for an otherwise quiescent maintenance
-  /// plane (the dial budget is zero): the residual boundary (two
-  /// sub-partitions each internally meshed at/above the degree target)
-  /// never re-bridges on its own, because the deficit
-  /// budget is zero and the recovery controller quiesces on any one
-  /// authenticated route. The probe is deliberately slow and bounded:
-  /// it fires for EVERY healthy node with at least one unconnected
-  /// member (including nodes already above the target, whose surplus
-  /// app-initiated sessions must not blind them to the far side of a
-  /// partition) at most once per [`BRIDGE_PROBE_INTERVAL_TICKS`]
-  /// eligible maintenance ticks (the interval bracket bounds the dial
-  /// rate), and dials exactly ONE uniformly random unconnected member
-  /// through the SAME deficit machinery (`select_degree_dials`,
-  /// endpoint rotation, `spawn_maintenance_dial`). The edge lands as a
-  /// probe-class maintenance edge, never caller- or recovery-class: the
-  /// recovery plane's redundancy pruning never reclaims it (the bridge
-  /// that healed a partition must outlive any cut) and the plane stops
-  /// probing while it lives, so a node holds at most one probe edge. A
-  /// failed probe dial is recorded at debug level only: a refused peer
-  /// is the probe's expected outcome while the partition persists, never
-  /// an error.
+  /// Probe one unconnected member through the ordinary maintenance dial
+  /// path. Only locally initiated probe sessions spend the two slots;
+  /// surplus application sessions do not suppress exploration.
   fn bridge_probe_tick(
     &self, local: &NodeId, members: &BTreeMap<NodeId, Vec<crate::Endpoint>>,
     connected: &BTreeSet<NodeId>, plan: &crate::membership::degree::DegreePlan,
   ) -> Result<()> {
-    // Eligibility is the whole gate: healthy (the deficit path owns
-    // below-target states, the recovery plane owns zero sessions) and
-    // at least one unconnected member to reach: a fully connected
-    // node never even spends the cadence bracket. Every healthy node
-    // qualifies regardless of how far above the target its session
-    // count sits: the interval bracket alone bounds the dial rate, so
-    // surplus app-initiated sessions cannot blind a node to the far
-    // side of a partition.
+    // A fully connected node never even spends the cadence bracket.
     let eligible = plan.state == crate::ConnectionDegreeState::Healthy
       && members.keys().any(|node| !connected.contains(node));
     if !eligible {
@@ -284,9 +227,8 @@ impl TickState {
       debug!("bridge probe deferred: a maintenance dial is in flight");
       return Ok(());
     }
-    // The cadence bracket: only eligible ticks advance it, and the
-    // probe fires on the tick it reaches one. Solely the maintenance
-    // worker mutates the atomic, so load/store cannot race here.
+    // Leave the bracket open while waiting for a probe slot. Only the
+    // maintenance worker mutates it, so load/store cannot race here.
     let countdown = self
       .bridge_probe_ticks
       .load(std::sync::atomic::Ordering::Relaxed);
@@ -296,64 +238,20 @@ impl TickState {
         .store(countdown - 1, std::sync::atomic::Ordering::Relaxed);
       return Ok(());
     }
-    // The one-live-probe-edge cap, bounded in time: a landed probe edge
-    // IS this node's bridge, so no further probe may fire while it lives:
-    // otherwise every interval that succeeds would add one more
-    // permanent edge and a healthy node would densify toward a full mesh.
-    // The check sits after the bracket on purpose: the bracket keeps
-    // advancing, so the first eligible tick after the probe edge retires
-    // probes again.
-    match self.probe_edge_peer() {
-      // A poisoned session table suppresses the probe: densifying the
-      // mesh is the unsafe direction, and the edge's age simply stops
-      // advancing.
-      Err(error) => {
-        debug!(kind = ?error.kind(), "bridge probe deferred: the session table is poisoned");
-        return Ok(());
-      }
-      Ok(Some(peer)) => {
-        // The edge's bounded lifetime: a same-side landing must not spend
-        // the node's only probe forever, so an edge older than the
-        // lifetime is reclaimed here and the replacement probe runs in
-        // this same tick.
-        if !self.reclaim_aged_probe_edge(&peer)? {
-          debug!("bridge probe deferred: a probe edge is already live");
-          return Ok(());
-        }
-      }
-      Ok(None) => self.forget_probe_edge(),
+    if !self.probe_slot_available()? {
+      return Ok(());
     }
     self.bridge_probe_ticks.store(
       BRIDGE_PROBE_INTERVAL_TICKS,
       std::sync::atomic::Ordering::Relaxed,
     );
-    // The replacement probe skips the peer whose edge was just reclaimed,
-    // so the rotation advances past the edge it cut. The
-    // exclusion is single-slot and falls back to the full pool when it
-    // would leave nothing to dial.
-    let pool = self
-      .take_retired_probe_peer()
-      .as_ref()
-      .and_then(|retired| probe_pool(members, retired));
-    let mut dials = match &pool {
-      Some(pool) => crate::membership::degree::select_degree_dials(
-        1,
-        local,
-        pool,
-        connected,
-        self.entropy().as_ref(),
-      )?,
-      None => Vec::new(),
-    };
-    if dials.is_empty() {
-      dials = crate::membership::degree::select_degree_dials(
-        1,
-        local,
-        members,
-        connected,
-        self.entropy().as_ref(),
-      )?;
-    }
+    let dials = crate::membership::degree::select_degree_dials(
+      1,
+      local,
+      members,
+      connected,
+      self.entropy().as_ref(),
+    )?;
     // Per-member endpoint rotation, the same serial map the deficit
     // path and the recovery plane share: a multi-homed member's
     // endpoints rotate across successive probes of that member,
@@ -377,97 +275,36 @@ impl TickState {
     Ok(())
   }
 
-  /// The live bridge-probe edge's peer, if the node holds one. A poisoned
-  /// session-table lock is an error: the caller suppresses the probe and
-  /// never densifies on a table it cannot read.
-  fn probe_edge_peer(&self) -> Result<Option<NodeId>> {
-    let sessions = self
-      .sessions()
-      .lock()
-      .map_err(|_| Error::poisoned("session table"))?;
-    Ok(sessions.iter().find_map(|(peer, entry)| {
-      (entry.alive() && entry.dial_class() == crate::session::stream::DialClass::Probe)
-        .then(|| peer.clone())
-    }))
-  }
-
-  /// Ages the live probe edge by one probe interval and reclaims it once
-  /// its bounded lifetime elapses. Returns whether the plane may probe
-  /// now; a reclaimed edge records its peer for the replacement probe to
-  /// skip.
-  ///
-  /// The cut re-verifies the exact observed entry under the session-table
-  /// lock (alive and probe-class) before removing it, the redundancy
-  /// prune's exact-identity rule: a reconnect that replaced the map entry
-  /// in any window is never retired as the old edge.
-  fn reclaim_aged_probe_edge(&self, peer: &NodeId) -> Result<bool> {
-    let due = {
-      let mut ledger = self
-        .probe_ledger
-        .lock()
-        .map_err(|_| Error::internal("probe ledger"))?;
-      let age = match &ledger.edge {
-        Some((tracked, age)) if tracked == peer => age.saturating_add(1),
-        // First observation: the edge has already lived one interval.
-        _ => 1,
-      };
-      if age < BRIDGE_PROBE_EDGE_LIFETIME_TICKS {
-        ledger.edge = Some((peer.clone(), age));
-        return Ok(false);
-      }
-      ledger.edge = None;
-      true
-    };
-    debug_assert!(due);
-    let removed = {
-      let mut sessions = self
+  /// Read the table after checking in-flight dials: a previous probe
+  /// may have landed since the degree snapshot. The maintenance worker
+  /// is the only producer of local probes, and never cuts a live edge.
+  fn probe_slot_available(&self) -> Result<bool> {
+    let edge = {
+      let sessions = self
         .sessions()
         .lock()
         .map_err(|_| Error::poisoned("session table"))?;
-      match sessions.get(peer) {
-        Some(entry)
-          if entry.alive() && entry.dial_class() == crate::session::stream::DialClass::Probe =>
-        {
-          sessions.remove(peer)
-        }
-        // The edge retired on its own between the scan and the cut: the
-        // rotation state is stale, the probe is not.
-        _ => None,
+      let mut probes = sessions.values().filter(|entry| {
+        entry.alive() && entry.dial_class() == crate::session::stream::DialClass::Probe
+      });
+      let Some(first) = probes.next() else {
+        return Ok(true);
+      };
+      if probes.next().is_some() {
+        return Ok(false);
       }
+      Arc::downgrade(&first.meta)
     };
-    let Some(entry) = removed else {
-      return Ok(true);
-    };
-    crate::session::stream::retire(&entry);
-    self.events.emit(crate::SessionChanged::new(peer.clone()));
-    self
+    let mut ledger = self
       .probe_ledger
       .lock()
-      .map_err(|_| Error::internal("probe ledger"))?
-      .retired = Some(peer.clone());
-    tracing::debug!(
-      peer = %peer.as_str(),
-      intervals = BRIDGE_PROBE_EDGE_LIFETIME_TICKS,
-      "reclaimed the aged bridge-probe edge to rotate the probe"
-    );
-    Ok(true)
-  }
-
-  /// Forgets the tracked probe edge: the node holds none, so the next
-  /// landing starts a fresh lifetime.
-  fn forget_probe_edge(&self) {
-    if let Ok(mut ledger) = self.probe_ledger.lock() {
-      ledger.edge = None;
+      .map_err(|_| Error::internal("probe ledger"))?;
+    if !ledger.edge.ptr_eq(&edge) {
+      ledger.edge = edge;
+      ledger.age = 0;
     }
-  }
-
-  /// Consumes the peer whose probe edge the plane just reclaimed.
-  fn take_retired_probe_peer(&self) -> Option<NodeId> {
-    self
-      .probe_ledger
-      .lock()
-      .ok()
-      .and_then(|mut ledger| ledger.retired.take())
+    ledger.age = ledger.age.saturating_add(1);
+    Ok(ledger.age >= FOLLOW_UP_PROBE_TICKS)
   }
 
   /// Spawns one maintenance dial through the shared member dial
@@ -477,7 +314,7 @@ impl TickState {
   /// joins the tracked connection-task set, the same path the probe
   /// dials through. The edge class travels with the dial: a deficit
   /// dial is caller-class (never reclaimed), a probe dial is probe-class
-  /// (never reclaimed either, and capped at one live edge).
+  /// (never reclaimed either, and capped at two live edges).
   fn spawn_maintenance_dial(
     &self, peer: NodeId, receiver: crate::Endpoint, class: crate::session::stream::DialClass,
   ) {
@@ -490,23 +327,6 @@ impl TickState {
       report_maintenance_dial_failure,
     );
   }
-}
-
-/// The replacement probe's candidate pool: the member universe minus the
-/// peer whose probe edge the plane just reclaimed, so the rotation
-/// advances past the edge it cut. `None` when the
-/// exclusion would leave nothing to dial: the caller then probes the
-/// full universe, because a rotation that starves the probe is worse than
-/// re-picking one peer.
-fn probe_pool(
-  members: &BTreeMap<NodeId, Vec<crate::Endpoint>>, retired: &NodeId,
-) -> Option<BTreeMap<NodeId, Vec<crate::Endpoint>>> {
-  let pool: BTreeMap<NodeId, Vec<crate::Endpoint>> = members
-    .iter()
-    .filter(|(node, _)| *node != retired)
-    .map(|(node, endpoints)| (node.clone(), endpoints.clone()))
-    .collect();
-  (!pool.is_empty()).then_some(pool)
 }
 
 /// The maintenance plane's failure diagnostics for the shared dial
@@ -892,36 +712,23 @@ mod tests {
     refused_holder.abort();
   }
 
-  /// The replacement probe's pool excludes exactly the released peer, and
-  /// never empties: with the released peer as the only remaining
-  /// candidate the pool is `None`, so the caller falls back to the full
-  /// universe.
-  #[test]
-  fn the_probe_pool_excludes_the_released_peer_without_emptying() {
-    let endpoint = crate::Endpoint::parse("wss://127.0.0.1:9").unwrap();
-    let members: std::collections::BTreeMap<_, _> = [member_id(105), member_id(106)]
-      .into_iter()
-      .map(|node| (node, vec![endpoint.clone()]))
-      .collect();
-
-    let pool = super::probe_pool(&members, &member_id(105)).expect("106 remains");
-    assert_eq!(
-      pool.keys().cloned().collect::<Vec<_>>(),
-      vec![member_id(106)]
-    );
-    let pool = super::probe_pool(&members, &member_id(106)).expect("105 remains");
-    assert_eq!(
-      pool.keys().cloned().collect::<Vec<_>>(),
-      vec![member_id(105)]
-    );
-
-    // The released peer is the only member left: no pool, so the caller
-    // probes the full universe.
-    let only: std::collections::BTreeMap<_, _> = [member_id(105)]
-      .into_iter()
-      .map(|node| (node, vec![endpoint.clone()]))
-      .collect();
-    assert!(super::probe_pool(&only, &member_id(105)).is_none());
+  #[tokio::test]
+  async fn a_reconnected_probe_does_not_inherit_the_previous_sessions_age() {
+    let (reference, config) = test_support::reference_and_config();
+    let (supervisor, _, sessions) = supervisor_over(reference, config).await;
+    let ticks = supervisor.tick_state().unwrap();
+    for _ in 0..2 {
+      insert_live_session(
+        &sessions,
+        member_id(105),
+        ticks.entropy().as_ref(),
+        DialClass::Probe,
+      );
+      for _ in 1..super::FOLLOW_UP_PROBE_TICKS {
+        assert!(!ticks.probe_slot_available().unwrap());
+      }
+      assert!(ticks.probe_slot_available().unwrap());
+    }
   }
 
   /// The bridge probe's residual boundary: two sub-partitions each
@@ -1125,16 +932,10 @@ mod tests {
     holder.abort();
   }
 
-  /// The probe is a one-shot bridge attempt: a
-  /// landed probe edge is the node's one bridge, so the plane probes no
-  /// further while it lives, since every five-minute bracket that
-  /// succeeds would add another permanent edge and a healthy node would
-  /// densify toward a full mesh. The edge retires with its session (peer
-  /// offline, teardown), and the next eligible tick probes again. The
-  /// suppression is bounded in time (see
-  /// `an_aged_probe_edge_is_reclaimed_and_the_probe_rotates`).
+  /// Losing a young probe reopens the first slot without waiting for
+  /// the follow-up threshold.
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn a_live_probe_edge_suppresses_the_next_probe_until_it_retires() {
+  async fn a_young_probe_suppresses_the_next_probe_until_it_retires() {
     let (reference, config) = test_support::reference_and_config();
     let (supervisor, _entropy, sessions) = supervisor_over(
       reference.clone() as Arc<dyn crate::provider::StorageFactory>,
@@ -1169,9 +970,8 @@ mod tests {
     assert_eq!(view.target(), 4, "k(8) = 4 from the shipped degree table");
     assert_eq!(view.state(), crate::ConnectionDegreeState::Healthy);
 
-    // Two whole brackets: while the probe edge lives, no probe dial may
-    // leave the plane: a second one would make the bridge permanent
-    // surplus on top of the first. The negative observation needs a
+    // Two brackets are too early for a follow-up probe.
+    // The negative observation needs a
     // settle window: a probe dial that (wrongly) left the plane would
     // land on the counted listener inside it.
     for _ in 0..(2 * super::BRIDGE_PROBE_INTERVAL_TICKS) {
@@ -1188,7 +988,7 @@ mod tests {
     .await;
     assert!(
       dialed.is_err(),
-      "a live probe edge must suppress every further probe dial"
+      "a young probe edge must suppress follow-up probes"
     );
     assert_eq!(
       ticks
@@ -1216,18 +1016,10 @@ mod tests {
     holder.abort();
   }
 
-  /// The one-edge cap is bounded in time: a probe edge that has lived
-  /// its whole lifetime is reclaimed by the probe plane itself and the
-  /// replacement probe runs in the same tick, skipping the peer it just
-  /// released. Without the rotation a single landing on the same side of
-  /// a partition (which bridges nothing while still holding the node's
-  /// only probe edge) would spend the probe for the node's whole lifetime.
-  ///
-  /// The exclusion is observable through the listeners: two unconnected
-  /// members, one on each port, and the reclaimed peer's port must stay
-  /// silent while the other is dialed.
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn an_aged_probe_edge_is_reclaimed_and_the_probe_rotates() {
+  /// Members 101..104 are local; 105 is the only link to the other
+  /// partition. The only candidate, 106, fails its handshake.
+  #[tokio::test]
+  async fn a_failed_follow_up_probe_preserves_the_only_bridge() {
     let (reference, config) = test_support::reference_and_config();
     let (supervisor, _entropy, sessions) = supervisor_over(
       reference.clone() as Arc<dyn crate::provider::StorageFactory>,
@@ -1238,11 +1030,7 @@ mod tests {
     let (probed_port, probed_connections, probed_holder) = silent_peer().await;
     let (other_port, other_connections, other_holder) = silent_peer().await;
 
-    // A seven-node cluster (k(7) = 4): four live caller sessions put this
-    // node exactly at target, so the deficit budget is zero and the probe
-    // owns the dial. Member 105 is the live probe edge (the landing the
-    // rotation must eventually release); member 106 is the only other
-    // unconnected member, on its own port.
+    // The four caller sessions meet k(7) = 4 even without the bridge.
     for seed in 101..=104 {
       insert_live_session(
         &sessions,
@@ -1266,104 +1054,118 @@ mod tests {
     assert_eq!(view.target(), 4, "k(7) = 4 from the shipped degree table");
     assert_eq!(view.state(), crate::ConnectionDegreeState::Healthy);
 
-    // The age starts on the bracket's first firing tick and advances one
-    // tick at a time from there (the bracket stays armed while the probe
-    // is suppressed), so the reclaim lands on tick
-    // `INTERVAL + LIFETIME - 1`. One tick short of it the edge is still
-    // the node's bridge and no probe may leave the plane.
-    let reclaim_tick =
-      super::BRIDGE_PROBE_INTERVAL_TICKS + super::BRIDGE_PROBE_EDGE_LIFETIME_TICKS - 1;
-    for _ in 0..reclaim_tick - 1 {
+    let bridge = sessions.lock().unwrap()[&member_id(105)].clone();
+    let follow_up_tick = super::BRIDGE_PROBE_INTERVAL_TICKS + super::FOLLOW_UP_PROBE_TICKS - 1;
+    for _ in 0..follow_up_tick - 1 {
       ticks.maintenance_tick().await.unwrap();
+      assert_eq!(ticks.maintenance_pending.load(Ordering::Relaxed), 0);
     }
     assert_eq!(
       other_connections.load(std::sync::atomic::Ordering::Relaxed),
       0,
-      "a live probe edge suppresses the probe until its lifetime elapses"
+      "a young probe edge suppresses follow-up probes"
     );
     assert!(
       sessions.lock().unwrap().contains_key(&member_id(105)),
-      "the edge is still held one tick short of its lifetime"
+      "the edge is still held one tick short of the follow-up"
     );
 
-    // The lifetime's tick: the plane reclaims its own edge and probes a
-    // different member in the same tick.
     ticks.maintenance_tick().await.unwrap();
-    assert!(
-      !sessions.lock().unwrap().contains_key(&member_id(105)),
-      "the aged probe edge left the session table"
-    );
+    assert_eq!(ticks.maintenance_pending.load(Ordering::Relaxed), 1);
+    assert!(bridge.alive(), "retain the bridge during the dial");
     tokio::time::timeout(std::time::Duration::from_secs(6), async {
-      loop {
-        if other_connections.load(std::sync::atomic::Ordering::Relaxed) >= 1 {
-          break;
-        }
+      while other_connections.load(Ordering::Relaxed) == 0
+        || ticks.maintenance_pending.load(Ordering::Relaxed) != 0
+      {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
       }
     })
     .await
-    .expect("the replacement probe must dial the other unconnected member");
+    .expect("the probe must dial 106 and time out");
+    assert!(
+      bridge.alive(),
+      "the failed probe must not retire the only bridge"
+    );
+    assert!(Arc::ptr_eq(
+      &bridge.meta,
+      &sessions.lock().unwrap()[&member_id(105)].meta
+    ));
     assert_eq!(
       probed_connections.load(std::sync::atomic::Ordering::Relaxed),
       0,
-      "the replacement probe must skip the peer whose edge it just released"
+      "the follow-up probe must skip the connected bridge peer"
     );
+    // A failed follow-up costs one interval, not another hour.
+    for _ in 1..super::BRIDGE_PROBE_INTERVAL_TICKS {
+      ticks.maintenance_tick().await.unwrap();
+      assert_eq!(ticks.maintenance_pending.load(Ordering::Relaxed), 0);
+    }
+    ticks.maintenance_tick().await.unwrap();
+    assert_eq!(ticks.maintenance_pending.load(Ordering::Relaxed), 1);
+    assert!(bridge.alive());
     probed_holder.abort();
     other_holder.abort();
   }
 
-  /// The exclusion is single-slot and never starves the probe: when the
-  /// reclaimed peer is the ONLY unconnected member left, the replacement
-  /// probe falls back to the full pool and dials it again.
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn the_replacement_probe_falls_back_when_the_retired_peer_is_the_only_target() {
-    let (reference, config) = test_support::reference_and_config();
-    let (supervisor, _entropy, sessions) = supervisor_over(
-      reference.clone() as Arc<dyn crate::provider::StorageFactory>,
-      config,
-    )
-    .await;
-    let ticks = supervisor.tick_state().unwrap();
-    let (port, connections, holder) = silent_peer().await;
-
-    // Six nodes (k(6) = 3): three caller sessions at target, and member
-    // 105 (the live probe edge) is the only member left unconnected
-    // once its edge is reclaimed.
-    for seed in 101..=103 {
+  /// A successful same-side probe to 106 cannot establish whether 105
+  /// is the only bridge or another same-side peer. Keep both sessions
+  /// even with 107 still undiscovered, until either ends naturally.
+  #[tokio::test]
+  async fn a_same_side_follow_up_preserves_both_probes_and_blocks_a_third() {
+    for retired in [105, 106] {
+      let (reference, config) = test_support::reference_and_config();
+      let (supervisor, _, sessions) = supervisor_over(reference.clone(), config).await;
+      let ticks = supervisor.tick_state().unwrap();
+      let (port, _, holder) = silent_peer().await;
+      for seed in 101..=107 {
+        install_member(&supervisor, &reference, seed, &[port]).await;
+      }
+      for seed in 101..=105 {
+        let class = if seed == 105 {
+          DialClass::Probe
+        } else {
+          DialClass::Caller
+        };
+        insert_live_session(&sessions, member_id(seed), ticks.entropy().as_ref(), class);
+      }
+      for _ in 1..super::FOLLOW_UP_PROBE_TICKS {
+        assert!(!ticks.probe_slot_available().unwrap());
+      }
+      assert!(ticks.probe_slot_available().unwrap());
+      // Model publication of the second authenticated session.
       insert_live_session(
         &sessions,
-        member_id(seed),
+        member_id(106),
         ticks.entropy().as_ref(),
-        DialClass::Caller,
+        DialClass::Probe,
       );
-    }
-    for seed in 101..=105 {
-      install_member(&supervisor, &reference, seed, &[port]).await;
-    }
-    insert_live_session(
-      &sessions,
-      member_id(105),
-      ticks.entropy().as_ref(),
-      DialClass::Probe,
-    );
-    let view = supervisor.connection_degree_view().await.unwrap();
-    assert_eq!(view.target(), 3, "k(6) = 3 from the shipped degree table");
-    assert_eq!(view.state(), crate::ConnectionDegreeState::Healthy);
-
-    for _ in 0..super::BRIDGE_PROBE_INTERVAL_TICKS + super::BRIDGE_PROBE_EDGE_LIFETIME_TICKS {
-      ticks.maintenance_tick().await.unwrap();
-    }
-    tokio::time::timeout(std::time::Duration::from_secs(6), async {
-      loop {
-        if connections.load(std::sync::atomic::Ordering::Relaxed) >= 1 {
-          break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+      let original = sessions.lock().unwrap().clone();
+      for _ in 0..2 * super::FOLLOW_UP_PROBE_TICKS {
+        ticks.maintenance_tick().await.unwrap();
+        assert_eq!(ticks.maintenance_pending.load(Ordering::Relaxed), 0);
       }
-    })
-    .await
-    .expect("the replacement probe must fall back to the released peer");
-    holder.abort();
+      for peer in [member_id(105), member_id(106)] {
+        assert!(original[&peer].alive());
+        assert!(Arc::ptr_eq(
+          &original[&peer].meta,
+          &sessions.lock().unwrap()[&peer].meta
+        ));
+      }
+      crate::session::stream::retire_session(&sessions, &member_id(retired)).unwrap();
+      // If the original retired, the survivor starts its own wait.
+      let wait = if retired == 105 {
+        super::FOLLOW_UP_PROBE_TICKS
+      } else {
+        1
+      };
+      for _ in 1..wait {
+        ticks.maintenance_tick().await.unwrap();
+        assert_eq!(ticks.maintenance_pending.load(Ordering::Relaxed), 0);
+      }
+      ticks.maintenance_tick().await.unwrap();
+      assert_eq!(ticks.maintenance_pending.load(Ordering::Relaxed), 1);
+      holder.abort();
+    }
   }
 
   /// A gated tracing capture for the probe-failure test: a global

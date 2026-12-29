@@ -950,10 +950,8 @@ pub(super) struct TickState {
   /// Only the maintenance worker mutates it, so a racing read at worst
   /// shifts one probe by one tick.
   pub(super) bridge_probe_ticks: Arc<AtomicU32>,
-  /// The bridge-probe plane's own ledger: the probe edge it holds (with
-  /// its age in probe intervals) and the peer it just released, so the
-  /// one-edge cap is bounded in time (see
-  /// `runtime/degree.rs`).
+  /// A lone probe session's identity and age in eligible ticks, used
+  /// to gate a second probe without cutting the first.
   pub(super) probe_ledger: Mutex<super::degree::ProbeLedger>,
   /// Recovery-tick cooldown before the next redundant-edge cut. Only
   /// the recovery worker mutates it; a racing read at worst shifts one
