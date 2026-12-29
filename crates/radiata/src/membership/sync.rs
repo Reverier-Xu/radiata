@@ -8,7 +8,7 @@
 use std::{
   fmt::{Debug, Formatter},
   str,
-  sync::{Arc, Mutex, Weak},
+  sync::{Arc, Mutex, MutexGuard, Weak},
   time::Duration,
 };
 
@@ -342,44 +342,56 @@ pub(crate) fn sync_protocol_definition() -> Result<ProtocolDefinition> {
   ))
 }
 
-/// `None` leaves existing advisory endpoints alone. Removing the final
-/// binding leaves `Some([])` until the withdrawal is durably observed.
 #[derive(Default)]
 pub(crate) struct PublishedEndpoints {
-  candidates: Mutex<Option<Arc<Vec<Endpoint>>>>,
+  state: Mutex<EndpointPublication>,
   publishing: tokio::sync::Mutex<()>,
 }
 
+#[derive(Default)]
+struct EndpointPublication {
+  /// `None` preserves advisory endpoints. The last stop leaves `Some([])`
+  /// until the withdrawal is durably observed.
+  candidates: Option<Arc<Vec<Endpoint>>>,
+  /// Suppress lazy kicks only; maintenance still repairs descriptor drift.
+  ensured: bool,
+}
+
 impl PublishedEndpoints {
-  pub(crate) fn add(&self, endpoint: &Endpoint) -> Result<()> {
-    let mut candidates = self
-      .candidates
+  fn state(&self) -> Result<MutexGuard<'_, EndpointPublication>> {
+    self
+      .state
       .lock()
-      .map_err(|_| Error::poisoned("published endpoints"))?;
-    let endpoints = candidates.get_or_insert_default();
+      .map_err(|_| Error::poisoned("published endpoints"))
+  }
+
+  pub(crate) fn add(&self, endpoint: &Endpoint) -> Result<()> {
+    let mut state = self.state()?;
+    let endpoints = state.candidates.get_or_insert_default();
     if !endpoints.contains(endpoint) {
       Arc::make_mut(endpoints).push(endpoint.clone());
+      state.ensured = false;
     }
     Ok(())
   }
 
   pub(crate) fn remove(&self, endpoint: &Endpoint) -> Result<()> {
-    let mut candidates = self
-      .candidates
-      .lock()
-      .map_err(|_| Error::poisoned("published endpoints"))?;
-    if let Some(endpoints) = candidates.as_mut() {
-      Arc::make_mut(endpoints).retain(|candidate| candidate != endpoint);
+    let mut state = self.state()?;
+    if let Some(endpoints) = state.candidates.as_mut()
+      && let Some(index) = endpoints.iter().position(|candidate| candidate == endpoint)
+    {
+      Arc::make_mut(endpoints).remove(index);
+      state.ensured = false;
     }
     Ok(())
   }
 
   pub(crate) fn snapshot(&self) -> Result<Option<Arc<Vec<Endpoint>>>> {
-    self
-      .candidates
-      .lock()
-      .map(|set| set.clone())
-      .map_err(|_| Error::poisoned("published endpoints"))
+    Ok(self.state()?.candidates.clone())
+  }
+
+  pub(crate) fn needs_publication(&self) -> bool {
+    !self.state().is_ok_and(|state| state.ensured)
   }
 
   /// Serialize the snapshot through commit, not listener updates or reads.
@@ -388,7 +400,7 @@ impl PublishedEndpoints {
   pub(crate) async fn publish(
     &self, context: &Arc<LocalIdentityContext>, entropy: &Arc<dyn Entropy>, events: &Arc<EventHub>,
     revision: &MemberRevisionSignal,
-  ) -> Result<Option<Arc<Vec<Endpoint>>>> {
+  ) -> Result<()> {
     let _publishing = self.publishing.lock().await;
     let endpoints = self.snapshot()?;
     ensure_local_descriptor(
@@ -399,22 +411,20 @@ impl PublishedEndpoints {
       revision,
     )
     .await?;
-    if let Some(withdrawal) = &endpoints
-      && withdrawal.is_empty()
-    {
-      let mut candidates = self
-        .candidates
-        .lock()
-        .map_err(|_| Error::poisoned("published endpoints"))?;
-      // A rebind followed by another stop owns a distinct empty snapshot.
-      if candidates
-        .as_ref()
-        .is_some_and(|current| Arc::ptr_eq(current, withdrawal))
-      {
-        *candidates = None;
+    // A rebind followed by another stop owns a distinct empty snapshot.
+    // Only acknowledge the intent sampled before the commit.
+    let mut state = self.state()?;
+    match (&state.candidates, &endpoints) {
+      (None, None) => {}
+      (Some(current), Some(snapshot)) if Arc::ptr_eq(current, snapshot) => {
+        if snapshot.is_empty() {
+          state.candidates = None;
+        }
       }
+      _ => return Ok(()),
     }
-    Ok(endpoints)
+    state.ensured = true;
+    Ok(())
   }
 }
 
@@ -706,9 +716,14 @@ mod tests {
         .is_none()
     );
 
-    // First publication: revision 1, no labels.
+    // First publication: revision 1, no labels. Maintenance also settles
+    // lazy publication, and a duplicate binding does not invalidate it.
+    assert!(listeners.needs_publication());
     listeners.add(&one).unwrap();
     tick().await.unwrap();
+    assert!(!listeners.needs_publication());
+    listeners.add(&one).unwrap();
+    assert!(!listeners.needs_publication());
     assert_eq!(read_current(Arc::clone(&context)).await.revision(), 1);
 
     // The owner patches capability labels at revision 2.
@@ -743,6 +758,7 @@ mod tests {
 
     // An in-flight withdrawal cannot acknowledge a later bind/stop pair.
     listeners.remove(&one).unwrap();
+    assert!(listeners.needs_publication());
     let permit = context.store().write_permit().await.unwrap();
     let mut withdrawal = std::pin::pin!(tick());
     assert!(futures_util::poll!(&mut withdrawal).is_pending());
@@ -750,8 +766,10 @@ mod tests {
     listeners.remove(&two).unwrap();
     drop(permit);
     withdrawal.await.unwrap();
+    assert!(listeners.needs_publication());
     assert!(listeners.snapshot().unwrap().is_some());
     tick().await.unwrap();
+    assert!(!listeners.needs_publication());
     assert!(listeners.snapshot().unwrap().is_none());
     let withdrawn = read_current(Arc::clone(&context)).await;
     assert_eq!(withdrawn.revision(), 5);
@@ -807,7 +825,13 @@ mod tests {
     let mut stop = std::pin::pin!(publish());
     assert!(futures_util::poll!(&mut stop).is_pending());
     drop(permit);
-    tokio::try_join!(tick, stop).unwrap();
+    tick.await.unwrap();
+    assert!(
+      listeners.needs_publication(),
+      "the bind cannot settle a stop"
+    );
+    stop.await.unwrap();
+    assert!(!listeners.needs_publication());
 
     let withdrawn = store::read_descriptor(context.store(), context.identity().node())
       .await
@@ -1007,8 +1031,10 @@ mod tests {
     listeners.remove(&one).unwrap();
     let tick = || membership_maintenance_tick(&context, &entropy, &listeners, &events, &revision);
     assert_eq!(tick().await.unwrap_err().kind(), crate::ErrorKind::Conflict);
+    assert!(listeners.needs_publication());
     assert_eq!(*revision_rx.borrow(), 1);
     tick().await.unwrap();
+    assert!(!listeners.needs_publication());
     let withdrawn = store::read_descriptor(context.store(), context.identity().node())
       .await
       .unwrap()

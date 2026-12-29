@@ -43,7 +43,7 @@ pub(crate) use trigger::{register_trigger, remove_trigger};
 
 use super::supervisor::{ListenerRegistry, RuntimeDependencies};
 use crate::{
-  Endpoint, EndpointSelector, Error, NodeConfig, Result,
+  EndpointSelector, Error, NodeConfig, Result,
   api::Entropy,
   extension_registry::ExtensionRegistry,
   identity::lifecycle::LocalIdentityContext,
@@ -105,12 +105,8 @@ pub(crate) struct EffectPlanes {
   /// The advertised endpoints the listeners publish (never the bound
   /// wildcard sockets).
   pub(crate) published_endpoints: Arc<PublishedEndpoints>,
-  /// The local descriptor's lazy-publication gate: the endpoint set the
-  /// descriptor was last successfully ensured against plus the
-  /// single-flight flag bounding the read views' kicked publications at
-  /// one task (see [`kick_self_descriptor_publication`]). Module-private:
-  /// only this module's ensure and kick touch it.
-  descriptor_publication: DescriptorPublication,
+  /// At most one lazy publication task, including its retries.
+  descriptor_publication_in_flight: AtomicBool,
   /// The memoized departed-members exclusion set, shared with the
   /// supervisor's own pages: the checkpoint guard reads the same cache.
   pub(crate) exclusion_cache: super::recovery::ExclusionCache,
@@ -201,7 +197,7 @@ impl OperationDeps {
         leave_applied: dependencies.leave_applied.clone(),
         listeners: dependencies.listeners.clone(),
         published_endpoints: Arc::default(),
-        descriptor_publication: DescriptorPublication::default(),
+        descriptor_publication_in_flight: AtomicBool::new(false),
         exclusion_cache: Arc::new(Mutex::new(None)),
         endpoint_selector: Arc::new(EndpointSelector::new(Arc::clone(
           &dependencies.endpoint_policy,
@@ -276,62 +272,14 @@ pub(super) fn track_connection_task(
   }
 }
 
-/// The local descriptor's lazy-publication coordination: the endpoint set
-/// the descriptor was last successfully ensured against, plus the
-/// single-flight flag for the task shared by session admission and reads.
-/// Together they keep the lazy path's task population bounded: a
-/// steady-state member read spawns nothing (the stamp matches), and at
-/// most ONE publication task is ever alive.
-#[derive(Default)]
-struct DescriptorPublication {
-  /// Whether a scheduled publication task is currently in flight.
-  in_flight: AtomicBool,
-  /// The published endpoints the descriptor was last ensured against;
-  /// `None` until the first successful ensure. Invalidated only by a
-  /// listener transition (the sole writers of `published_endpoints`).
-  ensured: Mutex<Option<Vec<Endpoint>>>,
-}
-
-impl DescriptorPublication {
-  /// Whether the descriptor was already ensured against exactly this
-  /// published endpoint set: a member read then needs no ensure work.
-  fn ensured_against(&self, endpoints: &[Endpoint]) -> bool {
-    self
-      .ensured
-      .lock()
-      .is_ok_and(|ensured| ensured.as_deref() == Some(endpoints))
-  }
-
-  /// Claims the single publication slot; `false` means a publication
-  /// is already in flight (it re-reads the fresher published set, so
-  /// the losing read needs no second task).
-  fn begin(&self) -> bool {
-    !self.in_flight.swap(true, Ordering::AcqRel)
-  }
-
-  /// Releases the publication slot.
-  fn end(&self) {
-    self.in_flight.store(false, Ordering::Release);
-  }
-
-  /// Records a successful ensure against this published endpoint set.
-  fn record(&self, endpoints: &[Endpoint]) {
-    if let Ok(mut ensured) = self.ensured.lock() {
-      *ensured = Some(endpoints.to_vec());
-    }
-  }
-}
-
 /// Lazily publishes this node's own signed descriptor (revision 1) so
 /// the public views always expose the local identity, with the published
 /// listener endpoints. Resource writes and listener binds await publication
 /// on their own lanes. Outbound sessions and member reads schedule it via
 /// [`kick_self_descriptor_publication`], never blocking the supervisor.
-/// A successful ensure memoizes the endpoint set it settled against, so
-/// steady-state member reads stop scheduling ensure work entirely.
 pub(super) async fn ensure_self_descriptor(deps: &OperationDeps) -> Result<()> {
   let planes = deps.planes();
-  let endpoints = planes
+  planes
     .published_endpoints
     .publish(
       &planes.context,
@@ -339,11 +287,7 @@ pub(super) async fn ensure_self_descriptor(deps: &OperationDeps) -> Result<()> {
       deps.events(),
       &planes.member_revision,
     )
-    .await?;
-  planes
-    .descriptor_publication
-    .record(endpoints.as_deref().map_or(&[], Vec::as_slice));
-  Ok(())
+    .await
 }
 
 /// The retry backoff between one publication task's ensure attempts: a
@@ -359,17 +303,14 @@ const DESCRIPTOR_PUBLICATION_RETRY: Duration = Duration::from_millis(100);
 /// member becomes visible even without a local read. Member views also
 /// schedule it, so a first member read on a node that never bound a listener
 /// never parks every control-plane operation behind the descriptor
-/// commit on slow storage. Bounded accounting: the endpoint-set stamp
-/// suppresses the kick in steady state, and the single-flight gate
-/// bounds the population at exactly one task. The scheduled task is
+/// commit on slow storage. Membership suppresses the kick in steady
+/// state, and the single-flight gate admits at most one task. The task is
 /// PERSISTENT: it retries a failed ensure (with the short backoff
 /// above) until the publication lands, so a member-visible write the
 /// read path already answered for never depends on further reads to
 /// complete, and on slow storage (where one background commit can
 /// outlast the store's whole bounded entry wait) the entry race is
-/// never lost to a die-and-re-kick cycle. The stamp still records
-/// only successes, so a failing task never suppresses a later kick
-/// once it terminalizes (success or shutdown).
+/// never lost to a die-and-re-kick cycle.
 ///
 /// The task is enrolled in the tracked connection-task registry (the
 /// same ownership path as the maintenance plane's in-flight dials): it
@@ -389,28 +330,21 @@ const DESCRIPTOR_PUBLICATION_RETRY: Duration = Duration::from_millis(100);
 /// listen effect, so a read after a bound listener stays deterministic.
 pub(super) fn kick_self_descriptor_publication(deps: &Arc<OperationDeps>) {
   let planes = deps.planes();
-  if let Ok(endpoints) = planes.published_endpoints.snapshot()
-    && !endpoints.as_deref().is_some_and(Vec::is_empty)
-    && planes
-      .descriptor_publication
-      .ensured_against(endpoints.as_deref().map_or(&[], Vec::as_slice))
+  if !planes.published_endpoints.needs_publication()
+    || planes
+      .descriptor_publication_in_flight
+      .swap(true, Ordering::AcqRel)
   {
     return;
   }
-  if !planes.descriptor_publication.begin() {
-    return;
-  }
-  let deps = Arc::clone(deps);
+  let slot = PublicationSlot {
+    deps: Arc::clone(deps),
+  };
   let mut shutdown = planes.shutdown_rx.clone();
   track_connection_task(
     &planes.connection_tasks,
     Box::pin(async move {
-      // The slot must release even if the provider-backed ensure panics:
-      // a stuck flag would suppress every later kick for the node's
-      // lifetime, so the guard clears it on any exit path.
-      let _slot = PublicationSlot {
-        deps: Arc::clone(&deps),
-      };
+      let deps = &slot.deps;
       // The first failure is the audible one; a store that keeps
       // refusing (busy, frozen pending reconcile) retries quietly so a
       // persistently degraded device does not spam the same warning per
@@ -419,7 +353,7 @@ pub(super) fn kick_self_descriptor_publication(deps: &Arc<OperationDeps>) {
       let mut announced = false;
       // Leave or shutdown may race session admission before the first poll.
       while !deps.planes().network_stopped() {
-        match ensure_self_descriptor(&deps).await {
+        match ensure_self_descriptor(deps).await {
           Ok(()) => return,
           Err(error) if !announced => {
             announced = true;
@@ -459,49 +393,39 @@ struct PublicationSlot {
 
 impl Drop for PublicationSlot {
   fn drop(&mut self) {
-    self.deps.planes().descriptor_publication.end();
+    self
+      .deps
+      .planes()
+      .descriptor_publication_in_flight
+      .store(false, Ordering::Release);
   }
 }
 
 #[cfg(test)]
 mod descriptor_publication_tests {
-  use super::DescriptorPublication;
-  use crate::Endpoint;
+  use super::kick_self_descriptor_publication;
+  use crate::{Endpoint, runtime::supervisor::test_support};
 
-  fn endpoints(ports: &[u16]) -> Vec<Endpoint> {
-    ports
-      .iter()
-      .map(|port| Endpoint::parse(&format!("wss://127.0.0.1:{port}")).unwrap())
-      .collect()
-  }
-
-  /// The gate's two bounds: the endpoint-set stamp suppresses ensure work
-  /// while the published endpoints are unchanged (a listener transition is
-  /// the only invalidation), and the single-flight flag admits exactly one
-  /// publication task at a time.
-  #[test]
-  fn the_stamp_suppresses_unchanged_kicks_and_the_slot_serializes() {
-    let gate = DescriptorPublication::default();
-    assert!(
-      !gate.ensured_against(&endpoints(&[1])),
-      "nothing is ensured before the first record"
-    );
-    assert!(gate.begin(), "the first publication claims the slot");
-    assert!(
-      !gate.begin(),
-      "a second publication waits for the in-flight one"
-    );
-    gate.end();
-    gate.record(&endpoints(&[1]));
-    assert!(
-      gate.ensured_against(&endpoints(&[1])),
-      "a recorded ensure suppresses the same published set"
-    );
-    assert!(
-      !gate.ensured_against(&endpoints(&[1, 2])),
-      "a listener transition invalidates the stamp"
-    );
-    assert!(gate.begin(), "the slot is free again once released");
+  #[tokio::test]
+  async fn lazy_publication_is_single_flight_and_skips_ensured_endpoints() {
+    let (factory, config) = test_support::reference_and_config();
+    let fixture = test_support::runtime_fixture_over(factory, config, |_| {}).await;
+    let deps = fixture.dependencies.operations.unwrap();
+    let tasks = &deps.planes().connection_tasks;
+    let endpoint = Endpoint::parse("wss://127.0.0.1:9000").unwrap();
+    for listener in [None, Some(&endpoint)] {
+      if let Some(endpoint) = listener {
+        deps.planes().published_endpoints.add(endpoint).unwrap();
+      }
+      // On the current-thread runtime neither kick yields to the task.
+      kick_self_descriptor_publication(&deps);
+      kick_self_descriptor_publication(&deps);
+      assert_eq!(tasks.lock().unwrap().len(), 1);
+      let task = tasks.lock().unwrap().pop().unwrap();
+      task.await.unwrap();
+      kick_self_descriptor_publication(&deps);
+      assert!(tasks.lock().unwrap().is_empty());
+    }
   }
 }
 
