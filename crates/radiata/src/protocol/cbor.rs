@@ -20,6 +20,12 @@ impl CborLimits {
     }
   }
 
+  /// Size a local encoding buffer without relaxing the format ceiling.
+  pub(crate) fn for_size(mut self, bytes: usize) -> Self {
+    self.max_body_len = self.max_body_len.min(bytes);
+    self
+  }
+
   pub(crate) const fn max_body_len(&self) -> usize {
     self.max_body_len
   }

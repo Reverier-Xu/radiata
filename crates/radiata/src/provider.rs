@@ -78,6 +78,9 @@ impl KeyCapabilities {
 pub struct KeyHandle(Arc<[u8]>);
 
 impl KeyHandle {
+  /// Wraps nonempty, opaque custody bytes. For node keys the handle,
+  /// public key and identity coordinates must fit together in the 64 KiB
+  /// local identity record. A short, stable provider identifier is sufficient.
   pub fn from_provider_bytes(value: Arc<[u8]>) -> Result<Self> {
     if value.is_empty() {
       return Err(Error::invalid_input("key handle"));
@@ -711,6 +714,10 @@ pub fn store_scan_stream(
 }
 
 pub trait StoreSnapshot: fmt::Debug + Send + Sync + 'static {
+  /// Opaque identifier for this snapshot. Providers must keep every
+  /// revision within 64 KiB: recovery records can embed both a complete
+  /// identity and a revision. The metadata store rejects oversized
+  /// tokens with [`crate::ErrorKind::UnsupportedCapability`].
   fn revision(&self) -> &StoreRevision;
 
   fn get<'a>(

@@ -39,7 +39,7 @@ use super::{
     resume_key_creation,
   },
   records,
-  records::{FLAT_RECORD_LIMITS, LocalIdentity, local_identity_key},
+  records::{FLAT_RECORD_LIMITS, INTENT_LIMITS, LocalIdentity, local_identity_key},
   signature::{signature_message, verify_strict},
   trust::store::retained_key,
 };
@@ -48,7 +48,6 @@ use crate::{
   ProviderErrorContext, ProviderErrorKind, PublicKey, Result, Signature, StoreExpectation,
   StoreKey, StoreNamespace, StoreOperation, StoreValue, TaskOutput, TransactionId,
   api::Entropy,
-  protocol::CborLimits,
   provider::{KeyProvider, StoreSnapshot},
   storage::{
     MetadataStore, RowEnvelope, WriterPermit,
@@ -180,9 +179,6 @@ pub(crate) const FAMILIES: &[families::MetadataFamily] = &[families::MetadataFam
     FamilyCleanup::CheckpointCollected,
   ),
 )];
-
-/// Canonical-decoder bounds for the flat intent record.
-const INTENT_LIMITS: CborLimits = CborLimits::new(4, 8, crate::protocol::MAX_BODY_BYTES);
 
 const INTENT_VERSION: u16 = 1;
 const INTENT_KEY: &str = "leave";

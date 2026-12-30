@@ -48,6 +48,7 @@ struct ScriptState {
   commit_calls: AtomicUsize,
   reconcile_calls: AtomicUsize,
   snapshot_calls: AtomicUsize,
+  revision: Mutex<StoreRevision>,
   reconcile_arguments: Mutex<Vec<(TransactionId, Digest)>>,
 }
 
@@ -114,7 +115,7 @@ impl Storage for ScriptStorage {
     self.state.snapshot_calls.fetch_add(1, Ordering::SeqCst);
     Box::pin(async {
       Ok(Box::new(EmptySnapshot {
-        revision: revision(1),
+        revision: self.state.revision.lock().unwrap().clone(),
       }) as Box<dyn StoreSnapshot>)
     })
   }
@@ -867,6 +868,20 @@ async fn settled_freeze_commit_entry_warns_once_and_surfaces_not_ready() {
   );
 }
 
+#[tokio::test]
+async fn metadata_checks_the_live_revision_before_preparing_identity_writes() {
+  let (store, state) = scripted(vec![], vec![]).await;
+  let token = |size| StoreRevision::new(Arc::from(vec![0x56; size])).unwrap();
+  *state.revision.lock().unwrap() = token(65_536);
+  assert_eq!(store.snapshot().await.unwrap().revision(), &token(65_536));
+  *state.revision.lock().unwrap() = token(65_537);
+  assert_eq!(
+    store.snapshot().await.unwrap_err().kind(),
+    ErrorKind::UnsupportedCapability
+  );
+  assert_eq!(state.commit_calls.load(Ordering::SeqCst), 0);
+}
+
 async fn scripted(
   commits: Vec<CommitScript>, reconciles: Vec<ReconcileScript>,
 ) -> (MetadataStore, Arc<ScriptState>) {
@@ -876,6 +891,7 @@ async fn scripted(
     commit_calls: AtomicUsize::new(0),
     reconcile_calls: AtomicUsize::new(0),
     snapshot_calls: AtomicUsize::new(0),
+    revision: Mutex::new(revision(1)),
     reconcile_arguments: Mutex::new(Vec::new()),
   });
   let factory: Arc<dyn StorageFactory> = Arc::new(ScriptFactory {

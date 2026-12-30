@@ -713,7 +713,10 @@ async fn redb_leave_with_58_byte_provider_handle() {
 #[cfg(feature = "redb")]
 #[tokio::test]
 async fn redb_leave_with_long_provider_handles() {
-  for len in [59, 64] {
+  // Deletion journals carry the handle in keys and a sealed tombstone.
+  // The last identity fits in 64 KiB but the leave intent also needs
+  // replacement coordinates, pushing that intent past a single frame.
+  for len in [59, 64, 16 * 1024, 60 * 1024, 63_400] {
     leave_with_provider_handle(len).await;
   }
 }

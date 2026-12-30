@@ -887,6 +887,12 @@ pub(crate) fn journaled_tokens() -> (
 pub(crate) async fn prepare_journaled_owner_put(
   store: &MetadataStore, transaction: u16,
 ) -> PreparedTransaction {
+  prepare_journaled_owner_value(store, transaction, value(b"binding")).await
+}
+
+pub(crate) async fn prepare_journaled_owner_value(
+  store: &MetadataStore, transaction: u16, payload: StoreValue,
+) -> PreparedTransaction {
   let (owner_namespace, owner_key) = owner_record_key();
   let (pointer_namespace, pointer_key) = pointer_record_key();
   let snapshot = store.snapshot().await.unwrap();
@@ -899,7 +905,7 @@ pub(crate) async fn prepare_journaled_owner_put(
         namespace: owner_namespace.clone(),
         key: owner_key.clone(),
         expected: StoreExpectation::Absent,
-        value: value(b"binding"),
+        value: payload,
       }],
       vec![ReceiptReferenceChange::AddSelf(vec![
         ReceiptReferenceToken::for_record(&owner_namespace, &owner_key),

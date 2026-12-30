@@ -367,7 +367,16 @@ impl MetadataStore {
   }
 
   pub(crate) async fn snapshot(&self) -> Result<Box<dyn StoreSnapshot>> {
-    self.provider.snapshot().await
+    let snapshot = self.provider.snapshot().await?;
+    // Bound live provider tokens at ingress, not in StoreRevision::new:
+    // older persisted revision bytes must still decode verbatim.
+    if snapshot.revision().as_bytes().len() > crate::protocol::MAX_BODY_BYTES {
+      return Err(Error::provider(
+        ProviderErrorKind::UnsupportedCapability,
+        ProviderErrorContext::StorageSnapshot,
+      ));
+    }
+    Ok(snapshot)
   }
 
   /// Only `None` means busy. A semantic refusal (including `NotReady`

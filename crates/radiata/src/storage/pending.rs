@@ -14,11 +14,7 @@
 
 use std::{fmt, sync::Arc, time::Duration};
 
-use minicbor::{
-  Decode, Decoder, Encode, Encoder,
-  decode::{self},
-  encode::{self, Write},
-};
+use minicbor::{CborLen, Decode, Encode};
 
 use super::{
   CommitState, MetadataStore,
@@ -79,9 +75,12 @@ use crate::{
 };
 pub(crate) const PENDING_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/pending-transaction";
 const RECORD_VERSION: u64 = 1;
-const PENDING_LIMITS: CborLimits = CborLimits::new(8, 1_024, 65_536);
+// A local journal can include three sealed rows (binding, use and grant),
+// each with a control-sized payload and revision. Leave room for the base
+// revision and remaining keys, guards and receipt operations as well.
+const PENDING_LIMITS: CborLimits = CborLimits::new(8, 1_024, 5 * super::row::LOCAL_RECORD_BYTES);
 
-#[derive(Encode, Decode)]
+#[derive(Encode, Decode, CborLen)]
 #[cbor(array)]
 struct PendingTransactionWire {
   #[n(0)]
@@ -99,146 +98,66 @@ struct PendingTransactionWire {
   planned_operations: Vec<PlannedOperationWire>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+// Flat variants preserve the v1 [tag, field, ...] layout. The same
+// declarations drive encoding, decoding and the exact byte count.
+#[derive(Clone, Debug, Eq, PartialEq, Encode, Decode, CborLen)]
+#[cbor(flat)]
 enum PlannedOperationWire {
+  #[n(0)]
   Check {
+    #[n(0)]
     namespace: String,
+    #[n(1)]
+    #[cbor(with = "minicbor::bytes")]
     key: Vec<u8>,
+    #[n(2)]
     expectation: ExpectationWire,
   },
+  #[n(1)]
   Put {
+    #[n(0)]
     namespace: String,
+    #[n(1)]
+    #[cbor(with = "minicbor::bytes")]
     key: Vec<u8>,
+    #[n(2)]
     expectation: ExpectationWire,
+    #[n(3)]
+    #[cbor(with = "minicbor::bytes")]
     value: Vec<u8>,
   },
+  #[n(2)]
   Delete {
+    #[n(0)]
     namespace: String,
+    #[n(1)]
+    #[cbor(with = "minicbor::bytes")]
     key: Vec<u8>,
+    #[n(2)]
+    #[cbor(with = "minicbor::bytes")]
     expected: Vec<u8>,
   },
+  #[n(3)]
   ForgetReceipt {
+    #[n(0)]
     transaction: String,
+    #[n(1)]
+    #[cbor(with = "minicbor::bytes")]
     expected_operation_digest: Vec<u8>,
   },
 }
 
-impl<C> Encode<C> for PlannedOperationWire {
-  fn encode<W: Write>(
-    &self, encoder: &mut Encoder<W>, context: &mut C,
-  ) -> Result<(), encode::Error<W::Error>> {
-    match self {
-      Self::Check {
-        namespace,
-        key,
-        expectation,
-      } => {
-        encoder.array(4)?.u64(0)?.str(namespace)?.bytes(key)?;
-        expectation.encode(encoder, context)?;
-      }
-      Self::Put {
-        namespace,
-        key,
-        expectation,
-        value,
-      } => {
-        encoder.array(5)?.u64(1)?.str(namespace)?.bytes(key)?;
-        expectation.encode(encoder, context)?;
-        encoder.bytes(value)?;
-      }
-      Self::Delete {
-        namespace,
-        key,
-        expected,
-      } => {
-        encoder
-          .array(4)?
-          .u64(2)?
-          .str(namespace)?
-          .bytes(key)?
-          .bytes(expected)?;
-      }
-      Self::ForgetReceipt {
-        transaction,
-        expected_operation_digest,
-      } => {
-        encoder
-          .array(3)?
-          .u64(3)?
-          .str(transaction)?
-          .bytes(expected_operation_digest)?;
-      }
-    }
-    Ok(())
-  }
-}
-
-impl<'bytes, C> Decode<'bytes, C> for PlannedOperationWire {
-  fn decode(decoder: &mut Decoder<'bytes>, context: &mut C) -> Result<Self, decode::Error> {
-    let length = decoder
-      .array()?
-      .ok_or_else(|| decode::Error::message("planned operation length"))?;
-    let tag = decoder.u64()?;
-    match (tag, length) {
-      (0, 4) => Ok(Self::Check {
-        namespace: decoder.str()?.to_owned(),
-        key: decoder.bytes()?.to_vec(),
-        expectation: ExpectationWire::decode(decoder, context)?,
-      }),
-      (1, 5) => Ok(Self::Put {
-        namespace: decoder.str()?.to_owned(),
-        key: decoder.bytes()?.to_vec(),
-        expectation: ExpectationWire::decode(decoder, context)?,
-        value: decoder.bytes()?.to_vec(),
-      }),
-      (2, 4) => Ok(Self::Delete {
-        namespace: decoder.str()?.to_owned(),
-        key: decoder.bytes()?.to_vec(),
-        expected: decoder.bytes()?.to_vec(),
-      }),
-      (3, 3) => Ok(Self::ForgetReceipt {
-        transaction: decoder.str()?.to_owned(),
-        expected_operation_digest: decoder.bytes()?.to_vec(),
-      }),
-      _ => Err(decode::Error::message("planned operation variant")),
-    }
-  }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Encode, Decode, CborLen)]
+#[cbor(flat)]
 enum ExpectationWire {
+  #[n(0)]
   Absent,
-  Exact(Vec<u8>),
-}
-
-impl<C> Encode<C> for ExpectationWire {
-  fn encode<W: Write>(
-    &self, encoder: &mut Encoder<W>, _context: &mut C,
-  ) -> Result<(), encode::Error<W::Error>> {
-    match self {
-      Self::Absent => {
-        encoder.array(1)?.u64(0)?;
-      }
-      Self::Exact(digest) => {
-        encoder.array(2)?.u64(1)?.bytes(digest)?;
-      }
-    }
-    Ok(())
-  }
-}
-
-impl<'bytes, C> Decode<'bytes, C> for ExpectationWire {
-  fn decode(decoder: &mut Decoder<'bytes>, _context: &mut C) -> Result<Self, decode::Error> {
-    let length = decoder
-      .array()?
-      .ok_or_else(|| decode::Error::message("expectation length"))?;
-    let tag = decoder.u64()?;
-    match (tag, length) {
-      (0, 1) => Ok(Self::Absent),
-      (1, 2) => Ok(Self::Exact(decoder.bytes()?.to_vec())),
-      _ => Err(decode::Error::message("expectation variant")),
-    }
-  }
+  #[n(1)]
+  Exact(
+    #[n(0)]
+    #[cbor(with = "minicbor::bytes")]
+    Vec<u8>,
+  ),
 }
 
 impl PlannedOperationWire {
@@ -417,28 +336,29 @@ impl PendingTransaction {
   /// Canonical wire encoding of the pending-transaction record; shared
   /// by the receipt engine and the recovery path.
   pub(crate) fn encode(&self) -> Result<Vec<u8>> {
-    encode_canonical(
-      &PendingTransactionWire {
-        schema: PENDING_SCHEMA.to_owned(),
-        record_version: RECORD_VERSION,
-        purpose: self.purpose.clone(),
-        transaction_id: self.transaction.as_str().to_owned(),
-        base_revision: self.base_revision.as_bytes().to_vec(),
-        planned_operations: self
-          .planned_operations
-          .iter()
-          .map(PlannedOperationWire::from_operation)
-          .collect(),
-      },
-      PENDING_LIMITS,
-    )
+    let wire = PendingTransactionWire {
+      schema: PENDING_SCHEMA.to_owned(),
+      record_version: RECORD_VERSION,
+      purpose: self.purpose.clone(),
+      transaction_id: self.transaction.as_str().to_owned(),
+      base_revision: self.base_revision.as_bytes().to_vec(),
+      planned_operations: self
+        .planned_operations
+        .iter()
+        .map(PlannedOperationWire::from_operation)
+        .collect(),
+    };
+    encode_canonical(&wire, PENDING_LIMITS.for_size(minicbor::len(&wire)))
   }
 
   /// The canonical pending-transaction decoder; the recovery path
   /// consumes the same fail-closed checks as the engine.
   pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
-    let wire: PendingTransactionWire =
-      decode_canonical_strict(bytes, PENDING_LIMITS, "pending transaction canonical form")?;
+    let wire: PendingTransactionWire = decode_canonical_strict(
+      bytes,
+      PENDING_LIMITS.for_size(bytes.len()),
+      "pending transaction canonical form",
+    )?;
     if wire.schema != PENDING_SCHEMA {
       return Err(Error::invalid_input("pending transaction schema"));
     }
@@ -495,20 +415,13 @@ impl PendingTransaction {
     purpose: &str, transaction: &TransactionId, base_revision: &StoreRevision,
     planned_operations: &[StoreOperation],
   ) -> Result<Vec<u8>> {
-    encode_canonical(
-      &PendingTransactionWire {
-        schema: PENDING_SCHEMA.to_owned(),
-        record_version: RECORD_VERSION,
-        purpose: purpose.to_owned(),
-        transaction_id: transaction.as_str().to_owned(),
-        base_revision: base_revision.as_bytes().to_vec(),
-        planned_operations: planned_operations
-          .iter()
-          .map(PlannedOperationWire::from_operation)
-          .collect(),
-      },
-      PENDING_LIMITS,
-    )
+    Self {
+      purpose: purpose.to_owned(),
+      transaction: transaction.clone(),
+      base_revision: base_revision.clone(),
+      planned_operations: planned_operations.to_vec(),
+    }
+    .encode()
   }
 }
 
@@ -919,6 +832,12 @@ mod tests {
   fn identity_records_pending_record_round_trips() {
     let expected = record();
     let encoded = expected.encode().unwrap();
+    // The v1 journal bytes are part of the original receipt digest. This
+    // fixture includes every operation and both expectation forms.
+    assert_eq!(
+      hex(crate::protocol::signature::body_digest(&encoded).as_bytes()),
+      "4cafab65ea62f9dc7f924845782795ea7a92181db75c0420f2a0ffd48d32250f"
+    );
     let decoded = PendingTransaction::decode(&encoded).unwrap();
     assert_eq!(decoded.purpose, PURPOSE);
     assert_eq!(decoded.transaction, transaction());

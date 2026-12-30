@@ -10,7 +10,8 @@ use super::{
   fault::*,
   helpers::*,
   receipt_refs::{
-    JOURNAL_PURPOSE, journaled_tokens, open_pending, prepare_journaled_owner_put, prepare_plain_put,
+    JOURNAL_PURPOSE, journaled_tokens, open_pending, prepare_journaled_owner_put,
+    prepare_journaled_owner_value, prepare_plain_put,
   },
 };
 use crate::{
@@ -407,7 +408,11 @@ async fn identity_records_journaled_cancellation_after_submission_recovers() {
       .await
       .unwrap(),
   );
-  let prepared = prepare_journaled_owner_put(&store, 430).await;
+  // A journal can span more than one control frame. Recover the actual
+  // submitted plan, not just a small round-trip fixture.
+  let payload = value(&vec![0xA5; crate::protocol::MAX_BODY_BYTES]);
+  let (namespace, key) = owner_record_key();
+  let prepared = prepare_journaled_owner_value(&store, 430, payload.clone()).await;
   let transaction = prepared.id().clone();
   let digest = prepared.operation_digest().clone();
   let task_store = Arc::clone(&store);
@@ -428,6 +433,16 @@ async fn identity_records_journaled_cancellation_after_submission_recovers() {
 
   let plain_factory: Arc<dyn StorageFactory> = reference.clone();
   let (store, recovered) = open_pending(&plain_factory, 881).await;
+  assert_eq!(
+    store
+      .snapshot()
+      .await
+      .unwrap()
+      .get(&namespace, &key)
+      .await
+      .unwrap(),
+    Some(payload)
+  );
   let identity = recovered.unwrap();
   assert_eq!(identity.transaction(), &transaction);
   assert_eq!(identity.operation_digest(), &digest);

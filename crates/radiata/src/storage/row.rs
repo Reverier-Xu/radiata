@@ -16,7 +16,10 @@
 
 use std::{fmt, sync::Arc};
 
-use minicbor::{Decode, Encode, bytes::ByteVec};
+use minicbor::{
+  CborLen, Decode, Encode,
+  bytes::{ByteSlice, ByteVec},
+};
 
 use crate::{
   Digest, Error, LabelKey, LabelSet, LabelValue, NodeId, Result, StoreKey, StoreNamespace,
@@ -30,14 +33,13 @@ pub(crate) const ROW_ENVELOPE_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/row-
 /// The envelope wire version; unknown versions fail closed.
 const ROW_ENVELOPE_VERSION: u16 = 1;
 
-/// Canonical-decoder bounds for one row envelope: a flat record with one
-/// bounded label list inside. The body budget covers the largest payload
-/// family (the descriptor register's control-plane 64 KiB record body)
-/// plus the label vocabulary the envelope duplicates beside it (the same
-/// bounded label set the record itself carries, so at most the record's
-/// own label bytes again) and the envelope's own elements; an
-/// over-budget payload fails at seal.
-const ROW_ENVELOPE_LIMITS: CborLimits = CborLimits::new(3, 64, 144 * 1024);
+/// Two control-sized fields plus room for record headers and metadata.
+pub(crate) const LOCAL_RECORD_BYTES: usize = 2 * crate::protocol::MAX_BODY_BYTES + 16 * 1024;
+
+// The deletion intent's handle and base revision appear twice: inside the
+// payload and again as the envelope's key and version. Register rows carry
+// their labels twice instead. Reserve only the actual encoded size.
+const ROW_ENVELOPE_LIMITS: CborLimits = CborLimits::new(3, 64, 2 * LOCAL_RECORD_BYTES);
 
 /// The namespace-qualified row name: the owning family's namespace plus
 /// the row key under the family's existing key discipline.
@@ -141,7 +143,7 @@ pub(crate) struct RowEnvelope {
 }
 
 /// The envelope's canonical wire shape.
-#[derive(Encode, Decode)]
+#[derive(Encode, Decode, CborLen)]
 #[cbor(array)]
 struct RowEnvelopeWire {
   #[n(0)]
@@ -173,6 +175,27 @@ enum RowVersionWire {
   RegisterTuple(RegisterTuple),
 }
 
+impl RegisterTuple {
+  fn wire(&self) -> (i64, &str, u64, &ByteSlice) {
+    (
+      self.timestamp_millis,
+      self.writer.as_str(),
+      self.removal_rank,
+      self.digest.as_bytes().as_slice().into(),
+    )
+  }
+}
+
+impl<Ctx> CborLen<Ctx> for RowVersionWire {
+  fn cbor_len(&self, context: &mut Ctx) -> usize {
+    match self {
+      Self::Revision(revision) => revision.cbor_len(context),
+      Self::RecordRevision(revision) => revision.cbor_len(context),
+      Self::RegisterTuple(tuple) => tuple.wire().cbor_len(context),
+    }
+  }
+}
+
 impl<Ctx> Encode<Ctx> for RowVersionWire {
   fn encode<W: minicbor::encode::Write>(
     &self, encoder: &mut minicbor::Encoder<W>, context: &mut Ctx,
@@ -180,14 +203,7 @@ impl<Ctx> Encode<Ctx> for RowVersionWire {
     match self {
       Self::Revision(revision) => revision.encode(encoder, context),
       Self::RecordRevision(revision) => encoder.u64(*revision).map(drop),
-      Self::RegisterTuple(tuple) => {
-        encoder.array(4)?;
-        encoder.i64(tuple.timestamp_millis)?;
-        encoder.str(tuple.writer.as_str())?;
-        encoder.u64(tuple.removal_rank)?;
-        encoder.encode_with(ByteVec::from(tuple.digest.as_bytes().to_vec()), context)?;
-        Ok(())
-      }
+      Self::RegisterTuple(tuple) => tuple.wire().encode(encoder, context),
     }
   }
 }
@@ -333,8 +349,11 @@ impl RowEnvelope {
   /// labels, empty revisions or payloads, and out-of-grammar version
   /// elements before the caller can decode the payload.
   pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
-    let wire: RowEnvelopeWire =
-      decode_canonical_strict(bytes, ROW_ENVELOPE_LIMITS, "row envelope canonical")?;
+    let wire: RowEnvelopeWire = decode_canonical_strict(
+      bytes,
+      ROW_ENVELOPE_LIMITS.for_size(bytes.len()),
+      "row envelope canonical",
+    )?;
     if wire.schema != ROW_ENVELOPE_SCHEMA || wire.envelope_version != ROW_ENVELOPE_VERSION {
       return Err(Error::invalid_input("row envelope schema"));
     }
@@ -365,22 +384,20 @@ impl RowEnvelope {
 
   /// Encodes the exact canonical envelope bytes (the stored row shape).
   pub(crate) fn encode(&self) -> Result<Vec<u8>> {
-    encode_canonical(
-      &RowEnvelopeWire {
-        schema: ROW_ENVELOPE_SCHEMA.to_owned(),
-        envelope_version: ROW_ENVELOPE_VERSION,
-        namespace: self.name.namespace.as_str().to_owned(),
-        key: ByteVec::from(self.name.key.as_bytes().to_vec()),
-        labels: self
-          .labels
-          .entries()
-          .map(|(key, value)| (key.as_str().to_owned(), value.as_str().to_owned()))
-          .collect(),
-        version: RowVersionWire::from(&self.version),
-        payload: ByteVec::from(self.payload.to_vec()),
-      },
-      ROW_ENVELOPE_LIMITS,
-    )
+    let wire = RowEnvelopeWire {
+      schema: ROW_ENVELOPE_SCHEMA.to_owned(),
+      envelope_version: ROW_ENVELOPE_VERSION,
+      namespace: self.name.namespace.as_str().to_owned(),
+      key: ByteVec::from(self.name.key.as_bytes().to_vec()),
+      labels: self
+        .labels
+        .entries()
+        .map(|(key, value)| (key.as_str().to_owned(), value.as_str().to_owned()))
+        .collect(),
+      version: RowVersionWire::from(&self.version),
+      payload: ByteVec::from(self.payload.to_vec()),
+    };
+    encode_canonical(&wire, ROW_ENVELOPE_LIMITS.for_size(minicbor::len(&wire)))
   }
 }
 

@@ -157,6 +157,10 @@ const SINGLETON_KEY: &str = "self";
 // budget, not the individual field limit.
 const RECORD_LIMITS: CborLimits = CborLimits::new(1, 16, MAX_BODY_BYTES);
 pub(crate) const FLAT_RECORD_LIMITS: CborLimits = CborLimits::new(1, 8, MAX_BODY_BYTES);
+// Local intents can carry a whole identity plus replacement coordinates,
+// or both an opaque provider handle and a store revision, plus headers.
+pub(super) const INTENT_LIMITS: CborLimits =
+  CborLimits::new(1, 8, crate::storage::row::LOCAL_RECORD_BYTES);
 
 fn store_key(bytes: &[u8]) -> StoreKey {
   StoreKey::new(Arc::from(bytes))
@@ -339,7 +343,7 @@ canonical_record! {
   wire KeyCreationIntentWire for KeyCreationIntent vis [pub(crate)] {
     schema KEY_CREATION_INTENT_SCHEMA,
     version u64 RECORD_VERSION,
-    limits RECORD_LIMITS,
+    limits INTENT_LIMITS,
     decode [canonical "identity record canonical form", schema_err "identity record schema", version_err "identity record version"]
     construct new,
     fields {
@@ -426,7 +430,7 @@ canonical_record! {
   wire KeyDeletionIntentWire for KeyDeletionIntent vis [pub(crate)] {
     schema KEY_DELETION_INTENT_SCHEMA,
     version u64 RECORD_VERSION,
-    limits RECORD_LIMITS,
+    limits INTENT_LIMITS,
     decode [canonical "identity record canonical form", schema_err "identity record schema", version_err "identity record version"]
     construct new,
     fields {
@@ -911,6 +915,34 @@ mod tests {
     );
     let grant = merge_grant();
     assert_eq!(MergeGrant::decode(&grant.encode().unwrap()).unwrap(), grant);
+  }
+
+  #[test]
+  fn identity_records_deletion_intent_fits_handle_and_revision_in_the_same_row() {
+    use crate::{LabelSet, storage::RowEnvelope};
+
+    let handle = KeyHandle::from_provider_bytes(Arc::from(vec![0xFF; 63_400])).unwrap();
+    let revision = StoreRevision::new(Arc::from(vec![0x56; MAX_BODY_BYTES])).unwrap();
+    let (namespace, key) = key_deletion_intent_key(&handle).unwrap();
+    let purpose = JournalPurpose::KeyDeletion(handle.clone()).text();
+    let intent = KeyDeletionIntent::new(
+      operation(),
+      handle,
+      purpose,
+      transaction(),
+      revision.clone(),
+    )
+    .unwrap();
+    let value = RowEnvelope::seal(
+      &namespace,
+      &key,
+      &revision,
+      &LabelSet::new(),
+      Arc::from(intent.encode().unwrap()),
+    )
+    .unwrap();
+    let payload = RowEnvelope::open(value.as_bytes()).unwrap();
+    assert_eq!(KeyDeletionIntent::decode(&payload).unwrap(), intent);
   }
 
   #[test]
