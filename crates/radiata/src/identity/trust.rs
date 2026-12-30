@@ -2,34 +2,17 @@
 //! `NodeId`-to-`PublicKey` binding per node, held in the authoritative
 //! identity-binding family.
 //!
-//! [`TrustBinding`] is the read view of one binding.
-//! `store::trusted_bindings` resolves the whole set as the verification
-//! basis for membership pages, cleanup tombstones, and session
-//! establishment; `store::paged_trust` pages it for the trust view,
-//! and `store::adopt_binding` commits one verified binding. There is
-//! no whole-set snapshot record: the bindings are the record, and a
-//! leave wipes them with the old identity.
+//! [`TrustedIdentityView`] exposes the retained key. A departed member's
+//! key remains usable for verifying historical evidence, not for session
+//! admission. Check membership separately for the current status.
 
 use crate::{NodeId, PageCursor, PublicKey, view::page_view};
 
-/// The trust status of one observed identity.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum TrustStatus {
-  /// The binding is trusted (verified from an admission grant or an
-  /// issuer snapshot).
-  Trusted,
-  /// The binding was revoked.
-  Revoked,
-}
-
-/// One public trust observation: an exact NodeId-to-key binding with its
-/// status.
+/// One public trust observation: an exact NodeId-to-key binding.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TrustedIdentityView {
   node_id: NodeId,
   public_key: PublicKey,
-  status: TrustStatus,
 }
 
 impl TrustedIdentityView {
@@ -41,15 +24,10 @@ impl TrustedIdentityView {
     &self.public_key
   }
 
-  pub const fn status(&self) -> TrustStatus {
-    self.status
-  }
-
-  pub(crate) const fn new(node_id: NodeId, public_key: PublicKey, status: TrustStatus) -> Self {
+  pub(crate) const fn new(node_id: NodeId, public_key: PublicKey) -> Self {
     Self {
       node_id,
       public_key,
-      status,
     }
   }
 }
@@ -60,31 +38,9 @@ page_view!(
   TrustedIdentityView
 );
 
-/// One trusted `(node, key)` binding: the read view of the durable
-/// identity-binding record.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct TrustBinding {
-  node: NodeId,
-  key: PublicKey,
-}
-
-impl TrustBinding {
-  pub(crate) const fn new(node: NodeId, key: PublicKey) -> Self {
-    Self { node, key }
-  }
-
-  pub(crate) const fn node(&self) -> &NodeId {
-    &self.node
-  }
-
-  pub(crate) const fn key(&self) -> &PublicKey {
-    &self.key
-  }
-}
-
 #[cfg(test)]
 mod tests {
-  use super::TrustBinding;
+  use super::TrustedIdentityView;
   use crate::NodeId;
 
   fn node(value: u8) -> NodeId {
@@ -127,7 +83,7 @@ mod tests {
   async fn paged_trust(
     factory: &std::sync::Arc<dyn crate::provider::StorageFactory>, cursor: Option<&[u8]>,
     limit: usize,
-  ) -> crate::paging::Paged<TrustBinding> {
+  ) -> crate::paging::Paged<TrustedIdentityView> {
     let store = open(factory).await;
     super::store::paged_trust(&store, cursor, limit)
       .await
@@ -146,11 +102,11 @@ mod tests {
 
     let page = paged_trust(&factory, None, 1).await;
     assert_eq!(page.items.len(), 1);
-    assert_eq!(page.items[0], TrustBinding::new(node(2), key(2)));
+    assert_eq!(page.items[0], TrustedIdentityView::new(node(2), key(2)));
     assert!(page.next.is_some());
     let page = paged_trust(&factory, page.next.as_deref(), 8).await;
     assert_eq!(page.items.len(), 1);
-    assert_eq!(page.items[0], TrustBinding::new(node(3), key(3)));
+    assert_eq!(page.items[0], TrustedIdentityView::new(node(3), key(3)));
     assert!(page.next.is_none());
   }
 }
@@ -160,34 +116,28 @@ mod tests {
 pub(crate) mod store {
   use std::{collections::BTreeMap, sync::Arc};
 
-  use super::TrustBinding;
+  use super::TrustedIdentityView;
   use crate::{
     NodeId, PublicKey, Result, StoreExpectation, StoreOperation, TransactionId,
     api::Entropy,
+    provider::StoreSnapshot,
     storage::{MetadataStore, RowEnvelope},
   };
 
-  /// Whether the node carries terminal departure evidence: an
-  /// owner-signed leave record or an issuer-signed cleanup tombstone.
-  /// Terminal members are excluded from session establishment, and every
-  /// admission-sensitive read shares this one gate. The evidence is
-  /// operational, not permanent: the checkpoint GC reclaims a collected
-  /// tombstone together with the pinned binding, and after that the
-  /// subject is simply unknown here, and a fresh merge (the join-credential
-  /// path) under a new key is the only revival.
-  pub(crate) async fn peer_is_terminal(store: &MetadataStore, node: &NodeId) -> Result<bool> {
-    Ok(
-      crate::identity::leave::is_left(store, node).await?
-        || crate::identity::cleanup::is_cleaned(store, node).await?,
-    )
+  /// A pinned binding can still verify evidence, but cannot admit a
+  /// departed member while the leave record exists.
+  pub(crate) async fn require_not_left(snapshot: &dyn StoreSnapshot, node: &NodeId) -> Result<()> {
+    if crate::identity::leave::is_left_in(snapshot, node).await? {
+      return Err(crate::Error::not_trusted("member left"));
+    }
+    Ok(())
   }
 
-  /// Resolves the trusted member-mode binding for `peer` from durable
-  /// storage: terminal departure evidence fails closed before any signing
-  /// work (a locally revoked binding fails the same way, after the
-  /// decode), the single authoritative binding decodes once, and the
-  /// revocation gate has the final word. The one admission-time binding
-  /// resolution: session establishment signs against exactly this key.
+  #[cfg(test)]
+  pub(crate) async fn trusted_binding(store: &MetadataStore, peer: &NodeId) -> Result<PublicKey> {
+    trusted_binding_in(store.snapshot().await?.as_ref(), peer).await
+  }
+
   /// Reads the trusted member-mode binding for `peer` from durable
   /// storage.
   ///
@@ -197,15 +147,20 @@ pub(crate) mod store {
   /// is not (yet) known here. That is a retryable convergence state while
   /// bindings spread over sync, and the healing planes (recovery,
   /// connection-degree maintenance) and caller retry policies treat it
-  /// exactly that way. A binding that exists but fails to decode,
-  /// contradicts the presented key, or is revoked stays an authentication
-  /// or revocation failure, which is never retryable.
-  pub(crate) async fn trusted_binding(store: &MetadataStore, peer: &NodeId) -> Result<PublicKey> {
-    if peer_is_terminal(store, peer).await? {
-      return Err(crate::Error::not_trusted("peer left"));
-    }
+  /// exactly that way. A departed member instead fails with `NotTrusted`.
+  pub(crate) async fn trusted_binding_in(
+    snapshot: &dyn StoreSnapshot, peer: &NodeId,
+  ) -> Result<PublicKey> {
+    require_not_left(snapshot, peer).await?;
+    retained_key(snapshot, peer).await
+  }
+
+  /// A retained key can verify a signed departure even when the member
+  /// itself can no longer establish a session.
+  pub(crate) async fn retained_key(
+    snapshot: &dyn StoreSnapshot, peer: &NodeId,
+  ) -> Result<PublicKey> {
     let (namespace, key) = crate::identity::records::identity_binding_key(peer)?;
-    let snapshot = store.snapshot().await?;
     let value = snapshot
       .get(&namespace, &key)
       .await?
@@ -215,11 +170,10 @@ pub(crate) mod store {
         .map_err(|_| crate::Error::authentication_failed("session binding"))?,
     )
     .map_err(|_| crate::Error::authentication_failed("session binding"))?;
-    let public_key = binding.public_key().clone();
-    if crate::identity::revocation::is_revoked(store, peer, &public_key).await? {
-      return Err(crate::Error::revoked("session binding"));
+    if binding.node() != peer {
+      return Err(crate::Error::authentication_failed("session binding"));
     }
-    Ok(public_key)
+    Ok(binding.public_key().clone())
   }
 
   /// Paged trust observations over the running node's metadata store:
@@ -231,7 +185,7 @@ pub(crate) mod store {
   /// rule for every paged read).
   pub(crate) async fn paged_trust(
     store: &MetadataStore, cursor: Option<&[u8]>, limit: usize,
-  ) -> Result<crate::paging::Paged<TrustBinding>> {
+  ) -> Result<crate::paging::Paged<TrustedIdentityView>> {
     let namespace = crate::identity::records::identity_binding_namespace()?;
     let snapshot = store.snapshot().await?;
     crate::paging::scan_paged(
@@ -246,7 +200,7 @@ pub(crate) mod store {
             .map_err(|_| crate::Error::invalid_input("trust binding decode"))?,
         )
         .map_err(|_| crate::Error::invalid_input("trust binding decode"))?;
-        Ok(Some(TrustBinding::new(
+        Ok(Some(TrustedIdentityView::new(
           binding.node().clone(),
           binding.public_key().clone(),
         )))
@@ -255,12 +209,7 @@ pub(crate) mod store {
     .await
   }
 
-  /// The durable trusted bindings from the authoritative identity-binding
-  /// family (`identity_binding_namespace`): every binding this node has
-  /// committed from a verified grant or a binding adoption. This is the
-  /// single trusted-keys representation: it feeds membership page
-  /// verification, the recovery online set, and the paged trust view
-  /// alike.
+  #[cfg(test)]
   pub(crate) async fn trusted_bindings(
     store: &MetadataStore,
   ) -> Result<BTreeMap<NodeId, PublicKey>> {
@@ -306,19 +255,24 @@ pub(crate) mod store {
     Ok(false)
   }
 
+  #[cfg(test)]
+  pub(crate) async fn adopt_binding(
+    store: &MetadataStore, entropy: &dyn Entropy, node: &NodeId, key: &PublicKey,
+  ) -> Result<()> {
+    let permit = store.write_permit().await?;
+    adopt_binding_under(&permit, store, entropy, node, key).await
+  }
+
   /// Commits one verified binding into the authoritative identity-binding
   /// family (the single durable binding representation), so member-mode
   /// dialing, page verification, and the trust view can all use it (the
   /// grant-carrying reconnect path). A node already bound to a different
-  /// key is a key-substitution conflict and fails closed. A locally
-  /// revoked identity never gains a new binding through this path:
-  /// re-delivery of its existing binding stays idempotent, but a fresh
-  /// adoption is refused (revocation removes the authority to gain trust
-  /// through this node).
-  pub(crate) async fn adopt_binding(
-    store: &MetadataStore, entropy: &dyn Entropy, node: &NodeId, key: &PublicKey,
+  /// key is a key-substitution conflict and fails closed. Re-delivery of
+  /// an existing pinned binding is idempotent even after departure.
+  pub(crate) async fn adopt_binding_under(
+    _permit: &crate::storage::WriterPermit<'_>, store: &MetadataStore, entropy: &dyn Entropy,
+    node: &NodeId, key: &PublicKey,
   ) -> Result<()> {
-    let _permit = store.write_permit().await?;
     let (namespace, store_key) = crate::identity::records::identity_binding_key(node)?;
     let snapshot = store.snapshot().await?;
     if let Some(existing) = snapshot.get(&namespace, &store_key).await? {
@@ -332,11 +286,13 @@ pub(crate) mod store {
       }
       return Ok(());
     }
-    if crate::identity::revocation::revoked_subject_key(store, node)
-      .await?
-      .is_some()
+    // Active leave wipes bindings but retains the signed departure. On
+    // rejoining, recover only the pinned key for historical verification;
+    // member-mode admission independently requires that it has not left.
+    if let Some((_, record)) = crate::identity::leave::leave_in(snapshot.as_ref(), node).await?
+      && record.public_key() != key
     {
-      return Err(crate::Error::revoked("trust binding adoption"));
+      return Err(crate::Error::not_trusted("leave binding key substitution"));
     }
     let binding = crate::identity::records::IdentityBinding::new(node.clone(), key.clone());
     let transaction = store.prepare_core_verb_transaction(

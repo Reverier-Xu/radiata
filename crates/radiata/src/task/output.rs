@@ -125,13 +125,11 @@ mod tests {
     ConnectivityStatus, Digest, Endpoint, LabelKey, LabelSet, LabelValue, LeaveOutcome, ListenerId,
     MemberStatus, MemberView, MergeView, NodeId, ReceiptRetentionReport, RecoveryView,
     ResourceLabels, ResourceMutationView, ResourceName, ResourceUri, ResourceVersion, ResourceView,
-    RevokeOutcome,
     identity::{
       cleanup::{decode_checkpoint, encode_checkpoint},
       credential::{decode_credential, encode_credential},
       leave::{decode_leave, encode_leave},
       merge::{decode_join, encode_join},
-      revocation::{decode_revoke, encode_revoke},
     },
     label::LABEL_SET_MAX_ENTRIES,
     membership::{NodeDescriptor, decode_member, encode_member, member_view},
@@ -278,12 +276,6 @@ mod tests {
       decode_receipt_retention(encode_receipt_retention(&report).expect("encode").bytes())
         .expect("decode"),
       report
-    );
-
-    let revoke = RevokeOutcome::new(node('f'), true);
-    assert_eq!(
-      decode_revoke(encode_revoke(&revoke).expect("encode").bytes()).expect("decode"),
-      revoke
     );
   }
 

@@ -75,14 +75,13 @@ use crate::{
   DefaultLoadBalancer, DefaultNextHop, ObservabilitySnapshot, TransportScheme,
   identity::{
     cleanup::{
-      CHECKPOINT_NAMESPACE, CHECKPOINT_SCHEMA, CLEANUP_NAMESPACE, CLEANUP_RECORD_DOMAIN,
-      CLEANUP_RECORD_SCHEMA, TASK_CLEANUP_TAG, TASK_ISSUE_CLEANUP_CHECKPOINT_TAG,
+      CHECKPOINT_NAMESPACE, CHECKPOINT_SCHEMA, TASK_ISSUE_CLEANUP_CHECKPOINT_TAG,
       TASK_TOMBSTONE_COLLECTION_TAG,
     },
     credential::{TASK_ISSUE_CREDENTIAL_TAG, TASK_ROTATE_CREDENTIAL_TAG},
     leave::{
       LEAVE_INTENT_SCHEMA, LEAVE_NAMESPACE, LEAVE_RECORD_DOMAIN, LEAVE_RECORD_SCHEMA,
-      TASK_LEAVE_TAG,
+      TASK_LEAVE_TAG, TASK_REMOVE_TAG,
     },
     merge::TASK_JOIN_TAG,
     records::{
@@ -91,10 +90,6 @@ use crate::{
       KEY_DELETED_NAMESPACE, KEY_DELETED_SCHEMA, KEY_DELETION_INTENT_NAMESPACE,
       KEY_DELETION_INTENT_SCHEMA, LOCAL_IDENTITY_NAMESPACE, LOCAL_IDENTITY_SCHEMA,
       MERGE_GRANT_NAMESPACE, MERGE_GRANT_SCHEMA,
-    },
-    revocation::{
-      REVOCATION_NAMESPACE, REVOCATION_RECORD_DOMAIN, REVOCATION_RECORD_SCHEMA,
-      TASK_PURGE_REVOCATION_TAG, TASK_REVOKE_TAG,
     },
     signature::MERGE_GRANT_DOMAIN,
   },
@@ -190,7 +185,6 @@ pub(crate) const BUILTIN_TAGS: &[&str] = &[
   // schemas - durable/wire record shapes, referenced from their owner
   // modules so a wire-shape change cannot drift from the inventory.
   CHECKPOINT_SCHEMA,
-  CLEANUP_RECORD_SCHEMA,
   CREDENTIAL_USE_SCHEMA,
   // The failure-replay artifact schema's owner is the test-support
   // crate, which cannot be referenced from the library.
@@ -212,20 +206,16 @@ pub(crate) const BUILTIN_TAGS: &[&str] = &[
   FEED_SCHEMA,
   RESOURCE_PAGE_SCHEMA,
   RESOURCE_RECORD_SCHEMA,
-  REVOCATION_RECORD_SCHEMA,
   TRIGGER_SCHEMA,
   // crypto - signature and key-derivation domain separators.
   INITIATOR_KEY_INFO,
   RESPONDER_KEY_INFO,
-  CLEANUP_RECORD_DOMAIN,
   LEAVE_RECORD_DOMAIN,
   MERGE_GRANT_DOMAIN,
-  REVOCATION_RECORD_DOMAIN,
   SESSION_INITIATOR_DOMAIN,
   SESSION_RESPONDER_DOMAIN,
   // metadata - durable storage namespaces (single-sourced from the
   // families catalog, never repeated as literals here).
-  CLEANUP_NAMESPACE,
   CHECKPOINT_NAMESPACE,
   CREDENTIAL_USE_NAMESPACE,
   IDENTITY_BINDING_NAMESPACE,
@@ -241,7 +231,6 @@ pub(crate) const BUILTIN_TAGS: &[&str] = &[
   INTERNAL_NAMESPACE,
   RESOURCE_CHANGE_FEED_NAMESPACE,
   RESOURCE_RECORD_NAMESPACE,
-  REVOCATION_NAMESPACE,
   TRIGGER_NAMESPACE,
   SCHEMA_NAMESPACE,
   // protocols - authenticated stream wire contracts.
@@ -258,7 +247,6 @@ pub(crate) const BUILTIN_TAGS: &[&str] = &[
   SESSION_CORE,
   // tasks - local admitted-verb names.
   TASK_APPLY_RECEIPT_RETENTION_TAG,
-  TASK_CLEANUP_TAG,
   TASK_CONNECT_TAG,
   TASK_DELETE_RESOURCE_TAG,
   TASK_DISCONNECT_TAG,
@@ -268,10 +256,9 @@ pub(crate) const BUILTIN_TAGS: &[&str] = &[
   TASK_LEAVE_TAG,
   TASK_LISTEN_TAG,
   TASK_PATCH_NODE_METADATA_TAG,
-  TASK_PURGE_REVOCATION_TAG,
   TASK_PUT_RESOURCE_TAG,
+  TASK_REMOVE_TAG,
   TASK_RESOLVE_FROZEN_JOURNAL_TAG,
-  TASK_REVOKE_TAG,
   TASK_ROTATE_CREDENTIAL_TAG,
   TASK_START_RECOVERY_TAG,
   TASK_STOP_LISTENER_TAG,
@@ -339,7 +326,6 @@ mod tests {
     "src/identity/leave.rs",
     "src/identity/merge.rs",
     "src/identity/records.rs",
-    "src/identity/revocation.rs",
     "src/identity/signature.rs",
     "src/keys/metadata.rs",
     "src/membership.rs",
@@ -573,7 +559,11 @@ mod tests {
           {
             continue;
           }
-          if !BUILTIN_TAGS.contains(&token.as_str()) {
+          // Migration rejects these tags on sight, but they are not
+          // registered families of the running store.
+          if !BUILTIN_TAGS.contains(&token.as_str())
+            && !crate::storage::migration::INCOMPATIBLE_NAMESPACES.contains(&token.as_str())
+          {
             unknown.insert(token);
           }
         }

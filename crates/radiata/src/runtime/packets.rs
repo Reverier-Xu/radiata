@@ -14,7 +14,7 @@ use super::supervisor::Supervisor;
 use crate::{
   Error, ErrorKind, ExtensionRegistry, NodeId, QualifiedTag, Result, RouteChanged, RouteHandle,
   RouteNextHop, RouteState, Selector, StreamTarget, TraceId,
-  identity::{lifecycle::LocalIdentityContext, trust::store::peer_is_terminal},
+  identity::{leave::is_left, lifecycle::LocalIdentityContext},
   membership::store as membership_store,
   node::EventHub,
   packet::{OutboundRequest, observe::TARGET, validate_caller_path},
@@ -431,9 +431,7 @@ impl PacketAdmission {
     let Some(descriptor) = descriptor else {
       return Err(Error::not_found("packet destination"));
     };
-    if !selector.matches(descriptor.labels())
-      || peer_is_terminal(context.store(), &selected).await?
-    {
+    if !selector.matches(descriptor.labels()) || is_left(context.store(), &selected).await? {
       return Err(Error::not_trusted("packet destination"));
     }
     Ok(selected)
@@ -450,8 +448,7 @@ mod tests {
     RoutingPolicy,
     api::SystemEntropy,
     identity::{
-      cleanup::{persist_cleanup_record, sign_cleanup_record},
-      leave::{persist_leave_record, sign_leave_record},
+      leave::{persist_leave_record, sign_leave_record, sign_removal_record},
       lifecycle::ensure_self_binding,
     },
     packet::{RouteRecord, RoutedAckOutcome, StaticBody},
@@ -492,7 +489,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn matching_skips_cleaned_first_candidate_before_limit_and_routes_via_relay() {
+  async fn matching_skips_removed_first_candidate_before_limit_and_routes_via_relay() {
     let (reference, config) = reference_and_config();
     let (supervisor, entropy, sessions) = supervisor_over(reference.clone(), config).await;
     let context = supervisor.context().unwrap();
@@ -502,10 +499,10 @@ mod tests {
     for seed in [7, 8] {
       install_member(&supervisor, &reference, seed, &[9443]).await;
     }
-    let record = sign_cleanup_record(&context, context.keys(), &member_id(7))
+    let record = sign_removal_record(&context, context.keys(), &member_id(7))
       .await
       .unwrap();
-    persist_cleanup_record(context.store(), entropy.as_ref(), &record)
+    persist_leave_record(context.store(), entropy.as_ref(), &record)
       .await
       .unwrap();
     insert_live_session(&sessions, member_id(3), entropy.as_ref(), DialClass::Caller);
@@ -547,6 +544,9 @@ mod tests {
     let (reference, config) = reference_and_config();
     let (supervisor, entropy, _) = supervisor_over(reference, config).await;
     let context = supervisor.context().unwrap();
+    ensure_self_binding(&context, entropy.as_ref())
+      .await
+      .unwrap();
     let identity = context.identity();
     membership_store::ensure_local_descriptor(
       context.store(),

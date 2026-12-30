@@ -411,13 +411,13 @@ mod tests {
   use super::{ROW_ENVELOPE_LIMITS, ROW_ENVELOPE_SCHEMA, RowEnvelope, RowVersion};
   use crate::{
     StoreKey, StoreNamespace, StoreRevision,
-    identity::{cleanup::CLEANUP_NAMESPACE, revocation::REVOCATION_NAMESPACE},
+    identity::{cleanup::CHECKPOINT_NAMESPACE, leave::LEAVE_NAMESPACE},
     protocol::decode_canonical_strict,
     storage::families,
   };
 
   fn namespace() -> StoreNamespace {
-    families::namespace(REVOCATION_NAMESPACE).unwrap()
+    families::namespace(CHECKPOINT_NAMESPACE).unwrap()
   }
 
   fn key() -> StoreKey {
@@ -468,7 +468,7 @@ mod tests {
   fn seal_stamps_the_declared_cleanup_policy_and_validates_the_vocabulary() {
     let payload: std::sync::Arc<[u8]> = std::sync::Arc::from(&[1_u8, 2, 3][..]);
     let policy_key = crate::LabelKey::parse(families::CLEANUP_POLICY_LABEL_KEY).unwrap();
-    let cleanup_namespace = families::namespace(CLEANUP_NAMESPACE).unwrap();
+    let cleanup_namespace = families::namespace(LEAVE_NAMESPACE).unwrap();
 
     // The checkpoint-collected family stamps its declared class.
     let sealed = RowEnvelope::seal(
@@ -530,9 +530,8 @@ mod tests {
     );
 
     // A family without row-level policy keeps the caller's exact labels.
-    let revocation_namespace = families::namespace(REVOCATION_NAMESPACE).unwrap();
     let sealed = RowEnvelope::seal(
-      &revocation_namespace,
+      &namespace(),
       &key(),
       &revision(),
       &crate::LabelSet::new(),

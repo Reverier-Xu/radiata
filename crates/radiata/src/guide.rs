@@ -18,7 +18,8 @@
 //!    `PacketConsumer`](#5-receiving-packets-packetconsumer)
 //! 6. [Holding identity keys:
 //!    `KeyProvider`](#6-holding-identity-keys-keyprovider)
-//! 7. [Leaving the cluster: `node.leave`](#7-leaving-the-cluster-nodeleave)
+//! 7. [Leaving the cluster: `node.leave` and
+//!    `node.remove`](#7-leaving-the-cluster-nodeleave-and-noderemove)
 //! 8. [Operations are tasks](#8-operations-are-tasks)
 //! 9. [Deploying on low-performance
 //!    devices](#9-deploying-on-low-performance-devices)
@@ -142,9 +143,8 @@
 //!
 //! A member can publish no endpoints and still participate via outbound
 //! sessions. It counts towards the degree target but is not a dial candidate.
-//! A planning snapshot that contains a local revocation retains the binding
-//! as evidence but excludes it from the derived degree target and automatic
-//! dialing. This does not cancel a connection attempt already dispatched.
+//! Members marked [`Left`](crate::MemberStatus::Left) do not count towards
+//! the degree target and are not candidates for automatic dialing.
 //! Recovery, degree maintenance and bridge probes share one endpoint sweep
 //! per member. For a stable published list, every built-in policy tries each
 //! address once per sweep, even if feedback changes their preference order.
@@ -853,7 +853,14 @@
 //! KEM registration affects only the node's [`crate::CryptoRegistry`];
 //! it does not change the TLS provider or its cipher suites.
 //!
-//! # 7. Leaving the cluster: `node.leave`
+//! # 7. Leaving the cluster: `node.leave` and `node.remove`
+//!
+//! All admitted members are equally trusted. Each can sign a leave record
+//! for itself or another member. The host must ensure that members remain
+//! trustworthy: there are no privileged roles or protections against a
+//! malicious member.
+//!
+//! ## Leaving locally
 //!
 //! An active leave is three effects behind one verb: the node's
 //! identity is replaced with a fresh node id and key, the old
@@ -878,37 +885,76 @@
 //! let task = node
 //!     .leave(radiata::ReplaceIdentityAndDeleteOldCoreMetadata::new())
 //!     .await?;
-//! // The task's `wait` resolves with the outcome before the
-//! // active-leave teardown begins: durable from here, the node shuts
-//! // itself down and restarts as the replacement identity.
+//! // The runtime publishes the outcome before signaling shutdown.
+//! // On the next start the node uses the replacement identity.
 //! let outcome = task.wait().await?;
 //! # let _ = (outcome.former_identity(), outcome.replacement_identity());
 //! # Ok(())
 //! # }
 //! ```
 //!
+//! ## Removing another member
+//!
+//! To remove a decommissioned node, call [`node.remove`](crate::NodeHandle::remove)
+//! on a remaining member. The caller signs the same kind of leave record,
+//! naming the other member and its bound key. The task completes locally;
+//! it does not wait for cluster-wide convergence. It cannot erase the
+//! subject's data, replace its identity, or shut it down.
+//!
+//! ```no_run
+//! # async fn demo(node: &radiata::NodeHandle, subject: radiata::NodeId) -> radiata::Result<()> {
+//! node.remove(subject).await?.wait().await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! For either operation, receivers check the issuer's signature and the
+//! subject's binding. While the record is retained, the subject is
+//! [`Left`](crate::MemberStatus::Left) rather than
+//! [`Active`](crate::MemberStatus::Active). Peers that have applied it
+//! reject local dials to that subject with [`NotTrusted`](crate::ErrorKind::NotTrusted).
+//! A refusal by the remote endpoint can instead appear as a generic
+//! authentication failure. A removed node that learns of its own departure
+//! closes its sessions; it does not need to be reachable for removal to work.
+//!
 //! ## Cleanup checkpoints
 //!
-//! A `cleanup_node` tombstone is terminal while it lives. The operator
-//! collects tombstones by issuing a checkpoint, which is a cluster-wide
-//! wall-clock watermark: every peer adopts the maximum it has seen, and the
-//! next GC pass deletes the leave/cleanup tombstones stamped at or before it
-//! and retires the matching descriptors and eligible bindings in the same
-//! transaction. A collected descriptor no longer appears in `members()`.
-//! A descriptor for a different key is not collected. Issue a checkpoint only
-//! when all remaining nodes are online, have converged, and their wall
-//! clocks agree within one second. The operator must verify convergence:
-//! a live session does not prove that a peer has applied every removal.
-//! After collection, stale peers can reintroduce old descriptors or bindings.
-//! Use revocation for lasting exclusion, not cleanup.
-//! A node whose clock lags the watermark has its own tombstones treated as
-//! already collected: the documented cost of the watermark contract.
+//! Once all remaining members are online, have converged, and their clocks
+//! agree within one second, the operator can call
+//! [`node.issue_cleanup_checkpoint`](crate::NodeHandle::issue_cleanup_checkpoint).
+//! The operator must verify convergence: a live session does not prove
+//! that a peer has applied every removal. Stop using departed replicas and
+//! allow the issuing clock to pass all completed departure timestamps,
+//! including decisions signed by members who have since left.
+//!
+//! The task returns a wall-clock watermark. Each peer adopts the highest
+//! watermark it sees. Automatic GC deletes leave records stamped at or
+//! before it and retires the matching descriptors and bindings. Records
+//! arriving at or below the watermark count as already collected, even
+//! if a slow clock caused a new departure to carry an old timestamp.
+//!
+//! After collection the cluster forgets the departure. There is no
+//! permanent ban. For readmission, rotate the receiving node's credential
+//! and explicitly [`join`](crate::NodeHandle::join) with the new credential.
+//! GC does not erase historical credential uses and grants. Replaying one
+//! is not fresh authorization. A new grant supersedes the joining node's
+//! local copy of its removal, not an active local leave intent or a removal
+//! that arrived during the join. Ordinary reconnects cannot do this.
+//! Advancing the watermark too early risks stale replicas restoring old
+//! descriptors or bindings.
+//!
+//! **Pre-release format boundary.** Upgrade all members together. The
+//! signed leave layout now includes its issuer (record version 2). Stores
+//! with prior departure, cleanup, or revocation records, including a
+//! previous-format leave in progress, fail to open with `UnsupportedSchema`.
+//! Finish outstanding exits and resolve old records with the originating
+//! version first; this library never re-signs or silently drops them.
 //!
 //! # 8. Operations are tasks
 //!
 //! Every mutating verb (`join`, `leave`, `connect`, `disconnect`,
-//! `revoke`, `cleanup`, the resource writes, `patch_metadata`, the
-//! listener and credential verbs) has the same two-step shape:
+//! `remove`, `issue_cleanup_checkpoint`, the resource writes, `patch_metadata`,
+//! the listener and credential verbs) has the same two-step shape:
 //! **admission** is fast and does no IO, and the **effect** runs as an
 //! admitted task on the node's task manager.
 //!
@@ -987,7 +1033,7 @@
 //! process, and a restart loses the observation. Durability is each
 //! effect's own footprint: a journaled leave
 //! resumes from its durable record, an admitted resource write
-//! survives as its committed candidate, a revocation as its record.
+//! survives as its committed candidate, a removal as its leave record.
 //! Whatever an effect never committed existed only as intent, and
 //! uncommitted business intent (a task admitted but not terminal when
 //! the process died) is the application's own to retain and re-drive

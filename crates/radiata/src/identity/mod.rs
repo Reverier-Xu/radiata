@@ -9,7 +9,6 @@ pub(crate) mod lifecycle;
 pub(crate) mod merge;
 pub(crate) mod merge_rate;
 pub(crate) mod records;
-pub(crate) mod revocation;
 pub(crate) mod signature;
 pub(crate) mod sweep;
 #[cfg(any(test, fuzzing))]

@@ -375,7 +375,7 @@ mod tests {
 
   use crate::{
     identity::{
-      cleanup::{persist_cleanup_record, sign_cleanup_record},
+      leave::{persist_leave_record, sign_removal_record},
       lifecycle::ensure_self_binding,
     },
     runtime::supervisor::test_support::{
@@ -469,10 +469,10 @@ mod tests {
     let view = supervisor.connection_degree_view().await.unwrap();
     assert_eq!(view.target(), 1);
 
-    let record = sign_cleanup_record(&context, context.keys(), &member_id(101))
+    let record = sign_removal_record(&context, context.keys(), &member_id(101))
       .await
       .unwrap();
-    persist_cleanup_record(context.store(), entropy.as_ref(), &record)
+    persist_leave_record(context.store(), entropy.as_ref(), &record)
       .await
       .unwrap();
     let view = supervisor.connection_degree_view().await.unwrap();

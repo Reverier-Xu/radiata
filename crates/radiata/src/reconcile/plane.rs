@@ -76,8 +76,8 @@
 //! not be reinstalled. Fresh inbound deletions remain legitimate evidence
 //! even on a node that never held the resource.
 //! The same receive-boundary discipline gates the rows the lane's
-//! apply *refuses*: a stale descriptor revision, a binding for a revoked
-//! subject, and an unhealable first install never enter an engine,
+//! apply *refuses*: a stale descriptor revision, a conflicting binding,
+//! and an unhealable first install never enter an engine,
 //! because the store will refuse them again on every re-delivery while
 //! the peers whose stores list them keep answering the resulting
 //! fingerprint divergence with the same bytes, an unbounded
@@ -124,7 +124,7 @@ use crate::{
   node::{EventHub, MemberRevisionSignal},
   protocol::feature::DATA_MESSAGES,
   runtime::RuntimeClient,
-  session::stream::{AuthorizationBoundary, SessionTable},
+  session::stream::SessionTable,
   storage::MetadataStore,
   sync_common::{
     DETECTION_CADENCE_TICKS, alive_peers, decode_plain_sync_envelope, delivered_within_bound,
@@ -461,12 +461,6 @@ pub(crate) struct PlaneShared {
   events: Arc<EventHub>,
   revision: MemberRevisionSignal,
   sessions: SessionTable,
-  /// The node's authorization boundary between durable revocation and
-  /// session publication: the same instance
-  /// the packet context owns, so a revocation tombstone this plane
-  /// applies serializes against a finishing handshake's publication
-  /// exactly like the local revoke effect does.
-  authorization: AuthorizationBoundary,
   /// Inbound resource commits use the same expiry window as the sweep.
   resource_removal_retention: Duration,
   state: Mutex<PlaneState>,
@@ -502,8 +496,7 @@ pub(crate) struct ReconcilePlane {
 impl ReconcilePlane {
   pub(crate) fn new(
     context: Arc<LocalIdentityContext>, entropy: Arc<dyn Entropy>, events: Arc<EventHub>,
-    revision: MemberRevisionSignal, sessions: SessionTable, authorization: AuthorizationBoundary,
-    resource_removal_retention: Duration,
+    revision: MemberRevisionSignal, sessions: SessionTable, resource_removal_retention: Duration,
   ) -> Self {
     Self {
       shared: Arc::new(PlaneShared {
@@ -512,7 +505,6 @@ impl ReconcilePlane {
         events,
         revision,
         sessions,
-        authorization,
         resource_removal_retention,
         state: Mutex::new(PlaneState {
           peers: BTreeMap::new(),
@@ -665,6 +657,12 @@ impl ReconcilePlane {
       lanes.extend(LaneId::all());
     } else {
       lanes.extend(changes.namespaces.iter().filter_map(lane_of_namespace));
+      // Both membership projections read the checkpoint and its covered
+      // leave set. A sweep can expose a surviving row with another key
+      // without changing that row's own namespace.
+      if lanes.contains(&LaneId::Tombstones) {
+        lanes.extend([LaneId::Trust, LaneId::Descriptors]);
+      }
       // Only a successful scan recomputes these marks in repair_index.
       if changes.epoch != guard.install_epoch {
         lanes.extend(&guard.repair_pending);
@@ -746,7 +744,7 @@ impl ReconcilePlane {
   /// rows the lane deterministically refused never reach the derived
   /// view.
   /// Without this gate a refused row (a stale descriptor revision, a
-  /// binding for a revoked subject) enters the engine anyway, the epoch
+  /// conflicting binding) enters the engine anyway, the epoch
   /// pass prunes it as superseded, the prune's hint re-announces the
   /// change, and the peers that still list the row re-deliver it: an
   /// unbounded re-negotiation loop between the refusing node and every
@@ -1465,14 +1463,7 @@ async fn apply_rows(
   };
   lane
     .policy()
-    .apply(
-      &lane_context,
-      rows,
-      source,
-      runtime,
-      &shared.sessions,
-      &shared.authorization,
-    )
+    .apply(&lane_context, rows, source, runtime, &shared.sessions)
     .await
 }
 
@@ -1488,13 +1479,12 @@ mod tests {
   use super::{super::wire::LaneId, lane_of_namespace, scan_lanes};
   use crate::{
     Endpoint, EventOptions, EventReceive, LabelSet, LabelValue, NodeId, PublicKey, ResourceChanged,
-    ResourceName, ResourceOrigin, ResourceUri, StoreKey,
+    ResourceName, ResourceOrigin, ResourceUri,
     api::SystemEntropy,
     identity::{
       leave::{is_left, sign_leave_record},
       lifecycle::LocalIdentityContext,
-      records::{IdentityBinding, identity_binding_key},
-      revocation::{REVOCATION_NAMESPACE, RevocationRecord},
+      records::IdentityBinding,
       testing::{
         ScriptedKeys, SequenceEntropy, fresh_reference, inject_enveloped_entry, open_context,
       },
@@ -1515,7 +1505,7 @@ mod tests {
     },
     routing::RouteTable,
     runtime::RuntimeClient,
-    session::stream::{AuthorizationBoundary, SessionTable, test_entry},
+    session::stream::{SessionTable, test_entry},
     storage::families::namespace,
     sync_common::{decode_plain_sync_envelope, drain_body},
     time::{HostWallClock, now_millis},
@@ -1549,8 +1539,6 @@ mod tests {
     let entropy = Arc::new(SequenceEntropy::default());
     let context = Arc::new(open_context(&factory, &keys, &entropy).await.unwrap());
     for value in bindings {
-      let (namespace, store_key) = identity_binding_key(&node(*value)).unwrap();
-      let binding = IdentityBinding::new(node(*value), key(*value));
       adopt_binding(
         context.store(),
         entropy.as_ref(),
@@ -1559,7 +1547,6 @@ mod tests {
       )
       .await
       .unwrap();
-      let _ = (namespace, store_key, binding);
     }
     context
   }
@@ -1766,7 +1753,7 @@ mod tests {
   }
 
   /// The poison-row contract, tombstone dispatch: undecodable
-  /// leave/cleanup/revocation/checkpoint rows and unknown-kind rows
+  /// leave/checkpoint rows and unknown-kind rows
   /// skip; a good signed leave row in the same batch persists; the
   /// repair shape re-applies the batch without wedging.
   #[tokio::test]
@@ -1793,7 +1780,7 @@ mod tests {
       (vec![1_u8, 0xFF], vec![0xFF, 0x00]),
       // The good leave row.
       (key, record.encode().unwrap()),
-      // Undecodable cleanup, revocation, and checkpoint rows.
+      // Retired kind bytes and an undecodable checkpoint.
       (vec![2_u8, 0xFF], vec![0xFF, 0x00]),
       (vec![3_u8, 0xFF], vec![0xFF, 0x00]),
       (vec![4_u8], vec![0xFF, 0x00]),
@@ -1821,44 +1808,16 @@ mod tests {
     );
   }
 
-  /// The revoked-subject ordering (the delayed-content mirror): a node
-  /// that received the revocation tombstone first refuses the subject's
-  /// later binding row: the refusal skips the row and the rest of the
-  /// batch still applies, so good bindings behind it land and the repair
-  /// shape re-applies.
   #[tokio::test]
-  async fn a_revoked_subjects_binding_row_skips_without_wedging_the_batch() {
-    let (reference, factory) = fresh_reference();
-    let keys = ScriptedKeys::full_at(9_700);
-    let entropy = Arc::new(SequenceEntropy::default());
-    let context = Arc::new(open_context(&factory, &keys, &entropy).await.unwrap());
+  async fn a_conflicting_binding_skips_without_wedging_the_batch() {
+    let context = context_with_bindings(&[61]).await;
     let shared = plane_shared(&context).await;
-    // The revocation tombstone for node(61) arrives first: a stored
-    // revocation record outranks any later binding row.
-    let revoked = node(61);
-    let revocation = RevocationRecord::new(
-      revoked.clone(),
-      key(61),
-      context.identity().node().clone(),
-      crate::identity::testing::forged_signature(),
-    );
-    let (namespace, store_key) = (
-      namespace(REVOCATION_NAMESPACE).unwrap(),
-      StoreKey::new(Arc::from(revoked.as_str().as_bytes().to_vec())),
-    );
-    inject_enveloped_entry(
-      &reference,
-      &namespace,
-      &store_key,
-      revocation.encode().unwrap(),
-    );
-    // The batch: the revoked subject's binding row, then a good row.
-    let revoked_binding = IdentityBinding::new(revoked.clone(), key(61));
+    let conflicting = IdentityBinding::new(node(61), key(63));
     let good_binding = IdentityBinding::new(node(62), key(62));
     let rows = vec![
       (
-        revoked.as_str().as_bytes().to_vec(),
-        revoked_binding.encode().unwrap(),
+        node(61).as_str().as_bytes().to_vec(),
+        conflicting.encode().unwrap(),
       ),
       (
         node(62).as_str().as_bytes().to_vec(),
@@ -1884,10 +1843,7 @@ mod tests {
     .await
     .unwrap();
     let bindings = trusted_bindings(context.store()).await.unwrap();
-    assert!(
-      !bindings.contains_key(&revoked),
-      "the revoked subject's binding row was refused"
-    );
+    assert_eq!(bindings.get(&node(61)), Some(&key(61)));
     assert_eq!(
       bindings.get(&node(62)),
       Some(&key(62)),
@@ -1923,7 +1879,6 @@ mod tests {
       events,
       MemberRevisionSignal::new(revision_tx),
       sessions,
-      AuthorizationBoundary::default(),
       resource_removal_retention,
     )
     .shared()
@@ -2582,6 +2537,185 @@ mod tests {
     assert!(state.force_rescan.is_empty());
     assert!(state.repair_pending.is_empty());
     assert_eq!(state.install_epoch, store.register_epoch());
+  }
+
+  #[tokio::test]
+  async fn a_corrupt_leave_only_excludes_its_own_member_from_the_projection() {
+    use crate::identity::{
+      cleanup::issue_checkpoint,
+      leave::{LEAVE_NAMESPACE, leave_record_key},
+    };
+    let (reference, factory) = fresh_reference();
+    let keys = ScriptedKeys::full_at(9_100);
+    let entropy = Arc::new(SequenceEntropy::default());
+    let context = open_context(&factory, &keys, &entropy).await.unwrap();
+    for id in [101, 102] {
+      adopt_binding(context.store(), &SystemEntropy, &node(id), &key(id))
+        .await
+        .unwrap();
+    }
+    let stamp = issue_checkpoint(&context, &SystemEntropy).await.unwrap();
+    inject_enveloped_entry(
+      &reference,
+      &namespace(LEAVE_NAMESPACE).unwrap(),
+      &leave_record_key(&node(101)),
+      vec![0xFF],
+    );
+    let lanes = scan_lanes(context.store(), &BTreeSet::from([LaneId::Trust]))
+      .await
+      .unwrap();
+    let rows = &lanes[0].1;
+    assert_eq!(rows.len(), 1);
+    assert!(crate::membership::lane::matches_member(
+      &rows[0].0,
+      &node(102),
+      Some(stamp)
+    ));
+    assert!(is_left(context.store(), &node(101)).await.unwrap());
+  }
+
+  #[tokio::test]
+  async fn removing_a_covered_leave_reprojects_a_surviving_descriptor() {
+    use crate::identity::{
+      cleanup::issue_checkpoint,
+      leave::{persist_leave_record, sign_removal_record},
+      lifecycle::ensure_self_binding,
+      sweep::collect_checkpoint_watermark,
+    };
+    let context = context_with_bindings(&[102]).await;
+    ensure_self_binding(&context, &SystemEntropy).await.unwrap();
+    let store = context.store();
+    // A descriptor seen before its owner's binding may survive collection
+    // of an unrelated key at the same node id.
+    let id = node(101);
+    let replacement = NodeDescriptor::new(id.clone(), key(103), vec![], 1, 1);
+    store_descriptor(store, &SystemEntropy, &replacement)
+      .await
+      .unwrap();
+    adopt_binding(store, &SystemEntropy, &id, &key(101))
+      .await
+      .unwrap();
+    let leave = sign_removal_record(&context, context.keys(), &id)
+      .await
+      .unwrap();
+    persist_leave_record(store, &SystemEntropy, &leave)
+      .await
+      .unwrap();
+    let watermark = issue_checkpoint(&context, &SystemEntropy).await.unwrap();
+    let shared = plane_shared(&context).await;
+    let (peer, runtime) = live_peer(&shared);
+    let plane = super::ReconcilePlane { shared };
+    plane.tick(&runtime).await.unwrap();
+    assert!(engine_rows(&plane.shared, &peer, LaneId::Descriptors).is_empty());
+    assert_eq!(
+      collect_checkpoint_watermark(store, &SystemEntropy, watermark)
+        .await
+        .unwrap(),
+      1
+    );
+    assert_eq!(
+      read_descriptor(store, &id).await.unwrap(),
+      Some(replacement)
+    );
+    plane.tick(&runtime).await.unwrap();
+    let rows = engine_rows(&plane.shared, &peer, LaneId::Descriptors);
+    assert_eq!(rows.len(), 1);
+    assert!(crate::membership::lane::matches_member(
+      &rows[0].0,
+      &id,
+      Some(watermark)
+    ));
+  }
+
+  #[tokio::test]
+  async fn staggered_collection_does_not_republish_a_departed_identity() {
+    use crate::identity::{
+      cleanup::{CleanupCheckpoint, issue_checkpoint, persist_checkpoint},
+      leave::{persist_leave_record, sign_removal_record},
+      lifecycle::ensure_self_binding,
+      sweep::collect_checkpoint_watermark,
+    };
+    let a = context_with_bindings(&[101, 102]).await;
+    let b = context_with_bindings(&[101, 102]).await;
+    let subject = node(101);
+    let old = NodeDescriptor::new(subject.clone(), key(101), vec![], 9, 1);
+    let leave = sign_removal_record(&a, a.keys(), &subject).await.unwrap();
+    for context in [&a, &b] {
+      ensure_self_binding(context, &SystemEntropy).await.unwrap();
+      store_descriptor(context.store(), &SystemEntropy, &old)
+        .await
+        .unwrap();
+      persist_leave_record(context.store(), &SystemEntropy, &leave)
+        .await
+        .unwrap();
+    }
+    let lanes = BTreeSet::from([LaneId::Descriptors, LaneId::Trust]);
+    let delayed = super::scan_lanes(b.store(), &lanes).await.unwrap();
+    let watermark = issue_checkpoint(&a, &SystemEntropy).await.unwrap();
+    persist_checkpoint(
+      b.store(),
+      &SystemEntropy,
+      &CleanupCheckpoint::new(watermark, a.identity().node().clone()),
+    )
+    .await
+    .unwrap();
+    // Both peers hold the same Leave and checkpoint; only A's sweep is due.
+    assert_eq!(
+      collect_checkpoint_watermark(a.store(), &SystemEntropy, watermark)
+        .await
+        .unwrap(),
+      1
+    );
+    let shared = plane_shared(&a).await;
+    let pending = super::scan_lanes(b.store(), &lanes).await.unwrap();
+    for rows in [delayed, pending] {
+      for (lane, batch) in rows {
+        super::apply_rows(&shared, &lane, &batch, None, None)
+          .await
+          .unwrap();
+        assert!(
+          read_descriptor(a.store(), &subject)
+            .await
+            .unwrap()
+            .is_none(),
+          "{lane:?} restored the descriptor"
+        );
+        assert!(
+          !trusted_bindings(a.store())
+            .await
+            .unwrap()
+            .contains_key(&subject),
+          "{lane:?} restored the binding"
+        );
+      }
+    }
+    assert_eq!(
+      collect_checkpoint_watermark(b.store(), &SystemEntropy, watermark)
+        .await
+        .unwrap(),
+      1
+    );
+    // A newly admitted member in the current epoch must propagate normally.
+    adopt_binding(b.store(), &SystemEntropy, &subject, &key(103))
+      .await
+      .unwrap();
+    let new = NodeDescriptor::new(subject.clone(), key(103), vec![], 1, 1);
+    store_descriptor(b.store(), &SystemEntropy, &new)
+      .await
+      .unwrap();
+    for (lane, batch) in super::scan_lanes(b.store(), &lanes).await.unwrap() {
+      super::apply_rows(&shared, &lane, &batch, None, None)
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+      trusted_bindings(a.store()).await.unwrap().get(&subject),
+      Some(&key(103))
+    );
+    assert_eq!(
+      read_descriptor(a.store(), &subject).await.unwrap(),
+      Some(new)
+    );
   }
 
   #[tokio::test]
@@ -3650,40 +3784,26 @@ mod tests {
     );
   }
 
-  /// The trust-lane mirror of the same gate: a revoked subject's
-  /// binding row is refused evidence: it applies never, so it must not
-  /// enter the engines and answer later exchanges with bytes the store
-  /// will refuse again.
+  /// An incoming conflicting key must not replace the authoritative
+  /// binding in the derived view, even before the next epoch pass.
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn a_revoked_binding_row_never_enters_the_engines() {
-    let (reference, factory) = fresh_reference();
-    let keys = ScriptedKeys::full_at(9_700);
-    let entropy = Arc::new(SequenceEntropy::default());
-    let context = Arc::new(open_context(&factory, &keys, &entropy).await.unwrap());
+  async fn a_conflicting_binding_never_enters_the_engines() {
+    // Priming requires more than one binding.
+    let context = context_with_bindings(&[61, 900]).await;
     let shared = plane_shared(&context).await;
     let (peer, runtime) = live_peer(&shared);
     let plane = super::ReconcilePlane {
       shared: Arc::clone(&shared),
     };
-    let revoked = node(61);
-    let revocation = RevocationRecord::new(
-      revoked.clone(),
-      key(61),
-      context.identity().node().clone(),
-      crate::identity::testing::forged_signature(),
-    );
-    let (namespace, store_key) = (
-      namespace(REVOCATION_NAMESPACE).unwrap(),
-      StoreKey::new(Arc::from(revoked.as_str().as_bytes().to_vec())),
-    );
-    inject_enveloped_entry(
-      &reference,
-      &namespace,
-      &store_key,
-      revocation.encode().unwrap(),
-    );
     plane.tick(&runtime).await.unwrap();
-    let binding = IdentityBinding::new(revoked.clone(), key(61));
+    let subject = node(61);
+    let before = engine_rows(&shared, &peer, LaneId::Trust);
+    assert!(
+      before
+        .iter()
+        .any(|(name, _)| name == subject.as_str().as_bytes())
+    );
+    let binding = IdentityBinding::new(subject.clone(), key(63));
     plane
       .deliver(
         &runtime,
@@ -3691,19 +3811,14 @@ mod tests {
         Message::Rows {
           lane: LaneId::Trust,
           rows: vec![wire::Row {
-            key: revoked.as_str().as_bytes().to_vec(),
+            key: subject.as_str().as_bytes().to_vec(),
             content: binding.encode().unwrap(),
           }],
         },
       )
       .await
       .unwrap();
-    assert!(
-      engine_rows(&shared, &peer, LaneId::Trust)
-        .iter()
-        .all(|(key, _)| key.as_slice() != revoked.as_str().as_bytes()),
-      "the revoked subject's binding row never entered the engine"
-    );
+    assert_eq!(engine_rows(&shared, &peer, LaneId::Trust), before);
   }
 
   /// Collected tombstone rows never enter the derived view on
@@ -3730,9 +3845,8 @@ mod tests {
       !collected_row(None, &key, &content),
       "no checkpoint means nothing is collected"
     );
-    // The revocation and checkpoint rows are never collected evidence.
-    let revocation_key = vec![3_u8];
-    assert!(!collected_row(Some(i64::MAX), &revocation_key, &content));
+    // The checkpoint itself is not collected.
+    assert!(!collected_row(Some(i64::MAX), &[4], &content));
   }
 
   /// The link profile's knob curve. A fresh session (no

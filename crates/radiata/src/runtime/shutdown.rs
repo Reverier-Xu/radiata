@@ -47,7 +47,7 @@ pub(super) async fn finish_shutdown(
   }
   lifecycle.publish(LifecycleSnapshot::shutting_down());
   control.close();
-  if let Err(error) = retire_all_sessions(&dependencies.sessions) {
+  if let Err(error) = retire_all_sessions(&dependencies.sessions, |_| {}) {
     tracing::warn!(kind = ?error.kind(), "session table teardown failed");
   }
 

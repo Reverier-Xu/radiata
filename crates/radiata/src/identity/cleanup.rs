@@ -1,45 +1,32 @@
-//! Dead-node cleanup tombstones.
+//! Operator-issued cleanup checkpoints.
 //!
-//! `cleanup_node` issues a convergent, issuer-signed removal tombstone for
-//! a node the operator has decommissioned. The record carries the exact
-//! subject binding and the issuer's signature. Receivers require a retained
-//! issuer binding and reject a conflicting subject binding if one exists.
-//! Divergent-but-valid tombstones over the same binding from different
-//! issuers merge deterministically (the earliest signed stamp wins, the
-//! canonical encoding breaking ties), so partitioned cleanups converge.
-//!
-//! A cleanup tombstone is terminal for as long as it lives: the cleaned
-//! node is excluded from session establishment and recovery dialing, and
-//! its historical signed records remain valid evidence. When checkpoint
-//! GC deletes a local tombstone, it also deletes the matching subject
-//! binding in the same transaction unless revocation pins that binding.
-//! This does not erase peer copies or prevent later adoption of the same
-//! key. Permanent exclusion requires revocation.
-//!
-//! The checkpoint is an operator assertion, not an autonomous retention
-//! policy: `issue_cleanup_checkpoint` stamps the local wall clock and every
-//! peer adopts the maximum watermark it has seen, so the operator must
-//! ensure every node is online and reachable and that node wall clocks agree
-//! within one second before issuing one. The crate uses UNIX timestamps
-//! exclusively: there is no timezone or local-time semantics anywhere, so
-//! clock agreement is the deployment obligation. A slow clock can make
-//! a new leave or cleanup tombstone immediately eligible for collection.
+//! Every peer adopts the maximum UNIX millisecond watermark it has seen.
+//! Before issuing one, the host must ensure that all members have converged
+//! on the leave decisions, that clocks agree within one second, and that
+//! the watermark covers those decisions. Collecting a leave also forgets
+//! its matching binding, which may have verified other leave records.
 
-use std::{cmp::Ordering, collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
-use minicbor::{Decode, Encode, bytes::ByteVec};
+use minicbor::{Decode, Encode};
 
 use super::{
-  canonical::canonical_record, lifecycle::LocalIdentityContext, records,
-  records::FLAT_RECORD_LIMITS, signature::verify_strict,
+  canonical::canonical_record, lifecycle::LocalIdentityContext, records::FLAT_RECORD_LIMITS,
 };
-/// The durable namespace of cleanup tombstone records.
-pub(crate) const CLEANUP_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/cleanup";
-/// The durable namespace of cleanup checkpoint (GC epoch) records.
-pub(crate) const CHECKPOINT_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/cleanup-checkpoint";
+use crate::{
+  CommitOutcome, Error, ErrorKind, LabelSet, NodeId, Result, StoreExpectation, StoreKey,
+  StoreNamespace, StoreOperation, TaskOutput, TransactionId,
+  api::Entropy,
+  provider::{StoreSnapshot, commit_verdict},
+  storage::{
+    MetadataStore, RowEnvelope,
+    families::{self, FamilyCleanup, FamilyContest, MetadataDomain, MetadataFamily},
+  },
+  task::output::{decode, encode},
+  time::now_millis,
+};
 
 crate::task::declare_core_tasks! {
-  CLEANUP, TASK_CLEANUP_TAG, "radiata.woooo.tech/tasks/cleanup", Local, false, Once, Peer;
   ISSUE_CLEANUP_CHECKPOINT, TASK_ISSUE_CLEANUP_CHECKPOINT_TAG, "radiata.woooo.tech/tasks/issue-cleanup-checkpoint", Local, false, Once, None;
   TOMBSTONE_COLLECTION, TASK_TOMBSTONE_COLLECTION_TAG, "radiata.woooo.tech/tasks/tombstone-collection", Controller, false, Once, None;
 }
@@ -53,274 +40,13 @@ pub(crate) fn decode_checkpoint(bytes: &[u8]) -> Result<i64> {
   decode(bytes)
 }
 
-pub(crate) const FAMILIES: &[crate::storage::families::MetadataFamily] = &[
-  crate::storage::families::MetadataFamily::new(
-    crate::storage::families::MetadataDomain::Identity,
-    CLEANUP_NAMESPACE,
-    crate::storage::families::default_policy(
-      crate::storage::families::FamilyContest::CanonicalWinner,
-      crate::storage::families::FamilyCleanup::CheckpointCollected,
-    )
-    .with_retirement(crate::storage::families::FamilyRetirement::RetirePinnedBinding),
-  ),
-  crate::storage::families::MetadataFamily::new(
-    crate::storage::families::MetadataDomain::Identity,
-    CHECKPOINT_NAMESPACE,
-    crate::storage::families::default_policy(
-      crate::storage::families::FamilyContest::MonotoneMax,
-      crate::storage::families::FamilyCleanup::StoreHygiene,
-    ),
-  ),
-];
-use crate::{
-  CommitOutcome, CryptoRegistry, Error, LabelSet, NodeId, ProviderErrorContext, ProviderErrorKind,
-  PublicKey, Result, Signature, StoreKey, StoreNamespace, StoreOperation, TaskOutput,
-  TransactionId,
-  api::Entropy,
-  identity::{records::skip_none, trust::store::trusted_bindings},
-  provider::{KeyProvider, StoreSnapshot, commit_verdict, snapshot_expectation},
-  storage::{MetadataStore, RowEnvelope, families},
-  task::output::{decode, encode},
-  time::now_millis,
-};
+pub(crate) const CHECKPOINT_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/cleanup-checkpoint";
+pub(crate) const FAMILIES: &[MetadataFamily] = &[MetadataFamily::new(
+  MetadataDomain::Identity,
+  CHECKPOINT_NAMESPACE,
+  families::default_policy(FamilyContest::MonotoneMax, FamilyCleanup::StoreHygiene),
+)];
 
-/// The durable schema of the issuer-signed cleanup tombstone.
-pub(crate) const CLEANUP_RECORD_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/cleanup-record";
-/// The signature domain of the issuer-signed cleanup tombstone.
-pub(crate) const CLEANUP_RECORD_DOMAIN: &str = "radiata.woooo.tech/crypto/v1/cleanup-record";
-
-canonical_record! {
-  wire CleanupRecordWire for CleanupRecord vis [pub(crate)] {
-    schema CLEANUP_RECORD_SCHEMA,
-    version u16 1,
-    limits FLAT_RECORD_LIMITS,
-    decode [strict remap "cleanup record", canonical "cleanup record canonical form", header_err "cleanup record schema"]
-    fields {
-      #[n(2)] subject = subject: String => node()
-      #[n(3)] subject_key = subject_key: ByteVec => public_key("cleanup record key")
-      #[n(4)] issuer = issuer: String => node()
-      #[n(5)] timestamp_millis = timestamp_millis: i64 => stamp()
-      #[n(6)] signature = signature: ByteVec => sig("cleanup record signature")
-    }
-    signed_body wire CleanupRecordBodyWire fn encode_signed_body {
-      #[n(2)] subject: &NodeId as subject: String => node()
-      #[n(3)] subject_key: &PublicKey as subject_key: ByteVec => public_key()
-      #[n(4)] issuer: &NodeId as issuer: String => node()
-      #[n(5)] timestamp_millis: i64 as timestamp_millis: i64 => stamp()
-    }
-  }
-}
-
-/// One issuer-signed cleanup tombstone.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct CleanupRecord {
-  subject: NodeId,
-  subject_key: PublicKey,
-  issuer: NodeId,
-  timestamp_millis: i64,
-  signature: Signature,
-}
-
-impl CleanupRecord {
-  pub(crate) const fn new(
-    subject: NodeId, subject_key: PublicKey, issuer: NodeId, timestamp_millis: i64,
-    signature: Signature,
-  ) -> Self {
-    Self {
-      subject,
-      subject_key,
-      issuer,
-      timestamp_millis,
-      signature,
-    }
-  }
-
-  pub(crate) const fn timestamp_millis(&self) -> i64 {
-    self.timestamp_millis
-  }
-
-  pub(crate) const fn subject(&self) -> &NodeId {
-    &self.subject
-  }
-
-  pub(crate) const fn subject_key(&self) -> &PublicKey {
-    &self.subject_key
-  }
-
-  pub(crate) const fn issuer(&self) -> &NodeId {
-    &self.issuer
-  }
-
-  #[cfg(test)]
-  fn verify(&self, issuer_key: &PublicKey) -> Result<()> {
-    self.verify_with(issuer_key, &CryptoRegistry::builtin())
-  }
-
-  /// Verifies the issuer signature against the retained issuer key.
-  pub(crate) fn verify_with(&self, issuer_key: &PublicKey, crypto: &CryptoRegistry) -> Result<()> {
-    verify_strict(
-      CLEANUP_RECORD_DOMAIN,
-      &Self::encode_signed_body(
-        &self.subject,
-        &self.subject_key,
-        &self.issuer,
-        self.timestamp_millis,
-      )?,
-      issuer_key,
-      &self.signature,
-      "cleanup record signature",
-      crypto,
-    )
-  }
-}
-
-/// The retained-binding admission view the shared issuer/subject check
-/// (`records::verify_retained_bindings`) runs over for this family.
-impl records::IssuerSignedTombstone for CleanupRecord {
-  fn issuer_node(&self) -> &NodeId {
-    self.issuer()
-  }
-
-  fn subject_node(&self) -> &NodeId {
-    self.subject()
-  }
-
-  fn pinned_subject_key(&self) -> &PublicKey {
-    self.subject_key()
-  }
-
-  fn verify_issuer_signature(&self, issuer_key: &PublicKey, crypto: &CryptoRegistry) -> Result<()> {
-    self.verify_with(issuer_key, crypto)
-  }
-}
-
-/// The store key of one cleanup tombstone: the subject's node text. The
-/// sweep engine's adapter shares the family's own key discipline.
-pub(crate) fn cleanup_key(subject: &NodeId) -> StoreKey {
-  StoreKey::new(Arc::from(subject.as_str().as_bytes().to_vec()))
-}
-
-/// The cleanup family's deterministic merge decision: two verified
-/// records compete for the single subject slot only over the same pinned
-/// binding (a stored record for a different subject key never competes, it
-/// fails closed), and the canonical winner is the earliest signed removal
-/// stamp, the canonical encoding breaking exact-stamp ties, so
-/// every holder of either record converges on the same winner after
-/// reconnect. The issuer difference is legitimate evidence by
-/// construction: both records passed strict issuer-signature
-/// verification against retained bindings before they reached the merge.
-fn cleanup_merge(stored: &[u8], fresh: &[u8]) -> Result<records::TerminalWinner> {
-  let stored_record = CleanupRecord::decode(stored)?;
-  let fresh_record = CleanupRecord::decode(fresh)?;
-  if stored_record.subject_key() != fresh_record.subject_key() {
-    return Err(Error::conflict("cleanup record"));
-  }
-  Ok(
-    match fresh_record
-      .timestamp_millis()
-      .cmp(&stored_record.timestamp_millis())
-    {
-      Ordering::Less => records::TerminalWinner::Fresh,
-      Ordering::Greater => records::TerminalWinner::Stored,
-      Ordering::Equal if fresh < stored => records::TerminalWinner::Fresh,
-      Ordering::Equal => records::TerminalWinner::Stored,
-    },
-  )
-}
-
-/// Signs one cleanup tombstone for `subject` with the local identity. The
-/// subject must have a locally retained binding: the tombstone pins the
-/// exact key so a later divergent binding can never validate against it.
-pub(crate) async fn sign_cleanup_record(
-  context: &LocalIdentityContext, keys: &Arc<dyn KeyProvider>, subject: &NodeId,
-) -> Result<CleanupRecord> {
-  let bindings = trusted_bindings(context.store()).await?;
-  let subject_key = bindings
-    .get(subject)
-    .cloned()
-    .ok_or_else(|| Error::not_found("cleanup subject"))?;
-  let identity = context.identity();
-  let timestamp_millis = now_millis();
-  let signature = records::sign_tombstone(context, keys, CLEANUP_RECORD_DOMAIN, |identity| {
-    CleanupRecord::encode_signed_body(subject, &subject_key, identity.node(), timestamp_millis)
-  })
-  .await?;
-  Ok(CleanupRecord::new(
-    subject.clone(),
-    subject_key,
-    identity.node().clone(),
-    timestamp_millis,
-    signature,
-  ))
-}
-
-/// Persists one verified cleanup tombstone: idempotent for the exact
-/// record, merged deterministically with a divergent verified record for
-/// the same binding (the canonical winner, earliest signed stamp then
-/// canonical encoding, replaces the loser, so partitioned cleanups
-/// converge), and failing closed for a record over a different binding.
-/// The returned verdict says whether the call changed the family's slot;
-/// notification callers act only on [`TerminalInstall::Installed`].
-pub(crate) async fn persist_cleanup_record(
-  store: &MetadataStore, entropy: &dyn Entropy, record: &CleanupRecord,
-) -> Result<records::TerminalInstall> {
-  let permit = store.write_permit().await?;
-  records::verify_retained_bindings(store, record, "cleanup issuer", "cleanup subject binding")
-    .await?;
-  records::persist_terminal_record(
-    &permit,
-    store,
-    entropy,
-    (
-      families::namespace(CLEANUP_NAMESPACE)?,
-      cleanup_key(record.subject()),
-    ),
-    Arc::from(record.encode()?),
-    "cleanup record",
-    Some(cleanup_merge),
-  )
-  .await
-}
-
-/// Whether `node` has a cleanup tombstone in the local store.
-pub(crate) async fn is_cleaned(store: &MetadataStore, node: &NodeId) -> Result<bool> {
-  records::key_present(
-    store,
-    &families::namespace(CLEANUP_NAMESPACE)?,
-    &cleanup_key(node),
-  )
-  .await
-}
-
-/// Every known cleanup tombstone, bounded by `cap`: the test-facing view
-/// of the family's rows (sync forwarding asserts against it).
-#[cfg(test)]
-pub(crate) async fn known_cleanup_records(
-  store: &MetadataStore, cap: usize,
-) -> Result<Vec<CleanupRecord>> {
-  records::scan_decoded_records(
-    store.snapshot().await?.as_ref(),
-    families::namespace(CLEANUP_NAMESPACE)?,
-    cap,
-    skip_none,
-    CleanupRecord::decode,
-  )
-  .await
-}
-
-/// Every cleaned node, for exclusion sweeps.
-pub(crate) async fn cleaned_nodes(snapshot: &dyn StoreSnapshot) -> Result<BTreeSet<NodeId>> {
-  records::known_subjects(
-    snapshot,
-    families::namespace(CLEANUP_NAMESPACE)?,
-    skip_none,
-    CleanupRecord::decode,
-    CleanupRecord::subject,
-  )
-  .await
-}
-
-/// The durable schema of the cleanup checkpoint (GC epoch) record.
 pub(crate) const CHECKPOINT_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/cleanup-checkpoint";
 
 canonical_record! {
@@ -330,24 +56,14 @@ canonical_record! {
     limits FLAT_RECORD_LIMITS,
     decode [strict remap "cleanup checkpoint", canonical "cleanup checkpoint canonical form", header_err "cleanup checkpoint schema"]
     fields {
-      /// The GC epoch watermark: host wall-clock UNIX milliseconds. Removal
-      /// tombstones stamped at or before this watermark are collected.
+      /// Leave records stamped at or before this watermark are collected.
       #[n(2)] watermark_millis = watermark_millis: i64 => stamp()
-      /// The member that issued the epoch (hygiene provenance only; the
-      /// record is unsigned by design, and violations degrade to metadata
-      /// hygiene issues, never security failures).
+      /// Provenance only: the checkpoint is unsigned.
       #[n(3)] issuer = issuer: String => node()
     }
   }
 }
 
-/// One cleanup checkpoint: an unsigned, max-wins record that rides the
-/// sync plane and declares one wall-clock watermark.
-/// It is hygiene knowledge, not authorization: it never gates live
-/// entries or revocation records directly. The GC epoch it declares is
-/// the one place a watermark removes trust evidence: collecting a
-/// leave/cleanup tombstone also retires the matching local binding
-/// unless a revocation pins it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CleanupCheckpoint {
   watermark_millis: i64,
@@ -363,10 +79,6 @@ impl CleanupCheckpoint {
   }
 }
 
-/// The cleanup checkpoint singleton's store key bytes: one row in the
-/// checkpoint namespace, addressed by exactly this string. The single
-/// source for the key, so the writer, the readers, and the reconcile
-/// lane all address the same row.
 pub(crate) const CHECKPOINT_KEY: &str = "checkpoint";
 
 pub(crate) fn checkpoint_key() -> StoreKey {
@@ -377,36 +89,33 @@ fn checkpoint_namespace() -> Result<StoreNamespace> {
   families::namespace(CHECKPOINT_NAMESPACE)
 }
 
-/// Issues a new cleanup checkpoint at the current wall clock: max-wins,
-/// so a stored checkpoint with a higher watermark survives untouched and
-/// a lower request is a no-op returning the stored watermark.
-///
-/// There is deliberately no acknowledgement protocol: the checkpoint is
-/// one max-wins row: issuing and persisting are complete at the local
-/// commit alone (a stale watermark arriving later is a silent no-op by
-/// design, and no peer receipt is ever owed or tracked).
+/// Issues a checkpoint at the current wall clock, returning the stored
+/// watermark if it is higher. Completion requires only the local commit.
 pub(crate) async fn issue_checkpoint(
   context: &LocalIdentityContext, entropy: &dyn Entropy,
 ) -> Result<i64> {
-  let store = context.store();
+  let checkpoint = CleanupCheckpoint::new(now_millis(), context.identity().node().clone());
+  persist_checkpoint(context.store(), entropy, &checkpoint).await
+}
+
+/// Local and received checkpoints advance the same max-wins watermark.
+pub(crate) async fn persist_checkpoint(
+  store: &MetadataStore, entropy: &dyn Entropy, checkpoint: &CleanupCheckpoint,
+) -> Result<i64> {
   let _permit = store.write_permit().await?;
-  // Inside the writer exclusion no other committer can interleave, so
-  // the snapshot read, the max-wins decision, and the conditional put
-  // are one linear section: no retry is needed.
-  let identity = context.identity();
-  let requested = now_millis();
-  let checkpoint = CleanupCheckpoint::new(requested, identity.node().clone());
+  let requested = checkpoint.watermark_millis;
   let namespace = checkpoint_namespace()?;
   let key = checkpoint_key();
-  let snapshot = context.store().snapshot().await?;
-  if let Some(existing) = snapshot.get(&namespace, &key).await? {
-    let stored = CleanupCheckpoint::decode(&RowEnvelope::open(existing.as_bytes())?)?;
+  let snapshot = store.snapshot().await?;
+  let existing = snapshot.get(&namespace, &key).await?;
+  if let Some(value) = &existing {
+    let stored = CleanupCheckpoint::decode(&RowEnvelope::open(value.as_bytes())?)?;
     if stored.watermark_millis >= requested {
       return Ok(stored.watermark_millis);
     }
   }
-  let expected = snapshot_expectation(snapshot.as_ref(), &namespace, &key).await?;
-  let transaction = context.store().prepare_core_verb_transaction(
+  let expected = StoreExpectation::from_snapshot_value(existing.as_ref());
+  let transaction = store.prepare_core_verb_transaction(
     TransactionId::generate(entropy)?,
     snapshot.revision().clone(),
     vec![StoreOperation::Put {
@@ -423,33 +132,29 @@ pub(crate) async fn issue_checkpoint(
     }],
   )?;
   drop(snapshot);
-  match context.store().commit(transaction).await? {
-    CommitOutcome::Committed(_) => {
-      // The persisted record is new tombstone evidence: the write epoch
-      // arms the tombstone cadence for a next-tick push.
-      context.store().note_local_write();
-      Ok(requested)
-    }
-    // The only semantic failure left: an equal-or-higher checkpoint
-    // landed between the read and the commit through a path that did not
-    // hold the permit (impossible in-process; defensive).
-    CommitOutcome::Conflict | CommitOutcome::Aborted => {
-      match latest_checkpoint_millis(context.store()).await? {
+  let result = match store.commit(transaction).await {
+    Ok(CommitOutcome::Conflict | CommitOutcome::Aborted) => {
+      match latest_checkpoint_millis(store).await? {
         Some(stored) if stored >= requested => Ok(stored),
         _ => Err(Error::conflict("cleanup checkpoint")),
       }
     }
-    CommitOutcome::Unknown { .. } => Err(Error::provider(
-      ProviderErrorKind::CommitUnknown,
-      ProviderErrorContext::StorageCommit,
-    )),
+    Ok(outcome) => commit_verdict(outcome, "cleanup checkpoint").map(|_| requested),
+    Err(error) => Err(error),
+  };
+  // An indeterminate commit may have advanced the epoch. Invalidate
+  // cached projections without guessing success or replaying the write.
+  if result.is_ok()
+    || result
+      .as_ref()
+      .is_err_and(|error| error.kind() == ErrorKind::CommitUnknown)
+  {
+    store.note_local_write_in(&namespace);
   }
+  result
 }
 
-/// The latest local checkpoint watermark, read from one snapshot: the
-/// scan side self-serves it (the reconcile tombstones lane judges its
-/// collected rows against the same store instant its snapshot lists),
-/// while the store handle wrapper below opens that snapshot.
+/// Reads the watermark from the same snapshot as the leave records it gates.
 pub(crate) async fn latest_checkpoint_millis_in(
   snapshot: &(dyn StoreSnapshot + '_),
 ) -> Result<Option<i64>> {
@@ -464,853 +169,94 @@ pub(crate) async fn latest_checkpoint_millis_in(
   ))
 }
 
-/// The latest local checkpoint watermark, if any.
 pub(crate) async fn latest_checkpoint_millis(store: &MetadataStore) -> Result<Option<i64>> {
   latest_checkpoint_millis_in(store.snapshot().await?.as_ref()).await
 }
 
-/// Persists one checkpoint received over sync: max-wins by watermark, so
-/// stale epochs from stragglers never roll the local watermark back.
-pub(crate) async fn persist_checkpoint(
-  store: &MetadataStore, entropy: &dyn Entropy, checkpoint: &CleanupCheckpoint,
-) -> Result<()> {
-  let _permit = store.write_permit().await?;
-  let namespace = checkpoint_namespace()?;
-  let key = checkpoint_key();
-  let snapshot = store.snapshot().await?;
-  if let Some(existing) = snapshot.get(&namespace, &key).await? {
-    let stored = CleanupCheckpoint::decode(&RowEnvelope::open(existing.as_bytes())?)?;
-    if stored.watermark_millis >= checkpoint.watermark_millis {
-      return Ok(());
-    }
-  }
-  let expected = snapshot_expectation(snapshot.as_ref(), &namespace, &key).await?;
-  let value = RowEnvelope::seal(
-    &namespace,
-    &key,
-    snapshot.revision(),
-    &LabelSet::new(),
-    Arc::from(checkpoint.encode()?),
-  )?;
-  let transaction = store.prepare_core_verb_transaction(
-    TransactionId::generate(entropy)?,
-    snapshot.revision().clone(),
-    vec![StoreOperation::Put {
-      namespace,
-      key,
-      expected,
-      value,
-    }],
-  )?;
-  drop(snapshot);
-  // A discarded commit outcome would advance the reported watermark
-  // without a committed record behind it: Conflict/Aborted definitively
-  // did not land, and Unknown leaves durability indeterminate.
-  commit_verdict(store.commit(transaction).await?, "cleanup checkpoint")?;
-  // The checkpoint record rides the tombstone plane: the write epoch
-  // arms it for a next-tick push.
-  store.note_local_write_tag(CHECKPOINT_NAMESPACE);
-  Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-  use std::sync::Arc;
-
-  use super::{
-    CHECKPOINT_NAMESPACE, CLEANUP_RECORD_DOMAIN, CleanupCheckpoint, CleanupRecord, checkpoint_key,
-    cleaned_nodes, is_cleaned, issue_checkpoint, known_cleanup_records, latest_checkpoint_millis,
-    persist_cleanup_record, sign_cleanup_record,
-  };
-  use crate::{
-    ErrorKind, NodeId, PublicKey, Signature, SignatureAlgorithmId,
-    identity::{
-      lifecycle::{self, ensure_self_binding},
-      signature::signature_message,
-      testing::{
-        ScriptedKeys, ScriptedSigningKey, SequenceEntropy, node, scripted_public_key,
-        scripted_signing,
-      },
-      trust::store::adopt_binding,
-    },
-    provider::StorageFactory,
-    storage::{
-      contract::{ReferenceFactory, required_capabilities},
-      families,
-    },
+  use super::*;
+  use crate::identity::testing::{
+    ScriptedKeys, SequenceEntropy, fresh_reference, node, open_context,
   };
 
-  fn forged_signature() -> Signature {
-    Signature::from_bytes(SignatureAlgorithmId::ml_dsa_65(), vec![0x5A; 64]).unwrap()
-  }
-
-  fn reference_factory() -> Arc<dyn StorageFactory> {
-    Arc::new(ReferenceFactory::new(required_capabilities()))
-  }
-
-  /// The generic sweep engine's pass at the context's adopted checkpoint
-  /// watermark (the engine takes the watermark; the test installs the
-  /// checkpoint that declares it).
-  async fn sweep_at_latest_checkpoint(
-    store: &crate::storage::MetadataStore, entropy: &dyn crate::api::Entropy,
-  ) -> usize {
-    let watermark = latest_checkpoint_millis(store).await.unwrap().unwrap();
-    crate::identity::sweep::collect_checkpoint_watermark(store, entropy, watermark)
-      .await
-      .unwrap()
-  }
-
-  /// Installs the checkpoint (written directly: unsigned hygiene
-  /// knowledge) at an explicit watermark, so GC tests order tombstone
-  /// stamps against it deterministically.
-  async fn install_checkpoint(
-    context: &lifecycle::LocalIdentityContext, entropy: &dyn crate::api::Entropy, watermark: i64,
-  ) {
-    use crate::{StoreExpectation, StoreOperation, storage::RowEnvelope};
-    let checkpoint = CleanupCheckpoint::new(watermark, context.identity().node().clone());
-    let snapshot = context.store().snapshot().await.unwrap();
-    let (namespace, key) = (
-      families::namespace(CHECKPOINT_NAMESPACE).unwrap(),
-      checkpoint_key(),
-    );
-    let transaction = context
-      .store()
-      .prepare_core_verb_transaction(
-        crate::TransactionId::generate(entropy).unwrap(),
-        snapshot.revision().clone(),
-        vec![StoreOperation::Put {
-          namespace: namespace.clone(),
-          key: key.clone(),
-          expected: StoreExpectation::Absent,
-          // The seeded checkpoint is read through the envelope decoder;
-          // the injected row is the sealed envelope over the record.
-          value: RowEnvelope::seal(
-            &namespace,
-            &key,
-            snapshot.revision(),
-            &crate::LabelSet::new(),
-            Arc::from(checkpoint.encode().unwrap()),
-          )
-          .unwrap(),
-        }],
-      )
-      .unwrap();
-    assert!(matches!(
-      context.store().commit(transaction).await.unwrap(),
-      crate::CommitOutcome::Committed(_)
-    ));
-  }
-
-  /// A cleanup tombstone signed by the local identity with an explicit
-  /// (test-chosen) removal timestamp: the signature covers the stamp, so
-  /// the checkpoint GC can order it against watermarks.
-  async fn stamped_tombstone(
-    context: &lifecycle::LocalIdentityContext, keys: &Arc<ScriptedKeys>, subject: &NodeId,
-    subject_key: &PublicKey, stamp: i64,
-  ) -> CleanupRecord {
-    let identity = context.identity();
-    let body =
-      CleanupRecord::encode_signed_body(subject, subject_key, identity.node(), stamp).unwrap();
-    let signature = keys
-      .as_provider()
-      .sign(
-        identity.handle(),
-        &signature_message(CLEANUP_RECORD_DOMAIN, &body),
-      )
-      .await
-      .unwrap();
-    CleanupRecord::new(
-      subject.clone(),
-      subject_key.clone(),
-      identity.node().clone(),
-      stamp,
-      signature,
-    )
-  }
-
-  /// The cleanup tombstone signs, round-trips, and verifies; any body or
-  /// signature mutation fails verification.
   #[tokio::test]
-  async fn cleanup_record_signs_round_trips_and_rejects_mutation() {
-    let factory = reference_factory();
-    let keys = ScriptedKeys::full();
-    let entropy = Arc::new(SequenceEntropy::default());
-    let context = lifecycle::open_local_identity(
-      &factory,
-      Some(&keys.as_provider()),
-      entropy.as_ref(),
-      std::time::Duration::from_secs(10),
-    )
-    .await
-    .unwrap();
-    ensure_self_binding(&context, entropy.as_ref())
-      .await
-      .unwrap();
-    let subject = node(7_000);
-    let subject_key = scripted_public_key(7);
-    adopt_binding(context.store(), entropy.as_ref(), &subject, &subject_key)
-      .await
-      .unwrap();
-
-    let record = sign_cleanup_record(&context, &keys.as_provider(), &subject)
-      .await
-      .unwrap();
-    assert_eq!(record.subject(), &subject);
-    assert_eq!(record.issuer(), context.identity().node());
-    record.verify(context.identity().public_key()).unwrap();
-    let decoded = CleanupRecord::decode(&record.encode().unwrap()).unwrap();
-    assert_eq!(decoded, record);
-    decoded.verify(context.identity().public_key()).unwrap();
-
-    let forged = CleanupRecord::new(
-      subject.clone(),
-      subject_key.clone(),
-      record.issuer().clone(),
-      record.timestamp_millis(),
-      forged_signature(),
-    );
-    assert!(forged.verify(context.identity().public_key()).is_err());
-  }
-
-  /// Persistence verifies the issuer binding, is idempotent for the exact
-  /// record, and fails closed on divergent subject keys and unknown
-  /// issuers; the cleaned set is queryable for exclusion.
-  #[tokio::test]
-  async fn cleanup_record_persists_idempotently_and_marks_cleaned() {
-    let factory = reference_factory();
-    let keys = ScriptedKeys::full();
-    let entropy = Arc::new(SequenceEntropy::default());
-    let context = lifecycle::open_local_identity(
-      &factory,
-      Some(&keys.as_provider()),
-      entropy.as_ref(),
-      std::time::Duration::from_secs(10),
-    )
-    .await
-    .unwrap();
-    ensure_self_binding(&context, entropy.as_ref())
-      .await
-      .unwrap();
-    let subject = node(7_100);
-    let subject_key = scripted_public_key(71);
-    adopt_binding(context.store(), entropy.as_ref(), &subject, &subject_key)
-      .await
-      .unwrap();
-
-    let record = sign_cleanup_record(&context, &keys.as_provider(), &subject)
-      .await
-      .unwrap();
-    assert!(!is_cleaned(context.store(), &subject).await.unwrap());
-    persist_cleanup_record(context.store(), entropy.as_ref(), &record)
-      .await
-      .unwrap();
-    persist_cleanup_record(context.store(), entropy.as_ref(), &record)
-      .await
-      .unwrap();
-    assert!(is_cleaned(context.store(), &subject).await.unwrap());
-    assert!(
-      cleaned_nodes(context.store().snapshot().await.unwrap().as_ref())
+  async fn checkpoint_notices_cover_uncertainty_and_confirmed_conflicts() {
+    use crate::identity::testing::{CommitFault, FaultingFactory};
+    for fault in [
+      CommitFault::UnknownApplied,
+      CommitFault::UnknownNotApplied,
+      CommitFault::ErrorUnknownApplied,
+      CommitFault::Conflict,
+      CommitFault::Aborted,
+      CommitFault::PureConflict,
+    ] {
+      let (reference, _) = fresh_reference();
+      let faults = FaultingFactory::new(&reference, vec![]);
+      let entropy = Arc::new(SequenceEntropy::default());
+      let context = open_context(&faults.as_factory(), &ScriptedKeys::full(), &entropy)
         .await
-        .unwrap()
-        .contains(&subject)
-    );
-    assert_eq!(
-      known_cleanup_records(context.store(), 64)
-        .await
-        .unwrap()
-        .len(),
-      1
-    );
-
-    // A divergent record for the same subject fails closed.
-    let divergent = CleanupRecord::new(
-      subject.clone(),
-      subject_key.clone(),
-      record.issuer().clone(),
-      record.timestamp_millis(),
-      forged_signature(),
-    );
-    let error = persist_cleanup_record(context.store(), entropy.as_ref(), &divergent)
-      .await
-      .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::AuthenticationFailed);
-  }
-
-  /// A cleanup tombstone signed by a foreign issuer with an explicit
-  /// removal timestamp: divergent-but-valid evidence over the same
-  /// binding, exactly what a partitioned cleanup produces. The issuer's
-  /// binding must be retained for the record to verify.
-  fn foreign_tombstone(
-    issuer: &NodeId, signing: &ScriptedSigningKey, subject: &NodeId, subject_key: &PublicKey,
-    stamp: i64,
-  ) -> CleanupRecord {
-    let body = CleanupRecord::encode_signed_body(subject, subject_key, issuer, stamp).unwrap();
-    let signature = signing.sign(&signature_message(CLEANUP_RECORD_DOMAIN, &body));
-    CleanupRecord::new(
-      subject.clone(),
-      subject_key.clone(),
-      issuer.clone(),
-      stamp,
-      signature,
-    )
-  }
-
-  /// Two verified cleanups of the same binding from different issuers
-  /// (the partitioned-cleanup scenario) merge deterministically: the
-  /// earliest signed stamp wins regardless of delivery order, and a
-  /// re-delivery of the losing record never rolls the winner back.
-  #[tokio::test]
-  async fn partitioned_cleanup_records_merge_to_the_earliest_stamp() {
-    let factory = reference_factory();
-    let keys = ScriptedKeys::full();
-    let entropy = Arc::new(SequenceEntropy::default());
-    let context = lifecycle::open_local_identity(
-      &factory,
-      Some(&keys.as_provider()),
-      entropy.as_ref(),
-      std::time::Duration::from_secs(10),
-    )
-    .await
-    .unwrap();
-    ensure_self_binding(&context, entropy.as_ref())
-      .await
-      .unwrap();
-
-    let subject = node(7_600);
-    let subject_key = scripted_public_key(76);
-    adopt_binding(context.store(), entropy.as_ref(), &subject, &subject_key)
-      .await
-      .unwrap();
-    let foreign = node(7_610);
-    let foreign_signing = scripted_signing(761);
-    adopt_binding(
-      context.store(),
-      entropy.as_ref(),
-      &foreign,
-      &foreign_signing.public_key(),
-    )
-    .await
-    .unwrap();
-
-    let later = stamped_tombstone(&context, &keys, &subject, &subject_key, 9_000).await;
-    let earlier = foreign_tombstone(&foreign, &foreign_signing, &subject, &subject_key, 5_000);
-
-    // Delivery order one: the later local record lands first, the
-    // earlier foreign record replaces it.
-    persist_cleanup_record(context.store(), entropy.as_ref(), &later)
-      .await
-      .unwrap();
-    persist_cleanup_record(context.store(), entropy.as_ref(), &earlier)
-      .await
-      .unwrap();
-    let known = known_cleanup_records(context.store(), 64).await.unwrap();
-    assert_eq!(known.len(), 1);
-    assert_eq!(known[0].timestamp_millis(), 5_000);
-    assert_eq!(known[0].issuer(), &foreign);
-
-    // A re-delivery of the losing record never rolls the winner back.
-    persist_cleanup_record(context.store(), entropy.as_ref(), &later)
-      .await
-      .unwrap();
-    let known = known_cleanup_records(context.store(), 64).await.unwrap();
-    assert_eq!(known.len(), 1);
-    assert_eq!(known[0].timestamp_millis(), 5_000);
-
-    // Delivery order two (a fresh subject, reversed): the same winner.
-    let subject_two = node(7_620);
-    let subject_two_key = scripted_public_key(762);
-    adopt_binding(
-      context.store(),
-      entropy.as_ref(),
-      &subject_two,
-      &subject_two_key,
-    )
-    .await
-    .unwrap();
-    let later_two = stamped_tombstone(&context, &keys, &subject_two, &subject_two_key, 9_000).await;
-    let earlier_two = foreign_tombstone(
-      &foreign,
-      &foreign_signing,
-      &subject_two,
-      &subject_two_key,
-      5_000,
-    );
-    persist_cleanup_record(context.store(), entropy.as_ref(), &earlier_two)
-      .await
-      .unwrap();
-    persist_cleanup_record(context.store(), entropy.as_ref(), &later_two)
-      .await
-      .unwrap();
-    let known = known_cleanup_records(context.store(), 64).await.unwrap();
-    let stored = known
-      .iter()
-      .find(|record| record.subject() == &subject_two)
-      .expect("the second subject keeps exactly one record");
-    assert_eq!(stored.timestamp_millis(), 5_000);
-  }
-
-  /// The merge never launders a different binding: a stored cleanup
-  /// record pinning another subject key still fails closed.
-  #[tokio::test]
-  async fn cleanup_records_over_different_bindings_still_fail_closed() {
-    let factory = reference_factory();
-    let keys = ScriptedKeys::full();
-    let entropy = Arc::new(SequenceEntropy::default());
-    let context = lifecycle::open_local_identity(
-      &factory,
-      Some(&keys.as_provider()),
-      entropy.as_ref(),
-      std::time::Duration::from_secs(10),
-    )
-    .await
-    .unwrap();
-    ensure_self_binding(&context, entropy.as_ref())
-      .await
-      .unwrap();
-
-    // The subject carries no local binding, so both records pass the
-    // subject-binding gate and the divergence is decided inside the
-    // merge itself.
-    let subject = node(7_700);
-    let bound = scripted_public_key(77);
-    let other = scripted_public_key(78);
-    let first = stamped_tombstone(&context, &keys, &subject, &bound, 1_000).await;
-    let divergent = stamped_tombstone(&context, &keys, &subject, &other, 1_000).await;
-    persist_cleanup_record(context.store(), entropy.as_ref(), &first)
-      .await
-      .unwrap();
-    assert_eq!(
-      persist_cleanup_record(context.store(), entropy.as_ref(), &divergent)
-        .await
-        .unwrap_err()
-        .kind(),
-      ErrorKind::Conflict
-    );
-    let known = known_cleanup_records(context.store(), 64).await.unwrap();
-    assert_eq!(known.len(), 1);
-    assert_eq!(known[0].subject_key(), &bound);
-  }
-
-  /// The GC pass collects only the tombstones at or before the checkpoint
-  /// watermark. Newer tombstones and revocations stay, and a revocation
-  /// protects its binding from retirement. Checkpoints merge by maximum.
-  #[tokio::test]
-  async fn checkpoint_gc_collects_only_up_to_the_watermark() {
-    use crate::identity::revocation::{RevocationRecord, is_revoked};
-
-    let factory = reference_factory();
-    let keys = ScriptedKeys::full();
-    let entropy = Arc::new(SequenceEntropy::default());
-    let context = lifecycle::open_local_identity(
-      &factory,
-      Some(&keys.as_provider()),
-      entropy.as_ref(),
-      std::time::Duration::from_secs(10),
-    )
-    .await
-    .unwrap();
-    ensure_self_binding(&context, entropy.as_ref())
-      .await
-      .unwrap();
-
-    // Two cleaned subjects: one stamped before the watermark, one after.
-    let stale_subject = node(7_200);
-    let stale_key = scripted_public_key(72);
-    let fresh_subject = node(7_300);
-    let fresh_key = scripted_public_key(73);
-    adopt_binding(
-      context.store(),
-      entropy.as_ref(),
-      &stale_subject,
-      &stale_key,
-    )
-    .await
-    .unwrap();
-    adopt_binding(
-      context.store(),
-      entropy.as_ref(),
-      &fresh_subject,
-      &fresh_key,
-    )
-    .await
-    .unwrap();
-
-    // Tombstones signed by the local identity with explicit stamps: the
-    // signature covers the timestamp, so each body is signed exactly.
-    let stale = stamped_tombstone(&context, &keys, &stale_subject, &stale_key, 1_000).await;
-    let fresh = stamped_tombstone(&context, &keys, &fresh_subject, &fresh_key, 9_000).await;
-    persist_cleanup_record(context.store(), entropy.as_ref(), &stale)
-      .await
-      .unwrap();
-    persist_cleanup_record(context.store(), entropy.as_ref(), &fresh)
-      .await
-      .unwrap();
-
-    // A revocation record for a third subject: the permanent class is
-    // never collected by the checkpoint GC. The subject also carries a
-    // collected cleanup tombstone, so the GC's binding-retirement policy
-    // meets the permanent class head-on below.
-    let expelled = node(7_400);
-    let expelled_key = scripted_public_key(74);
-    adopt_binding(context.store(), entropy.as_ref(), &expelled, &expelled_key)
-      .await
-      .unwrap();
-    let revocation_body =
-      RevocationRecord::encode_signed_body(&expelled, &expelled_key, context.identity().node())
         .unwrap();
-    let revocation_signature = keys
-      .as_provider()
-      .sign(
-        context.identity().handle(),
-        &signature_message(
-          crate::identity::revocation::REVOCATION_RECORD_DOMAIN,
-          &revocation_body,
-        ),
-      )
-      .await
-      .unwrap();
-    let revocation = RevocationRecord::new(
-      expelled.clone(),
-      expelled_key.clone(),
-      context.identity().node().clone(),
-      revocation_signature,
-    );
-    crate::identity::revocation::persist_revocation_record(
-      context.store(),
-      entropy.as_ref(),
-      &revocation,
-    )
-    .await
-    .unwrap();
-    let expelled_tombstone =
-      stamped_tombstone(&context, &keys, &expelled, &expelled_key, 1_000).await;
-    persist_cleanup_record(context.store(), entropy.as_ref(), &expelled_tombstone)
-      .await
-      .unwrap();
-
-    // The checkpoint (written directly: unsigned hygiene knowledge)
-    // declares a watermark between the two tombstone stamps.
-    install_checkpoint(&context, entropy.as_ref(), 5_000).await;
-
-    // The sweep collects exactly the two watermark-eligible tombstones;
-    // the fresh tombstone and the revocation stay. The coupled
-    // retirement retires the collected subject's pinned binding, while
-    // the revoked subject keeps its binding: permanent exclusion outranks
-    // collection, so a fresh-key merge for it still conflicts.
-    let collected = sweep_at_latest_checkpoint(context.store(), entropy.as_ref()).await;
-    assert_eq!(collected, 2);
-    assert!(!is_cleaned(context.store(), &stale_subject).await.unwrap());
-    assert!(is_cleaned(context.store(), &fresh_subject).await.unwrap());
-    assert!(
-      is_revoked(context.store(), &expelled, &expelled_key)
-        .await
-        .unwrap()
-    );
-    let bindings = crate::identity::trust::store::trusted_bindings(context.store())
-      .await
-      .unwrap();
-    assert!(!bindings.contains_key(&stale_subject));
-    assert_eq!(bindings.get(&fresh_subject), Some(&fresh_key));
-    assert_eq!(bindings.get(&expelled), Some(&expelled_key));
-    let rebind = crate::identity::merge::MergeProposal::new(
-      expelled.clone(),
-      scripted_public_key(741),
-      crate::identity::credential::GenerationId::generate(entropy.as_ref()).unwrap(),
-      crate::identity::merge::MergeId::generate(entropy.as_ref()).unwrap(),
-    );
-    assert_eq!(
-      crate::identity::merge::commit_merge(
-        &context,
-        &keys.as_provider(),
+      let store = context.store();
+      let epoch = store.register_epoch();
+      let before = faults.committed_ops().len();
+      faults.push_commit_fault(fault);
+      let result = persist_checkpoint(
+        store,
         entropy.as_ref(),
-        &rebind,
+        &CleanupCheckpoint::new(123, node(9)),
       )
-      .await
-      .unwrap_err()
-      .kind(),
-      ErrorKind::Conflict
-    );
-
-    // Max-wins: issuing again cannot roll the epoch back.
-    let watermark = latest_checkpoint_millis(context.store()).await.unwrap();
-    assert_eq!(watermark, Some(5_000));
-    let issued = issue_checkpoint(&context, entropy.as_ref()).await.unwrap();
-    assert!(issued >= 5_000);
+      .await;
+      assert_eq!(faults.committed_ops().len(), before + 1);
+      assert_eq!(
+        store.register_epoch() > epoch,
+        fault != CommitFault::PureConflict,
+        "{fault:?}"
+      );
+      match fault {
+        CommitFault::Conflict | CommitFault::Aborted => assert_eq!(result.unwrap(), 123),
+        CommitFault::PureConflict => {
+          assert_eq!(result.unwrap_err().kind(), crate::ErrorKind::Conflict)
+        }
+        _ => {
+          assert_eq!(result.unwrap_err().kind(), crate::ErrorKind::CommitUnknown);
+          assert!(store.is_blocked().unwrap());
+          store.reconcile().await.unwrap();
+        }
+      }
+      let applied = !matches!(
+        fault,
+        CommitFault::PureConflict | CommitFault::UnknownNotApplied
+      );
+      assert_eq!(
+        latest_checkpoint_millis(store).await.unwrap(),
+        applied.then_some(123)
+      );
+    }
   }
 
-  /// The GC batch bound counts collectible records, not scanned ones:
-  /// with `TOMBSTONE_GC_BATCH` tombstones stamped after the watermark
-  /// occupying the lexicographically smallest subject keys, the stale
-  /// tail record behind them is still collected; a scanned-records cap
-  /// would study the same fresh head every pass and never reach it.
   #[tokio::test]
-  async fn checkpoint_gc_collects_the_stale_tail_behind_a_fresh_head() {
-    let factory = reference_factory();
+  async fn local_and_received_checkpoints_share_a_monotone_watermark() {
+    let (_, factory) = fresh_reference();
     let keys = ScriptedKeys::full();
     let entropy = Arc::new(SequenceEntropy::default());
-    let context = lifecycle::open_local_identity(
-      &factory,
-      Some(&keys.as_provider()),
-      entropy.as_ref(),
-      std::time::Duration::from_secs(10),
-    )
-    .await
-    .unwrap();
-    ensure_self_binding(&context, entropy.as_ref())
-      .await
-      .unwrap();
+    let context = open_context(&factory, &keys, &entropy).await.unwrap();
+    let store = context.store();
+    let entropy = entropy.as_ref();
+    assert_eq!(latest_checkpoint_millis(store).await.unwrap(), None);
+    let issued = issue_checkpoint(&context, entropy).await.unwrap();
+    assert_eq!(latest_checkpoint_millis(store).await.unwrap(), Some(issued));
 
-    // The fresh head: one full batch of tombstones stamped after the
-    // watermark under the lexicographically smallest subject keys
-    // (zero-padded node ids keep store-key order equal to numeric
-    // order). Subjects stay unbound: persistence only rejects a
-    // divergent subject binding, never a missing one, and the GC tail
-    // behavior under test is independent of bindings.
-    let batch = crate::identity::sweep::TOMBSTONE_GC_BATCH;
-    let head_subject = node(7_500);
-    for index in 0..batch as u128 {
-      let subject = node(7_500 + index);
-      let subject_key = scripted_public_key(80 + index as u64);
-      let fresh = stamped_tombstone(&context, &keys, &subject, &subject_key, 9_000).await;
-      persist_cleanup_record(context.store(), entropy.as_ref(), &fresh)
+    let peer = node(7_000);
+    for stamp in [i64::MAX, issued, i64::MAX] {
+      persist_checkpoint(store, entropy, &CleanupCheckpoint::new(stamp, peer.clone()))
         .await
         .unwrap();
+      assert_eq!(
+        latest_checkpoint_millis(store).await.unwrap(),
+        Some(i64::MAX)
+      );
     }
-
-    // The stale tail: one tombstone stamped before the watermark under
-    // the next-larger subject key, behind the entire fresh head.
-    let stale_subject = node(7_500 + batch as u128);
-    let stale_key = scripted_public_key(80 + batch as u64);
-    let stale = stamped_tombstone(&context, &keys, &stale_subject, &stale_key, 1_000).await;
-    persist_cleanup_record(context.store(), entropy.as_ref(), &stale)
-      .await
-      .unwrap();
-    assert!(is_cleaned(context.store(), &stale_subject).await.unwrap());
-
-    // The checkpoint (written directly: unsigned hygiene knowledge)
-    // declares a watermark between the two tombstone stamps.
-    install_checkpoint(&context, entropy.as_ref(), 5_000).await;
-
-    // The sweep walks past the entire fresh head (an over-window
-    // tombstone consumes no batch budget) and collects the stale tail.
-    let collected = sweep_at_latest_checkpoint(context.store(), entropy.as_ref()).await;
-    assert_eq!(collected, 1);
-    assert!(!is_cleaned(context.store(), &stale_subject).await.unwrap());
-    assert!(is_cleaned(context.store(), &head_subject).await.unwrap());
-  }
-
-  /// The full GC contract on one cleaned subject, end to end at the
-  /// store boundary the session driver reads: the tombstone is terminal
-  /// evidence while it lives, its collection retires the pinned binding
-  /// (the old key no longer resolves to any binding), the node id
-  /// revives through a fresh merge under a new key (the join path), and
-  /// a late tombstone for the old key is unverifiable evidence: the
-  /// re-bound subject refuses it without resurrecting the old identity.
-  #[tokio::test]
-  async fn gc_retires_the_cleaned_binding_and_a_fresh_merge_rebinds_the_node() {
-    use crate::identity::{
-      credential::GenerationId,
-      merge::{MergeId, MergeProposal, commit_merge},
-      trust::store::{trusted_binding, trusted_bindings},
-    };
-
-    let factory = reference_factory();
-    let keys = ScriptedKeys::full();
-    let entropy = Arc::new(SequenceEntropy::default());
-    let context = lifecycle::open_local_identity(
-      &factory,
-      Some(&keys.as_provider()),
-      entropy.as_ref(),
-      std::time::Duration::from_secs(10),
-    )
-    .await
-    .unwrap();
-    ensure_self_binding(&context, entropy.as_ref())
-      .await
-      .unwrap();
-
-    let subject = node(7_800);
-    let old_key = scripted_public_key(78);
-    adopt_binding(context.store(), entropy.as_ref(), &subject, &old_key)
-      .await
-      .unwrap();
-    let tombstone = stamped_tombstone(&context, &keys, &subject, &old_key, 1_000).await;
-    persist_cleanup_record(context.store(), entropy.as_ref(), &tombstone)
-      .await
-      .unwrap();
-
-    // Before the GC the tombstone is terminal evidence: the old key's
-    // session establishment fails closed at the terminal gate.
-    assert_eq!(
-      trusted_binding(context.store(), &subject)
-        .await
-        .unwrap_err()
-        .kind(),
-      ErrorKind::NotTrusted
-    );
-    assert!(is_cleaned(context.store(), &subject).await.unwrap());
-
-    // The collection couples the tombstone delete with the pinned
-    // binding's retirement: afterwards the subject carries neither
-    // terminal evidence nor a resolvable binding.
-    install_checkpoint(&context, entropy.as_ref(), 5_000).await;
-    assert_eq!(
-      sweep_at_latest_checkpoint(context.store(), entropy.as_ref()).await,
-      1
-    );
-    assert!(!is_cleaned(context.store(), &subject).await.unwrap());
-    assert_eq!(
-      trusted_binding(context.store(), &subject)
-        .await
-        .unwrap_err()
-        .kind(),
-      ErrorKind::NotFound
-    );
-    assert!(
-      !trusted_bindings(context.store())
-        .await
-        .unwrap()
-        .contains_key(&subject)
-    );
-
-    // A fresh merge can install a new binding for the same node id.
-    let new_key = scripted_public_key(79);
-    let rebind = MergeProposal::new(
-      subject.clone(),
-      new_key.clone(),
-      GenerationId::generate(entropy.as_ref()).unwrap(),
-      MergeId::generate(entropy.as_ref()).unwrap(),
-    );
-    commit_merge(&context, &keys.as_provider(), entropy.as_ref(), &rebind)
-      .await
-      .unwrap();
-    assert_eq!(
-      trusted_binding(context.store(), &subject).await.unwrap(),
-      new_key
-    );
-
-    // A late tombstone for the old key is unverifiable against the
-    // re-bound subject: refused without mutation, the old identity
-    // stays retired.
-    assert_eq!(
-      persist_cleanup_record(context.store(), entropy.as_ref(), &tombstone)
-        .await
-        .unwrap_err()
-        .kind(),
-      ErrorKind::NotTrusted
-    );
-    assert!(!is_cleaned(context.store(), &subject).await.unwrap());
-    assert_eq!(
-      trusted_binding(context.store(), &subject).await.unwrap(),
-      new_key
-    );
-  }
-
-  /// The GC's atomicity pin: with the collection pass and the
-  /// admission-time binding resolution racing each other, no
-  /// observation ever resolves a collected subject's old key: the
-  /// tombstone delete and the binding retirement commit as one
-  /// transaction, so the mid-state (tombstone gone, binding still
-  /// usable) is never visible to authentication.
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn concurrent_gc_and_binding_reads_never_expose_a_retired_binding() {
-    use crate::identity::trust::store::trusted_binding;
-
-    let factory = reference_factory();
-    let keys = ScriptedKeys::full();
-    let entropy = Arc::new(SequenceEntropy::default());
-    let context = lifecycle::open_local_identity(
-      &factory,
-      Some(&keys.as_provider()),
-      entropy.as_ref(),
-      std::time::Duration::from_secs(10),
-    )
-    .await
-    .unwrap();
-    ensure_self_binding(&context, entropy.as_ref())
-      .await
-      .unwrap();
-
-    // One left subject and one cleaned subject, both bound and both
-    // carrying watermark-eligible tombstones: the pass below sweeps
-    // both families.
-    let leaver = node(7_850);
-    let leaver_signing = scripted_signing(785);
-    let leaver_key = leaver_signing.public_key();
-    let cleaned = node(7_860);
-    let cleaned_key = scripted_public_key(786);
-    adopt_binding(context.store(), entropy.as_ref(), &leaver, &leaver_key)
-      .await
-      .unwrap();
-    adopt_binding(context.store(), entropy.as_ref(), &cleaned, &cleaned_key)
-      .await
-      .unwrap();
-    let leave_record = {
-      let body =
-        crate::identity::leave::LeaveRecord::encode_signed_body(&leaver, &leaver_key, 1_000)
-          .unwrap();
-      let signature = leaver_signing.sign(&signature_message(
-        crate::identity::leave::LEAVE_RECORD_DOMAIN,
-        &body,
-      ));
-      crate::identity::leave::LeaveRecord::new(leaver.clone(), leaver_key.clone(), 1_000, signature)
-    };
-    crate::identity::leave::persist_leave_record(context.store(), entropy.as_ref(), &leave_record)
-      .await
-      .unwrap();
-    let cleanup_record = stamped_tombstone(&context, &keys, &cleaned, &cleaned_key, 1_000).await;
-    persist_cleanup_record(context.store(), entropy.as_ref(), &cleanup_record)
-      .await
-      .unwrap();
-    install_checkpoint(&context, entropy.as_ref(), 5_000).await;
-
-    // Interleave the pass with concurrent admission-time reads. Every
-    // observation must be a rejection (NotTrusted while the tombstone
-    // lives, NotFound once the collection committed), and never a resolved
-    // key, which is exactly what the un-coupled mid-state (tombstone
-    // deleted, binding still usable) would return.
-    let store = context.store();
-    let mut resolved = Vec::new();
-    let mut kinds = Vec::new();
-    for _ in 0..16 {
-      let (_collected, observed) =
-        tokio::join!(sweep_at_latest_checkpoint(store, entropy.as_ref()), async {
-          let mut resolved = Vec::new();
-          let mut kinds = Vec::new();
-          for _ in 0..8 {
-            for subject in [&leaver, &cleaned] {
-              match trusted_binding(store, subject).await {
-                Ok(key) => resolved.push((subject.clone(), key)),
-                Err(error) => kinds.push(error.kind()),
-              }
-            }
-          }
-          (resolved, kinds)
-        },);
-      resolved.extend(observed.0);
-      kinds.extend(observed.1);
-    }
-    assert!(
-      resolved.is_empty(),
-      "no read may resolve a collected subject's old key: {resolved:?}"
-    );
-    assert!(
-      kinds.iter().all(|kind| matches!(
-        kind,
-        crate::ErrorKind::NotTrusted | crate::ErrorKind::NotFound
-      )),
-      "every rejection stays a terminal or unknown refusal: {kinds:?}"
-    );
-    assert!(
-      !crate::identity::leave::is_left(store, &leaver)
-        .await
-        .unwrap()
-    );
-    assert!(!is_cleaned(store, &cleaned).await.unwrap());
-    let bindings = crate::identity::trust::store::trusted_bindings(store)
-      .await
-      .unwrap();
-    assert!(!bindings.contains_key(&leaver));
-    assert!(!bindings.contains_key(&cleaned));
+    assert_eq!(issue_checkpoint(&context, entropy).await.unwrap(), i64::MAX);
   }
 }

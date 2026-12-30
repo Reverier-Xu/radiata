@@ -13,10 +13,9 @@ pub enum ErrorKind {
   Conflict,
   NotFound,
   NotReady,
+  /// The identity is not trusted, including when a retained leave
+  /// record marks the member as [`crate::MemberStatus::Left`].
   NotTrusted,
-  /// A node identity was revoked: the revocation checks in session
-  /// admission, session binding, and trust adoption produce it.
-  Revoked,
   Unsupported,
   UnsupportedSchema,
   UnsupportedCapability,
@@ -187,13 +186,6 @@ impl Error {
   pub(crate) fn not_trusted(context: impl Into<Cow<'static, str>>) -> Self {
     Self {
       kind: ErrorKind::NotTrusted,
-      context: context.into(),
-    }
-  }
-
-  pub(crate) fn revoked(context: impl Into<Cow<'static, str>>) -> Self {
-    Self {
-      kind: ErrorKind::Revoked,
       context: context.into(),
     }
   }

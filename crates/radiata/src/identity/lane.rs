@@ -13,14 +13,14 @@ use crate::{
     records::{self, IDENTITY_BINDING_NAMESPACE},
     trust::store as trust_store,
   },
+  membership::lane::{matches_member, scan_members},
   provider::StoreSnapshot,
   reconcile::{
-    lane::{Lane, LaneContext, LaneOutcome, LaneRows, decode_identified, scan_namespaces},
+    lane::{Lane, LaneContext, LaneOutcome, LaneRows, decode_identified},
     wire::LaneId,
   },
   runtime::RuntimeClient,
-  session::stream::{AuthorizationBoundary, SessionTable},
-  storage::RowEnvelope,
+  session::stream::SessionTable,
 };
 
 /// The issuer-trust lane.
@@ -48,12 +48,13 @@ impl Lane for TrustLane {
 
   fn scan<'a>(&self, snapshot: &'a dyn StoreSnapshot) -> BoxFuture<'a, Result<LaneRows>> {
     Box::pin(async move {
-      scan_namespaces(snapshot, &Self::NAMESPACES, |_key, value| {
-        // The binding family stores the row envelope; the lane carries the
-        // envelope's payload element, the canonical binding record bytes.
-        RowEnvelope::open(value)
-          .ok()
-          .filter(|payload| records::IdentityBinding::decode(payload).is_ok())
+      scan_members(snapshot, &Self::NAMESPACES, |payload| {
+        Some(
+          records::IdentityBinding::decode(payload)
+            .ok()?
+            .node()
+            .clone(),
+        )
       })
       .await
     })
@@ -62,20 +63,22 @@ impl Lane for TrustLane {
   fn apply<'a>(
     &self, lane: &'a LaneContext<'a>, rows: &'a LaneRows, _source: Option<&'a NodeId>,
     _runtime: Option<&'a RuntimeClient>, _sessions: &'a SessionTable,
-    _authorization: &'a AuthorizationBoundary,
   ) -> BoxFuture<'a, Result<LaneOutcome>> {
     Box::pin(async move {
       let store = lane.identity.store();
+      let permit = store.write_permit().await?;
+      let checkpoint = super::cleanup::latest_checkpoint_millis(store).await?;
       let (decoded, mut refused) = decode_identified(
         rows,
         "binding",
         records::IdentityBinding::decode,
-        |binding| binding.node().as_str().as_bytes(),
+        |binding, key| matches_member(key, binding.node(), checkpoint),
       );
       for (binding_row, binding) in &decoded {
         // Contention or refusal of one row must not block the rest of
         // the batch. A provider fault still propagates to the caller.
-        if let Err(error) = trust_store::adopt_binding(
+        if let Err(error) = trust_store::adopt_binding_under(
+          &permit,
           store,
           lane.entropy.as_ref(),
           binding.node(),
@@ -85,7 +88,7 @@ impl Lane for TrustLane {
         {
           if matches!(
             error.kind(),
-            ErrorKind::Conflict | ErrorKind::NotReady | ErrorKind::Revoked | ErrorKind::NotTrusted
+            ErrorKind::Conflict | ErrorKind::NotReady | ErrorKind::NotTrusted
           ) {
             tracing::warn!(
               node = %binding.node(),

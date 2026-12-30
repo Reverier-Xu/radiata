@@ -38,10 +38,7 @@ use crate::{
   ConnectivityStatus, Error, LabelKey, LabelSet, MemberPage, NodeId, PageCursor, QualifiedTag,
   Result, RoutingPolicy,
   api::{BoxFuture, insert_once},
-  identity::{
-    cleanup::{CLEANUP_NAMESPACE, cleanup_key},
-    leave::{LEAVE_NAMESPACE, leave_record_key},
-  },
+  identity::leave::{LEAVE_NAMESPACE, leave_record_key},
   label::validate_bounded_value,
   membership::{descriptor_namespace, member_view, page::decode_stored_row},
   paging::{PAGE_MAX_ITEMS, Paged, finish_page, scan_paged},
@@ -877,7 +874,6 @@ impl CandidateNodeReader for StoreCandidateReader {
       let namespace = descriptor_namespace()?;
       let snapshot = self.snapshot.as_ref();
       let leave = families::namespace(LEAVE_NAMESPACE)?;
-      let cleanup = families::namespace(CLEANUP_NAMESPACE)?;
       let mut items = Vec::new();
       let mut next = cursor.map(|cursor| cursor.as_bytes().to_vec());
       // Check terminal keys on the descriptor snapshot, without collecting
@@ -905,7 +901,6 @@ impl CandidateNodeReader for StoreCandidateReader {
             .get(&leave, &leave_record_key(node))
             .await?
             .is_some()
-            || snapshot.get(&cleanup, &cleanup_key(node)).await?.is_some()
           {
             continue;
           }

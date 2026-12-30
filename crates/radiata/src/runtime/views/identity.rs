@@ -1,8 +1,7 @@
 use super::super::supervisor::Supervisor;
 use crate::{
-  LocalNodeView, PageCursor, PageSpec, Result, TrustPage, TrustStatus, TrustedIdentityView,
-  identity::{revocation::revoked_subject_key, trust::store::paged_trust},
-  paging::{Paged, finish_page},
+  LocalNodeView, PageCursor, PageSpec, Result, TrustPage, identity::trust::store::paged_trust,
+  paging::finish_page,
 };
 
 impl Supervisor {
@@ -17,28 +16,7 @@ impl Supervisor {
       page.limit(),
     )
     .await?;
-    let mut items = Vec::with_capacity(paged.items.len());
-    for binding in &paged.items {
-      // A locally revoked binding reports its exact status; the binding
-      // itself is never erased (revoke is an authorization boundary, not
-      // content erasure).
-      let status = match revoked_subject_key(context.store(), binding.node()).await? {
-        Some(revoked) if &revoked == binding.key() => TrustStatus::Revoked,
-        _ => TrustStatus::Trusted,
-      };
-      items.push(TrustedIdentityView::new(
-        binding.node().clone(),
-        binding.key().clone(),
-        status,
-      ));
-    }
-    finish_page(
-      Paged {
-        items,
-        next: paged.next,
-      },
-      TrustPage::new,
-    )
+    finish_page(paged, TrustPage::new)
   }
   pub(in crate::runtime) fn local_node(&self) -> Result<LocalNodeView> {
     let context = self.context()?;

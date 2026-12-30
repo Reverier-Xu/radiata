@@ -1,4 +1,7 @@
-//! Active leave and identity replacement.
+//! Signed leave evidence and local identity replacement.
+//!
+//! Any admitted member may sign a leave for a known binding. Only the
+//! subject's explicit local leave starts identity replacement.
 //!
 //! An explicit active leave replaces the node's identity and erases the
 //! old identity's local core metadata, crash-safely:
@@ -12,9 +15,9 @@
 //!    to the replacement: after this commit the node is never the former
 //!    identity again.
 //! 4. The old identity's domain metadata (trust, membership, resources, traces,
-//!    credentials, admissions, revocations) is wiped in bounded idempotent
-//!    batches; the store's schema, receipt internals, and key custody records
-//!    are store infrastructure, not identity metadata, and stay.
+//!    credentials, admissions) is wiped in bounded idempotent batches; the
+//!    store's schema, receipt internals, and key custody records are store
+//!    infrastructure, not identity metadata, and stay.
 //! 5. The former key is deleted through the exact key-deletion intent protocol;
 //!    no referenced key is ever deleted.
 //! 6. The leave-intent is removed, completing the leave.
@@ -29,6 +32,7 @@ use minicbor::{Decode, Encode, bytes::ByteVec};
 
 use super::{
   canonical::canonical_record,
+  cleanup::latest_checkpoint_millis_in,
   deletion::delete_unreferenced_key,
   lifecycle::{
     CommitWithReconcile, LocalIdentityContext, commit_with_reconcile, discover_local_identity,
@@ -36,10 +40,11 @@ use super::{
   },
   records,
   records::{FLAT_RECORD_LIMITS, LocalIdentity, local_identity_key},
-  signature::verify_strict,
+  signature::{signature_message, verify_strict},
+  trust::store::retained_key,
 };
 use crate::{
-  CreatedKey, CryptoRegistry, Error, KeyHandle, KeyOperationId, LabelSet, NodeId,
+  CreatedKey, CryptoRegistry, Digest, Error, KeyHandle, KeyOperationId, LabelSet, NodeId,
   ProviderErrorContext, ProviderErrorKind, PublicKey, Result, Signature, StoreExpectation,
   StoreKey, StoreNamespace, StoreOperation, StoreValue, TaskOutput, TransactionId,
   api::Entropy,
@@ -47,7 +52,7 @@ use crate::{
   provider::{KeyProvider, StoreSnapshot},
   storage::{
     MetadataStore, RowEnvelope, WriterPermit,
-    families::{FamilyCleanup, metadata_families},
+    families::{self, FamilyCleanup, FamilyContest, metadata_families},
   },
   task::output::{decode, decode_field, encode},
   time::now_millis,
@@ -55,11 +60,12 @@ use crate::{
 
 /// The durable schema of the leave-intent record.
 pub(crate) const LEAVE_INTENT_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/leave-intent";
-/// In-progress active-leave intent.
-pub(crate) const LEAVE_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/leave";
+/// Signed departures and the local active-leave intent.
+pub(crate) const LEAVE_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/member-leave";
 
 crate::task::declare_core_tasks! {
   LEAVE, TASK_LEAVE_TAG, "radiata.woooo.tech/tasks/leave", Local, true, Once, None;
+  REMOVE, TASK_REMOVE_TAG, "radiata.woooo.tech/tasks/remove", Local, false, Once, Peer;
 }
 
 /// The explicit acknowledgement required by
@@ -166,16 +172,14 @@ impl crate::operation::private::Sealed for IdentityReplaced {}
 
 impl crate::operation::Event for IdentityReplaced {}
 
-pub(crate) const FAMILIES: &[crate::storage::families::MetadataFamily] =
-  &[crate::storage::families::MetadataFamily::new(
-    crate::storage::families::MetadataDomain::Identity,
-    LEAVE_NAMESPACE,
-    crate::storage::families::default_policy(
-      crate::storage::families::FamilyContest::GuardedSingleRecord,
-      crate::storage::families::FamilyCleanup::CheckpointCollected,
-    )
-    .with_retirement(crate::storage::families::FamilyRetirement::RetirePinnedBinding),
-  )];
+pub(crate) const FAMILIES: &[families::MetadataFamily] = &[families::MetadataFamily::new(
+  families::MetadataDomain::Identity,
+  LEAVE_NAMESPACE,
+  families::default_policy(
+    FamilyContest::CanonicalWinner,
+    FamilyCleanup::CheckpointCollected,
+  ),
+)];
 
 /// Canonical-decoder bounds for the flat intent record.
 const INTENT_LIMITS: CborLimits = CborLimits::new(4, 8, crate::protocol::MAX_BODY_BYTES);
@@ -257,55 +261,53 @@ fn leave_key() -> StoreKey {
   StoreKey::new(Arc::from(INTENT_KEY.as_bytes()))
 }
 
-/// The durable schema of the owner-signed leave record.
+/// The durable schema of the signed leave record.
 pub(crate) const LEAVE_RECORD_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/leave-record";
-/// The signature domain of the owner-signed leave record.
+/// The signature domain of the leave record.
 pub(crate) const LEAVE_RECORD_DOMAIN: &str = "radiata.woooo.tech/crypto/v1/leave-record";
 
 canonical_record! {
   wire LeaveRecordWire for LeaveRecord vis [pub(crate)] {
     schema LEAVE_RECORD_SCHEMA,
-    version u16 1,
+    version u16 2,
     limits FLAT_RECORD_LIMITS,
     decode [strict remap "leave record", canonical "leave record canonical form", header_err "leave record schema"]
     fields {
       #[n(2)] node = node: String => node()
       #[n(3)] public_key = public_key: ByteVec => public_key("leave record key")
-      #[n(4)] timestamp_millis = timestamp_millis: i64 => stamp()
-      #[n(5)] signature = signature: ByteVec => sig("leave record signature")
+      #[n(4)] issuer = issuer: String => node()
+      #[n(5)] timestamp_millis = timestamp_millis: i64 => stamp()
+      #[n(6)] signature = signature: ByteVec => sig("leave record signature")
     }
     signed_body wire LeaveRecordBodyWire fn encode_signed_body {
       #[n(2)] node: &NodeId as node: String => node()
       #[n(3)] public_key: &PublicKey as public_key: ByteVec => public_key()
-      #[n(4)] timestamp_millis: i64 as timestamp_millis: i64 => stamp()
+      #[n(4)] issuer: &NodeId as issuer: String => node()
+      #[n(5)] timestamp_millis: i64 as timestamp_millis: i64 => stamp()
     }
   }
 }
 
-/// One owner-signed leave record: a terminal removal
-/// tombstone for the named binding. The leaver signs it with its current
-/// key before rotating; peers verify it against the permanently retained
-/// identity binding, never against the leaver staying online. Because the
-/// rotation destroys the old key, the record carries no replay or time-lag
-/// attack surface. The signed removal timestamp is what the checkpoint GC
-/// compares against its watermark; collecting the record retires the
-/// pinned binding with it, so a collected leaver's node id revives only
-/// through a fresh merge under a new key.
+/// Terminal evidence for one binding until checkpoint collection. The
+/// issuer is either the subject itself or a member with a retained key.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct LeaveRecord {
   node: NodeId,
   public_key: PublicKey,
+  issuer: NodeId,
   timestamp_millis: i64,
   signature: Signature,
 }
 
 impl LeaveRecord {
   pub(crate) const fn new(
-    node: NodeId, public_key: PublicKey, timestamp_millis: i64, signature: Signature,
+    node: NodeId, public_key: PublicKey, issuer: NodeId, timestamp_millis: i64,
+    signature: Signature,
   ) -> Self {
     Self {
       node,
       public_key,
+      issuer,
       timestamp_millis,
       signature,
     }
@@ -319,21 +321,30 @@ impl LeaveRecord {
     &self.public_key
   }
 
+  pub(crate) const fn issuer(&self) -> &NodeId {
+    &self.issuer
+  }
+
   pub(crate) const fn timestamp_millis(&self) -> i64 {
     self.timestamp_millis
   }
 
-  #[cfg(test)]
-  fn verify(&self) -> Result<()> {
-    self.verify_with(&CryptoRegistry::builtin())
+  // Self-signed evidence remains verifiable after an identity wipe. For
+  // the same issuer class the earliest timestamp wins, then canonical bytes.
+  fn precedence<'a>(&self, encoded: &'a [u8]) -> (bool, i64, &'a [u8]) {
+    (self.issuer != self.node, self.timestamp_millis, encoded)
   }
 
-  /// Verifies the owner signature against the permanently retained binding.
-  pub(crate) fn verify_with(&self, crypto: &CryptoRegistry) -> Result<()> {
+  pub(crate) fn verify_with(&self, issuer_key: &PublicKey, crypto: &CryptoRegistry) -> Result<()> {
     verify_strict(
       LEAVE_RECORD_DOMAIN,
-      &Self::encode_signed_body(&self.node, &self.public_key, self.timestamp_millis)?,
-      &self.public_key,
+      &Self::encode_signed_body(
+        &self.node,
+        &self.public_key,
+        &self.issuer,
+        self.timestamp_millis,
+      )?,
+      issuer_key,
       &self.signature,
       "leave record signature",
       crypto,
@@ -347,14 +358,43 @@ pub(crate) async fn sign_leave_record(
   context: &LocalIdentityContext, keys: &Arc<dyn KeyProvider>,
 ) -> Result<LeaveRecord> {
   let identity = context.identity();
-  let timestamp_millis = now_millis();
-  let signature = records::sign_tombstone(context, keys, LEAVE_RECORD_DOMAIN, |identity| {
-    LeaveRecord::encode_signed_body(identity.node(), identity.public_key(), timestamp_millis)
-  })
-  .await?;
-  Ok(LeaveRecord::new(
-    identity.node().clone(),
+  sign_record(
+    identity,
+    keys,
+    identity.node(),
     identity.public_key().clone(),
+  )
+  .await
+}
+
+/// Removal pins a known peer key. Persistence checks it again under the
+/// writer permit in case a checkpoint retired it while signing.
+pub(crate) async fn sign_removal_record(
+  context: &LocalIdentityContext, keys: &Arc<dyn KeyProvider>, subject: &NodeId,
+) -> Result<LeaveRecord> {
+  let identity = context.identity();
+  if subject == identity.node() {
+    return Err(Error::invalid_input("remove self"));
+  }
+  let key = retained_key(context.store().snapshot().await?.as_ref(), subject).await?;
+  sign_record(identity, keys, subject, key).await
+}
+
+async fn sign_record(
+  identity: &LocalIdentity, keys: &Arc<dyn KeyProvider>, node: &NodeId, key: PublicKey,
+) -> Result<LeaveRecord> {
+  let timestamp_millis = now_millis();
+  let body = LeaveRecord::encode_signed_body(node, &key, identity.node(), timestamp_millis)?;
+  let signature = keys
+    .sign(
+      identity.handle(),
+      &signature_message(LEAVE_RECORD_DOMAIN, &body),
+    )
+    .await?;
+  Ok(LeaveRecord::new(
+    node.clone(),
+    key,
+    identity.node().clone(),
     timestamp_millis,
     signature,
   ))
@@ -366,84 +406,179 @@ pub(crate) fn leave_record_key(node: &NodeId) -> StoreKey {
   StoreKey::new(Arc::from(node.as_str().as_bytes().to_vec()))
 }
 
-/// Persists one verified leave record (idempotent; a re-delivery of the
-/// exact record is a no-op, a different record for the same node conflicts
-/// without mutation). The subject binding is verified like every delivery
-/// boundary verifies it: a retained binding that diverges from the
-/// record's pinned key is unverifiable evidence and fails closed, so a
-/// late record for an already-rebound (revived) subject can neither
-/// re-exclude the node nor resurrect the old identity. A subject without
-/// a retained binding still persists (the evidence converges ahead of
-/// the binding lanes), exactly like a cleanup tombstone does.
+/// Only the first installation changes membership. A replacement changes
+/// the proof propagated to peers, not the subject's status.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TerminalInstall {
+  Installed,
+  Replaced,
+  Unchanged,
+  /// The checkpoint already covers this record. Do not reintroduce it.
+  Collected,
+}
+
+/// The checkpoint may have advanced between delivery and writer admission.
+/// Check it before looking up bindings that GC may already have retired.
 pub(crate) async fn persist_leave_record(
   store: &MetadataStore, entropy: &dyn Entropy, record: &LeaveRecord,
-) -> Result<records::TerminalInstall> {
+) -> Result<TerminalInstall> {
   let permit = store.write_permit().await?;
-  record.verify_with(store.crypto())?;
-  let (binding_namespace, binding_key) = records::identity_binding_key(record.node())?;
   let snapshot = store.snapshot().await?;
-  if let Some(existing) = snapshot.get(&binding_namespace, &binding_key).await? {
-    let binding = records::IdentityBinding::decode(
-      &RowEnvelope::open(existing.as_bytes())
-        .map_err(|_| Error::invalid_input("leave record binding"))?,
-    )
-    .map_err(|_| Error::invalid_input("leave record binding"))?;
-    if binding.public_key() != record.public_key() {
-      return Err(Error::not_trusted("leave record binding"));
-    }
+  if latest_checkpoint_millis_in(snapshot.as_ref())
+    .await?
+    .is_some_and(|watermark| record.timestamp_millis() <= watermark)
+  {
+    return Ok(TerminalInstall::Collected);
   }
+  let subject = retained_key(snapshot.as_ref(), record.node()).await?;
+  if &subject != record.public_key() {
+    return Err(Error::not_trusted("leave subject binding"));
+  }
+  let issuer = if record.issuer() == record.node() {
+    subject
+  } else {
+    retained_key(snapshot.as_ref(), record.issuer()).await?
+  };
+  record
+    .verify_with(&issuer, store.crypto())
+    .map_err(|_| Error::not_trusted("leave record signature"))?;
+  install_verified_leave(&permit, store, snapshot, entropy, record).await
+}
+
+/// Merge on the same snapshot and writer permit as the caller's checks.
+async fn install_verified_leave(
+  permit: &WriterPermit<'_>, store: &MetadataStore, snapshot: Box<dyn StoreSnapshot>,
+  entropy: &dyn Entropy, record: &LeaveRecord,
+) -> Result<TerminalInstall> {
+  let namespace = leave_namespace()?;
+  if families::family_policy(&namespace)?.contest() != FamilyContest::CanonicalWinner {
+    return Err(Error::invalid_input("metadata family contest"));
+  }
+  let key = leave_record_key(record.node());
+  let encoded = record.encode()?;
+  let (expected, outcome) = match snapshot.get(&namespace, &key).await? {
+    Some(existing) => {
+      let bytes = RowEnvelope::open(existing.as_bytes())?;
+      if bytes == encoded {
+        return Ok(TerminalInstall::Unchanged);
+      }
+      let stored = LeaveRecord::decode(&bytes)?;
+      if stored.node() != record.node() || stored.public_key() != record.public_key() {
+        return Err(Error::not_trusted("leave record binding"));
+      }
+      if record.precedence(&encoded) >= stored.precedence(&bytes) {
+        return Ok(TerminalInstall::Unchanged);
+      }
+      (
+        StoreExpectation::Exact(existing.digest().clone()),
+        TerminalInstall::Replaced,
+      )
+    }
+    None => (StoreExpectation::Absent, TerminalInstall::Installed),
+  };
+  let revision = snapshot.revision().clone();
   drop(snapshot);
-  records::persist_terminal_record(
-    &permit,
-    store,
-    entropy,
-    (leave_namespace()?, leave_record_key(record.node())),
-    Arc::from(record.encode()?),
-    "leave record",
-    None,
-  )
-  .await
+  let value = RowEnvelope::seal(
+    &namespace,
+    &key,
+    &revision,
+    &LabelSet::new(),
+    Arc::from(encoded),
+  )?;
+  let transaction = store.prepare_core_verb_transaction(
+    TransactionId::generate(entropy)?,
+    revision,
+    vec![StoreOperation::Put {
+      namespace: namespace.clone(),
+      key,
+      expected,
+      value,
+    }],
+  )?;
+  if commit_with_reconcile(permit, store, transaction).await? == CommitWithReconcile::Aborted {
+    return Err(Error::conflict("leave record"));
+  }
+  store.note_local_write_in(&namespace);
+  Ok(outcome)
 }
 
 /// Whether `node` has a leave record in the local store.
 pub(crate) async fn is_left(store: &MetadataStore, node: &NodeId) -> Result<bool> {
-  records::key_present(store, &leave_namespace()?, &leave_record_key(node)).await
+  is_left_in(store.snapshot().await?.as_ref(), node).await
+}
+
+pub(crate) async fn is_left_in(snapshot: &dyn StoreSnapshot, node: &NodeId) -> Result<bool> {
+  Ok(
+    snapshot
+      .get(&leave_namespace()?, &leave_record_key(node))
+      .await?
+      .is_some(),
+  )
 }
 
 /// Every known leave record's node, for exclusion sweeps.
-pub(crate) async fn left_nodes(snapshot: &dyn StoreSnapshot) -> Result<BTreeSet<NodeId>> {
-  records::known_subjects(
-    snapshot,
-    leave_namespace()?,
-    intent_key_skip,
-    LeaveRecord::decode,
-    LeaveRecord::node,
-  )
-  .await
+pub(crate) async fn left_nodes_through(
+  snapshot: &dyn StoreSnapshot, watermark: i64,
+) -> Result<BTreeSet<NodeId>> {
+  let mut nodes = BTreeSet::new();
+  let namespace = leave_namespace()?;
+  let mut scan = snapshot.scan(&namespace, &[]).await?;
+  while let Some(entry) = scan.next().await? {
+    if intent_key_skip(entry.key()) {
+      continue;
+    }
+    let key = entry.key().as_bytes();
+    match RowEnvelope::open(entry.value().as_bytes()).and_then(|bytes| LeaveRecord::decode(&bytes))
+    {
+      Ok(record) if record.node().as_str().as_bytes() == key => {
+        if record.timestamp_millis() <= watermark {
+          nodes.insert(record.node);
+        }
+      }
+      _ => {
+        // Point admission is keyed by node, not by the payload. Keep
+        // this subject excluded without blocking unrelated members or
+        // deriving a collection time from unreadable evidence.
+        tracing::warn!("unreadable leave row omitted from membership exchange");
+        if let Ok(text) = std::str::from_utf8(key)
+          && let Ok(node) = NodeId::parse(text)
+        {
+          nodes.insert(node);
+        }
+      }
+    }
+  }
+  Ok(nodes)
 }
 
-/// The known leave records, oldest first, bounded by `cap`: the
+/// The known leave records in store-key order, bounded by `cap`: the
 /// test-facing view of the family's rows. The intent singleton key never
 /// decodes as a record and is skipped.
 #[cfg(test)]
 pub(crate) async fn known_leave_records(
   store: &MetadataStore, cap: usize,
 ) -> Result<Vec<LeaveRecord>> {
-  records::scan_decoded_records(
-    store.snapshot().await?.as_ref(),
-    leave_namespace()?,
-    cap,
-    intent_key_skip,
-    LeaveRecord::decode,
-  )
-  .await
+  let snapshot = store.snapshot().await?;
+  let namespace = leave_namespace()?;
+  let mut scan = snapshot.scan(&namespace, &[]).await?;
+  let mut records = Vec::new();
+  while records.len() < cap
+    && let Some(entry) = scan.next().await?
+  {
+    if !intent_key_skip(entry.key()) {
+      records.push(LeaveRecord::decode(&RowEnvelope::open(
+        entry.value().as_bytes(),
+      )?)?);
+    }
+  }
+  Ok(records)
 }
 
 /// The leave family's namespace carries the leave-intent singleton under
 /// [`INTENT_KEY`]; the known-records scan and the sweep engine's
 /// checkpoint pass must not decode it as a record.
 pub(crate) fn intent_key_skip(key: &StoreKey) -> bool {
-  key.as_bytes() == INTENT_KEY.as_bytes()
+  is_intent_key(key.as_bytes())
 }
 
 /// Whether a leave-family store key is the intent singleton (not a
@@ -455,8 +590,7 @@ pub(crate) fn is_intent_key(key: &[u8]) -> bool {
 
 /// One journaled leave drive: the signed terminal record plus the intent
 /// coordinates. The record is signed exactly once and reused verbatim by
-/// re-drives and startup resume, so a re-announcement can never diverge
-/// from a record a peer already holds (divergent records fail closed).
+/// re-drives and startup resume, so the announcement stays stable.
 pub(crate) struct JournaledLeave {
   pub(crate) record: LeaveRecord,
   pub(crate) stored: StoreValue,
@@ -474,29 +608,11 @@ pub(crate) async fn journal_leave(
   context: &LocalIdentityContext, keys: &Arc<dyn KeyProvider>, entropy: &dyn Entropy,
 ) -> Result<JournaledLeave> {
   let store = context.store();
-  // A pending intent from a crashed earlier drive owns its journaled
-  // record: reuse it verbatim.
-  if let Some((stored, intent)) = discover_leave_intent(store).await? {
-    // A same-process re-drive can land here with the intent committed but
-    // the record persist never completed (the first drive failed between
-    // the two writes). Repair exactly like the startup resume: sign fresh
-    // while the former key is still live. The identity swap cannot have
-    // happened (the swap runs strictly after this function returns a
-    // record), and a replacement-side identity without a record fails
-    // closed inside the repair.
-    ensure_journaled_record(context, keys, store, entropy, &intent).await?;
-    let record = self_leave_record(store, &intent.former_node)
-      .await?
-      .ok_or_else(|| Error::internal("journaled leave record"))?;
-    return Ok(JournaledLeave {
-      record,
-      stored,
-      intent,
-    });
-  }
-  let (stored, intent) = begin_intent(context, entropy).await?;
-  let record = sign_leave_record(context, keys).await?;
-  persist_leave_record(store, entropy, &record).await?;
+  let (stored, intent) = match discover_leave_intent(store).await? {
+    Some(pending) => pending,
+    None => begin_intent(context, entropy).await?,
+  };
+  let record = ensure_journaled_record(context, keys, entropy, &intent).await?;
   Ok(JournaledLeave {
     record,
     stored,
@@ -507,14 +623,44 @@ pub(crate) async fn journal_leave(
 /// The leaver's own journaled terminal record, when present (phase J or
 /// later). Snapshot reads only.
 async fn self_leave_record(store: &MetadataStore, node: &NodeId) -> Result<Option<LeaveRecord>> {
-  let namespace = leave_namespace()?;
-  let snapshot = store.snapshot().await?;
-  let Some(value) = snapshot.get(&namespace, &leave_record_key(node)).await? else {
+  Ok(
+    leave_in(store.snapshot().await?.as_ref(), node)
+      .await?
+      .map(|(_, record)| record),
+  )
+}
+
+pub(super) async fn leave_in(
+  snapshot: &dyn StoreSnapshot, node: &NodeId,
+) -> Result<Option<(Digest, LeaveRecord)>> {
+  let Some(value) = snapshot
+    .get(&leave_namespace()?, &leave_record_key(node))
+    .await?
+  else {
     return Ok(None);
   };
-  Ok(Some(LeaveRecord::decode(&RowEnvelope::open(
-    value.as_bytes(),
-  )?)?))
+  let record = LeaveRecord::decode(&RowEnvelope::open(value.as_bytes())?)?;
+  if record.node() != node {
+    return Err(super::lifecycle::discovery_corrupt());
+  }
+  Ok(Some((value.digest().clone(), record)))
+}
+
+/// Only an explicit join may supersede a removal this node learned about
+/// before the exchange. A pending local exit is never reversible by joining.
+pub(crate) async fn prior_removal(
+  snapshot: &dyn StoreSnapshot, identity: &LocalIdentity,
+) -> Result<Option<Digest>> {
+  let Some((digest, record)) = leave_in(snapshot, identity.node()).await? else {
+    return Ok(None);
+  };
+  if record.issuer() == identity.node()
+    || record.public_key() != identity.public_key()
+    || discover_leave_intent_in(snapshot).await?.is_some()
+  {
+    return Err(Error::not_trusted("local leave"));
+  }
+  Ok(Some(digest))
 }
 
 impl LeaveIntent {
@@ -870,7 +1016,7 @@ pub(crate) async fn resume_if_pending(
   let Some((stored, intent)) = discover_leave_intent(store).await? else {
     return Ok(None);
   };
-  ensure_journaled_record(context, keys, store, entropy, &intent).await?;
+  ensure_journaled_record(context, keys, entropy, &intent).await?;
   // Startup has not published any writers. This newly opened store
   // will serve the replacement, so leave its writer admission open.
   drive_leave(
@@ -897,21 +1043,42 @@ pub(crate) async fn resume_if_pending(
 /// replacement-side identity without a record is unreachable through
 /// the journaled flow and fails closed as corrupt.
 async fn ensure_journaled_record(
-  context: &LocalIdentityContext, keys: &Arc<dyn KeyProvider>, store: &MetadataStore,
-  entropy: &dyn Entropy, intent: &LeaveIntent,
-) -> Result<()> {
-  if self_leave_record(store, &intent.former_node)
-    .await?
-    .is_some()
+  context: &LocalIdentityContext, keys: &Arc<dyn KeyProvider>, entropy: &dyn Entropy,
+  intent: &LeaveIntent,
+) -> Result<LeaveRecord> {
+  let store = context.store();
+  if let Some(record) = self_leave_record(store, &intent.former_node).await?
+    && record.issuer() == intent.former_node()
   {
-    return Ok(());
+    if record.public_key() != &intent.former_key {
+      return Err(super::lifecycle::discovery_corrupt());
+    }
+    record.verify_with(&intent.former_key, store.crypto())?;
+    return Ok(record);
   }
-  if context.identity().node() != &intent.former_node {
+  if context.identity().node() != &intent.former_node
+    || context.identity().public_key() != &intent.former_key
+  {
     return Err(super::lifecycle::discovery_corrupt());
   }
+  // Only the live journal authorizes a self-signature without a retained
+  // binding or past a checkpoint. The replacement cannot sign it again.
   let record = sign_leave_record(context, keys).await?;
-  persist_leave_record(store, entropy, &record).await?;
-  Ok(())
+  record.verify_with(&intent.former_key, store.crypto())?;
+  let permit = store.write_permit().await?;
+  let snapshot = store.snapshot().await?;
+  let pending = discover_leave_intent_in(snapshot.as_ref()).await?;
+  if pending.as_ref().map(|(_, pending)| pending) != Some(intent) {
+    return Err(Error::conflict("leave journal"));
+  }
+  if install_verified_leave(&permit, store, snapshot, entropy, &record).await?
+    == TerminalInstall::Unchanged
+  {
+    return self_leave_record(store, intent.former_node())
+      .await?
+      .ok_or_else(|| Error::internal("journaled leave record"));
+  }
+  Ok(record)
 }
 
 #[cfg(test)]
@@ -920,15 +1087,21 @@ mod tests {
 
   use super::{
     LeaveIntent, LeaveRecord, discover_leave_intent, execute, is_left, known_leave_records,
-    left_nodes, persist_leave_record, resume_if_pending, sign_leave_record, wipe_namespaces,
+    left_nodes_through, persist_leave_record, resume_if_pending, sign_leave_record,
+    sign_removal_record, wipe_namespaces,
   };
   use crate::{
     ErrorKind, Result, Signature, SignatureAlgorithmId, StoreExpectation, StoreOperation,
     StoreValue, TransactionId,
     api::Entropy,
     identity::{
+      cleanup::{CleanupCheckpoint, persist_checkpoint},
+      leave::TerminalInstall,
       lifecycle::{self, LocalIdentityContext},
-      testing::{CreateScript, ScriptedKeys, SequenceEntropy, node},
+      testing::{
+        CreateScript, ScriptedKeys, ScriptedSigningKey, SequenceEntropy, node, scripted_signing,
+      },
+      trust::store::adopt_binding,
     },
     provider::StorageFactory,
     storage::MetadataStore,
@@ -1021,6 +1194,7 @@ mod tests {
       let record = LeaveRecord::new(
         intent.former_node,
         intent.former_key,
+        intent.replacement_node,
         1_000,
         signature.clone(),
       );
@@ -1045,25 +1219,43 @@ mod tests {
       .await
       .unwrap();
     assert_eq!(record.node(), context.identity().node());
-    record.verify().unwrap();
+    assert_eq!(record.issuer(), record.node());
+    let crypto = context.store().crypto();
+    record.verify_with(record.public_key(), crypto).unwrap();
 
     let bytes = record.encode().unwrap();
     let decoded = LeaveRecord::decode(&bytes).unwrap();
     assert_eq!(decoded, record);
-    decoded.verify().unwrap();
+    decoded.verify_with(record.public_key(), crypto).unwrap();
 
-    // A record for another node with this signature never verifies.
-    let other = LeaveRecord::new(
-      crate::NodeId::parse("node-000000000000000000099").unwrap(),
-      record.public_key().clone(),
-      record.timestamp_millis(),
-      forged_signature(),
-    );
-    assert!(other.verify().is_err());
+    for other in [
+      LeaveRecord {
+        node: node(99),
+        ..record.clone()
+      },
+      LeaveRecord {
+        issuer: node(99),
+        ..record.clone()
+      },
+      LeaveRecord {
+        timestamp_millis: 0,
+        ..record.clone()
+      },
+      LeaveRecord {
+        public_key: scripted_signing(99).public_key(),
+        ..record.clone()
+      },
+      LeaveRecord {
+        signature: forged_signature(),
+        ..record.clone()
+      },
+    ] {
+      assert!(other.verify_with(record.public_key(), crypto).is_err());
+    }
   }
 
   /// Persistence is idempotent for the exact record,
-  /// conflicts on a divergent record for the same node, and the left set
+  /// refuses an invalid signature for the same node, and the left set
   /// is queryable for session and recovery exclusion.
   #[tokio::test]
   async fn leave_record_persists_idempotently_and_marks_left() {
@@ -1073,6 +1265,9 @@ mod tests {
       .await
       .unwrap();
     let node = record.node().clone();
+    lifecycle::ensure_self_binding(&context, entropy.as_ref())
+      .await
+      .unwrap();
 
     assert!(!is_left(context.store(), &node).await.unwrap());
     persist_leave_record(context.store(), entropy.as_ref(), &record)
@@ -1083,7 +1278,7 @@ mod tests {
       .unwrap();
     assert!(is_left(context.store(), &node).await.unwrap());
     assert!(
-      left_nodes(context.store().snapshot().await.unwrap().as_ref())
+      left_nodes_through(context.store().snapshot().await.unwrap().as_ref(), i64::MAX)
         .await
         .unwrap()
         .contains(&node)
@@ -1096,17 +1291,18 @@ mod tests {
       1
     );
 
-    // A divergent record for the same node conflicts without mutation.
+    // A forged record for the same node fails without mutation.
     let divergent = LeaveRecord::new(
       node.clone(),
       record.public_key().clone(),
+      record.issuer().clone(),
       record.timestamp_millis(),
       forged_signature(),
     );
     let error = persist_leave_record(context.store(), entropy.as_ref(), &divergent)
       .await
       .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::AuthenticationFailed);
+    assert_eq!(error.kind(), ErrorKind::NotTrusted);
     assert_eq!(
       known_leave_records(context.store(), 64)
         .await
@@ -1116,30 +1312,184 @@ mod tests {
     );
   }
 
-  /// A leave record signed by the local identity with an explicit
-  /// (test-chosen) removal timestamp, naming `subject` as the leaver:
-  /// the signature covers the stamp, so the checkpoint GC can order it
-  /// against watermarks.
-  async fn stamped_leave_record(
-    context: &lifecycle::LocalIdentityContext, keys: &Arc<ScriptedKeys>, subject: &crate::NodeId,
-    stamp: i64,
+  fn signed_record(
+    subject: &crate::NodeId, key: &crate::PublicKey, issuer: &crate::NodeId,
+    signer: &ScriptedSigningKey, stamp: i64,
   ) -> LeaveRecord {
-    let identity = context.identity();
-    let body = LeaveRecord::encode_signed_body(subject, identity.public_key(), stamp).unwrap();
-    let signature = keys
-      .as_provider()
-      .sign(
-        identity.handle(),
-        &crate::identity::signature::signature_message(super::LEAVE_RECORD_DOMAIN, &body),
-      )
-      .await
-      .unwrap();
+    let body = LeaveRecord::encode_signed_body(subject, key, issuer, stamp).unwrap();
+    let signature = signer.sign(&super::signature_message(super::LEAVE_RECORD_DOMAIN, &body));
     LeaveRecord::new(
       subject.clone(),
-      identity.public_key().clone(),
+      key.clone(),
+      issuer.clone(),
       stamp,
       signature,
     )
+  }
+
+  #[tokio::test]
+  async fn removal_requires_both_retained_bindings_and_the_issuer_signature() {
+    let (keys, entropy, context) = open_store(&reference_factory()).await.unwrap();
+    let store = context.store();
+    let entropy = entropy.as_ref();
+    let subject = node(7_000);
+    let key = scripted_signing(70).public_key();
+    let issuer = node(7_001);
+    let signer = scripted_signing(71);
+    let record = signed_record(&subject, &key, &issuer, &signer, 100);
+    adopt_binding(store, entropy, &issuer, &signer.public_key())
+      .await
+      .unwrap();
+    assert_eq!(
+      persist_leave_record(store, entropy, &record)
+        .await
+        .unwrap_err()
+        .kind(),
+      ErrorKind::NotFound
+    );
+    assert_eq!(
+      sign_removal_record(&context, &keys.as_provider(), &subject)
+        .await
+        .unwrap_err()
+        .kind(),
+      ErrorKind::NotFound
+    );
+    adopt_binding(store, entropy, &subject, &key).await.unwrap();
+    let unknown = signed_record(&subject, &key, &node(7_002), &signer, 100);
+    let mismatch = signed_record(&subject, &signer.public_key(), &issuer, &signer, 100);
+    assert_eq!(
+      persist_leave_record(store, entropy, &unknown)
+        .await
+        .unwrap_err()
+        .kind(),
+      ErrorKind::NotFound
+    );
+    let forged = signed_record(&subject, &key, &issuer, &scripted_signing(72), 100);
+    for refused in [forged, mismatch] {
+      assert_eq!(
+        persist_leave_record(store, entropy, &refused)
+          .await
+          .unwrap_err()
+          .kind(),
+        ErrorKind::NotTrusted
+      );
+    }
+    assert!(!is_left(store, &subject).await.unwrap());
+    lifecycle::ensure_self_binding(&context, entropy)
+      .await
+      .unwrap();
+    let signed = sign_removal_record(&context, &keys.as_provider(), &subject)
+      .await
+      .unwrap();
+    assert_eq!(signed.issuer(), context.identity().node());
+    assert_eq!(signed.public_key(), &key);
+    assert_eq!(
+      persist_leave_record(store, entropy, &signed).await.unwrap(),
+      TerminalInstall::Installed
+    );
+    assert!(discover_leave_intent(store).await.unwrap().is_none());
+  }
+
+  #[tokio::test]
+  async fn competing_issuers_converge_by_owner_then_timestamp_then_canonical_bytes() {
+    let subject = node(7_620);
+    let owner = scripted_signing(76);
+    let key = owner.public_key();
+    let issuer = node(7_610);
+    let signer = scripted_signing(77);
+    let other = node(7_600);
+    let other_signer = scripted_signing(78);
+    let later = signed_record(&subject, &key, &other, &other_signer, 9_000);
+    let removal = signed_record(&subject, &key, &issuer, &signer, 5_000);
+    let tied = signed_record(&subject, &key, &other, &other_signer, 5_000);
+    let owner_leave = signed_record(&subject, &key, &subject, &owner, 10_000);
+    assert!(tied.encode().unwrap() < removal.encode().unwrap());
+    for reverse in [false, true] {
+      let (_, entropy, context) = open_store(&reference_factory()).await.unwrap();
+      let store = context.store();
+      let entropy = entropy.as_ref();
+      adopt_binding(store, entropy, &subject, &key).await.unwrap();
+      adopt_binding(store, entropy, &issuer, &signer.public_key())
+        .await
+        .unwrap();
+      adopt_binding(store, entropy, &other, &other_signer.public_key())
+        .await
+        .unwrap();
+      let mut records = [&later, &removal, &tied, &owner_leave];
+      if reverse {
+        records.reverse();
+      }
+      for (index, record) in records.into_iter().enumerate() {
+        let outcome = persist_leave_record(store, entropy, record).await.unwrap();
+        let expected = if index == 0 {
+          TerminalInstall::Installed
+        } else if reverse {
+          TerminalInstall::Unchanged
+        } else {
+          TerminalInstall::Replaced
+        };
+        assert_eq!(outcome, expected);
+        assert_eq!(
+          persist_leave_record(store, entropy, record).await.unwrap(),
+          TerminalInstall::Unchanged
+        );
+      }
+      assert_eq!(
+        known_leave_records(store, 64).await.unwrap(),
+        std::slice::from_ref(&owner_leave)
+      );
+    }
+  }
+
+  #[tokio::test]
+  async fn self_signed_delivery_requires_the_exact_retained_key() {
+    let (_, entropy, context) = open_store(&reference_factory()).await.unwrap();
+    let subject = node(7_700);
+    let first = scripted_signing(77);
+    let other = scripted_signing(78);
+    let stored = signed_record(&subject, &first.public_key(), &subject, &first, 2_000);
+    let divergent = signed_record(&subject, &other.public_key(), &subject, &other, 1_000);
+    assert_eq!(
+      persist_leave_record(context.store(), entropy.as_ref(), &stored)
+        .await
+        .unwrap_err()
+        .kind(),
+      ErrorKind::NotFound
+    );
+    adopt_binding(
+      context.store(),
+      entropy.as_ref(),
+      &subject,
+      &first.public_key(),
+    )
+    .await
+    .unwrap();
+    persist_leave_record(context.store(), entropy.as_ref(), &stored)
+      .await
+      .unwrap();
+    assert_eq!(
+      persist_leave_record(context.store(), entropy.as_ref(), &divergent)
+        .await
+        .unwrap_err()
+        .kind(),
+      ErrorKind::NotTrusted
+    );
+    assert_eq!(
+      known_leave_records(context.store(), 64).await.unwrap(),
+      [stored]
+    );
+  }
+
+  /// Seed a bound subject with owner evidence on the chosen side of a
+  /// checkpoint.
+  async fn seed_stamped_leave(
+    store: &MetadataStore, entropy: &dyn Entropy, subject: &crate::NodeId,
+    signer: &ScriptedSigningKey, stamp: i64,
+  ) {
+    let key = signer.public_key();
+    adopt_binding(store, entropy, subject, &key).await.unwrap();
+    let record = signed_record(subject, &key, subject, signer, stamp);
+    persist_leave_record(store, entropy, &record).await.unwrap();
   }
 
   /// The leave-side GC batch bound counts collectible records, not
@@ -1160,18 +1510,20 @@ mod tests {
     // next-larger key, behind the entire fresh head.
     let batch = crate::identity::sweep::TOMBSTONE_GC_BATCH;
     let head_subject = node(8_000);
+    let signer = keys.signing_key(context.identity().handle());
     for index in 0..batch as u128 {
       let subject = node(8_000 + index);
-      let record = stamped_leave_record(&context, &keys, &subject, 9_000).await;
-      persist_leave_record(context.store(), entropy.as_ref(), &record)
-        .await
-        .unwrap();
+      seed_stamped_leave(context.store(), entropy.as_ref(), &subject, &signer, 9_000).await;
     }
     let stale_subject = node(8_000 + batch as u128);
-    let stale = stamped_leave_record(&context, &keys, &stale_subject, 1_000).await;
-    persist_leave_record(context.store(), entropy.as_ref(), &stale)
-      .await
-      .unwrap();
+    seed_stamped_leave(
+      context.store(),
+      entropy.as_ref(),
+      &stale_subject,
+      &signer,
+      1_000,
+    )
+    .await;
     assert!(is_left(context.store(), &stale_subject).await.unwrap());
 
     // The sweep walks past the entire fresh head (an over-window record
@@ -1205,9 +1557,9 @@ mod tests {
     let watermark = journal.record.timestamp_millis();
     let former = journal.intent.former_node();
     assert!(former < &node(8_000));
+    let signer = keys.signing_key(context.identity().handle());
     for index in 0..TOMBSTONE_GC_BATCH as u128 {
-      let record = stamped_leave_record(&context, &keys, &node(8_000 + index), watermark).await;
-      persist_leave_record(store, entropy, &record).await.unwrap();
+      seed_stamped_leave(store, entropy, &node(8_000 + index), &signer, watermark).await;
     }
     assert_eq!(
       collect_checkpoint_watermark(store, entropy, watermark)
@@ -1224,19 +1576,16 @@ mod tests {
 
   /// The leave-side GC contract on one subject, end to end at the store
   /// boundary the session driver reads: collecting a leave record
-  /// retires the leaver's pinned binding, the node id revives only
-  /// through a fresh merge under a new key, and a late old-key leave
-  /// record is unverifiable evidence: accepted (and re-collected)
-  /// while the subject is unknown, refused once the subject re-bound,
-  /// and never able to resurrect the old identity.
+  /// retires the leaver's pinned binding. A checkpoint prevents stale
+  /// deliveries from reinstalling the record before or after re-admission.
   #[tokio::test]
   async fn checkpoint_gc_retires_the_left_binding_and_refuses_late_old_key_records() {
     use crate::identity::{
       credential::GenerationId,
       lifecycle::ensure_self_binding,
       merge::{MergeId, MergeProposal, commit_merge},
-      testing::{scripted_public_key, scripted_signing},
-      trust::store::{adopt_binding, trusted_binding, trusted_bindings},
+      testing::scripted_public_key,
+      trust::store::{trusted_binding, trusted_bindings},
     };
 
     let factory = reference_factory();
@@ -1253,14 +1602,7 @@ mod tests {
       .unwrap();
 
     // The owner-signed leave record pins the leaver's exact key.
-    let record = {
-      let body = LeaveRecord::encode_signed_body(&subject, &old_key, 1_000).unwrap();
-      let signature = old_signing.sign(&crate::identity::signature::signature_message(
-        super::LEAVE_RECORD_DOMAIN,
-        &body,
-      ));
-      LeaveRecord::new(subject.clone(), old_key.clone(), 1_000, signature)
-    };
+    let record = signed_record(&subject, &old_key, &subject, &old_signing, 5_000);
     persist_leave_record(context.store(), entropy.as_ref(), &record)
       .await
       .unwrap();
@@ -1275,19 +1617,36 @@ mod tests {
       ErrorKind::NotTrusted
     );
 
-    // The collection retires the pinned binding with the record: the
-    // subject carries neither terminal evidence nor a resolvable
-    // binding.
+    persist_checkpoint(
+      context.store(),
+      entropy.as_ref(),
+      &CleanupCheckpoint::new(5_000, context.identity().node().clone()),
+    )
+    .await
+    .unwrap();
     assert_eq!(
+      persist_leave_record(context.store(), entropy.as_ref(), &record)
+        .await
+        .unwrap(),
+      TerminalInstall::Collected
+    );
+    // Racing a replay and a session lookup against GC must neither
+    // reinstall the record nor expose the retired key.
+    let (collected, replay, lookup) = tokio::join!(
       crate::identity::sweep::collect_checkpoint_watermark(
         context.store(),
         entropy.as_ref(),
         5_000
-      )
-      .await
-      .unwrap(),
-      1
+      ),
+      persist_leave_record(context.store(), entropy.as_ref(), &record),
+      trusted_binding(context.store(), &subject),
     );
+    assert_eq!(collected.unwrap(), 1);
+    assert_eq!(replay.unwrap(), TerminalInstall::Collected);
+    assert!(matches!(
+      lookup.unwrap_err().kind(),
+      ErrorKind::NotTrusted | ErrorKind::NotFound
+    ));
     assert!(!is_left(context.store(), &subject).await.unwrap());
     assert_eq!(
       trusted_binding(context.store(), &subject)
@@ -1303,29 +1662,12 @@ mod tests {
         .contains_key(&subject)
     );
 
-    // A late old-key record while the subject is unknown: accepted as
-    // convergent evidence (the binding lanes may still be behind) and
-    // re-collected by the next pass, never a resurrection: the old key
-    // still resolves to nothing.
-    persist_leave_record(context.store(), entropy.as_ref(), &record)
-      .await
-      .unwrap();
-    assert!(is_left(context.store(), &subject).await.unwrap());
-    assert!(
-      !trusted_bindings(context.store())
-        .await
-        .unwrap()
-        .contains_key(&subject)
-    );
+    // Watermark rejection takes precedence over the now missing binding.
     assert_eq!(
-      crate::identity::sweep::collect_checkpoint_watermark(
-        context.store(),
-        entropy.as_ref(),
-        5_000
-      )
-      .await
-      .unwrap(),
-      1
+      persist_leave_record(context.store(), entropy.as_ref(), &record)
+        .await
+        .unwrap(),
+      TerminalInstall::Collected
     );
     assert!(!is_left(context.store(), &subject).await.unwrap());
 
@@ -1346,11 +1688,16 @@ mod tests {
       new_key
     );
 
-    // A late old-key record after the revival: unverifiable evidence
-    // against the re-bound subject, refused, no re-exclusion, no
-    // resurrection.
     assert_eq!(
       persist_leave_record(context.store(), entropy.as_ref(), &record)
+        .await
+        .unwrap(),
+      TerminalInstall::Collected
+    );
+    // Even a later record is unverifiable against the re-bound subject.
+    let later = signed_record(&subject, &old_key, &subject, &old_signing, 6_000);
+    assert_eq!(
+      persist_leave_record(context.store(), entropy.as_ref(), &later)
         .await
         .unwrap_err()
         .kind(),
@@ -1393,14 +1740,13 @@ mod tests {
       "a leave wipes the old identity's trust view"
     );
     // The families that outlive a leave: the local identity singleton is
-    // swapped, never wiped; the leave intent, cleanup tombstones, and
+    // swapped, never wiped; the leave intent, signed records, and
     // checkpoint are store hygiene records; the key-custody families
     // leave through the provider's own deletion flow; and the storage
     // infrastructure families carry no identity credentials.
     let exempt = [
       crate::identity::records::LOCAL_IDENTITY_NAMESPACE,
       crate::identity::leave::LEAVE_NAMESPACE,
-      crate::identity::cleanup::CLEANUP_NAMESPACE,
       crate::identity::cleanup::CHECKPOINT_NAMESPACE,
       crate::identity::records::KEY_CREATION_INTENT_NAMESPACE,
       crate::identity::records::KEY_DELETION_INTENT_NAMESPACE,
@@ -1617,12 +1963,27 @@ mod tests {
       .unwrap()
       .expect("the journaled leave resumes to a replacement identity");
     assert_eq!(identity.node(), &first.intent.replacement_node);
-    // The leave is recorded, never forgotten: the former identity stays
-    // terminal evidence even after the wipe spares the leave family.
-    assert!(
-      is_left(context.store(), first.intent.former_node())
+    // The wipe spares the former identity's evidence until collection.
+    let former = first.intent.former_node();
+    assert!(is_left(context.store(), former).await.unwrap());
+    // A replacement rejoins with an empty binding table. The old public
+    // key may be relearned as historical evidence, not as admission.
+    use crate::identity::trust::store::{adopt_binding, trusted_binding};
+    let store = context.store();
+    let wrong = crate::identity::testing::scripted_public_key(70);
+    assert_eq!(
+      adopt_binding(store, entropy.as_ref(), former, &wrong)
         .await
-        .unwrap()
+        .unwrap_err()
+        .kind(),
+      crate::ErrorKind::NotTrusted
+    );
+    adopt_binding(store, entropy.as_ref(), former, first.record.public_key())
+      .await
+      .unwrap();
+    assert_eq!(
+      trusted_binding(store, former).await.unwrap_err().kind(),
+      crate::ErrorKind::NotTrusted
     );
   }
 
@@ -1672,6 +2033,77 @@ mod tests {
         .unwrap()
         .is_none()
     );
+  }
+
+  #[tokio::test]
+  async fn local_journal_pins_self_signed_evidence_despite_prior_removal() {
+    let (keys, entropy, context) = open_store(&reference_factory()).await.unwrap();
+    let store = context.store();
+    let local = context.identity();
+    let entropy = entropy.as_ref();
+    lifecycle::ensure_self_binding(&context, entropy)
+      .await
+      .unwrap();
+    let issuer = node(7_100);
+    let signer = scripted_signing(71);
+    adopt_binding(store, entropy, &issuer, &signer.public_key())
+      .await
+      .unwrap();
+    let removal = signed_record(local.node(), local.public_key(), &issuer, &signer, 1_000);
+    persist_leave_record(store, entropy, &removal)
+      .await
+      .unwrap();
+    assert!(discover_leave_intent(store).await.unwrap().is_none());
+    let (_, intent) = super::begin_intent(&context, entropy).await.unwrap();
+    let journal = super::journal_leave(&context, &keys.as_provider(), entropy)
+      .await
+      .unwrap();
+    assert_eq!(journal.record.issuer(), local.node());
+    assert_eq!(
+      persist_leave_record(store, entropy, &removal)
+        .await
+        .unwrap(),
+      TerminalInstall::Unchanged
+    );
+    assert_eq!(
+      super::self_leave_record(store, intent.former_node())
+        .await
+        .unwrap(),
+      Some(journal.record)
+    );
+  }
+
+  #[tokio::test]
+  async fn checkpoint_cannot_block_pending_journal_repair_or_allow_stale_delivery() {
+    let (keys, entropy, context) = open_store(&reference_factory()).await.unwrap();
+    let store = context.store();
+    let entropy = entropy.as_ref();
+    let (_, intent) = super::begin_intent(&context, entropy).await.unwrap();
+    let checkpoint = CleanupCheckpoint::new(i64::MAX, node(7_102));
+    persist_checkpoint(store, entropy, &checkpoint)
+      .await
+      .unwrap();
+    let stale = sign_leave_record(&context, &keys.as_provider())
+      .await
+      .unwrap();
+    assert_eq!(
+      persist_leave_record(store, entropy, &stale).await.unwrap(),
+      TerminalInstall::Collected
+    );
+    assert!(!is_left(store, intent.former_node()).await.unwrap());
+    let replacement = resume_if_pending(&context, &keys.as_provider(), entropy)
+      .await
+      .unwrap()
+      .unwrap();
+    assert_eq!(replacement.node(), intent.replacement_node());
+    assert!(is_left(store, intent.former_node()).await.unwrap());
+    assert_eq!(
+      crate::identity::sweep::collect_checkpoint_watermark(store, entropy, i64::MAX)
+        .await
+        .unwrap(),
+      1
+    );
+    assert!(!is_left(store, intent.former_node()).await.unwrap());
   }
 
   #[tokio::test]
@@ -1760,20 +2192,28 @@ mod crash {
   //! outcome with two controls: untouched (the intent never committed)
   //! or completed (replacement identity, wiped metadata, former-key
   //! tombstone, no intent). Mixed or partial states must never appear.
+  //! A third-party leave only installs the signed record, never an intent
+  //! or identity swap. Both bindings survive until checkpoint collection.
 
   use std::{sync::Arc, time::Duration};
 
   use tempfile::TempDir;
 
   use super::{
-    LeaveIntent, begin_intent, discover_leave_intent, execute, run_leave, wipe_namespaces,
+    LeaveIntent, LeaveRecord, begin_intent, discover_leave_intent, execute, known_leave_records,
+    persist_leave_record, run_leave, sign_removal_record, wipe_namespaces,
   };
   use crate::{
-    NodeId, StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreValue, TransactionId,
+    ErrorKind, NodeId, StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreValue,
+    TransactionId,
     api::Entropy,
     identity::{
+      cleanup::{CleanupCheckpoint, persist_checkpoint},
+      leave::TerminalInstall,
       lifecycle::{self, LocalIdentityContext},
-      testing::{ScriptedKeys, SequenceEntropy},
+      sweep::collect_checkpoint_watermark,
+      testing::{ScriptedKeys, SequenceEntropy, node, scripted_public_key},
+      trust::store::{adopt_binding, trusted_binding},
     },
     provider::StorageFactory,
     storage::{MetadataStore, redb, test_util},
@@ -1947,6 +2387,25 @@ mod crash {
     let phase = std::env::var(CRASH_PHASE_ENV).expect("crash phase");
     let factory = factory(&directory);
     let (keys, entropy, context) = open(&factory).await;
+    if phase == "remove" {
+      let store = context.store();
+      let entropy = entropy.as_ref();
+      let subject = node(7_000);
+      lifecycle::ensure_self_binding(&context, entropy)
+        .await
+        .unwrap();
+      adopt_binding(store, entropy, &subject, &scripted_public_key(70))
+        .await
+        .unwrap();
+      let record = sign_removal_record(&context, &keys.as_provider(), &subject)
+        .await
+        .unwrap();
+      // Replay needs the child's timestamp and hedged signature.
+      std::fs::write(directory.join("removal"), record.encode().unwrap()).unwrap();
+      redb::select_crash_point(point);
+      persist_leave_record(store, entropy, &record).await.unwrap();
+      return;
+    }
     seed(context.store(), entropy.as_ref()).await;
     match phase.as_str() {
       // Arm before the leave-intent commit (phase A).
@@ -1974,17 +2433,97 @@ mod crash {
       // Commit the intent first, then arm inside the record commit
       // (the intent-to-record window the resume must repair).
       "record" => {
-        let (stored, intent) = begin_intent(&context, entropy.as_ref()).await.unwrap();
+        let (_, intent) = begin_intent(&context, entropy.as_ref()).await.unwrap();
         redb::select_crash_point(point);
-        let record = super::sign_leave_record(&context, &keys.as_provider())
-          .await
-          .unwrap();
-        let _ = super::persist_leave_record(context.store(), entropy.as_ref(), &record).await;
-        let _ = stored;
-        let _ = intent;
+        let _ =
+          super::ensure_journaled_record(&context, &keys.as_provider(), entropy.as_ref(), &intent)
+            .await;
       }
       other => panic!("unknown leave crash phase: {other}"),
     }
+  }
+
+  #[tokio::test]
+  async fn removal_crash_boundaries_preserve_bindings_and_replay_until_checkpoint() {
+    let mut committed = false;
+    for point in 1..=redb::LAST_POINT {
+      let dir = TempDir::new().unwrap();
+      let factory = factory(dir.path());
+      run_child(&dir, "remove", point);
+      let record =
+        LeaveRecord::decode(&std::fs::read(dir.path().join("removal")).unwrap()).unwrap();
+      let (_, entropy, context) = open_with_entropy_offset(&factory, 1_000_000).await;
+      let store = context.store();
+      let entropy = entropy.as_ref();
+      assert_eq!(context.identity().node(), record.issuer());
+      assert_ne!(record.issuer(), record.node());
+      assert!(discover_leave_intent(store).await.unwrap().is_none());
+      let records = known_leave_records(store, 2).await.unwrap();
+      if records.is_empty() {
+        assert!(!committed, "redb/remove/{point}: non-monotonic commit");
+        assert_eq!(
+          trusted_binding(store, record.node()).await.unwrap(),
+          *record.public_key()
+        );
+        assert_eq!(
+          persist_leave_record(store, entropy, &record).await.unwrap(),
+          TerminalInstall::Installed
+        );
+      } else {
+        assert_ne!(point, 1, "the first boundary precedes all mutations");
+        assert_eq!(
+          records.as_slice(),
+          std::slice::from_ref(&record),
+          "redb/remove/{point}"
+        );
+        committed = true;
+      }
+      // Replay still verifies both keys despite closed session admission.
+      assert_eq!(
+        persist_leave_record(store, entropy, &record).await.unwrap(),
+        TerminalInstall::Unchanged
+      );
+      assert_eq!(
+        trusted_binding(store, record.node())
+          .await
+          .unwrap_err()
+          .kind(),
+        ErrorKind::NotTrusted
+      );
+      let watermark = record.timestamp_millis();
+      let checkpoint = CleanupCheckpoint::new(watermark, record.issuer().clone());
+      persist_checkpoint(store, entropy, &checkpoint)
+        .await
+        .unwrap();
+      assert_eq!(
+        collect_checkpoint_watermark(store, entropy, watermark)
+          .await
+          .unwrap(),
+        1
+      );
+      drop(context);
+
+      let (_, entropy, context) = open_with_entropy_offset(&factory, 2_000_000).await;
+      let store = context.store();
+      assert_eq!(
+        persist_leave_record(store, entropy.as_ref(), &record)
+          .await
+          .unwrap(),
+        TerminalInstall::Collected
+      );
+      assert_eq!(
+        trusted_binding(store, record.node())
+          .await
+          .unwrap_err()
+          .kind(),
+        ErrorKind::NotFound
+      );
+      assert_eq!(
+        trusted_binding(store, record.issuer()).await.unwrap(),
+        *context.identity().public_key()
+      );
+    }
+    assert!(committed, "the last boundary follows the durable commit");
   }
 
   /// Every crash boundary of the leave transition resumes to exactly the

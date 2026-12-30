@@ -2,7 +2,7 @@ use super::{super::supervisor::Supervisor, connected_peers};
 use crate::{
   MemberPage, MemberView, NodeId, PageCursor, PageSpec, Result,
   membership::{
-    descriptor_namespace, member_connectivity, member_view, page::decode_stored_row,
+    descriptor_namespace, member_connectivity, member_status, member_view, page::decode_stored_row,
     store as membership_store,
   },
   paging::{finish_page, scan_paged},
@@ -38,10 +38,8 @@ impl Supervisor {
     else {
       return Ok(None);
     };
-    let status = self
-      .departed_exclusions(snapshot.as_ref())
-      .await?
-      .status(&node);
+    let departed = self.departed_exclusions(snapshot.as_ref()).await?;
+    let status = member_status(departed.contains(&node));
     let connectivity = member_connectivity(connected);
     Ok(Some(
       member_view(&descriptor, connectivity)?.with_status(status),
@@ -55,10 +53,8 @@ impl Supervisor {
     // any await so the supervisor future stays `Send`.
     let connected = connected_peers(&self.dependencies.sessions)?;
     let namespace = descriptor_namespace()?;
-    // The removal state comes from the terminal-record stores, collected
-    // once per page: the descriptor store deliberately retains left and
-    // cleaned members as verification evidence, so the page annotates
-    // their status.
+    // The descriptor store retains departed members until collection.
+    // Read the leave records once per page from the same snapshot.
     let snapshot = self.context()?.store().snapshot().await?;
     let departed = self.departed_exclusions(snapshot.as_ref()).await?;
     let paged = scan_paged(
@@ -69,7 +65,7 @@ impl Supervisor {
       page.limit(),
       |_key, bytes| {
         let descriptor = decode_stored_row(bytes)?;
-        let status = departed.status(descriptor.node());
+        let status = member_status(departed.contains(descriptor.node()));
         let connectivity = member_connectivity(connected.contains(descriptor.node()));
         member_view(&descriptor, connectivity).map(|view| Some(view.with_status(status)))
       },

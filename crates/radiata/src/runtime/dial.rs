@@ -130,22 +130,36 @@ mod publication_tests {
 
   use super::{DialClass, EstablishedSession, Transport, keep_outbound_session};
   use crate::{
-    Endpoint, ErrorKind, runtime::supervisor::test_support, transport::tcp::TcpTransport,
+    Endpoint, ErrorKind,
+    identity::{
+      leave::{persist_leave_record, sign_removal_record},
+      lifecycle::ensure_self_binding,
+    },
+    runtime::supervisor::test_support,
+    transport::tcp::TcpTransport,
   };
 
   #[tokio::test]
   async fn outbound_dial_reports_final_publication_failures() {
     let (factory, config) = test_support::reference_and_config();
-    let (supervisor, _, sessions) = test_support::supervisor_over(factory, config).await;
+    let (supervisor, entropy, sessions) =
+      test_support::supervisor_over(factory.clone(), config).await;
     let packet = &supervisor.packet;
+    let context = supervisor.context().unwrap();
+    ensure_self_binding(&context, entropy.as_ref())
+      .await
+      .unwrap();
+    test_support::install_member(&supervisor, &factory, 42, &[9000]).await;
     let peer = test_support::member_id(42);
+    let session =
+      EstablishedSession::test_authenticated(&context, peer.clone(), test_support::member_key(42));
     let transport = TcpTransport::new();
     let listener = transport
       .bind(Endpoint::parse("tcp://127.0.0.1:0").unwrap())
       .await
       .unwrap();
     let endpoint = listener.local_endpoint();
-    let dial = async |shutdown| {
+    let dial = async |shutdown, authenticated| {
       let (connection, accepted) = tokio::join!(
         transport.connect(endpoint.clone()),
         listener.accept(&|| None)
@@ -154,7 +168,7 @@ mod publication_tests {
       let mut tasks = tokio::task::JoinSet::new();
       let result = keep_outbound_session(
         connection.unwrap(),
-        EstablishedSession::test_session(peer.clone()),
+        authenticated,
         Arc::clone(packet),
         Arc::clone(&sessions),
         shutdown,
@@ -169,26 +183,31 @@ mod publication_tests {
       result
     };
     let (_tx, running) = tokio::sync::watch::channel(());
-    packet
-      .authorization_boundary()
-      .section()
-      .await
-      .record(&peer);
+    let stale =
+      EstablishedSession::test_authenticated(&context, peer.clone(), test_support::member_key(43));
     assert_eq!(
-      dial(running.clone()).await.unwrap_err().kind(),
-      ErrorKind::Revoked
+      dial(running.clone(), stale).await.unwrap_err().kind(),
+      ErrorKind::NotTrusted
     );
     assert!(sessions.lock().unwrap().is_empty());
-    packet
-      .authorization_boundary()
-      .section()
-      .await
-      .forget(&peer);
     let (tx, shutdown) = tokio::sync::watch::channel(());
     tx.send(()).unwrap();
     assert_eq!(
-      dial(shutdown).await.unwrap_err().kind(),
+      dial(shutdown, session.clone()).await.unwrap_err().kind(),
       ErrorKind::ShuttingDown
+    );
+    assert!(sessions.lock().unwrap().is_empty());
+    // The handshake authenticated the correct key before removal, but
+    // cannot publish it after the durable leave has landed.
+    let record = sign_removal_record(&context, context.keys(), &peer)
+      .await
+      .unwrap();
+    persist_leave_record(context.store(), entropy.as_ref(), &record)
+      .await
+      .unwrap();
+    assert_eq!(
+      dial(running.clone(), session).await.unwrap_err().kind(),
+      ErrorKind::NotTrusted
     );
     assert!(sessions.lock().unwrap().is_empty());
     let poisoned = Arc::clone(&sessions);
@@ -197,7 +216,13 @@ mod publication_tests {
       panic!("poison the session table");
     })
     .join();
-    assert_eq!(dial(running).await.unwrap_err().kind(), ErrorKind::Internal);
+    assert_eq!(
+      dial(running, EstablishedSession::test_session(peer))
+        .await
+        .unwrap_err()
+        .kind(),
+      ErrorKind::Internal
+    );
   }
 }
 

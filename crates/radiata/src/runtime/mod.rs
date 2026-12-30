@@ -22,10 +22,10 @@ pub(crate) use supervisor::{
   PACKET_CHANNEL_CAPACITY, RuntimeDependencies, SYNC_ROUND_CHANNEL_CAPACITY, spawn_runtime,
 };
 pub(crate) use task_effects::{
-  apply_receipt_retention, cleanup, connect, delete_resource, disconnect, issue_cleanup_checkpoint,
-  issue_merge_credential, join, leave, listen, patch_metadata, purge_revocation, put_resource,
-  register_trigger, remove_trigger, resolve_frozen_journal, revoke, rotate_merge_credential,
-  start_recovery, stop_listener, sync_round,
+  apply_receipt_retention, connect, delete_resource, disconnect, issue_cleanup_checkpoint,
+  issue_merge_credential, join, leave, listen, patch_metadata, put_resource, register_trigger,
+  remove, remove_trigger, resolve_frozen_journal, rotate_merge_credential, start_recovery,
+  stop_listener, sync_round,
 };
 pub(crate) use task_manager::{EffectOutcome, TaskClient, TaskEffect, TaskPayload, TaskSpec};
 pub use views::ObservabilitySnapshot;

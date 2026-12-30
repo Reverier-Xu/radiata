@@ -26,9 +26,8 @@ use minicbor::{Decode, Decoder, Encode, bytes::ByteVec};
 use crate::{
   Error, Result,
   identity::{
-    cleanup::{self, CHECKPOINT_NAMESPACE, CLEANUP_NAMESPACE},
+    cleanup::{self, CHECKPOINT_NAMESPACE},
     leave::{self, LEAVE_NAMESPACE},
-    revocation::{self, REVOCATION_NAMESPACE},
   },
   protocol::{CborLimits, MAX_BODY_BYTES, decode_canonical_strict, encode_canonical},
   storage::RowEnvelope,
@@ -81,12 +80,12 @@ pub(crate) enum LaneId {
   Trust,
   /// Resource metadata rows.
   Resources,
-  /// Leave/cleanup/revocation/checkpoint rows.
+  /// Leave and checkpoint rows.
   Tombstones,
 }
 
-/// The tombstone lane's row-key kind byte: one key space for the four
-/// terminal record families (a subject can carry more than one kind).
+/// The tombstone lane's row-key kind byte: one key space for leave
+/// records and the cleanup checkpoint. Prefixes 2 and 3 are retired.
 /// The registry is closed exactly like the lane codes (the prefix set
 /// is frozen wire contract, never an open registration), and this one
 /// typed decoder is the single mapping both planes share: the scan side
@@ -94,36 +93,21 @@ pub(crate) enum LaneId {
 /// it, so the two cannot drift apart.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TombstoneKind {
-  /// An issuer-signed leave record ([
-  /// leave::LeaveRecord]).
+  /// An issuer-signed leave record ([`leave::LeaveRecord`]).
   Leave,
-  /// An issuer-signed cleanup record ([
-  /// cleanup::CleanupRecord]).
-  Cleanup,
-  /// An issuer-signed revocation record ([
-  /// revocation::RevocationRecord]).
-  Revocation,
-  /// The cleanup checkpoint singleton ([
-  /// cleanup::CleanupCheckpoint]).
+  /// The cleanup checkpoint singleton ([`cleanup::CleanupCheckpoint`]).
   Checkpoint,
 }
 
 impl TombstoneKind {
   /// Every tombstone kind, in wire-code order: the single closed set the
   /// lane's scan and namespace map derive from.
-  pub(crate) const ALL: [Self; 4] = [
-    Self::Leave,
-    Self::Cleanup,
-    Self::Revocation,
-    Self::Checkpoint,
-  ];
+  pub(crate) const ALL: [Self; 2] = [Self::Leave, Self::Checkpoint];
 
   /// The kind byte that prefixes one tombstone-lane row key.
   pub(crate) const fn prefix(self) -> u8 {
     match self {
       Self::Leave => 1,
-      Self::Cleanup => 2,
-      Self::Revocation => 3,
       Self::Checkpoint => 4,
     }
   }
@@ -133,8 +117,6 @@ impl TombstoneKind {
   pub(crate) const fn from_prefix(prefix: u8) -> Option<Self> {
     match prefix {
       1 => Some(Self::Leave),
-      2 => Some(Self::Cleanup),
-      3 => Some(Self::Revocation),
       4 => Some(Self::Checkpoint),
       _ => None,
     }
@@ -144,8 +126,6 @@ impl TombstoneKind {
   pub(crate) const fn namespace_tag(self) -> &'static str {
     match self {
       Self::Leave => LEAVE_NAMESPACE,
-      Self::Cleanup => CLEANUP_NAMESPACE,
-      Self::Revocation => REVOCATION_NAMESPACE,
       Self::Checkpoint => CHECKPOINT_NAMESPACE,
     }
   }
@@ -168,8 +148,6 @@ impl TombstoneKind {
     let payload = RowEnvelope::open(value).ok()?;
     let decodes = match self {
       Self::Leave => !leave::is_intent_key(key) && leave::LeaveRecord::decode(&payload).is_ok(),
-      Self::Cleanup => cleanup::CleanupRecord::decode(&payload).is_ok(),
-      Self::Revocation => revocation::RevocationRecord::decode(&payload).is_ok(),
       Self::Checkpoint => cleanup::CleanupCheckpoint::decode(&payload).is_ok(),
     };
     decodes.then_some(payload)
@@ -831,16 +809,12 @@ mod tests {
   }
 
   /// The tombstone kind registry (the one mapping the scan side and
-  /// the apply side share) is closed, bijective on its prefixes, and
-  /// disjoint from every lane code it rides beside.
+  /// the apply side share) is closed and preserves its wire codes.
   #[test]
   fn reconcile_wire_tombstone_kind_registry_is_closed() {
-    let kinds = [
-      TombstoneKind::Leave,
-      TombstoneKind::Cleanup,
-      TombstoneKind::Revocation,
-      TombstoneKind::Checkpoint,
-    ];
+    let kinds = TombstoneKind::ALL;
+    assert_eq!(kinds, [TombstoneKind::Leave, TombstoneKind::Checkpoint]);
+    assert_eq!(kinds.map(TombstoneKind::prefix), [1, 4]);
     for (index, kind) in kinds.iter().copied().enumerate() {
       assert_eq!(TombstoneKind::from_prefix(kind.prefix()), Some(kind));
       assert!(
@@ -854,7 +828,7 @@ mod tests {
       expected.extend_from_slice(b"subject");
       assert_eq!(kind.row_key(b"subject"), expected);
     }
-    for unknown in [0u8, 5, 42, 255] {
+    for unknown in [0u8, 2, 3, 5, 42, 255] {
       assert_eq!(TombstoneKind::from_prefix(unknown), None);
     }
   }

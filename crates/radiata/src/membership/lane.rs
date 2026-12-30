@@ -11,6 +11,7 @@ use crate::{
   NodeId, Result,
   api::BoxFuture,
   audit::{descriptor_installed, membership_page_emitted},
+  identity::{cleanup::latest_checkpoint_millis_in, leave::left_nodes_through},
   membership::{NODE_DESCRIPTOR_NAMESPACE, page, store, sync},
   paging::PAGE_MAX_ITEMS,
   provider::StoreSnapshot,
@@ -19,9 +20,51 @@ use crate::{
     wire::{LaneId, MAX_ROWS_PER_MESSAGE},
   },
   runtime::RuntimeClient,
-  session::stream::{AuthorizationBoundary, SessionTable},
+  session::stream::SessionTable,
   storage::RowEnvelope,
 };
+
+/// Bindings and descriptors have no removal timestamp of their own.
+/// Scope their reconciliation keys to the checkpoint of the source
+/// snapshot: node text followed, after the first checkpoint, by the
+/// eight-byte big-endian watermark. Delayed replies retain their old
+/// keys. A peer that has advanced but not yet swept must already omit
+/// covered departures, or it would reintroduce them under the new keys.
+pub(crate) async fn scan_members(
+  snapshot: &dyn StoreSnapshot, namespaces: &'static [&'static str],
+  owner: impl Fn(&[u8]) -> Option<NodeId>,
+) -> Result<LaneRows> {
+  let checkpoint = latest_checkpoint_millis_in(snapshot).await?;
+  let covered = match checkpoint {
+    Some(stamp) => left_nodes_through(snapshot, stamp).await?,
+    None => Default::default(),
+  };
+  let mut rows = scan_namespaces(snapshot, namespaces, |key, value| {
+    let payload = RowEnvelope::open(value).ok()?;
+    let node = owner(&payload)?;
+    (node.as_str().as_bytes() == key && !covered.contains(&node)).then_some(payload)
+  })
+  .await?;
+  if let Some(stamp) = checkpoint {
+    for (key, _) in &mut rows {
+      key.extend_from_slice(&stamp.to_be_bytes());
+    }
+  }
+  Ok(rows)
+}
+
+/// Compare against the receiving epoch under the install's writer permit.
+/// Across epochs the independent checkpoint lane converges first, then
+/// the next membership exchange supplies the current projection.
+pub(crate) fn matches_member(key: &[u8], node: &NodeId, checkpoint: Option<i64>) -> bool {
+  let Some(suffix) = key.strip_prefix(node.as_str().as_bytes()) else {
+    return false;
+  };
+  match checkpoint {
+    None => suffix.is_empty(),
+    Some(stamp) => suffix == stamp.to_be_bytes(),
+  }
+}
 
 /// The member-descriptor lane.
 #[derive(Debug)]
@@ -50,13 +93,8 @@ impl Lane for DescriptorsLane {
 
   fn scan<'a>(&self, snapshot: &'a dyn StoreSnapshot) -> BoxFuture<'a, Result<LaneRows>> {
     Box::pin(async move {
-      scan_namespaces(snapshot, &Self::NAMESPACES, |_key, value| {
-        // The descriptor family stores the row envelope; the lane carries
-        // the envelope's payload element, the canonical descriptor record
-        // bytes.
-        RowEnvelope::open(value)
-          .ok()
-          .filter(|payload| page::decode_descriptor(payload).is_ok())
+      scan_members(snapshot, &Self::NAMESPACES, |payload| {
+        Some(page::decode_descriptor(payload).ok()?.node().clone())
       })
       .await
     })
@@ -65,7 +103,6 @@ impl Lane for DescriptorsLane {
   fn apply<'a>(
     &self, lane: &'a LaneContext<'a>, rows: &'a LaneRows, _source: Option<&'a NodeId>,
     _runtime: Option<&'a RuntimeClient>, _sessions: &'a SessionTable,
-    _authorization: &'a AuthorizationBoundary,
   ) -> BoxFuture<'a, Result<LaneOutcome>> {
     Box::pin(async move {
       let store = lane.identity.store();
@@ -76,17 +113,23 @@ impl Lane for DescriptorsLane {
       // until a subsequent exchange. The refused list carries the original
       // wire shape, so the receive boundary can keep them out of the
       // engines.
-      let (decoded, mut refused) =
-        decode_identified(rows, "descriptor", page::decode_descriptor, |descriptor| {
-          descriptor.node().as_str().as_bytes()
-        });
+      let permit = store.write_permit().await?;
+      let checkpoint = crate::identity::cleanup::latest_checkpoint_millis(store).await?;
+      let (decoded, mut refused) = decode_identified(
+        rows,
+        "descriptor",
+        page::decode_descriptor,
+        |descriptor, key| matches_member(key, descriptor.node(), checkpoint),
+      );
       // A wire message fits one page. Keep competing keys together so
       // the write snapshot decides both the winner and its admission.
       const { assert!(MAX_ROWS_PER_MESSAGE <= PAGE_MAX_ITEMS) };
       if !decoded.is_empty() {
         let (positions, descriptors): (Vec<_>, Vec<_>) = decoded.into_iter().unzip();
         let (installed, skipped) =
-          store::apply_descriptor_batch(store, lane.entropy.as_ref(), &descriptors).await?;
+          store::apply_descriptor_batch_under(&permit, store, lane.entropy.as_ref(), &descriptors)
+            .await?;
+        drop(permit);
         for index in skipped {
           refused.push(rows[positions[index]].clone());
         }

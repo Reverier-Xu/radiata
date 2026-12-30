@@ -31,8 +31,8 @@ use std::{
 };
 
 pub(crate) use identity::{
-  cleanup, issue_cleanup_checkpoint, issue_merge_credential, join, leave, patch_metadata,
-  purge_revocation, resolve_frozen_journal, revoke, rotate_merge_credential,
+  issue_cleanup_checkpoint, issue_merge_credential, join, leave, patch_metadata, remove,
+  resolve_frozen_journal, rotate_merge_credential,
 };
 pub(crate) use listener::{listen, start_recovery, stop_listener};
 pub(crate) use resource::{delete_resource, put_resource};

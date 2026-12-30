@@ -31,6 +31,7 @@ use super::{
     local_identity_key, merge_grant_key,
   },
   signature::{MERGE_GRANT_DOMAIN, signature_message},
+  trust::store::require_not_left,
 };
 use crate::{
   Error, LabelSet, NodeId, PublicKey, Result, StoreExpectation, StoreOperation, StoreValue,
@@ -205,8 +206,12 @@ pub(crate) async fn commit_merge(
     store.reconcile_if_frozen().await?;
   }
 
+  // A leave may have landed during the handshake. Recheck both sides
+  // under the writer permit before even an idempotent re-admission.
   let identity = context.identity();
   let snapshot = store.snapshot().await?;
+  require_not_left(snapshot.as_ref(), identity.node()).await?;
+  require_not_left(snapshot.as_ref(), &proposal.subject).await?;
   let local = discover_local_identity(snapshot.as_ref())
     .await?
     .ok_or_else(discovery_corrupt)?;
@@ -397,30 +402,38 @@ pub(crate) async fn commit_merge(
 /// same key is reused; a conflicting key fails closed without mutation.
 /// Replaying the identical adoption is idempotent (completion after an
 /// unknown commit outcome). A recovered pending journal reconciles to the
-/// exact committed state before classification.
+/// exact committed state before classification. Returns whether the
+/// adoption superseded a local copy of a previous removal.
 pub(crate) async fn adopt_merge(
-  context: &LocalIdentityContext, entropy: &dyn Entropy, grant: &MergeGrant, issuer_key: &PublicKey,
-) -> Result<()> {
+  context: &LocalIdentityContext, entropy: &dyn Entropy, grant: &MergeGrant,
+  issuer_key: &PublicKey, prior_removal: Option<crate::Digest>,
+) -> Result<bool> {
   let store = context.store();
   // Same-purpose serialization: see the note on `commit_merge`.
   let permit = store.write_permit().await?;
   let purpose = merge_adoption_purpose(grant.merge());
-  if recover_journal_prologue(
+  let recovered = recover_journal_prologue(
     &permit,
     store,
     entropy,
     &purpose,
     "merge adoption pending cleanup",
   )
-  .await?
-  {
+  .await?;
+  let identity = context.identity();
+  let snapshot = store.snapshot().await?;
+  let removal = super::leave::prior_removal(snapshot.as_ref(), identity).await?;
+  if removal.is_some() && (removal != prior_removal || recovered) {
+    return Err(Error::not_trusted("member removed during join"));
+  }
+  require_not_left(snapshot.as_ref(), grant.issuer()).await?;
+  if recovered {
     return match merge_adoption_state(context, grant, issuer_key).await? {
-      MergeAdoptionState::Adopted => Ok(()),
+      MergeAdoptionState::Adopted => Ok(false),
       MergeAdoptionState::Absent => Err(discovery_corrupt()),
     };
   }
 
-  let identity = context.identity();
   if grant.subject() != identity.node()
     || grant.subject_key() != identity.public_key()
     || grant.issuer() == identity.node()
@@ -429,7 +442,6 @@ pub(crate) async fn adopt_merge(
   }
   grant.verify_with(issuer_key, context.crypto())?;
 
-  let snapshot = store.snapshot().await?;
   let local = discover_local_identity(snapshot.as_ref())
     .await?
     .ok_or_else(discovery_corrupt)?;
@@ -464,8 +476,11 @@ pub(crate) async fn adopt_merge(
     }
     None => false,
   };
+  if grant_present && removal.is_some() {
+    return Err(Error::not_trusted("rejoin requires a new grant"));
+  }
   if binding_present && grant_present {
-    return Ok(());
+    return Ok(false);
   }
 
   let mut caller_operations = vec![StoreOperation::Check {
@@ -473,6 +488,17 @@ pub(crate) async fn adopt_merge(
     key: local_key,
     expected: StoreExpectation::Exact(local.0.digest().clone()),
   }];
+  // This node was offline when the cluster collected its departure. A
+  // newly authorized join supersedes exactly the old local copy in the
+  // same transaction as the grant, never a concurrent departure.
+  let readmitted = removal.is_some();
+  if let Some(expected) = removal {
+    caller_operations.push(StoreOperation::Delete {
+      namespace: crate::storage::families::namespace(super::leave::LEAVE_NAMESPACE)?,
+      key: super::leave::leave_record_key(identity.node()),
+      expected,
+    });
+  }
   let mut tokens = Vec::new();
   if !binding_present {
     caller_operations.push(StoreOperation::Put {
@@ -522,33 +548,24 @@ pub(crate) async fn adopt_merge(
     .await?;
   drop(snapshot);
 
-  match commit_with_reconcile(&permit, store, prepared).await? {
-    CommitWithReconcile::Committed => {
-      cleanup_pending_exact(
-        &permit,
-        store,
-        entropy,
-        &purpose,
-        "merge adoption pending cleanup",
-      )
-      .await?;
-      Ok(())
-    }
-    CommitWithReconcile::Aborted => match merge_adoption_state(context, grant, issuer_key).await? {
-      MergeAdoptionState::Adopted => {
-        cleanup_pending_exact(
-          &permit,
-          store,
-          entropy,
-          &purpose,
-          "merge adoption pending cleanup",
-        )
-        .await?;
-        Ok(())
-      }
-      MergeAdoptionState::Absent => Err(Error::conflict("adoption commit")),
-    },
+  if commit_with_reconcile(&permit, store, prepared).await? == CommitWithReconcile::Aborted
+    && (readmitted
+      || merge_adoption_state(context, grant, issuer_key).await? == MergeAdoptionState::Absent)
+  {
+    return Err(Error::conflict("adoption commit"));
   }
+  if readmitted {
+    store.note_local_write_tag(super::leave::LEAVE_NAMESPACE);
+  }
+  cleanup_pending_exact(
+    &permit,
+    store,
+    entropy,
+    &purpose,
+    "merge adoption pending cleanup",
+  )
+  .await?;
+  Ok(readmitted)
 }
 
 /// The durable outcome of an adoption attempt: the grant is either present
@@ -683,7 +700,9 @@ async fn re_admission(
   grant
     .verify_with(identity.public_key(), context.crypto())
     .map_err(|_| discovery_corrupt())?;
-  let binding_value = binding.ok_or_else(discovery_corrupt)?;
+  // The generation is already spent for this subject. Its immutable use
+  // and grant survive checkpoint GC; they do not recreate membership.
+  let binding_value = binding.ok_or_else(|| Error::not_trusted("rejoin requires a new grant"))?;
   let binding = IdentityBinding::decode(&open_row(binding_value.as_bytes())?)
     .map_err(|_| discovery_corrupt())?;
   if binding.node() != &proposal.subject || binding.public_key() != &proposal.subject_key {
@@ -1096,7 +1115,7 @@ mod tests {
       context.identity(),
       &entropy,
     );
-    adopt_merge(&context, entropy.as_ref(), &first, &issuer_key)
+    adopt_merge(&context, entropy.as_ref(), &first, &issuer_key, None)
       .await
       .unwrap();
     let (binding_namespace, binding_key) = identity_binding_key(&issuer).unwrap();
@@ -1111,7 +1130,7 @@ mod tests {
       context.identity(),
       &entropy,
     );
-    let error = adopt_merge(&context, entropy.as_ref(), &second, &issuer_key)
+    let error = adopt_merge(&context, entropy.as_ref(), &second, &issuer_key, None)
       .await
       .unwrap_err();
     assert_eq!(
@@ -1139,7 +1158,7 @@ mod tests {
     );
 
     // The retry reuses the exact baseline and commits only the grant.
-    adopt_merge(&context, entropy.as_ref(), &second, &issuer_key)
+    adopt_merge(&context, entropy.as_ref(), &second, &issuer_key, None)
       .await
       .unwrap();
     assert_eq!(
@@ -1253,6 +1272,55 @@ mod tests {
       MergeState::Aborted => panic!("the original merge must survive the second subject"),
     }
     assert_never_deleted(&fixture.keys);
+  }
+
+  #[tokio::test]
+  async fn identity_records_merge_rechecks_leave_before_readmission_or_grant_adoption() {
+    use crate::identity::leave::{persist_leave_record, sign_leave_record, sign_removal_record};
+
+    for local_left in [false, true] {
+      let fixture = bound().await;
+      let context = &fixture.context;
+      let keys = provider_of(&fixture.keys);
+      let entropy = fixture.entropy.as_ref();
+      let attempt = proposal(77, entropy);
+      commit_merge(context, &keys, entropy, &attempt)
+        .await
+        .unwrap();
+      let grant = signed_grant(
+        &scripted_signing(77),
+        attempt.subject.clone(),
+        context.identity(),
+        entropy,
+      );
+      let record = if local_left {
+        sign_leave_record(context, &keys).await.unwrap()
+      } else {
+        sign_removal_record(context, &keys, &attempt.subject)
+          .await
+          .unwrap()
+      };
+      persist_leave_record(context.store(), entropy, &record)
+        .await
+        .unwrap();
+
+      let before = commit_calls(&fixture.reference);
+      assert_eq!(
+        commit_merge(context, &keys, entropy, &attempt)
+          .await
+          .unwrap_err()
+          .kind(),
+        ErrorKind::NotTrusted
+      );
+      assert_eq!(
+        adopt_merge(context, entropy, &grant, &attempt.subject_key, None)
+          .await
+          .unwrap_err()
+          .kind(),
+        ErrorKind::NotTrusted
+      );
+      assert_eq!(commit_calls(&fixture.reference), before);
+    }
   }
 
   #[tokio::test]
@@ -1445,7 +1513,8 @@ mod tests {
   #[tokio::test]
   async fn identity_records_merge_pending_journal_allows_retired_prior_binding() {
     use crate::identity::{
-      cleanup::{issue_checkpoint, persist_cleanup_record, sign_cleanup_record},
+      cleanup::issue_checkpoint,
+      leave::{persist_leave_record, sign_removal_record},
       sweep::collect_checkpoint_watermark,
     };
 
@@ -1453,10 +1522,10 @@ mod tests {
     let context = &fixture.context;
     let keys = provider_of(&fixture.keys);
     let entropy = fixture.entropy.as_ref();
-    let tombstone = sign_cleanup_record(context, &keys, first.subject())
+    let tombstone = sign_removal_record(context, &keys, first.subject())
       .await
       .unwrap();
-    persist_cleanup_record(context.store(), entropy, &tombstone)
+    persist_leave_record(context.store(), entropy, &tombstone)
       .await
       .unwrap();
     let watermark = issue_checkpoint(context, entropy).await.unwrap();
@@ -1747,6 +1816,7 @@ mod tests {
       fixture.entropy.as_ref(),
       &grant,
       &issuer_key,
+      None,
     )
     .await
     .unwrap();
@@ -1761,6 +1831,7 @@ mod tests {
       fixture.entropy.as_ref(),
       &grant,
       &issuer_key,
+      None,
     )
     .await
     .unwrap();
@@ -1784,7 +1855,8 @@ mod tests {
         &fixture.context,
         fixture.entropy.as_ref(),
         &foreign,
-        &issuer_key
+        &issuer_key,
+        None,
       )
       .await
       .unwrap_err()
@@ -1805,7 +1877,8 @@ mod tests {
         &fixture.context,
         fixture.entropy.as_ref(),
         &rebound,
-        &other_key
+        &other_key,
+        None,
       )
       .await
       .unwrap_err()

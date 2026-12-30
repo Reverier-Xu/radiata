@@ -8,7 +8,7 @@
 //!
 //! The table is deliberately in-memory: durable desired state remains
 //! exactly each effect's existing durable footprint (leave intent,
-//! resource candidates, revocation/cleanup records). A crash loses only
+//! resource candidates, leave records). A crash loses only
 //! the observation of intent, never more state than the synchronous
 //! verb would have lost.
 
@@ -30,7 +30,7 @@ use crate::{
   BoxFuture, Error, ErrorKind, IssuedMergeCredential, LabelSet, LeaveOutcome, ListenerView,
   MemberView, MergeView, NodeHandle, NodeId, PageCursor, PageSpec, QualifiedTag,
   ReceiptRetentionReport, RecoveryView, ResourceMutationView, ResourceView, ResourceWrite, Result,
-  RevokeOutcome, TriggerResource,
+  TriggerResource,
   identity::id::{Id, IdFamily, IdGenerator, Sealed},
   paging::{finish_page, page_keys},
   task::output::{decode, encode},
@@ -145,7 +145,7 @@ impl Debug for TaskKind {
 /// typed error categories may retry. The taxonomy is the crate's own
 /// verbatim: e.g. an unspread binding (`NotFound`) is a retryable
 /// convergence state for a network dial, while
-/// `AuthenticationFailed`/`Revoked` are the documented terminal dial
+/// `AuthenticationFailed`/`NotTrusted` are the documented terminal dial
 /// contract. Declared per kind on the reconciler registration channel
 /// (see [`builtin_task_policies`]); the manager derives the schedule from
 /// the admission-resolved record, never from the tag.
@@ -198,10 +198,6 @@ pub(crate) enum Coalescing {
   /// Coalesces on the acted-on peer (the manager's
   /// `TaskPayload::Peer`).
   Peer,
-  /// Coalesces on the revoke subject; the pinned expected key rides the
-  /// payload (the manager's `TaskPayload::Revoke`) and is part of the
-  /// compared intent.
-  RevokeKey,
 }
 
 /// Which of the task manager's execution-slot channels a kind draws
@@ -329,7 +325,6 @@ pub(crate) fn builtin_task_policies() -> impl Iterator<Item = (TaskKind, TaskRec
     crate::identity::cleanup::TASK_KINDS,
     crate::identity::leave::TASK_KINDS,
     crate::identity::merge::TASK_KINDS,
-    crate::identity::revocation::TASK_KINDS,
     crate::membership::TASK_KINDS,
     crate::membership::sync::TASK_KINDS,
     crate::resource::retention::TASK_KINDS,
@@ -978,7 +973,6 @@ task_result!(
   MergeView => [JOIN] via crate::identity::merge::decode_join,
   LeaveOutcome => [LEAVE] via crate::identity::leave::decode_leave,
   NodeId => [CONNECT] via crate::session::decode_connect,
-  RevokeOutcome => [REVOKE] via crate::identity::revocation::decode_revoke,
   i64 => [ISSUE_CLEANUP_CHECKPOINT] via crate::identity::cleanup::decode_checkpoint,
   ListenerView => [LISTEN] via crate::runtime::listeners::decode_listen,
   ResourceMutationView => [PUT_RESOURCE | DELETE_RESOURCE] via crate::resource::decode_resource_mutation,
@@ -1002,8 +996,7 @@ impl TaskResult for () {
   ) -> Result<Self> {
     let unit = [
       TaskKind::DISCONNECT,
-      TaskKind::PURGE_REVOCATION,
-      TaskKind::CLEANUP,
+      TaskKind::REMOVE,
       TaskKind::RESOLVE_FROZEN_JOURNAL,
       TaskKind::STOP_LISTENER,
       TaskKind::SYNC_ROUND,

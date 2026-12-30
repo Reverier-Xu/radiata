@@ -45,8 +45,8 @@ pub(crate) fn validate_cleanup_policy_label(value: &str) -> Result<()> {
 /// The owning domain of every catalog family; consumers classify families
 /// through the catalog itself (iterate [`metadata_families`]).
 pub(crate) use catalog::{
-  FamilyAdmission, FamilyCleanup, FamilyContest, FamilyPin, FamilyPolicy, FamilyRetirement,
-  FamilyVisibility, MetadataDomain, MetadataFamily,
+  FamilyAdmission, FamilyCleanup, FamilyContest, FamilyPolicy, FamilyVisibility, MetadataDomain,
+  MetadataFamily,
 };
 
 /// Shorthand for the core-verb-gated, core-only policy every
@@ -66,7 +66,6 @@ pub(crate) const fn default_policy(contest: FamilyContest, cleanup: FamilyCleanu
 pub(crate) fn families() -> impl Iterator<Item = &'static MetadataFamily> {
   [
     crate::identity::records::FAMILIES,
-    crate::identity::revocation::FAMILIES,
     crate::identity::leave::FAMILIES,
     crate::identity::cleanup::FAMILIES,
     crate::keys::metadata::FAMILIES,
@@ -136,13 +135,10 @@ mod catalog {
   pub(crate) enum FamilyContest {
     /// One legitimate record per slot: a fresh record installs through a
     /// conditional absent put, a snapshot-identical replay is a no-op,
-    /// and any divergence conflicts (the terminal-record install).
+    /// and any divergence conflicts.
     GuardedSingleRecord,
-    /// Divergent valid evidence for one slot competes through the
-    /// family's canonical winner decision (the `decides` function
-    /// precedent): the loser is replaced through an exact-digest
-    /// conditional put, so partitioned writers converge (the convergent
-    /// terminal-record install).
+    /// Divergent valid leave records for the same binding converge on a
+    /// deterministic winner. An exact-digest put replaces the loser.
     CanonicalWinner,
     /// A monotone maximum wins: a stale value never rolls the slot back
     /// (the cleanup checkpoint watermark).
@@ -174,21 +170,16 @@ mod catalog {
     PublicRead,
   }
 
-  /// The cleanup vocabulary of one family: the sweep class its rows
-  /// belong to. The generic sweep engine (identity `sweep`) consumes the
-  /// declared class per row: rows of the checkpoint-collected families
-  /// carry the class as their reserved [`CLEANUP_POLICY_LABEL_KEY`]
-  /// label, and every family's class is declared here at registration.
-  /// One class per family; per-row refinement is the retirement
-  /// declaration on [`FamilyPolicy`].
+  /// The default cleanup class of a family. The checkpoint sweep honors
+  /// a leave row's cleanup-policy label when present.
   #[derive(Clone, Copy, Debug, Eq, PartialEq)]
   pub(crate) enum FamilyCleanup {
     /// Wiped whole by a leave's domain wipe (the member-visible families
     /// of the old identity, node descriptors, and resources).
     LeaveWipe,
     /// Collected by the checkpoint GC watermark sweep once the record's
-    /// signed removal stamp passes the watermark (the leave and cleanup
-    /// tombstones; the collection retires the pinned subject binding).
+    /// signed removal stamp is covered (leave records and their matching
+    /// subject bindings and descriptors).
     CheckpointCollected,
     /// A hygiene record of the store itself: replaced or swapped by its
     /// own flow, never wiped by a leave and never GC-collected (the
@@ -234,56 +225,17 @@ mod catalog {
     }
   }
 
-  /// Whether the family's rows permanently pin their subject node while
-  /// they live: the sweep engine keeps such a subject's identity binding
-  /// even when a collected tombstone pins it too. This declared
-  /// cross-family rule (revocation's permanent exclusion) lives at the
-  /// catalog row.
-  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-  pub(crate) enum FamilyPin {
-    /// A live row of this family permanently pins its subject.
-    PermanentSubject,
-    /// The family's rows pin no subject (the default).
-    Unpinned,
-  }
-
-  /// Whether collecting a checkpoint-collected row of this family
-  /// retires the subject binding the row pins, in the collection's own
-  /// transaction. The per-family declaration parameter of the
-  /// checkpoint-watermark class: the retirement semantics are a
-  /// refinement one boolean wide, so they ride the class.
-  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-  pub(crate) enum FamilyRetirement {
-    /// Collection retires the pinned subject binding.
-    RetirePinnedBinding,
-    /// Collection leaves bindings alone (the default).
-    KeepPinnedBinding,
-  }
-
-  /// The declared policy of one metadata family: the aspects the storage
-  /// contract, the enforcement seams, and the sweep engine consume.
-  /// Declared per family at the catalog rows, so a new family is correct
-  /// by declaration. The admission aspect gates the store's write seam
-  /// (the plain prepare entry refuses
-  /// core-verb-gated families), the visibility aspect gates the public
-  /// read helpers, the cleanup aspect names the family's sweep class,
-  /// and the pin and retirement aspects declare the sweep engine's
-  /// cross-family and per-family refinement semantics.
+  /// A family's write contest, admission and visibility rules, and cleanup
+  /// class.
   #[derive(Clone, Copy, Debug, Eq, PartialEq)]
   pub(crate) struct FamilyPolicy {
     contest: FamilyContest,
     admission: FamilyAdmission,
     visibility: FamilyVisibility,
     cleanup: FamilyCleanup,
-    pin: FamilyPin,
-    retirement: FamilyRetirement,
   }
 
   impl FamilyPolicy {
-    /// Declares the family's aspects; the pin and retirement defaults
-    /// (unpinned, keep-pinned-binding) cover every family whose sweep
-    /// class needs no refinement; the catalog rows that need one
-    /// specialize through [`Self::with_pin`] and [`Self::with_retirement`].
     pub(crate) const fn new(
       contest: FamilyContest, admission: FamilyAdmission, visibility: FamilyVisibility,
       cleanup: FamilyCleanup,
@@ -293,21 +245,7 @@ mod catalog {
         admission,
         visibility,
         cleanup,
-        pin: FamilyPin::Unpinned,
-        retirement: FamilyRetirement::KeepPinnedBinding,
       }
-    }
-
-    /// Specializes the pin declaration (a const builder, so catalog
-    /// rows stay `const` expressions).
-    pub(crate) const fn with_pin(self, pin: FamilyPin) -> Self {
-      Self { pin, ..self }
-    }
-
-    /// Specializes the retirement declaration (a const builder, so
-    /// catalog rows stay `const` expressions).
-    pub(crate) const fn with_retirement(self, retirement: FamilyRetirement) -> Self {
-      Self { retirement, ..self }
     }
 
     pub(crate) const fn contest(&self) -> FamilyContest {
@@ -324,14 +262,6 @@ mod catalog {
 
     pub(crate) const fn cleanup(&self) -> FamilyCleanup {
       self.cleanup
-    }
-
-    pub(crate) const fn pin(&self) -> FamilyPin {
-      self.pin
-    }
-
-    pub(crate) const fn retirement(&self) -> FamilyRetirement {
-      self.retirement
     }
   }
 
@@ -398,14 +328,13 @@ mod catalog {
     use crate::{
       ErrorKind, QualifiedTag, StoreNamespace,
       identity::{
-        cleanup::{CHECKPOINT_NAMESPACE, CLEANUP_NAMESPACE},
+        cleanup::CHECKPOINT_NAMESPACE,
         leave::LEAVE_NAMESPACE,
         records::{
           CREDENTIAL_USE_NAMESPACE, IDENTITY_BINDING_NAMESPACE, KEY_CREATION_INTENT_NAMESPACE,
           KEY_DELETED_NAMESPACE, KEY_DELETION_INTENT_NAMESPACE, LOCAL_IDENTITY_NAMESPACE,
           MERGE_GRANT_NAMESPACE,
         },
-        revocation::REVOCATION_NAMESPACE,
       },
       keys::metadata::KEY_SEED_NAMESPACE,
       membership::NODE_DESCRIPTOR_NAMESPACE,
@@ -502,10 +431,10 @@ mod catalog {
     }
 
     /// The leave wipe scope derives the Identity-domain families it wipes
-    /// from the cleanup declarations: exactly the four families that
+    /// from the cleanup declarations: exactly the three families that
     /// carry the old identity's credentials. The rest of the Identity
     /// domain stays: the local identity singleton is swapped, never
-    /// wiped, and the leave intent, cleanup tombstones, and checkpoint
+    /// wiped, and the leave intent, leave records, and checkpoint
     /// are hygiene records of the store, not credentials of the old
     /// identity. The declaration set is pinned here so a cleanup-class
     /// edit cannot silently move a family in or out of the wipe scope.
@@ -525,7 +454,6 @@ mod catalog {
           IDENTITY_BINDING_NAMESPACE,
           CREDENTIAL_USE_NAMESPACE,
           MERGE_GRANT_NAMESPACE,
-          REVOCATION_NAMESPACE,
         ]
       );
     }
@@ -568,13 +496,8 @@ mod catalog {
         .map(|family| family.domain())
     }
 
-    /// Every family's policy resolves through the namespace lookup, and
-    /// the persist helpers' contest prerequisites hold by declaration:
-    /// the terminal tombstone families that merge divergent evidence
-    /// declare the canonical-winner contest, the guarded single-record
-    /// families declare it, and the checkpoint declares its monotone-max
-    /// watermark contest. A family added to the catalog must declare a
-    /// contest the helpers can enforce.
+    /// Every family resolves through its namespace and declares the
+    /// contest enforced by its writer.
     #[test]
     fn family_policies_resolve_and_declare_the_enforced_contests() {
       use FamilyContest::{CanonicalWinner, GuardedSingleRecord, MonotoneMax};
@@ -584,9 +507,7 @@ mod catalog {
         (IDENTITY_BINDING_NAMESPACE, GuardedSingleRecord),
         (CREDENTIAL_USE_NAMESPACE, GuardedSingleRecord),
         (MERGE_GRANT_NAMESPACE, GuardedSingleRecord),
-        (REVOCATION_NAMESPACE, CanonicalWinner),
-        (LEAVE_NAMESPACE, GuardedSingleRecord),
-        (CLEANUP_NAMESPACE, CanonicalWinner),
+        (LEAVE_NAMESPACE, CanonicalWinner),
         (CHECKPOINT_NAMESPACE, MonotoneMax),
         (KEY_CREATION_INTENT_NAMESPACE, GuardedSingleRecord),
         (KEY_DELETION_INTENT_NAMESPACE, GuardedSingleRecord),

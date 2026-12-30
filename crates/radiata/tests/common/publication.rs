@@ -1,4 +1,4 @@
-//! Handshake interleave shared by local and sync-delivered revocation tests.
+//! Handshake interleave shared by local and sync-delivered Leave tests.
 
 use std::{
   sync::{
@@ -11,7 +11,7 @@ use std::{
 use radiata::{
   BoxFuture, Endpoint, ErrorKind, EventReceive, EventSubscription, KeyCapabilities, KeyCreateState,
   KeyDeleteState, KeyHandle, KeyOperationId, NodeBuilder, NodeConfig, NodeHandle, NodeId, PageSpec,
-  PublicKey, Result, SessionChanged, Signature, TrustStatus, extension::KeyProvider,
+  PublicKey, Result, SessionChanged, Signature, extension::KeyProvider,
 };
 use tokio::task::JoinHandle;
 
@@ -20,8 +20,8 @@ use crate::common::{self, MemoryStorageFactory, ScriptedKeys};
 const SYNC_SCHEDULE: &str = "{*}-{*}-{*}T{*}:{*}:{*}Z";
 
 /// Park the responder's identity-proof signature after the binding checks
-/// admit the handshake. Later signatures, including the issuer's revocation
-/// tombstone, must pass straight through.
+/// admit the handshake. Later signatures, including the issuer's Leave
+/// record, must pass straight through.
 #[derive(Debug)]
 pub struct GatedKeys {
   inner: ScriptedKeys,
@@ -156,39 +156,6 @@ pub async fn local_id(node: &NodeHandle) -> NodeId {
   node.local_node().await.unwrap().node_id().clone()
 }
 
-/// The exact member binding the issuer will revoke.
-pub async fn trusted_key(issuer: &NodeHandle, member: &NodeId) -> PublicKey {
-  let deadline = std::time::Instant::now() + Duration::from_secs(30);
-  loop {
-    let page = issuer
-      .trust()
-      .list(PageSpec::first(64).unwrap())
-      .await
-      .unwrap();
-    if let Some(view) = page.items().iter().find(|view| view.node_id() == member) {
-      return view.public_key().clone();
-    }
-    assert!(
-      std::time::Instant::now() < deadline,
-      "member {member} must be trusted"
-    );
-    issuer.sync().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(5)).await;
-  }
-}
-
-pub async fn trust_status(observer: &NodeHandle, subject: &NodeId) -> Option<TrustStatus> {
-  observer
-    .trust()
-    .list(PageSpec::first(64).unwrap())
-    .await
-    .unwrap()
-    .items()
-    .iter()
-    .find(|view| view.node_id() == subject)
-    .map(|view| view.status())
-}
-
 pub async fn assert_publication_refused(
   observer: &NodeHandle, events: &mut EventSubscription<SessionChanged>, endpoint: Endpoint,
   member: NodeId,
@@ -200,20 +167,23 @@ pub async fn assert_publication_refused(
       events.try_recv().unwrap(),
       EventReceive::Empty | EventReceive::Closed
     ),
-    "no session may be published for the revoked identity"
+    "no session may be published for the removed member"
   );
 
-  // A fresh dial must fail specifically because of the durable revocation.
+  let sessions = observer
+    .sessions()
+    .list(PageSpec::first(8).unwrap())
+    .await
+    .unwrap();
+  assert!(sessions.items().iter().all(|view| view.peer() != &member));
+
+  // A fresh dial must fail specifically because of the durable Leave.
   let error = observer
-    .connect(endpoint, member.clone())
+    .connect(endpoint, member)
     .await
     .unwrap()
     .wait()
     .await
     .unwrap_err();
-  assert_eq!(error.kind(), ErrorKind::Revoked);
-  assert_eq!(
-    trust_status(observer, &member).await,
-    Some(TrustStatus::Revoked)
-  );
+  assert_eq!(error.kind(), ErrorKind::NotTrusted);
 }

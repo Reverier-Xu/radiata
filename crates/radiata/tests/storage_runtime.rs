@@ -17,9 +17,13 @@ const FRESH_START_EVENTS: &[&str] = &[
   "open",
   "capabilities",
   // The open-time schema gate reads (and fails closed on) the store's
-  // schema record before anything discovers or recovers a journal.
+  // schema record and checks each incompatible membership namespace
+  // before anything discovers or recovers a journal.
   "snapshot",
   "get",
+  "scan",
+  "scan",
+  "scan",
   "snapshot",
   "scan",
   "key-capabilities",

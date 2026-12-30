@@ -94,6 +94,26 @@ pub async fn merge_with_secret_retry(
   }
 }
 
+/// Wait for a descriptor and its Leave annotation through ordinary sync.
+pub async fn wait_member_status(
+  observer: &radiata::NodeHandle, subject: &radiata::NodeId, expected: radiata::MemberStatus,
+) {
+  tokio::time::timeout(Duration::from_secs(90), async {
+    while observer
+      .members()
+      .get(subject.clone())
+      .await
+      .unwrap()
+      .is_none_or(|view| view.status() != expected)
+    {
+      observer.sync().await.unwrap();
+      tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+  })
+  .await
+  .unwrap_or_else(|_| panic!("{subject} never reached {expected:?}"));
+}
+
 /// One resource write with bounded retries: a commit racing the
 /// anti-entropy driver's writes transiently refuses with NotReady (the
 /// single-store in-flight-commit rule). Retries with a bound, matching

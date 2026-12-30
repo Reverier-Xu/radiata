@@ -4,8 +4,8 @@ use crate::{
   ConnectionDegreeView, DeclareInterruptedTransactionUncommitted, Endpoint, Error, Event,
   EventOptions, EventSubscription, EventTag, LeaveOutcome, LocalNodeView, MemberView,
   MergeCredential, MergeView, NodeId, NodeMetadataPatch, NodeStatus, ObservabilitySnapshot,
-  OutboundStream, ProtocolTag, PublicKey, ReceiptRetentionReport, RecoveryView,
-  ReplaceIdentityAndDeleteOldCoreMetadata, ResourceChanged, Result, RevokeOutcome, ShutdownOutcome,
+  OutboundStream, ProtocolTag, ReceiptRetentionReport, RecoveryView,
+  ReplaceIdentityAndDeleteOldCoreMetadata, ResourceChanged, Result, ShutdownOutcome,
   ShutdownReason, StreamMetadata, StreamPolicy, StreamTarget, TaggedEvent, Task, TraceId,
   api::{BoxFuture, Entropy},
   extension_registry::ExtensionRegistry,
@@ -252,14 +252,15 @@ impl NodeHandle {
   /// metadata and key through the journaled custody protocols, and shuts
   /// the node down with [`ShutdownReason::ActiveLeave`]. The explicit
   /// acknowledgement makes the identity replacement and metadata deletion
-  /// a deliberate caller decision. Returns the admitted [`Task`], whose
-  /// `wait` resolves with the outcome; the active-leave shutdown starts
-  /// only after the task terminalizes, and the terminal publication
-  /// precedes the shutdown signal, so `wait` always observes the outcome
-  /// before any teardown begins. A failure after the leave began tearing
-  /// the network down shuts the node down with
-  /// [`ShutdownReason::Fatal`], because it has no listeners and no
-  /// sessions left to serve with.
+  /// a deliberate caller decision. The runtime publishes the outcome
+  /// for [`Task::wait`] before signaling active-leave shutdown. A failure
+  /// after network teardown begins shuts the node down with
+  /// [`ShutdownReason::Fatal`].
+  ///
+  /// This node signs its own departure. Peers that accept the record
+  /// mark the former identity as [`crate::MemberStatus::Left`], just as
+  /// for [`Self::remove`]. Only this local call authorizes identity
+  /// replacement and deletion; receiving a record never does.
   ///
   /// Admission-time failures are the pure shape checks (a stopped node, a
   /// missing acknowledgement marker, a second leave while one is admitted,
@@ -290,9 +291,9 @@ impl NodeHandle {
   /// to this node yet fails with [`crate::ErrorKind::NotFound`], a
   /// retryable convergence state that the runtime's healing planes
   /// (recovery, connection-degree maintenance) also absorb on their own
-  /// cadence. A contradicted or revoked binding, or a rejected
-  /// handshake proof, is [`crate::ErrorKind::AuthenticationFailed`] or
-  /// [`crate::ErrorKind::Revoked`] and is never retryable. An exhausted
+  /// cadence. A contradicted binding or rejected handshake proof yields
+  /// [`crate::ErrorKind::AuthenticationFailed`]; a peer marked as left
+  /// yields [`crate::ErrorKind::NotTrusted`]. Neither retries. An exhausted
   /// deadline is the exception: a slow handshake ends in the retryable
   /// [`crate::ErrorKind::NotReady`], an elapsed dial deadline in
   /// [`crate::ErrorKind::Io`]: transient outcomes the dial retry
@@ -310,8 +311,8 @@ impl NodeHandle {
   /// Closes the authenticated session to one peer: the session is torn
   /// down by the admitted task and the peer leaves the recovery plane
   /// until a later session restores it. The peer's membership (binding
-  /// and descriptor) is untouched; to end a membership, use the leave
-  /// flow.
+  /// and descriptor) is untouched; to end the peer's membership, use
+  /// [`Self::remove`].
   ///
   /// The verb's only failure is the admission-time shutdown gate; the
   /// teardown itself is idempotent (a peer with no session is not an
@@ -339,49 +340,29 @@ impl NodeHandle {
 
   // -- identity, trust, and cleanup ------------------------------------
 
-  /// Revokes one exact subject binding's connection and admission
-  /// authority: a durable local authorization boundary that
-  /// closes the identity's sessions and rejects its new sessions, raw
-  /// grants, and admissions, without deleting or reinterpreting any
-  /// stored metadata. `expected_key` pins the exact trusted binding so a
-  /// stale or substituted revocation fails closed. Returns the admitted
-  /// [`Task`], whose `wait` resolves with the outcome (already-revoked is
-  /// a success, not an error).
+  /// Signs a leave record for another member using this node's key.
+  /// All admitted members have equal authority to do this. The host is
+  /// responsible for their continued trustworthiness.
   ///
-  /// Admission-time failures are the pure shape checks only (a stopped
-  /// node); the frozen-store refusal, the self-subject refusal, and the
-  /// expected-key pin are effect-time and surface on the task's `wait`.
-  pub async fn revoke(
-    &self, subject: NodeId, expected_key: PublicKey,
-  ) -> Result<Task<RevokeOutcome>> {
-    runtime::revoke(self.runtime.admit()?, subject, expected_key).await
-  }
-
-  /// Explicitly clears the local revocation record for one subject.
-  /// Local-only and idempotent. Returns the admitted [`Task`], whose
-  /// `wait` resolves once the record is gone.
+  /// [`Task::wait`] confirms local processing, not delivery to all peers.
+  /// Each peer that installs the record marks the subject as
+  /// [`crate::MemberStatus::Left`] and refuses it with
+  /// [`crate::ErrorKind::NotTrusted`]. Removal never replaces the remote
+  /// identity, erases remote data, or shuts down the remote node.
+  /// Use [`Self::leave`] for this node instead; passing its own id to
+  /// `remove` fails on `wait` with [`crate::ErrorKind::InvalidInput`].
+  /// A missing subject binding yields [`crate::ErrorKind::NotFound`].
+  /// If the local clock has not advanced past the current cleanup
+  /// watermark, the new record cannot take effect and `wait` fails with
+  /// [`crate::ErrorKind::NotReady`].
   ///
-  /// Admission-time failures are the pure shape checks only (a stopped
-  /// node); the frozen-store refusal is effect-time and surfaces on the
-  /// task's `wait`.
-  pub async fn purge_revocation(&self, subject: NodeId) -> Result<Task<()>> {
-    runtime::purge_revocation(self.runtime.admit()?, subject).await
-  }
-
-  /// Issues a convergent issuer-signed cleanup tombstone for one
-  /// decommissioned node. Cleanup is an *operational* removal; revocation
-  /// is permanent. Once the cleanup checkpoint GC has collected the
-  /// tombstone, it also retires the matching descriptor and, unless
-  /// pinned by a revocation, the corresponding binding. Re-admit the node
-  /// through a fresh join. Do not clean a merely offline node: once the
-  /// evidence is collected, stale replicas can restore old bindings.
-  /// `wait` resolves after local persistence, not cluster-wide convergence.
-  ///
-  /// Admission-time failures are the pure shape checks only (a stopped
-  /// node); the frozen-store refusal and the self-subject refusal are
-  /// effect-time and surface on the task's `wait`.
-  pub async fn cleanup(&self, subject: NodeId) -> Result<Task<()>> {
-    runtime::cleanup(self.runtime.admit()?, subject).await
+  /// Removal is not a permanent ban. After collection under a
+  /// [cleanup checkpoint](Self::issue_cleanup_checkpoint), the subject
+  /// can join again with a fresh authorization. Rotate the receiver's
+  /// credential first: an already used generation cannot restore an old
+  /// grant after its binding is collected.
+  pub async fn remove(&self, subject: NodeId) -> Result<Task<()>> {
+    runtime::remove(self.runtime.admit()?, subject).await
   }
 
   /// Starts a new cleanup checkpoint GC epoch at the current wall
@@ -389,13 +370,18 @@ impl NodeHandle {
   /// watermark survives. Issue only after all remaining nodes are online,
   /// have converged, and their clocks agree within one second. The caller
   /// must establish this: live sessions alone do not prove convergence.
+  /// Stop using departed replicas and wait until the issuing clock covers
+  /// all completed departures, including those signed by a departing member.
   /// As a connectivity check, the issue is refused with
-  /// [`crate::ErrorKind::NotReady`] while any known member other than
-  /// self whose removal record is not terminal (left or cleaned) lacks a
-  /// live authenticated session, because tombstones that member has not
-  /// received yet could be collected by the new epoch. Re-issue once the
-  /// member is connected. Returns the admitted [`Task`], whose `wait`
-  /// resolves with the persisted watermark.
+  /// [`crate::ErrorKind::NotReady`] while any other known active member
+  /// lacks a live authenticated session. [`Task::wait`] returns the
+  /// persisted watermark, not confirmation of collection.
+  ///
+  /// Each peer automatically collects leave records stamped at or below
+  /// the watermark and forgets the matching descriptors and bindings.
+  /// This applies equally to [`Self::leave`] and [`Self::remove`]. A
+  /// stale peer can then reintroduce old membership data, and a slow
+  /// clock can cause new records to count as already collected.
   ///
   /// Admission-time failures are the pure shape checks only (a stopped
   /// node); the frozen-store refusal and the member-connectivity

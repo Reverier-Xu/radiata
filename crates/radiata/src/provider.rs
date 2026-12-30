@@ -655,8 +655,8 @@ pub enum CommitOutcome {
 /// outcome fails closed with the commit-unknown error (the store stays
 /// frozen until reconciliation). One source for every plain
 /// commit-site mapping so the error contexts cannot drift per lane;
-/// sites with post-conflict classification (idempotent replays,
-/// already-revoked checks) keep their own match arms.
+/// sites with post-conflict classification (such as idempotent replays)
+/// keep their own match arms.
 pub(crate) fn commit_verdict(
   outcome: CommitOutcome, conflict: &'static str,
 ) -> Result<CommitReceipt> {

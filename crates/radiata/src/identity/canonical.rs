@@ -24,24 +24,29 @@
 /// Generates the wire struct, canonical `encode`, and canonical `decode`
 /// for one durable identity record, with an optional signed body variant.
 ///
-/// Invocation shape (all clauses shown; `vis`, `construct`,
+/// Invocation shape (`vis`, `construct`,
 /// and `signed_body` are optional; every field kind carries parentheses,
 /// empty for the argument-less kinds):
 ///
 /// ```ignore
 /// canonical_record! {
-///     wire CleanupRecordWire for CleanupRecord vis [pub(crate)] {
-///         schema CLEANUP_RECORD_SCHEMA,
-///         version u16 1,
-///         limits CLEANUP_LIMITS,
-///         decode [strict remap "cleanup record", canonical "cleanup record canonical form", header_err "cleanup record schema"]
-///         construct new,
+///     wire LeaveRecordWire for LeaveRecord vis [pub(crate)] {
+///         schema LEAVE_RECORD_SCHEMA,
+///         version u16 2,
+///         limits FLAT_RECORD_LIMITS,
+///         decode [strict remap "leave record", canonical "leave record canonical form", header_err "leave record schema"]
 ///         fields {
-///             #[n(2)] subject = subject: String => node()
-///             #[n(3)] subject_key = subject_key: ByteVec => public_key("cleanup record key")
+///             #[n(2)] node = node: String => node()
+///             #[n(3)] public_key = public_key: ByteVec => public_key("leave record key")
+///             #[n(4)] issuer = issuer: String => node()
+///             #[n(5)] timestamp_millis = timestamp_millis: i64 => stamp()
+///             #[n(6)] signature = signature: ByteVec => sig("leave record signature")
 ///         }
-///         signed_body wire CleanupRecordBodyWire fn encode_signed_body {
-///             #[n(2)] subject: &NodeId as subject: String => node()
+///         signed_body wire LeaveRecordBodyWire fn encode_signed_body {
+///             #[n(2)] node: &NodeId as node: String => node()
+///             #[n(3)] public_key: &PublicKey as public_key: ByteVec => public_key()
+///             #[n(4)] issuer: &NodeId as issuer: String => node()
+///             #[n(5)] timestamp_millis: i64 as timestamp_millis: i64 => stamp()
 ///         }
 ///     }
 /// }
@@ -70,7 +75,7 @@
 ///   its explicit `#[n(index)]`. The wire type token (`String`, `ByteVec`,
 ///   `u64`, ...) must match the field kind; a mismatch is a compile error,
 ///   never a silent byte change.
-/// - `signed_body`: the record's signature is excluded from `fields`, and the
+/// - `signed_body`: the record's signature is excluded from the body, and the
 ///   body variant declares the parameters of `encode_signed_body` (`param:
 ///   &Type as wire_field: WireType => kind`), generating the body wire struct
 ///   and the encoder the signature verification calls.

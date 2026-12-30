@@ -38,7 +38,7 @@ use tokio::{
 
 use super::lifecycle::LeaveSignal;
 use crate::{
-  BoxFuture, Endpoint, Error, ExtensionRegistry, IssuedMergeCredential, NodeId, PublicKey, Result,
+  BoxFuture, Endpoint, Error, ExtensionRegistry, IssuedMergeCredential, NodeId, Result,
   TaskChanged, TaskId, TaskKind, TaskOrdinal, TaskOutput, TaskPhase,
   api::Entropy,
   identity::credential::encode_credential,
@@ -255,31 +255,20 @@ pub(crate) type TaskEffect = Arc<
 >;
 
 /// The payload the coalescing rules compare. A coalescing kind carries
-/// its whole verb input here (the dial intent for Connect, the pinned
-/// expected key for Revoke) so a coalesced submission can never join an
-/// in-flight task whose intent differs from its own.
+/// its whole verb input here (including the endpoint for Connect)
+/// so a coalesced submission can never join an in-flight task whose
+/// intent differs from its own.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum TaskPayload {
   /// No coalescing subject: the kind never coalesces.
   None,
-  /// The coalescing subject: the dialed peer for Disconnect, the
-  /// acted-on node for PurgeRevocation/Cleanup. The whole dial intent is
-  /// the payload, so coalescing compares it too.
+  /// The peer to disconnect or remove.
   Peer(NodeId),
   /// The full dial intent for Connect: the endpoint plus the dialed
   /// peer. The endpoint is part of the compared payload: a coalesced
   /// submission may join an in-flight dial only when it targets the
   /// same endpoint, never silently smuggle a different one.
   PeerDial { endpoint: Endpoint, peer: NodeId },
-  /// The full revoke intent: the subject plus the pinned expected key.
-  /// The key is part of the compared payload: a coalesced submission
-  /// may join an in-flight revoke only when it pins the same key, never
-  /// silently satisfy a caller whose comparand was never checked
-  /// (the revoke effect checks only the first caller's key).
-  Revoke {
-    subject: NodeId,
-    expected_key: PublicKey,
-  },
 }
 
 /// One admitted task's immutable intent: the kind plus the payload the
@@ -311,7 +300,6 @@ impl TaskSpec {
       Coalescing::None => true,
       Coalescing::PeerDial => matches!(self.payload, TaskPayload::PeerDial { .. }),
       Coalescing::Peer => matches!(self.payload, TaskPayload::Peer(_)),
-      Coalescing::RevokeKey => matches!(self.payload, TaskPayload::Revoke { .. }),
     };
     if carried {
       Ok(())
@@ -332,10 +320,6 @@ impl TaskSpec {
       },
       Coalescing::Peer => match &self.payload {
         TaskPayload::Peer(subject) => Some(subject.clone()),
-        _ => None,
-      },
-      Coalescing::RevokeKey => match &self.payload {
-        TaskPayload::Revoke { subject, .. } => Some(subject.clone()),
         _ => None,
       },
     }
@@ -2008,23 +1992,11 @@ mod tests {
     assert_eq!(scripted.attempts(), vec![1]);
   }
 
-  /// The revoke payload carries the pinned expected key, so coalescing
-  /// compares it: two revokes for the same subject with
-  /// different keys are different intents: the second must conflict,
-  /// never join the in-flight task whose effect checks only the first
-  /// caller's comparand. An identical retry still joins and resolves
-  /// the first caller's exact outcome.
   #[tokio::test]
-  async fn revoke_coalescing_compares_the_pinned_expected_key() {
+  async fn remove_coalesces_only_for_the_same_peer() {
     let (client, _manager) = spawn_task_manager(deps().await);
-    let subject = node('p');
-    let revoke = |key: u8| TaskPayload::Revoke {
-      subject: subject.clone(),
-      expected_key: crate::identity::testing::scripted_public_key_from_seed([key; 32]),
-    };
-    let spec = TaskSpec::new(TaskKind::REVOKE, revoke(0x11));
-    let outcome = crate::RevokeOutcome::new(subject.clone(), false);
-    let expected = outcome.clone();
+    let remove = |peer| TaskSpec::new(TaskKind::REMOVE, TaskPayload::Peer(peer));
+    let spec = remove(node('p'));
     // The first effect terminalizes only when released, so the join's
     // in-flight window is deterministic.
     let release = Arc::new(Notify::new());
@@ -2034,12 +2006,9 @@ mod tests {
         spec.clone(),
         Arc::new(move |_deps, _attempt| {
           let gate = gate.clone();
-          let outcome = outcome.clone();
           Box::pin(async move {
             gate.notified().await;
-            Ok(EffectOutcome::new(
-              crate::identity::revocation::encode_revoke(&outcome).expect("revoke output"),
-            ))
+            Ok(EffectOutcome::new(unit_output()))
           })
         }),
       )
@@ -2050,22 +2019,17 @@ mod tests {
       .await
       .expect("coalesced admission");
     assert_eq!(first, joined);
-    let conflict = client
-      .submit(
-        TaskSpec::new(TaskKind::REVOKE, revoke(0x22)),
-        wedged_effect(),
-      )
+    let other = client
+      .submit(remove(node('q')), ok_effect(unit_output()))
       .await
-      .expect_err("different pinned key conflicts");
-    assert_eq!(conflict.kind(), ErrorKind::Conflict);
-    assert_eq!(conflict.context(), "task in flight");
+      .expect("different peer admitted independently");
+    assert_ne!(first, other);
 
     release.notify_one();
-    let observed = handle::<crate::RevokeOutcome>(&client, &joined, TaskKind::REVOKE)
+    handle::<()>(&client, &joined, TaskKind::REMOVE)
       .wait()
       .await
       .expect("the joined retry resolves the first task's terminal");
-    assert_eq!(observed, expected);
   }
 
   #[tokio::test]

@@ -6,8 +6,7 @@
 //! through the authenticated session that delivered them, so they carry
 //! no per-entry signatures. A durable binding fixes the owner whose
 //! revisions compete: a different key's record cannot block or replace
-//! that owner's descriptor. Departure is not expressed here: a leaving node is
-//! recorded by its signed leave and cleanup tombstones.
+//! that owner's descriptor. A signed leave record marks departure separately.
 //!
 //! Both write paths repair corrupt descriptors through an exact-CAS Put,
 //! but refuse to overwrite unsupported descriptor versions. The read path
@@ -64,19 +63,15 @@ pub struct MemberView {
   labels: LabelSet,
 }
 
-/// The node's membership-removal state as observed from the local
-/// terminal records. A signed leave or cleanup record marks a member as
-/// removed from the cluster. Its descriptor remains visible as evidence
-/// until checkpoint collection retires that identity's descriptor.
+/// Membership as observed from local leave records. A departed member's
+/// descriptor remains visible as evidence until checkpoint collection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum MemberStatus {
   /// No terminal removal record exists for the node.
   Active,
-  /// The node owns a signed leave record.
+  /// The node or another member signed a leave record for this node.
   Left,
-  /// An issuer-signed cleanup record removes the node.
-  Cleaned,
 }
 
 impl MemberView {
@@ -109,10 +104,8 @@ impl MemberView {
     &self.labels
   }
 
-  /// The node's membership-removal state. Left and cleaned members keep
-  /// their descriptor until checkpoint collection; their record removes
-  /// them from the cluster, so count only [`MemberStatus::Active`] entries
-  /// when computing live membership from a member page.
+  /// Count only [`MemberStatus::Active`] entries when computing live
+  /// membership from a member page.
   pub fn status(&self) -> MemberStatus {
     self.status
   }
@@ -375,13 +368,11 @@ fn connectivity(code: u8) -> Result<ConnectivityStatus> {
 /// value outside it is a payload drift.
 const MEMBER_ACTIVE: u8 = 0;
 const MEMBER_LEFT: u8 = 1;
-const MEMBER_CLEANED: u8 = 2;
 
 fn member_status_code(status: MemberStatus) -> u8 {
   match status {
     MemberStatus::Active => MEMBER_ACTIVE,
     MemberStatus::Left => MEMBER_LEFT,
-    MemberStatus::Cleaned => MEMBER_CLEANED,
   }
 }
 
@@ -389,7 +380,6 @@ fn member_status_from_code(code: u8) -> Result<MemberStatus> {
   match code {
     MEMBER_ACTIVE => Ok(MemberStatus::Active),
     MEMBER_LEFT => Ok(MemberStatus::Left),
-    MEMBER_CLEANED => Ok(MemberStatus::Cleaned),
     _ => Err(Error::internal(crate::task::output::DECODE_FAILURE)),
   }
 }
@@ -606,14 +596,8 @@ pub(crate) fn apply_metadata_patch(
   )
 }
 
-/// The single terminal-record -> member-status rule: a cleaned node's
-/// tombstone wins over a leave, and anything else is active. The view
-/// mapper and the recovery plane's departed exclusions both flow
-/// through here so the precedence cannot drift.
-pub(crate) fn member_status(cleaned: bool, left: bool) -> MemberStatus {
-  if cleaned {
-    MemberStatus::Cleaned
-  } else if left {
+pub(crate) fn member_status(left: bool) -> MemberStatus {
+  if left {
     MemberStatus::Left
   } else {
     MemberStatus::Active
@@ -968,15 +952,15 @@ pub(crate) mod store {
   /// moved under one of the batch's CAS expectations) landed nothing and
   /// retries once from a fresh snapshot before failing the page to the
   /// anti-entropy cadence.
-  pub(crate) async fn apply_descriptor_batch(
-    store: &MetadataStore, entropy: &dyn Entropy, descriptors: &[NodeDescriptor],
+  pub(crate) async fn apply_descriptor_batch_under(
+    _permit: &crate::storage::WriterPermit<'_>, store: &MetadataStore, entropy: &dyn Entropy,
+    descriptors: &[NodeDescriptor],
   ) -> Result<(Vec<usize>, Vec<usize>)> {
     crate::paging::check_page_shape(
       descriptors.len(),
       page::MAX_PAGE_DESCRIPTORS,
       "membership page",
     )?;
-    let _permit = store.write_permit().await?;
     let namespace = super::descriptor_namespace()?;
     let mut attempt = 0_u8;
     loop {
@@ -1022,6 +1006,14 @@ pub(crate) mod store {
         }
       }
     }
+  }
+
+  #[cfg(test)]
+  pub(crate) async fn apply_descriptor_batch(
+    store: &MetadataStore, entropy: &dyn Entropy, descriptors: &[NodeDescriptor],
+  ) -> Result<(Vec<usize>, Vec<usize>)> {
+    let permit = store.write_permit().await?;
+    apply_descriptor_batch_under(&permit, store, entropy, descriptors).await
   }
 }
 

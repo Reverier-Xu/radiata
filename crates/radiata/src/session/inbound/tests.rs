@@ -56,7 +56,6 @@ fn test_context(
       Duration::from_secs(5),
     ),
     crate::protocol::CONTROL_CBOR_LIMITS,
-    crate::session::stream::AuthorizationBoundary::default(),
   )
 }
 

@@ -15,9 +15,9 @@ use std::{
 
 use radiata::{
   Endpoint, Event, EventOptions, EventReceive, EventSubscription, IdentityReplaced, MemberChanged,
-  MemberStatus, NodeBuilder, NodeConfig, NodeHandle, NodeId, NodeRevoked, PageSpec,
-  RecoveryChanged, ResourceChanged, ResourceLabels, ResourceName, ResourceOrigin, ResourceUri,
-  ResourceWrite, RouteChanged, SessionChanged,
+  MemberStatus, NodeBuilder, NodeConfig, NodeHandle, NodeId, PageSpec, RecoveryChanged,
+  ResourceChanged, ResourceLabels, ResourceName, ResourceOrigin, ResourceUri, ResourceWrite,
+  RouteChanged, SessionChanged,
   extension::{KeyProvider, StorageFactory},
 };
 
@@ -233,14 +233,13 @@ fn drain<E: Event>(subscription: &mut EventSubscription<E>) -> Vec<E> {
   }
 }
 
-/// The seven subscriptions covering one node's event set.
+/// The subscriptions covering one node's event set.
 struct ExistingEvents {
   member: EventSubscription<MemberChanged>,
   session: EventSubscription<SessionChanged>,
   resource: EventSubscription<ResourceChanged>,
   route: EventSubscription<RouteChanged>,
   recovery: EventSubscription<RecoveryChanged>,
-  revoked: EventSubscription<NodeRevoked>,
   identity: EventSubscription<IdentityReplaced>,
 }
 
@@ -251,7 +250,6 @@ fn subscribe(node: &NodeHandle) -> ExistingEvents {
     resource: node.watch::<ResourceChanged>(EventOptions::new()).unwrap(),
     route: node.watch::<RouteChanged>(EventOptions::new()).unwrap(),
     recovery: node.watch::<RecoveryChanged>(EventOptions::new()).unwrap(),
-    revoked: node.watch::<NodeRevoked>(EventOptions::new()).unwrap(),
     identity: node.watch::<IdentityReplaced>(EventOptions::new()).unwrap(),
   }
 }
@@ -328,8 +326,7 @@ async fn session_gone(node: &NodeHandle, peer: &NodeId) -> bool {
 ///   teardown retires the table entry without a second event);
 /// - member `ResourceChanged`: the one written name, with `Local` origin;
 /// - member `IdentityReplaced`: exactly once (the leave);
-/// - `RouteChanged`/`RecoveryChanged`/`NodeRevoked`: none on either side (no
-///   relayed packets, no recovery, no revocation).
+/// - `RouteChanged`: sync traffic on both sides; `RecoveryChanged`: none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn existing_events_fire_exactly_once_for_the_scripted_sequence() {
   common::init_tracing();
@@ -477,7 +474,7 @@ async fn existing_events_fire_exactly_once_for_the_scripted_sequence() {
   // Route events ride the data plane (sync-round payloads, the leave
   // receipt): their count is a function of sync-plane paging and
   // best-effort delivery, so the parity pin is structural (packets flowed,
-  // nothing lagged) while the six semantic types above and below are exact.
+  // nothing lagged) while the other types above and below are exact.
   let issuer_routes = drain(&mut issuer_events.route);
   assert!(
     !issuer_routes.is_empty(),
@@ -489,7 +486,6 @@ async fn existing_events_fire_exactly_once_for_the_scripted_sequence() {
     "the member's round and announcement must route"
   );
   assert!(drain(&mut issuer_events.recovery).is_empty());
-  assert!(drain(&mut issuer_events.revoked).is_empty());
   assert!(drain(&mut issuer_events.identity).is_empty());
 
   let member_member = drain(&mut member_events.member);
@@ -526,7 +522,6 @@ async fn existing_events_fire_exactly_once_for_the_scripted_sequence() {
   );
   assert!(!member_resource[0].removal());
   assert!(drain(&mut member_events.recovery).is_empty());
-  assert!(drain(&mut member_events.revoked).is_empty());
   let member_identity = drain(&mut member_events.identity);
   assert_eq!(member_identity.len(), 1, "one identity replacement");
   assert_eq!(member_identity[0].former_identity(), &member_id);

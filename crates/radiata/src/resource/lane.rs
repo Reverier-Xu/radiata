@@ -22,7 +22,7 @@ use crate::{
   },
   resource::{ResourceRecord, store},
   runtime::RuntimeClient,
-  session::stream::{AuthorizationBoundary, SessionTable},
+  session::stream::SessionTable,
   storage::RowEnvelope,
 };
 
@@ -67,7 +67,6 @@ impl Lane for ResourcesLane {
   fn apply<'a>(
     &self, lane: &'a LaneContext<'a>, rows: &'a LaneRows, _source: Option<&'a NodeId>,
     _runtime: Option<&'a RuntimeClient>, _sessions: &'a SessionTable,
-    _authorization: &'a AuthorizationBoundary,
   ) -> BoxFuture<'a, Result<LaneOutcome>> {
     Box::pin(async move {
       let store = lane.identity.store();
@@ -75,8 +74,8 @@ impl Lane for ResourcesLane {
       // misattributed record row skips, and the page apply's store
       // faults propagate.
       let (decoded, mut refused) =
-        decode_identified(rows, "resource", ResourceRecord::decode, |record| {
-          record.name().as_str().as_bytes()
+        decode_identified(rows, "resource", ResourceRecord::decode, |record, key| {
+          record.name().as_str().as_bytes() == key
         });
       for chunk in decoded.chunks(PAGE_MAX_ITEMS) {
         let records = chunk.iter().map(|(_, record)| record);

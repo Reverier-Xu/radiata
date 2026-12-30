@@ -25,7 +25,7 @@ use crate::{
   provider::StoreSnapshot,
   resource::lane::ResourcesLane,
   runtime::RuntimeClient,
-  session::stream::{AuthorizationBoundary, SessionTable},
+  session::stream::SessionTable,
   storage::{MetadataStore, families},
 };
 
@@ -97,15 +97,10 @@ pub(crate) trait Lane: Debug + Send + Sync + 'static {
   }
 
   /// Applies one batch of rows through the lane's merge semantics and
-  /// returns the rows the lane refused (see [`LaneOutcome`]). The
-  /// session table and the authorization boundary ride the hook as
-  /// explicit parameters: only the lanes whose trust decisions serialize
-  /// against them name them, so adding a lane input never widens this
-  /// seam for every other lane.
+  /// returns the rows the lane refused (see [`LaneOutcome`]).
   fn apply<'a>(
     &self, lane: &'a LaneContext<'a>, rows: &'a LaneRows, source: Option<&'a NodeId>,
     runtime: Option<&'a RuntimeClient>, sessions: &'a SessionTable,
-    authorization: &'a AuthorizationBoundary,
   ) -> BoxFuture<'a, Result<LaneOutcome>>;
 
   /// The lane's audit event for a settled quiet pass (the peer's
@@ -243,13 +238,13 @@ pub(crate) async fn scan_namespaces(
 /// policy, applied at the apply boundary).
 pub(crate) fn decode_identified<T>(
   rows: &LaneRows, row_kind: &str, decode: impl Fn(&[u8]) -> Result<T>,
-  identity: impl Fn(&T) -> &[u8],
+  matches: impl Fn(&T, &[u8]) -> bool,
 ) -> (Vec<(usize, T)>, LaneRows) {
   let mut decoded: Vec<(usize, T)> = Vec::with_capacity(rows.len());
   let mut refused = LaneRows::new();
   for (index, (row_key, content)) in rows.iter().enumerate() {
     match decode(content) {
-      Ok(record) if row_key.as_slice() == identity(&record) => {
+      Ok(record) if matches(&record, row_key) => {
         decoded.push((index, record));
       }
       Ok(_) => {

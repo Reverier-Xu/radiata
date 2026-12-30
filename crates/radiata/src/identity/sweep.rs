@@ -1,57 +1,15 @@
-//! The generic cleanup sweep engine: the one sweep path over the declared
-//! cleanup policies.
-//!
-//! The engine consumes the catalog's declared policy per family and, for
-//! the rows that carry row-level policy, the row's own reserved
-//! [`CLEANUP_POLICY_LABEL_KEY`](crate::storage::families::CLEANUP_POLICY_LABEL_KEY)
-//! label: an unknown vocabulary value never sweeps the row carrying it
-//! (bounded-degrading, fail-closed on the retention side), and a row
-//! relabeled into another declared class leaves the pass that class owns.
-//! Rows carrying no policy label fall back to the family's declaration, so
-//! the declared defaults cover those unlabeled rows.
-//!
-//! The engine implements the checkpoint-watermark pass: every row the
-//! catalog declares [`FamilyCleanup::CheckpointCollected`], collected
-//! once its signed removal stamp passes the adopted GC watermark, with
-//! the pinned-binding retirement each family declares. The other declared
-//! classes are consumed where their semantics live: the leave wipe scope
-//! derives from the declarations (`identity::leave`), the provider
-//! deletion flow stays its own flow (`keys::metadata`), and the
-//! storage-internal and store-hygiene rows are never swept by identity
-//! cleanup at all.
-//!
-//! The checkpoint is an operator assertion, not an autonomous retention
-//! policy: `issue_cleanup_checkpoint` stamps the local wall clock and
-//! every peer adopts the maximum watermark it has seen, so the operator
-//! must ensure every node is online and reachable and that node wall
-//! clocks agree within one second before issuing one. The engine only
-//! ever collects rows stamped at or before that adopted watermark.
-//!
-//! Cross-family policy is declared, not hardcoded: collecting a
-//! checkpoint-collected row retires the subject binding it pins only
-//! while that binding still equals the record's pinned key and the
-//! subject carries no live row in a family declared
-//! [`FamilyPin::PermanentSubject`](crate::storage::families::FamilyPin)
-//! (revocation's permanent exclusion). The local transaction deletes
-//! the tombstone and retires the matching descriptor and eligible binding
-//! atomically. It stores no marker preventing later readoption of the
-//! same key.
-//!
-//! A pending local leave temporarily pins its journaled leave record
-//! and the former node's binding, including against binding retirement
-//! by another family. The leave wipe itself still owns that binding.
+//! Collect leave records covered by the operator's checkpoint. The record,
+//! matching descriptor and exact identity binding retire in one transaction.
+//! A pending local leave keeps its journal and former identity for recovery.
 
 use super::{
-  cleanup::{CLEANUP_NAMESPACE, CleanupRecord},
   leave::{
     LEAVE_NAMESPACE, LeaveRecord, discover_leave_intent_in, intent_key_skip, leave_record_key,
   },
   records,
-  revocation::{REVOCATION_NAMESPACE, revocation_key},
 };
 use crate::{
-  Digest, LabelKey, NodeId, PublicKey, Result, StoreKey, StoreNamespace, StoreOperation,
-  TransactionId,
+  Digest, LabelKey, NodeId, PublicKey, Result, StoreNamespace, StoreOperation, TransactionId,
   api::Entropy,
   membership::store::descriptor_retirement,
   provider::StoreSnapshot,
@@ -61,178 +19,15 @@ use crate::{
   },
 };
 
-/// The bounded per-pass checkpoint-GC batch: one pass deletes at most
-/// this many collected rows per family, and only rows stamped at or
-/// before the watermark count toward the bound (the scan admits
-/// over-watermark rows without budget); the next sync round continues.
+/// Only eligible records count toward the limit, so a fresh prefix never
+/// hides a collectible tail.
 pub(crate) const TOMBSTONE_GC_BATCH: usize = 64;
 
-/// One checkpoint-collectible row and the binding it pins.
 struct CollectibleRow {
-  /// The terminal record's store key inside its family.
-  key: StoreKey,
   /// Pins the entire scanned envelope, including its cleanup policy.
   digest: Digest,
-  /// The signed removal stamp compared against the checkpoint watermark.
-  stamp_millis: i64,
-  /// The subject whose pinned binding the collection may retire.
   subject: NodeId,
-  /// The exact key the record pins.
   pinned_key: PublicKey,
-}
-
-/// One family's checkpoint-watermark adapter: the codec facts the
-/// declared policy cannot carry (the family's key discipline and its
-/// record's collectible projection). The registry below is pinned by test
-/// against the catalog: every family declared checkpoint-collected has an
-/// adapter, and no adapter exists for a family declared otherwise.
-#[derive(Clone, Copy)]
-struct Adapter {
-  /// Keys the scan skips (a family's non-record singleton rows).
-  skip: fn(&StoreKey) -> bool,
-  /// Projects one row payload into its collectible facts.
-  entry: fn(&[u8], Digest) -> Result<CollectibleRow>,
-}
-
-/// One family in the checkpoint-watermark pass: the declared family's
-/// namespace plus its adapter.
-struct WatermarkFamily {
-  namespace: StoreNamespace,
-  adapter: Adapter,
-}
-
-/// One family's permanent-pin probe: the subject-keyed lookup the engine
-/// runs to decide whether a subject's binding is permanently retained.
-/// `None` is a declared pinning family whose probe is missing: the
-/// engine then treats every subject as pinned (fail-safe: bindings are
-/// retained, never wrongly retired).
-struct PinProbe {
-  namespace: StoreNamespace,
-  subject_key: Option<fn(&NodeId) -> StoreKey>,
-}
-
-/// The leave family's collectible projection.
-fn leave_entry(payload: &[u8], digest: Digest) -> Result<CollectibleRow> {
-  let record = LeaveRecord::decode(payload)?;
-  Ok(CollectibleRow {
-    key: leave_record_key(record.node()),
-    digest,
-    stamp_millis: record.timestamp_millis(),
-    subject: record.node().clone(),
-    pinned_key: record.public_key().clone(),
-  })
-}
-
-/// The cleanup family's collectible projection.
-fn cleanup_entry(payload: &[u8], digest: Digest) -> Result<CollectibleRow> {
-  let record = CleanupRecord::decode(payload)?;
-  Ok(CollectibleRow {
-    key: super::cleanup::cleanup_key(record.subject()),
-    digest,
-    stamp_millis: record.timestamp_millis(),
-    subject: record.subject().clone(),
-    pinned_key: record.subject_key().clone(),
-  })
-}
-
-/// The adapter table keyed by namespace tag. A catalog family declared
-/// checkpoint-collected without an entry here is a wiring gap: the
-/// engine warns and retains its rows (never sweeps), so the gap degrades
-/// bounded and on the retention-safe side. Completeness is pinned by
-/// test.
-const ADAPTERS: [(&str, Adapter); 2] = [
-  (
-    LEAVE_NAMESPACE,
-    Adapter {
-      skip: intent_key_skip,
-      entry: leave_entry,
-    },
-  ),
-  (
-    CLEANUP_NAMESPACE,
-    Adapter {
-      skip: records::skip_none,
-      entry: cleanup_entry,
-    },
-  ),
-];
-
-/// The subject-keyed probe of one permanent-pin family.
-type SubjectKeyProbe = Option<fn(&NodeId) -> StoreKey>;
-
-/// The permanent-pin probe table keyed by namespace tag. A declared
-/// pinning family without a probe here fails safe (the probe is `None`,
-/// every subject counts as pinned). Completeness is pinned by test.
-const PIN_PROBES: [(&str, SubjectKeyProbe); 1] = [(REVOCATION_NAMESPACE, Some(revocation_key))];
-
-/// The checkpoint-watermark families, resolved from the catalog so a
-/// newly declared checkpoint-collected family surfaces as a
-/// missing-adapter warning (its rows stay retained).
-fn watermark_families() -> Result<Vec<WatermarkFamily>> {
-  let mut resolved = Vec::new();
-  for family in families::metadata_families() {
-    if family.policy().cleanup() != FamilyCleanup::CheckpointCollected {
-      continue;
-    }
-    let namespace = families::namespace(family.namespace_tag())?;
-    match ADAPTERS
-      .iter()
-      .find(|(tag, _)| *tag == family.namespace_tag())
-    {
-      Some((_, adapter)) => resolved.push(WatermarkFamily {
-        namespace,
-        adapter: *adapter,
-      }),
-      None => {
-        tracing::warn!(
-          namespace = family.namespace_tag(),
-          "checkpoint-collected family lacks a sweep adapter; its rows stay retained"
-        );
-      }
-    }
-  }
-  Ok(resolved)
-}
-
-/// The permanent-pin probes, resolved from the catalog.
-fn pin_probes() -> Result<Vec<PinProbe>> {
-  let mut resolved = Vec::new();
-  for family in families::metadata_families() {
-    if family.policy().pin() != families::FamilyPin::PermanentSubject {
-      continue;
-    }
-    let namespace = families::namespace(family.namespace_tag())?;
-    let subject_key = PIN_PROBES
-      .iter()
-      .find(|(tag, _)| *tag == family.namespace_tag())
-      .and_then(|(_, probe)| *probe);
-    if subject_key.is_none() {
-      tracing::warn!(
-        namespace = family.namespace_tag(),
-        "permanent-pin family lacks a probe; the engine treats every subject as pinned"
-      );
-    }
-    resolved.push(PinProbe {
-      namespace,
-      subject_key,
-    });
-  }
-  Ok(resolved)
-}
-
-/// The policy class one row sweeps under: the row's own policy label when
-/// it carries one, the family's declaration for an unlabeled row. `None`
-/// is an unknown vocabulary value, and the row is never swept.
-fn row_policy_class(envelope: &RowEnvelope, declared: FamilyCleanup) -> Option<FamilyCleanup> {
-  // The reserved key is a fixed valid grammar; a parse failure would
-  // degrade every row to its declared fallback, never to a sweep.
-  let Ok(key) = LabelKey::parse(families::CLEANUP_POLICY_LABEL_KEY) else {
-    return Some(declared);
-  };
-  match envelope.labels().get(&key) {
-    Some(value) => FamilyCleanup::from_label_value(value.as_str()),
-    None => Some(declared),
-  }
 }
 
 #[cfg(test)]
@@ -242,43 +37,18 @@ pub(crate) async fn collect_checkpoint_watermark(
   collect_checkpoint_watermark_with_retirements(store, entropy, watermark, |_| {}).await
 }
 
-/// The engine's entry: the checkpoint-watermark pass over every declared
-/// family, collecting the rows stamped at or before the adopted
-/// `watermark` (the caller reads the checkpoint: the pass's gate, since a
-/// node that never issued or received one has no eligible watermark and
-/// the runtime's cadence owner stays off the tick entirely). Bounded per
-/// family by [`TOMBSTONE_GC_BATCH`]. The scan runs before acquiring the
-/// writer permit; each delete requires the digest observed by the scan.
-/// Report each confirmed terminal-record retirement immediately: a later
-/// row can fail without rolling back the earlier commit.
+/// Scan before acquiring the writer permit. Report each confirmed
+/// retirement immediately: a later error cannot roll back that commit.
 pub(crate) async fn collect_checkpoint_watermark_with_retirements(
   store: &MetadataStore, entropy: &dyn Entropy, watermark: i64, mut on_retire: impl FnMut(NodeId),
 ) -> Result<usize> {
-  let probes = pin_probes()?;
-  let mut collected = 0_usize;
-  for family in watermark_families()? {
-    collected +=
-      collect_family(store, entropy, &family, &probes, watermark, &mut on_retire).await?;
-  }
-  Ok(collected)
-}
-
-/// One family's checkpoint-watermark sweep: the bounded scan of the
-/// collectible rows, then the coupled collection transactions. The
-/// watermark is adopted once per pass and judged against one store
-/// instant per family scan, exactly like the single-sweep precedent.
-async fn collect_family(
-  store: &MetadataStore, entropy: &dyn Entropy, family: &WatermarkFamily, probes: &[PinProbe],
-  watermark: i64, on_retire: &mut impl FnMut(NodeId),
-) -> Result<usize> {
-  let policy = families::family_policy(&family.namespace)?;
-  let rows = collectible_rows(store, family, policy.cleanup(), watermark).await?;
+  let namespace = families::namespace(LEAVE_NAMESPACE)?;
+  let rows = collectible_rows(store, &namespace, watermark).await?;
   let _permit = store.write_permit().await?;
-  let mut collected = 0_usize;
+  let mut collected = 0;
   for row in rows {
-    if collect_row(store, entropy, family, policy.retirement(), probes, &row).await? {
-      // Left/Cleaned is keyed by node, even if a replacement descriptor
-      // with a different key survives this transaction.
+    if collect_row(store, entropy, &namespace, &row).await? {
+      // Left is keyed by node, even when a replacement descriptor survives.
       on_retire(row.subject);
       collected += 1;
     }
@@ -286,49 +56,41 @@ async fn collect_family(
   Ok(collected)
 }
 
-/// The bounded collectible-row scan: decode each row's envelope, gate on
-/// the row's policy class, project the collectible facts, and stop after
-/// [`TOMBSTONE_GC_BATCH`] rows stamped at or before the watermark. The cap
-/// counts only watermark-eligible rows, so a fresh head of over-watermark
-/// rows never hides the collectible tail behind it (a scanned-records cap
-/// would study the same over-window prefix every pass and never consider
-/// it).
 async fn collectible_rows(
-  store: &MetadataStore, family: &WatermarkFamily, declared: FamilyCleanup, watermark: i64,
+  store: &MetadataStore, namespace: &StoreNamespace, watermark: i64,
 ) -> Result<Vec<CollectibleRow>> {
+  let declared = families::family_policy(namespace)?.cleanup();
+  let policy_key = LabelKey::parse(families::CLEANUP_POLICY_LABEL_KEY)?;
   let snapshot = store.snapshot().await?;
-  // Recovery evidence consumes no batch slot. This scan-time exclusion
-  // is only for budgeting; the delete checks its own snapshot below.
-  let journal_key = if family.namespace.as_str() == LEAVE_NAMESPACE {
-    discover_leave_intent_in(snapshot.as_ref())
-      .await?
-      .map(|(_, intent)| leave_record_key(intent.former_node()))
-  } else {
-    None
-  };
-  let mut scan = snapshot.scan(&family.namespace, &[]).await?;
+  // Exclude recovery evidence from the batch budget. The delete also
+  // checks its own snapshot in case an intent appeared after the scan.
+  let journal_key = discover_leave_intent_in(snapshot.as_ref())
+    .await?
+    .map(|(_, intent)| leave_record_key(intent.former_node()));
+  let mut scan = snapshot.scan(namespace, &[]).await?;
   let mut rows = Vec::new();
   while let Some(entry) = scan.next().await? {
-    if (family.adapter.skip)(entry.key()) || journal_key.as_ref() == Some(entry.key()) {
+    if intent_key_skip(entry.key()) || journal_key.as_ref() == Some(entry.key()) {
       continue;
     }
     let envelope = RowEnvelope::decode(entry.value().as_bytes())?;
-    match row_policy_class(&envelope, declared) {
-      Some(FamilyCleanup::CheckpointCollected) => {}
-      Some(_) => continue,
-      None => {
-        tracing::debug!(
-          namespace = family.namespace.as_str(),
-          "sweep row skipped: unknown cleanup policy vocabulary"
-        );
-        continue;
-      }
-    }
-    let row = (family.adapter.entry)(envelope.payload(), entry.value().digest().clone())?;
-    if row.stamp_millis > watermark {
+    let policy = match envelope.labels().get(&policy_key) {
+      Some(value) => FamilyCleanup::from_label_value(value.as_str()),
+      None => Some(declared),
+    };
+    // Unknown or reassigned classes stay retained.
+    if policy != Some(FamilyCleanup::CheckpointCollected) {
       continue;
     }
-    rows.push(row);
+    let record = LeaveRecord::decode(envelope.payload())?;
+    if record.timestamp_millis() > watermark {
+      continue;
+    }
+    rows.push(CollectibleRow {
+      digest: entry.value().digest().clone(),
+      subject: record.node().clone(),
+      pinned_key: record.public_key().clone(),
+    });
     if rows.len() >= TOMBSTONE_GC_BATCH {
       break;
     }
@@ -336,47 +98,28 @@ async fn collectible_rows(
   Ok(rows)
 }
 
-/// One row's collection transaction: the exact-digest delete of the
-/// terminal record plus, where the family declares it, the retirement of
-/// the subject binding the record pins while that binding still equals
-/// the pinned key and the subject is not permanently pinned. A re-bound
-/// subject (the retained key diverged, so the revival path already ran)
-/// and a permanently pinned subject keep their bindings. A raced write
-/// conflicts the exact-digest expectations and the row stays for the
-/// next pass. The retired binding changes what the trust lane sends, so
-/// the write epoch arms the plane's next rescan exactly like an adoption.
 async fn collect_row(
-  store: &MetadataStore, entropy: &dyn Entropy, family: &WatermarkFamily,
-  retirement: families::FamilyRetirement, probes: &[PinProbe], row: &CollectibleRow,
+  store: &MetadataStore, entropy: &dyn Entropy, namespace: &StoreNamespace, row: &CollectibleRow,
 ) -> Result<bool> {
   let snapshot = store.snapshot().await?;
-  // The intent can appear after the scan without changing the scanned
-  // digest. Recheck under the writer permit at the delete's base revision.
-  let pending_leaver = discover_leave_intent_in(snapshot.as_ref())
+  if discover_leave_intent_in(snapshot.as_ref())
     .await?
-    .is_some_and(|(_, intent)| intent.former_node() == &row.subject);
-  if pending_leaver && family.namespace.as_str() == LEAVE_NAMESPACE {
+    .is_some_and(|(_, intent)| intent.former_node() == &row.subject)
+  {
     return Ok(false);
   }
   let mut operations = vec![StoreOperation::Delete {
-    namespace: family.namespace.clone(),
-    key: row.key.clone(),
+    namespace: namespace.clone(),
+    key: leave_record_key(&row.subject),
     expected: row.digest.clone(),
   }];
-  // Descriptor visibility is independent of trust retention: revocation
-  // can pin a key, and a terminal record can arrive ahead of its binding.
-  // Neither makes the corresponding descriptor an active member again.
-  if !pending_leaver {
-    if let Some(retire) =
-      descriptor_retirement(snapshot.as_ref(), &row.subject, &row.pinned_key).await?
-    {
-      operations.push(retire);
-    }
-    if let Some(retire) =
-      pinned_binding_retirement(retirement, store, snapshot.as_ref(), row, probes).await?
-    {
-      operations.push(retire);
-    }
+  if let Some(retire) =
+    descriptor_retirement(snapshot.as_ref(), &row.subject, &row.pinned_key).await?
+  {
+    operations.push(retire);
+  }
+  if let Some(retire) = pinned_binding_retirement(snapshot.as_ref(), row).await? {
+    operations.push(retire);
   }
   let revision = snapshot.revision().clone();
   drop(snapshot);
@@ -385,40 +128,21 @@ async fn collect_row(
   store.commit_sweep_deletes(transaction).await
 }
 
-/// The declared binding retirement for one collected row: the
-/// exact-digest delete of the subject's retained binding, present only
-/// while that binding still equals the record's pinned key and the
-/// subject carries no live row in a permanently-pinning family. An
-/// undecodable binding fails every authentication read already, so its
-/// retirement is vacuous: the row is collected and the corrupt row is
-/// left to its typed readers. A family that declares
-/// [`FamilyRetirement::KeepPinnedBinding`](families::FamilyRetirement)
-/// never retires through this pass at all.
+/// Retire only the binding named by this leave. A replacement binding is
+/// independent of the record, and corrupt payloads remain for typed readers.
 async fn pinned_binding_retirement(
-  retirement: families::FamilyRetirement, store: &MetadataStore, snapshot: &dyn StoreSnapshot,
-  row: &CollectibleRow, probes: &[PinProbe],
+  snapshot: &dyn StoreSnapshot, row: &CollectibleRow,
 ) -> Result<Option<StoreOperation>> {
-  if retirement == families::FamilyRetirement::KeepPinnedBinding {
-    return Ok(None);
-  }
   let (namespace, key) = records::identity_binding_key(&row.subject)?;
   let Some(binding) = snapshot.get(&namespace, &key).await? else {
     return Ok(None);
   };
-  let decoded = match records::IdentityBinding::decode(&RowEnvelope::open(binding.as_bytes())?) {
-    Ok(decoded) => decoded,
-    Err(_) => {
-      tracing::debug!(
-        subject = %row.subject,
-        "collected row binding retirement skipped: undecodable binding"
-      );
-      return Ok(None);
-    }
-  };
-  if decoded.public_key() != &row.pinned_key {
+  let Ok(decoded) = records::IdentityBinding::decode(&RowEnvelope::open(binding.as_bytes())?)
+  else {
+    tracing::debug!(subject = %row.subject, "leave collection skipped undecodable binding");
     return Ok(None);
-  }
-  if subject_permanently_pinned(store, &row.subject, probes).await? {
+  };
+  if decoded.node() != &row.subject || decoded.public_key() != &row.pinned_key {
     return Ok(None);
   }
   Ok(Some(StoreOperation::Delete {
@@ -428,106 +152,184 @@ async fn pinned_binding_retirement(
   }))
 }
 
-/// Whether `subject` carries a live row in a family the catalog declares
-/// [`FamilyPin::PermanentSubject`](families::FamilyPin): the declared
-/// cross-family rule that keeps a permanently excluded subject's binding
-/// even when a collected tombstone pins it too.
-async fn subject_permanently_pinned(
-  store: &MetadataStore, subject: &NodeId, probes: &[PinProbe],
-) -> Result<bool> {
-  for probe in probes {
-    match probe.subject_key {
-      Some(subject_key) => {
-        if records::key_present(store, &probe.namespace, &subject_key(subject)).await? {
-          return Ok(true);
-        }
-      }
-      // A declared pinning family without a probe fails safe: the
-      // subject counts as pinned, so the engine never retires a binding
-      // the declaration says is permanently retained.
-      // Corrupt pinning rows (present, undecodable) read as present:
-      // the binding stays retained as with any live row, while the
-      // tombstone is still collected. The current declarations only
-      // produce valid rows.
-      None => return Ok(true),
-    }
-  }
-  Ok(false)
-}
-
 #[cfg(test)]
 mod tests {
   use std::sync::Arc;
 
   use super::*;
   use crate::{
-    KeyCreateState, KeyDeleteState, KeyOperationId, PublicKey, StoreExpectation, StoreOperation,
+    ErrorKind, KeyCreateState, KeyDeleteState, KeyOperationId, StoreExpectation, StoreKey,
     StoreValue,
     identity::{
-      cleanup::{
-        CLEANUP_RECORD_DOMAIN, CleanupRecord, is_cleaned, issue_checkpoint, persist_cleanup_record,
+      cleanup::{CleanupCheckpoint, latest_checkpoint_millis, persist_checkpoint},
+      leave::{
+        LEAVE_RECORD_DOMAIN, TerminalInstall, is_left, journal_leave, persist_leave_record,
+        wipe_namespaces,
       },
-      leave::wipe_namespaces,
       lifecycle::{LocalIdentityContext, ensure_self_binding},
       signature::signature_message,
       testing::{
-        ScriptedKeys, SequenceEntropy, fresh_reference, node, open_context, scripted_public_key,
+        CommitFault, FaultingFactory, RETENTION, ScriptedKeys, SequenceEntropy, fresh_reference,
+        inject_enveloped_entry, node, open_context, remove_entry, scripted_public_key,
       },
-      trust::store::adopt_binding,
+      trust::store::{adopt_binding, trusted_binding, trusted_bindings},
     },
     keys::metadata::{KEY_SEED_NAMESPACE, MetadataKeyStore},
     membership::{
       NodeDescriptor,
       store::{read_descriptor, store_descriptor},
     },
-    provider::KeyProvider as _,
-    storage::families::FamilyPin,
+    provider::{KeyProvider as _, StorageFactory},
   };
 
-  fn reference_factory() -> Arc<dyn crate::provider::StorageFactory> {
-    fresh_reference().1
+  async fn open_bound_context(
+    factory: &Arc<dyn StorageFactory>,
+  ) -> (
+    LocalIdentityContext,
+    Arc<ScriptedKeys>,
+    Arc<SequenceEntropy>,
+  ) {
+    let keys = ScriptedKeys::full();
+    let entropy = Arc::new(SequenceEntropy::default());
+    let context = open_context(factory, &keys, &entropy).await.unwrap();
+    ensure_self_binding(&context, entropy.as_ref())
+      .await
+      .unwrap();
+    (context, keys, entropy)
   }
 
-  /// A cleanup tombstone signed by the local identity with an explicit
-  /// (test-chosen) removal stamp, exactly the unit the checkpoint
-  /// watermark judges.
-  async fn stamped_tombstone(
-    context: &LocalIdentityContext, keys: &Arc<ScriptedKeys>, subject: &NodeId,
-    subject_key: &PublicKey, stamp: i64,
-  ) -> CleanupRecord {
+  /// Install a locally signed leave with a deterministic removal stamp.
+  async fn install_leave(
+    context: &LocalIdentityContext, keys: &Arc<ScriptedKeys>, entropy: &dyn Entropy,
+    subject: &NodeId, subject_key: &PublicKey, stamp: i64,
+  ) -> LeaveRecord {
+    adopt_binding(context.store(), entropy, subject, subject_key)
+      .await
+      .unwrap();
     let identity = context.identity();
     let body =
-      CleanupRecord::encode_signed_body(subject, subject_key, identity.node(), stamp).unwrap();
+      LeaveRecord::encode_signed_body(subject, subject_key, identity.node(), stamp).unwrap();
     let signature = keys
       .as_provider()
       .sign(
         identity.handle(),
-        &signature_message(CLEANUP_RECORD_DOMAIN, &body),
+        &signature_message(LEAVE_RECORD_DOMAIN, &body),
       )
       .await
       .unwrap();
-    CleanupRecord::new(
+    let record = LeaveRecord::new(
       subject.clone(),
       subject_key.clone(),
       identity.node().clone(),
       stamp,
       signature,
-    )
+    );
+    assert_eq!(
+      persist_leave_record(context.store(), entropy, &record)
+        .await
+        .unwrap(),
+      TerminalInstall::Installed
+    );
+    record
   }
 
-  /// Encodes one row envelope by hand carrying the given cleanup-policy
-  /// label value: the stored shape a foreign or future binary persists.
-  /// The local seal validates the vocabulary, so an unknown or
-  /// class-changing value can only ever arrive in stored bytes, exactly
-  /// the convergence surface these scenarios exercise.
-  fn foreign_policy_row(
-    namespace: &crate::StoreNamespace, key: &StoreKey, revision: &crate::StoreRevision,
-    payload: &[u8], policy: &str,
-  ) -> StoreValue {
+  #[test]
+  fn only_leave_records_are_checkpoint_collected() {
+    let collected: Vec<_> = families::families()
+      .filter(|family| family.policy().cleanup() == FamilyCleanup::CheckpointCollected)
+      .map(|family| family.namespace_tag())
+      .collect();
+    assert_eq!(collected, [LEAVE_NAMESPACE]);
+  }
+
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn checkpoint_forgets_covered_leave_atomically_and_allows_reauthorization() {
+    use crate::identity::{
+      credential::GenerationId,
+      merge::{MergeId, MergeProposal, commit_merge},
+    };
+
+    let (_, factory) = fresh_reference();
+    let (context, keys, entropy) = open_bound_context(&factory).await;
+    let store = context.store();
+    let entropy = entropy.as_ref();
+    let subject = node(7_800);
+    let old = scripted_public_key(78);
+    let covered = install_leave(&context, &keys, entropy, &subject, &old, 1_000).await;
+    let newer = node(7_801);
+    let newer_key = scripted_public_key(80);
+    install_leave(&context, &keys, entropy, &newer, &newer_key, 1_001).await;
+    persist_checkpoint(
+      store,
+      entropy,
+      &CleanupCheckpoint::new(1_000, context.identity().node().clone()),
+    )
+    .await
+    .unwrap();
+    let watermark = latest_checkpoint_millis(store).await.unwrap().unwrap();
+    assert_eq!(
+      trusted_binding(store, &subject).await.unwrap_err().kind(),
+      ErrorKind::NotTrusted
+    );
+    // Admission may observe either side of the commit, never the old key
+    // with its leave already deleted.
+    let (collected, ()) = tokio::join!(
+      collect_checkpoint_watermark(store, entropy, watermark),
+      async {
+        for _ in 0..16 {
+          assert!(matches!(
+            trusted_binding(store, &subject).await.unwrap_err().kind(),
+            ErrorKind::NotTrusted | ErrorKind::NotFound
+          ));
+          tokio::task::yield_now().await;
+        }
+      }
+    );
+    assert_eq!(collected.unwrap(), 1);
+    assert!(!is_left(store, &subject).await.unwrap());
+    assert_eq!(
+      trusted_binding(store, &subject).await.unwrap_err().kind(),
+      ErrorKind::NotFound
+    );
+    assert!(is_left(store, &newer).await.unwrap());
+    assert_eq!(
+      trusted_bindings(store).await.unwrap().get(&newer),
+      Some(&newer_key)
+    );
+
+    // A fresh grant may authorize even the same key. Replaying the old
+    // removal must not turn this new admission back into a departure.
+    let rebind = MergeProposal::new(
+      subject.clone(),
+      old.clone(),
+      GenerationId::generate(entropy).unwrap(),
+      MergeId::generate(entropy).unwrap(),
+    );
+    commit_merge(&context, &keys.as_provider(), entropy, &rebind)
+      .await
+      .unwrap();
+    assert_eq!(
+      persist_leave_record(store, entropy, &covered)
+        .await
+        .unwrap(),
+      TerminalInstall::Collected
+    );
+    assert!(!is_left(store, &subject).await.unwrap());
+    assert_eq!(trusted_binding(store, &subject).await.unwrap(), old);
+  }
+
+  /// Emulate a foreign binary's label: local sealing refuses unknown values.
+  async fn relabel_leave(
+    store: &MetadataStore, entropy: &dyn Entropy, record: &LeaveRecord, policy: &str,
+  ) {
+    let namespace = families::namespace(LEAVE_NAMESPACE).unwrap();
+    let key = leave_record_key(record.node());
+    let snapshot = store.snapshot().await.unwrap();
+    let existing = snapshot.get(&namespace, &key).await.unwrap().unwrap();
     let mut encoder = minicbor::Encoder::new(Vec::new());
     encoder.array(7).unwrap();
     encoder
-      .str("radiata.woooo.tech/schemas/v1/row-envelope")
+      .str(crate::storage::row::ROW_ENVELOPE_SCHEMA)
       .unwrap();
     encoder.u16(1).unwrap();
     encoder.str(namespace.as_str()).unwrap();
@@ -536,37 +338,17 @@ mod tests {
     encoder.array(2).unwrap();
     encoder.str(families::CLEANUP_POLICY_LABEL_KEY).unwrap();
     encoder.str(policy).unwrap();
-    encoder.bytes(revision.as_bytes()).unwrap();
-    encoder.bytes(payload).unwrap();
-    StoreValue::new(Arc::from(encoder.into_writer().as_slice()))
-  }
-
-  /// Relabels the stored cleanup tombstone row through a core-verb
-  /// transaction (the write path a future encapsulated policy mutation
-  /// uses) with the given policy label value.
-  async fn relabel_tombstone_row(
-    store: &MetadataStore, entropy: &dyn Entropy, record: &CleanupRecord, policy: &str,
-  ) {
-    let namespace = families::namespace(CLEANUP_NAMESPACE).unwrap();
-    let key = crate::identity::cleanup::cleanup_key(record.subject());
-    let snapshot = store.snapshot().await.unwrap();
-    let existing = snapshot.get(&namespace, &key).await.unwrap().unwrap();
-    let value = foreign_policy_row(
-      &namespace,
-      &key,
-      snapshot.revision(),
-      record.encode().unwrap().as_slice(),
-      policy,
-    );
+    encoder.bytes(snapshot.revision().as_bytes()).unwrap();
+    encoder.bytes(&record.encode().unwrap()).unwrap();
     let transaction = store
       .prepare_core_verb_transaction(
-        crate::TransactionId::generate(entropy).unwrap(),
+        TransactionId::generate(entropy).unwrap(),
         snapshot.revision().clone(),
         vec![StoreOperation::Put {
           namespace,
           key,
           expected: StoreExpectation::Exact(existing.digest().clone()),
-          value,
+          value: StoreValue::new(Arc::from(encoder.into_writer().as_slice())),
         }],
       )
       .unwrap();
@@ -576,229 +358,102 @@ mod tests {
     ));
   }
 
-  /// The sweep tables cover exactly the declared families: every family
-  /// the catalog declares checkpoint-collected has an adapter (so a
-  /// newly declared family cannot silently drop out of the pass), every
-  /// permanent-pinning family has a live probe, and no family declared
-  /// otherwise appears in either table.
-  #[test]
-  fn the_sweep_tables_cover_exactly_the_declared_families() {
-    for family in families::metadata_families() {
-      let tag = family.namespace_tag();
-      let adapter = ADAPTERS.iter().any(|(table_tag, _)| *table_tag == tag);
-      assert_eq!(
-        adapter,
-        family.policy().cleanup() == FamilyCleanup::CheckpointCollected,
-        "adapter table mismatch for {tag}"
-      );
-      let probe = PIN_PROBES
-        .iter()
-        .find(|(table_tag, _)| *table_tag == tag)
-        .map(|(_, probe)| probe.is_some());
-      let expected = (family.policy().pin() == FamilyPin::PermanentSubject).then_some(true);
-      assert_eq!(probe, expected, "probe table mismatch for {tag}");
-    }
-  }
-
-  /// Tombstone scenario, the declared cross-family policy: a revoked
-  /// subject whose cleanup tombstone is collected keeps its binding (the
-  /// permanent exclusion is the revocation family's declared pin,
-  /// consumed by the engine's retirement probe), while a plain collected
-  /// subject's binding retires in the same transaction.
-  #[tokio::test]
-  async fn a_revoked_subjects_binding_is_retained_by_declared_policy() {
-    use crate::identity::revocation::{
-      REVOCATION_RECORD_DOMAIN, RevocationRecord, persist_revocation_record,
-    };
-
-    let factory = reference_factory();
-    let keys = ScriptedKeys::full();
-    let entropy = Arc::new(SequenceEntropy::default());
-    let context = open_context(&factory, &keys, &entropy).await.unwrap();
-    ensure_self_binding(&context, entropy.as_ref())
-      .await
-      .unwrap();
-    let store = context.store();
-
-    let revoked = node(9_400);
-    let revoked_key = scripted_public_key(9_401);
-    let collected_subject = node(9_410);
-    let collected_key = scripted_public_key(9_411);
-    for (subject, key) in [
-      (&revoked, &revoked_key),
-      (&collected_subject, &collected_key),
-    ] {
-      adopt_binding(store, entropy.as_ref(), subject, key)
-        .await
-        .unwrap();
-    }
-    let body =
-      RevocationRecord::encode_signed_body(&revoked, &revoked_key, context.identity().node())
-        .unwrap();
-    let signature = keys
-      .as_provider()
-      .sign(
-        context.identity().handle(),
-        &signature_message(REVOCATION_RECORD_DOMAIN, &body),
-      )
-      .await
-      .unwrap();
-    persist_revocation_record(
-      store,
-      entropy.as_ref(),
-      &RevocationRecord::new(
-        revoked.clone(),
-        revoked_key.clone(),
-        context.identity().node().clone(),
-        signature,
-      ),
-    )
-    .await
-    .unwrap();
-    for (subject, key) in [
-      (&revoked, &revoked_key),
-      (&collected_subject, &collected_key),
-    ] {
-      let tombstone = stamped_tombstone(&context, &keys, subject, key, 1_000).await;
-      persist_cleanup_record(store, entropy.as_ref(), &tombstone)
-        .await
-        .unwrap();
-    }
-    issue_checkpoint(&context, entropy.as_ref()).await.unwrap();
-
-    let collected = collect_checkpoint_watermark(store, entropy.as_ref(), 5_000)
-      .await
-      .unwrap();
-    assert_eq!(collected, 2);
-    // The collected subject's binding is retired with its tombstone; the
-    // revoked subject's binding stays: permanent exclusion outranks
-    // collection, declared on the revocation family's catalog row.
-    let bindings = crate::identity::trust::store::trusted_bindings(store)
-      .await
-      .unwrap();
-    assert!(!bindings.contains_key(&collected_subject));
-    assert_eq!(bindings.get(&revoked), Some(&revoked_key));
-  }
-
-  /// Tombstone scenario, the row-level policy carrier: a tombstone row
-  /// whose policy label names a value this binary does not know is never
-  /// swept (bounded-degrading, fail-closed on the retention side), and a
-  /// row relabeled into another declared class leaves the
-  /// checkpoint-watermark pass alone, while the watermark still collects
-  /// a default-labeled tombstone next to them.
   #[tokio::test]
   async fn unknown_or_relabeled_policy_rows_are_never_swept() {
-    let factory = reference_factory();
-    let keys = ScriptedKeys::full();
-    let entropy = Arc::new(SequenceEntropy::default());
-    let context = open_context(&factory, &keys, &entropy).await.unwrap();
-    ensure_self_binding(&context, entropy.as_ref())
-      .await
-      .unwrap();
+    let (_, factory) = fresh_reference();
+    let (context, keys, entropy) = open_bound_context(&factory).await;
     let store = context.store();
-
-    let unknown = node(9_500);
-    let unknown_key = scripted_public_key(9_501);
-    let relabeled = node(9_510);
-    let relabeled_key = scripted_public_key(9_511);
-    let collected = node(9_520);
-    let collected_key = scripted_public_key(9_521);
-    for (subject, key) in [
-      (&unknown, &unknown_key),
-      (&relabeled, &relabeled_key),
-      (&collected, &collected_key),
+    let entropy = entropy.as_ref();
+    for (subject, policy) in [
+      (node(9_500), "future-class"),
+      (node(9_510), "storage-internal"),
     ] {
-      adopt_binding(store, entropy.as_ref(), subject, key)
-        .await
-        .unwrap();
+      let record = install_leave(
+        &context,
+        &keys,
+        entropy,
+        &subject,
+        &scripted_public_key(9_501),
+        1_000,
+      )
+      .await;
+      relabel_leave(store, entropy, &record, policy).await;
     }
-    let unknown_tombstone = stamped_tombstone(&context, &keys, &unknown, &unknown_key, 1_000).await;
-    persist_cleanup_record(store, entropy.as_ref(), &unknown_tombstone)
-      .await
-      .unwrap();
-    let relabeled_tombstone =
-      stamped_tombstone(&context, &keys, &relabeled, &relabeled_key, 1_000).await;
-    persist_cleanup_record(store, entropy.as_ref(), &relabeled_tombstone)
-      .await
-      .unwrap();
-    let collected_tombstone =
-      stamped_tombstone(&context, &keys, &collected, &collected_key, 1_000).await;
-    persist_cleanup_record(store, entropy.as_ref(), &collected_tombstone)
-      .await
-      .unwrap();
-    relabel_tombstone_row(store, entropy.as_ref(), &unknown_tombstone, "future-class").await;
-    relabel_tombstone_row(
-      store,
-      entropy.as_ref(),
-      &relabeled_tombstone,
-      "storage-internal",
+    let collected = node(9_520);
+    install_leave(
+      &context,
+      &keys,
+      entropy,
+      &collected,
+      &scripted_public_key(9_521),
+      1_000,
     )
     .await;
-
-    // The default-labeled tombstone is collected; the unknown-vocabulary
-    // and relabeled rows are retained, however stale their stamps.
-    let collected_count = collect_checkpoint_watermark(store, entropy.as_ref(), 5_000)
-      .await
-      .unwrap();
-    assert_eq!(collected_count, 1);
-    assert!(
-      is_cleaned(store, &unknown).await.unwrap(),
-      "the unknown-vocabulary row stays"
+    assert_eq!(
+      collect_checkpoint_watermark(store, entropy, 5_000)
+        .await
+        .unwrap(),
+      1
     );
-    assert!(
-      is_cleaned(store, &relabeled).await.unwrap(),
-      "the relabeled row stays"
-    );
-    assert!(
-      !is_cleaned(store, &collected).await.unwrap(),
-      "the declared row is collected"
-    );
+    assert!(is_left(store, &node(9_500)).await.unwrap());
+    assert!(is_left(store, &node(9_510)).await.unwrap());
+    assert!(!is_left(store, &collected).await.unwrap());
   }
 
   #[tokio::test]
-  async fn checkpoint_matches_descriptor_owner_even_without_a_binding() {
-    let factory = reference_factory();
-    let keys = ScriptedKeys::full();
-    let entropy = Arc::new(SequenceEntropy::default());
-    let context = open_context(&factory, &keys, &entropy).await.unwrap();
+  async fn checkpoint_matches_descriptor_and_binding_owners_independently() {
+    let (reference, factory) = fresh_reference();
+    let (context, keys, entropy) = open_bound_context(&factory).await;
     let entropy = entropy.as_ref();
-    ensure_self_binding(&context, entropy).await.unwrap();
     let store = context.store();
     let old = scripted_public_key(501);
-    for (subject, owner) in [
-      (node(11), old.clone()),
-      (node(12), scripted_public_key(502)),
+    let replacement = scripted_public_key(502);
+    for (subject, owner, binding) in [
+      (node(11), &old, None),
+      (node(12), &replacement, Some(&old)),
+      (node(13), &old, Some(&replacement)),
     ] {
       let descriptor = NodeDescriptor::new(subject.clone(), owner.clone(), vec![], 1, 1);
       store_descriptor(store, entropy, &descriptor).await.unwrap();
-      let terminal = stamped_tombstone(&context, &keys, &subject, &old, 1000).await;
-      persist_cleanup_record(store, entropy, &terminal)
+      install_leave(&context, &keys, entropy, &subject, &old, 1_000).await;
+      // Model a binding that disappeared or changed before collection.
+      let (namespace, key) = records::identity_binding_key(&subject).unwrap();
+      match binding {
+        Some(current) if current != &old => inject_enveloped_entry(
+          &reference,
+          &namespace,
+          &key,
+          records::IdentityBinding::new(subject.clone(), current.clone())
+            .encode()
+            .unwrap(),
+        ),
+        None => remove_entry(&reference, &namespace, &key),
+        Some(_) => {}
+      }
+      let mut changed = None;
+      let collected =
+        collect_checkpoint_watermark_with_retirements(store, entropy, 1_000, |node| {
+          assert!(changed.replace(node).is_none());
+        })
         .await
         .unwrap();
-      assert!(is_cleaned(store, &subject).await.unwrap());
-      let mut changed = None;
-      let collected = collect_checkpoint_watermark_with_retirements(store, entropy, 1000, |node| {
-        assert!(changed.replace(node).is_none());
-      })
-      .await
-      .unwrap();
       assert_eq!(collected, 1);
-      assert!(!is_cleaned(store, &subject).await.unwrap());
-      // Even a surviving replacement loses the node-wide Cleaned status.
+      assert!(!is_left(store, &subject).await.unwrap());
       assert_eq!(changed.as_ref(), Some(&subject));
       assert_eq!(
         read_descriptor(store, &subject).await.unwrap(),
-        (owner != old).then_some(descriptor)
+        (owner != &old).then_some(descriptor)
+      );
+      assert_eq!(
+        trusted_bindings(store).await.unwrap().get(&subject),
+        binding.filter(|key| *key != &old)
       );
     }
   }
 
   #[tokio::test]
   async fn collect_checkpoint_watermark_distinguishes_unknown_from_rejection() {
-    use crate::{
-      ErrorKind, ReconcileOutcome,
-      identity::testing::{CommitFault, FaultingFactory, RETENTION},
-    };
+    use crate::ReconcileOutcome;
 
     for fault in [
       CommitFault::PureConflict,
@@ -807,24 +462,15 @@ mod tests {
       CommitFault::UnknownNotApplied,
     ] {
       let (reference, factory) = fresh_reference();
-      let keys = ScriptedKeys::full();
-      let entropy = Arc::new(SequenceEntropy::default());
-      let context = open_context(&factory, &keys, &entropy).await.unwrap();
+      let (context, keys, entropy) = open_bound_context(&factory).await;
       let entropy = entropy.as_ref();
-      ensure_self_binding(&context, entropy).await.unwrap();
       let subject = node(9_540);
       let key = scripted_public_key(9_541);
       let descriptor = NodeDescriptor::new(subject.clone(), key.clone(), vec![], 1, 1);
       store_descriptor(context.store(), entropy, &descriptor)
         .await
         .unwrap();
-      adopt_binding(context.store(), entropy, &subject, &key)
-        .await
-        .unwrap();
-      let tombstone = stamped_tombstone(&context, &keys, &subject, &key, 1_000).await;
-      persist_cleanup_record(context.store(), entropy, &tombstone)
-        .await
-        .unwrap();
+      install_leave(&context, &keys, entropy, &subject, &key, 1_000).await;
       drop(context);
 
       let faults = FaultingFactory::new(&reference, vec![fault]);
@@ -845,13 +491,13 @@ mod tests {
         assert_eq!(result.unwrap_err().kind(), ErrorKind::CommitUnknown);
         let outcome = store.reconcile().await.unwrap();
         let changes = store.dirty_namespaces_since(epoch);
-        let bindings = families::namespace(records::IDENTITY_BINDING_NAMESPACE).unwrap();
-        assert!(changes.namespaces.contains(&bindings));
-        assert!(
-          changes
-            .namespaces
-            .contains(&crate::membership::descriptor_namespace().unwrap())
-        );
+        for namespace in [
+          families::namespace(LEAVE_NAMESPACE).unwrap(),
+          families::namespace(records::IDENTITY_BINDING_NAMESPACE).unwrap(),
+          crate::membership::descriptor_namespace().unwrap(),
+        ] {
+          assert!(changes.namespaces.contains(&namespace));
+        }
         assert!(!changes.untracked);
         if applied {
           assert!(matches!(outcome, ReconcileOutcome::Committed(_)));
@@ -859,14 +505,12 @@ mod tests {
           assert_eq!(outcome, ReconcileOutcome::Aborted);
         }
       }
-      assert_eq!(is_cleaned(&store, &subject).await.unwrap(), !applied);
+      assert_eq!(is_left(&store, &subject).await.unwrap(), !applied);
       assert_eq!(
         read_descriptor(&store, &subject).await.unwrap(),
         (!applied).then_some(descriptor)
       );
-      let bindings = crate::identity::trust::store::trusted_bindings(&store)
-        .await
-        .unwrap();
+      let bindings = trusted_bindings(&store).await.unwrap();
       assert_eq!(bindings.get(&subject), (!applied).then_some(&key));
       let collected = collect_checkpoint_watermark(&store, entropy, 5_000)
         .await
@@ -878,24 +522,16 @@ mod tests {
 
   #[tokio::test]
   async fn collect_checkpoint_watermark_reports_retirement_before_a_later_error() {
-    use crate::identity::testing::{CommitFault, FaultingFactory, RETENTION};
-
     let (reference, factory) = fresh_reference();
-    let keys = ScriptedKeys::full();
-    let entropy = Arc::new(SequenceEntropy::default());
-    let context = open_context(&factory, &keys, &entropy).await.unwrap();
+    let (context, keys, entropy) = open_bound_context(&factory).await;
     let entropy = entropy.as_ref();
-    ensure_self_binding(&context, entropy).await.unwrap();
     for subject in [node(11), node(12)] {
       let key = scripted_public_key(501);
       let descriptor = NodeDescriptor::new(subject.clone(), key.clone(), vec![], 1, 1);
       store_descriptor(context.store(), entropy, &descriptor)
         .await
         .unwrap();
-      let record = stamped_tombstone(&context, &keys, &subject, &key, 1_000).await;
-      persist_cleanup_record(context.store(), entropy, &record)
-        .await
-        .unwrap();
+      install_leave(&context, &keys, entropy, &subject, &key, 1_000).await;
     }
     drop(context);
 
@@ -911,7 +547,7 @@ mod tests {
       retired.push(node);
     })
     .await;
-    assert_eq!(result.unwrap_err().kind(), crate::ErrorKind::CommitUnknown);
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::CommitUnknown);
     assert_eq!(retired.len(), 1);
     store.reconcile().await.unwrap();
     for subject in [node(11), node(12)] {
@@ -921,128 +557,78 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn pending_leave_after_scan_pins_the_binding_but_not_the_cleanup_record() {
-    let factory = reference_factory();
-    let keys = ScriptedKeys::full();
-    let entropy = Arc::new(SequenceEntropy::default());
-    let context = open_context(&factory, &keys, &entropy).await.unwrap();
+  async fn pending_leave_after_scan_protects_the_journal_and_binding() {
+    let (_, factory) = fresh_reference();
+    let (context, keys, entropy) = open_bound_context(&factory).await;
     let entropy = entropy.as_ref();
-    ensure_self_binding(&context, entropy).await.unwrap();
     let store = context.store();
     let subject = context.identity().node();
     let key = context.identity().public_key();
     let descriptor = NodeDescriptor::new(subject.clone(), key.clone(), vec![], 1, 1);
     store_descriptor(store, entropy, &descriptor).await.unwrap();
-    let tombstone = stamped_tombstone(&context, &keys, subject, key, 1_000).await;
-    persist_cleanup_record(store, entropy, &tombstone)
-      .await
-      .unwrap();
-    let family = watermark_families()
-      .unwrap()
-      .into_iter()
-      .find(|family| family.namespace.as_str() == CLEANUP_NAMESPACE)
-      .unwrap();
-    let policy = families::family_policy(&family.namespace).unwrap();
-    let rows = collectible_rows(store, &family, policy.cleanup(), 1_000)
-      .await
-      .unwrap();
+    install_leave(&context, &keys, entropy, subject, key, 1_000).await;
+    let namespace = families::namespace(LEAVE_NAMESPACE).unwrap();
+    let rows = collectible_rows(store, &namespace, 1_000).await.unwrap();
     assert_eq!(rows.len(), 1);
 
     // The intent arrives between the scan and the delete's writer permit.
-    crate::identity::leave::journal_leave(&context, &keys.as_provider(), entropy)
+    journal_leave(&context, &keys.as_provider(), entropy)
       .await
       .unwrap();
-    let probes = pin_probes().unwrap();
     let _permit = store.write_permit().await.unwrap();
     assert!(
-      collect_row(
-        store,
-        entropy,
-        &family,
-        policy.retirement(),
-        &probes,
-        &rows[0]
-      )
-      .await
-      .unwrap()
+      !collect_row(store, entropy, &namespace, &rows[0])
+        .await
+        .unwrap()
     );
-    assert!(!is_cleaned(store, subject).await.unwrap());
+    assert!(is_left(store, subject).await.unwrap());
     assert_eq!(
       read_descriptor(store, subject).await.unwrap(),
       Some(descriptor)
     );
-    let bindings = crate::identity::trust::store::trusted_bindings(store)
-      .await
-      .unwrap();
-    assert_eq!(bindings.get(subject), Some(key));
+    assert_eq!(
+      trusted_bindings(store).await.unwrap().get(subject),
+      Some(key)
+    );
   }
 
   #[tokio::test]
-  async fn relabel_after_scan_preserves_the_tombstone_and_its_binding() {
-    let factory = reference_factory();
-    let keys = ScriptedKeys::full();
-    let entropy = Arc::new(SequenceEntropy::default());
-    let context = open_context(&factory, &keys, &entropy).await.unwrap();
+  async fn relabel_after_scan_preserves_the_leave_and_its_binding() {
+    let (_, factory) = fresh_reference();
+    let (context, keys, entropy) = open_bound_context(&factory).await;
     let entropy = entropy.as_ref();
-    ensure_self_binding(&context, entropy).await.unwrap();
     let store = context.store();
     let subject = node(9_530);
     let key = scripted_public_key(9_531);
-    adopt_binding(store, entropy, &subject, &key).await.unwrap();
     let descriptor = NodeDescriptor::new(subject.clone(), key.clone(), vec![], 1, 1);
     store_descriptor(store, entropy, &descriptor).await.unwrap();
-    let tombstone = stamped_tombstone(&context, &keys, &subject, &key, 1_000).await;
-    persist_cleanup_record(store, entropy, &tombstone)
-      .await
-      .unwrap();
-
-    let family = watermark_families()
-      .unwrap()
-      .into_iter()
-      .find(|family| family.namespace.as_str() == CLEANUP_NAMESPACE)
-      .unwrap();
-    let policy = families::family_policy(&family.namespace).unwrap();
-    let rows = collectible_rows(store, &family, policy.cleanup(), 5_000)
-      .await
-      .unwrap();
+    let record = install_leave(&context, &keys, entropy, &subject, &key, 1_000).await;
+    let namespace = families::namespace(LEAVE_NAMESPACE).unwrap();
+    let rows = collectible_rows(store, &namespace, 5_000).await.unwrap();
     assert_eq!(rows.len(), 1);
-    // Only the envelope changes between the scan and the writer permit.
-    relabel_tombstone_row(store, entropy, &tombstone, "storage-internal").await;
-    let probes = pin_probes().unwrap();
+    relabel_leave(store, entropy, &record, "storage-internal").await;
     let _permit = store.write_permit().await.unwrap();
-    let collected = collect_row(
-      store,
-      entropy,
-      &family,
-      policy.retirement(),
-      &probes,
-      &rows[0],
-    )
-    .await
-    .unwrap();
-    assert!(!collected);
-    assert!(is_cleaned(store, &subject).await.unwrap());
+    assert!(
+      !collect_row(store, entropy, &namespace, &rows[0])
+        .await
+        .unwrap()
+    );
+    assert!(is_left(store, &subject).await.unwrap());
     assert_eq!(
       read_descriptor(store, &subject).await.unwrap(),
       Some(descriptor)
     );
-    let bindings = crate::identity::trust::store::trusted_bindings(store)
-      .await
-      .unwrap();
-    assert_eq!(bindings.get(&subject), Some(&key));
+    assert_eq!(
+      trusted_bindings(store).await.unwrap().get(&subject),
+      Some(&key)
+    );
   }
 
-  /// Tombstone scenario, the provider-only class: the checkpoint sweep
-  /// and the leave wipe never touch the key-seed family: the seed rows
-  /// leave only through the provider's own deletion flow.
   #[tokio::test]
   async fn provider_seed_rows_are_swept_only_by_the_provider_flow() {
     use crate::StoreRequirements;
 
-    let factory = reference_factory();
-    // The provider's seed row, written through its own flow before any
-    // identity context opens the same store (the reference factory
-    // admits one open at a time).
+    let (_, factory) = fresh_reference();
     let operation = KeyOperationId::parse("keyop-000000000000000000001").unwrap();
     let handle = {
       let storage: Arc<dyn crate::provider::Storage> = factory
@@ -1061,49 +647,40 @@ mod tests {
       }
     };
 
-    // The identity sweep runs over the same store: the pass collects
-    // the cleanup tombstone and never touches the seed row, and the
-    // leave wipe scope never names the seed family.
-    let keys = ScriptedKeys::full();
-    let entropy = Arc::new(SequenceEntropy::default());
     {
-      let context = open_context(&factory, &keys, &entropy).await.unwrap();
-      ensure_self_binding(&context, entropy.as_ref())
-        .await
-        .unwrap();
+      let (context, keys, entropy) = open_bound_context(&factory).await;
       let store = context.store();
-      let subject = node(9_600);
-      let subject_key = scripted_public_key(9_601);
-      adopt_binding(store, entropy.as_ref(), &subject, &subject_key)
-        .await
-        .unwrap();
-      let tombstone = stamped_tombstone(&context, &keys, &subject, &subject_key, 1_000).await;
-      persist_cleanup_record(store, entropy.as_ref(), &tombstone)
-        .await
-        .unwrap();
-      issue_checkpoint(&context, entropy.as_ref()).await.unwrap();
-      let collected = collect_checkpoint_watermark(store, entropy.as_ref(), 5_000)
-        .await
-        .unwrap();
-      assert_eq!(collected, 1);
-
-      let seed_namespace = families::namespace(KEY_SEED_NAMESPACE).unwrap();
-      let seed_key = crate::StoreKey::new(handle.expose_provider_handle().into());
-      assert!(
-        crate::identity::records::key_present(store, &seed_namespace, &seed_key)
+      let entropy = entropy.as_ref();
+      install_leave(
+        &context,
+        &keys,
+        entropy,
+        &node(9_600),
+        &scripted_public_key(9_601),
+        1_000,
+      )
+      .await;
+      assert_eq!(
+        collect_checkpoint_watermark(store, entropy, 5_000)
           .await
           .unwrap(),
-        "the checkpoint sweep never touches the provider's seed rows"
+        1
       );
+      let seed_namespace = families::namespace(KEY_SEED_NAMESPACE).unwrap();
+      let seed_key = StoreKey::new(handle.expose_provider_handle().into());
       assert!(
-        !wipe_namespaces().contains(&KEY_SEED_NAMESPACE),
-        "the leave wipe scope never includes the provider's seed family"
+        store
+          .snapshot()
+          .await
+          .unwrap()
+          .get(&seed_namespace, &seed_key)
+          .await
+          .unwrap()
+          .is_some()
       );
+      assert!(!wipe_namespaces().contains(&KEY_SEED_NAMESPACE));
     }
 
-    // The provider's own deletion flow is the only path that removes it:
-    // the row is still durably present, the delete removes it, and the
-    // durable evidence reads absent afterwards.
     let storage: Arc<dyn crate::provider::Storage> = factory
       .open(StoreRequirements::metadata())
       .await

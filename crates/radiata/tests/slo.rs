@@ -25,21 +25,18 @@
 //!   harness configures both explicitly, so the documented bound is derived
 //!   from the same values the nodes run.
 //!
-//! ## SLO 1 - revocation propagation
+//! ## SLO 1 - removal propagation
 //!
-//! **Measured**: from the instant the issuer's `revoke` commit resolves
-//! until *every live node* observes the revocation: the issuer holds no
-//! session to the subject, every live node reports the subject's binding
-//! as `TrustStatus::Revoked`, and every live node refuses a dial to it
-//! with `ErrorKind::Revoked`. The revoked subject is not a live node: the
-//! revoke closes its sessions and leaves it unauthorized in the cluster,
-//! so it never learns the tombstone (by design).
+//! **Measured**: from the instant the issuer's `remove` commit resolves
+//! until every remaining member reports the subject as `MemberStatus::Left`
+//! and holds no session to it. Each must refuse a dial to the subject with
+//! `ErrorKind::NotTrusted`. The subject itself is not an observer.
 //!
 //! **Bound**: [`CONVERGENCE_BOUND`] = `DETECTION_CADENCE_TICKS x
 //! SYNC_TICK + SEND_ACK_WAIT` (37 s at this harness's 1 s tick).
 //!
-//! **Why the bound is defensible**: the revocation tombstone is one row
-//! in the revocation lane. Its commit notes the store namespace, so the
+//! **Why the bound is defensible**: the Leave record is one row
+//! in the Leave lane. Its commit notes the store namespace, so the
 //! next sync tick rescans only that lane and leaves each peer one
 //! coalesced HINT carrying the row on the eager-delta piggyback; a peer
 //! that applies it is done in one tick plus one round trip. If the HINT
@@ -89,8 +86,8 @@ use std::{
 };
 
 use radiata::{
-  Endpoint, ErrorKind, NodeBuilder, NodeConfig, NodeHandle, NodeId, PageSpec, ResourceLabels,
-  ResourceName, ResourceUri, ResourceWrite, TrustStatus, extension::KeyProvider,
+  Endpoint, ErrorKind, MemberStatus, NodeBuilder, NodeConfig, NodeHandle, NodeId, PageSpec,
+  ResourceLabels, ResourceName, ResourceUri, ResourceWrite, extension::KeyProvider,
 };
 
 mod common;
@@ -299,18 +296,14 @@ async fn await_catalog_within(
   }
 }
 
-/// The subject's trust status as `observer` sees it (`None` until the
-/// binding converges).
-async fn trust_status(observer: &NodeHandle, subject: &NodeId) -> Option<TrustStatus> {
+async fn removal_observed(observer: &NodeHandle, subject: &NodeId) -> bool {
   observer
-    .trust()
-    .list(PageSpec::first(PAGE_LIMIT).unwrap())
+    .members()
+    .get(subject.clone())
     .await
     .unwrap()
-    .items()
-    .iter()
-    .find(|view| view.node_id() == subject)
-    .map(|view| view.status())
+    .is_some_and(|view| view.status() == MemberStatus::Left)
+    && !has_session(observer, subject).await
 }
 
 /// Polls (nudging one deterministic anti-entropy round per pass) until
@@ -333,28 +326,6 @@ async fn await_trust_count(observer: &NodeHandle, expected: usize, what: &str) {
       page.items().len()
     );
     observer.sync().await.unwrap();
-    tokio::time::sleep(POLL).await;
-  }
-}
-
-/// The subject's trusted public key as `issuer` observes it: the exact
-/// binding a revoke commits against.
-async fn trusted_key(issuer: &NodeHandle, subject: &NodeId) -> radiata::PublicKey {
-  let deadline = Instant::now() + SETUP_TIMEOUT;
-  loop {
-    let page = issuer
-      .trust()
-      .list(PageSpec::first(PAGE_LIMIT).unwrap())
-      .await
-      .unwrap();
-    if let Some(view) = page.items().iter().find(|view| view.node_id() == subject) {
-      return view.public_key().clone();
-    }
-    assert!(
-      Instant::now() < deadline,
-      "{subject} must become trusted before the stratum starts"
-    );
-    issuer.sync().await.unwrap();
     tokio::time::sleep(POLL).await;
   }
 }
@@ -386,12 +357,11 @@ async fn await_no_session(node: &NodeHandle, peer: &NodeId) {
   }
 }
 
-/// SLO 1: a revoke commits on the issuer and every live node observes the
-/// revocation inside one quiet detection cadence plus one payload
-/// admission.
+/// SLO 1: all remaining members observe the Leave within one quiet
+/// detection cadence plus one payload admission.
 #[ignore = "explicit SLO harness: cargo test --release --test slo -- --ignored --nocapture"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn revocation_propagates_to_every_live_node_within_the_detection_cadence() {
+async fn removal_propagates_to_every_remaining_member_within_the_detection_cadence() {
   init_tracing();
   let (hub, member_a, member_b) = cluster().await;
 
@@ -404,43 +374,39 @@ async fn revocation_propagates_to_every_live_node_within_the_detection_cadence()
   ] {
     await_trust_count(&node.handle, 3, what).await;
   }
-  let subject_key = trusted_key(&hub.handle, &member_b.id).await;
+  for node in [&hub, &member_a] {
+    common::wait_member_status(&node.handle, &member_b.id, MemberStatus::Active).await;
+  }
 
-  // The measured disturbance: the issuer's exact-binding revoke.
-  let outcome = hub
+  hub
     .handle
-    .revoke(member_b.id.clone(), subject_key)
+    .remove(member_b.id.clone())
     .await
     .unwrap()
     .wait()
     .await
     .unwrap();
-  assert!(!outcome.was_already_revoked(), "the revoke must be new");
   let started = Instant::now();
 
   // The observation poll reads local state only: the poll issues no
   // `sync()` nudge, so the sample measures the production cadence.
   let deadline = started + CONVERGENCE_BOUND;
   loop {
-    let hub_revoked = trust_status(&hub.handle, &member_b.id).await == Some(TrustStatus::Revoked);
-    let hub_session_gone = !has_session(&hub.handle, &member_b.id).await;
-    let survivor_revoked =
-      trust_status(&member_a.handle, &member_b.id).await == Some(TrustStatus::Revoked);
-    if hub_revoked && hub_session_gone && survivor_revoked {
+    let hub_observed = removal_observed(&hub.handle, &member_b.id).await;
+    let survivor_observed = removal_observed(&member_a.handle, &member_b.id).await;
+    if hub_observed && survivor_observed {
       break;
     }
     assert!(
       Instant::now() < deadline,
-      "revocation never reached every live node within {CONVERGENCE_BOUND:?} \
-       (hub_revoked={hub_revoked}, hub_session_gone={hub_session_gone}, \
-       survivor_revoked={survivor_revoked})"
+      "removal never reached every remaining member within {CONVERGENCE_BOUND:?} \
+       (hub_observed={hub_observed}, survivor_observed={survivor_observed})"
     );
     tokio::time::sleep(POLL).await;
   }
   let observed = started.elapsed();
 
-  // The key is refused on every live node: the durable authorization
-  // boundary that backs the derived view.
+  // Verify that the durable Leave also prevents reconnection.
   for node in [&hub, &member_a] {
     let error = node
       .handle
@@ -452,19 +418,19 @@ async fn revocation_propagates_to_every_live_node_within_the_detection_cadence()
       .unwrap_err();
     assert_eq!(
       error.kind(),
-      ErrorKind::Revoked,
-      "a dial to the revoked subject must fail closed"
+      ErrorKind::NotTrusted,
+      "a dial to the removed subject must fail closed"
     );
   }
 
   tracing::info!(
     observed_ms = observed.as_millis(),
     bound_ms = CONVERGENCE_BOUND.as_millis(),
-    "SLO revocation_propagation: measured"
+    "SLO removal_propagation: measured"
   );
   assert!(
     observed <= CONVERGENCE_BOUND,
-    "revocation propagation took {observed:?}, over the {CONVERGENCE_BOUND:?} bound"
+    "removal propagation took {observed:?}, over the {CONVERGENCE_BOUND:?} bound"
   );
 
   for node in [hub, member_a, member_b] {

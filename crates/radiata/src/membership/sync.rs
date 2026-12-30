@@ -236,11 +236,14 @@ const LEAVE_FLUSH_WAIT: Duration = Duration::from_secs(5);
 /// the record bodies. The caller owns the record, signed
 /// exactly once and journaled before this call, so re-drives cannot
 /// diverge from what peers already hold. A timeout degrades to the
-/// documented silent leave, which the cleanup path covers.
+/// documented silent leave, which another member can resolve by removal.
 pub(crate) async fn announce_leave(
   context: &LocalIdentityContext, entropy: &Arc<dyn Entropy>, record: &LeaveRecord,
   sessions: &SessionTable, leave_applied: &LeaveAppliedSignal,
 ) -> Result<()> {
+  if record.node() != context.identity().node() || record.issuer() != record.node() {
+    return Err(Error::not_trusted("leave announcement source"));
+  }
   let peers = alive_peers(sessions)?;
   if peers.is_empty() {
     // The documented silent-leave degradation, made audible: without
@@ -308,18 +311,8 @@ async fn accept_payload(
   match payload {
     SyncPayload::Leave(encoded) => {
       let record = LeaveRecord::decode(encoded.as_ref())?;
-      let evidence = tombstone::tombstone_evidence(store).await?;
-      tombstone::apply_leave_record(
-        store,
-        &entropy,
-        events,
-        revision,
-        &evidence,
-        &record,
-        Some(source),
-        Some(runtime),
-      )
-      .await?;
+      tombstone::apply_announcement(store, &entropy, events, revision, &record, source, runtime)
+        .await?;
     }
     SyncPayload::LeaveApplied { node } => {
       // A receipt is a hint addressed to the record's subject only:
@@ -1045,17 +1038,15 @@ mod tests {
     assert_eq!(*revision_rx.borrow(), 2);
   }
 
-  /// The leave-apply lane reports its failures honestly: the apply site
-  /// logs the typed failure and propagates it, so a stalled leave (the
-  /// leaver still Active everywhere) is attributable from the log. This
-  /// lane pins both halves: the payload errors, and the store stays
-  /// without the leave record.
+  /// The direct protocol accepts only a verified announcement sent by
+  /// the leaver. A valid third-party removal belongs to reconciliation.
   #[tokio::test]
-  async fn leave_persist_failure_is_logged_and_propagated_at_the_apply_site() {
+  async fn direct_leave_rejects_invalid_signatures_forwarding_and_third_party_removal() {
     use crate::identity::{
-      leave::{LeaveRecord, sign_leave_record},
-      records::{IdentityBinding, identity_binding_key},
-      testing::{ScriptedKeys, SequenceEntropy, fresh_reference, inject_entry, open_context},
+      leave::{LeaveRecord, is_left, sign_leave_record, sign_removal_record},
+      lifecycle::ensure_self_binding,
+      testing::{ScriptedKeys, SequenceEntropy, fresh_reference, open_context},
+      trust::store::adopt_binding,
     };
 
     // The receiver: a clean reference store whose context applies the
@@ -1070,7 +1061,7 @@ mod tests {
     );
     let (_leaver_reference, leaver_factory) = fresh_reference();
     let leaver_keys = ScriptedKeys::full_at(9_200);
-    let leaver_entropy = Arc::new(SequenceEntropy::default());
+    let leaver_entropy = Arc::new(SequenceEntropy::starting_at(9_200));
     let leaver = Arc::new(
       open_context(&leaver_factory, &leaver_keys, &leaver_entropy)
         .await
@@ -1080,29 +1071,29 @@ mod tests {
       .await
       .unwrap();
 
-    // The accept path's precondition: the receiver holds the leaver's
-    // trusted binding, so the record passes verification gating and the
-    // failure must come from the persist site, not earlier.
-    let (namespace, key) = identity_binding_key(record.node()).unwrap();
-    let binding = IdentityBinding::new(record.node().clone(), record.public_key().clone());
-    inject_entry(
-      &_receiver_reference,
-      (namespace, key),
-      binding.encode().unwrap(),
-    );
-
-    // A divergent body (garbage signature over the recorded node and
-    // key) passes the binding gate and fails inside the persist call:
-    // exactly the failure the apply site must make attributable.
+    ensure_self_binding(&receiver, receiver_entropy.as_ref())
+      .await
+      .unwrap();
+    adopt_binding(
+      receiver.store(),
+      receiver_entropy.as_ref(),
+      record.node(),
+      record.public_key(),
+    )
+    .await
+    .unwrap();
+    let removal = sign_removal_record(&receiver, &receiver_keys.as_provider(), record.node())
+      .await
+      .unwrap();
     let divergent = LeaveRecord::new(
       record.node().clone(),
       record.public_key().clone(),
+      record.issuer().clone(),
       record.timestamp_millis(),
       crate::identity::testing::forged_signature(),
     );
-    let payload = SyncPayload::Leave(minicbor::bytes::ByteVec::from(divergent.encode().unwrap()));
 
-    let (packet, _received) = tokio::sync::mpsc::channel(16);
+    let (packet, received) = tokio::sync::mpsc::channel(16);
     let routes: crate::routing::RouteTable =
       Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
     let runtime =
@@ -1112,29 +1103,42 @@ mod tests {
     let revision = crate::node::MemberRevisionSignal::new(revision_tx);
     let leave_applied = LeaveAppliedSignal::new();
 
-    let error = accept_payload(
-      &receiver,
-      Arc::clone(&receiver_entropy) as Arc<dyn Entropy>,
-      &events,
-      &revision,
-      &leave_applied,
-      &runtime,
-      record.node(),
-      &payload,
-    )
-    .await
-    .expect_err("the failed persist must fail the payload");
-    assert_ne!(
-      error.kind(),
-      crate::ErrorKind::Internal,
-      "the failure is the persist site's typed error, not an internal fault"
-    );
-    // Nothing landed: the store holds no leave record for the leaver.
-    assert!(
-      !crate::identity::leave::is_left(receiver.store(), record.node())
-        .await
-        .unwrap(),
-      "the failed persist must not leave a leave record behind"
+    let entropy: Arc<dyn Entropy> = receiver_entropy;
+    for (source, evidence) in [
+      (record.node(), &divergent),
+      (removal.issuer(), &record),
+      (record.node(), &removal),
+      (removal.issuer(), &removal),
+    ] {
+      let payload = SyncPayload::Leave(evidence.encode().unwrap().into());
+      let error = accept_payload(
+        &receiver,
+        Arc::clone(&entropy),
+        &events,
+        &revision,
+        &leave_applied,
+        &runtime,
+        source,
+        &payload,
+      )
+      .await
+      .unwrap_err();
+      assert_eq!(error.kind(), crate::ErrorKind::NotTrusted);
+    }
+    assert!(!is_left(receiver.store(), record.node()).await.unwrap());
+    assert!(received.is_empty());
+    assert_eq!(
+      announce_leave(
+        &receiver,
+        &entropy,
+        &removal,
+        &SessionTable::default(),
+        &leave_applied
+      )
+      .await
+      .unwrap_err()
+      .kind(),
+      crate::ErrorKind::NotTrusted
     );
   }
 
@@ -1257,7 +1261,6 @@ mod tests {
         Arc::clone(&events),
         revision.clone(),
         sessions.clone(),
-        crate::session::stream::AuthorizationBoundary::default(),
         crate::resource::retention::RESOURCE_REMOVAL_RETENTION,
       );
       let page_dispatches = Arc::new(AtomicUsize::new(0));
@@ -1277,7 +1280,7 @@ mod tests {
       // frame we send, and whose responses come back to ours.
       let (_peer_reference, peer_factory) = crate::identity::testing::fresh_reference();
       let peer_keys = crate::identity::testing::ScriptedKeys::full_at(9_400);
-      let peer_entropy = Arc::new(crate::identity::testing::SequenceEntropy::default());
+      let peer_entropy = Arc::new(SequenceEntropy::starting_at(1));
       let peer_context = Arc::new(
         crate::identity::testing::open_context(&peer_factory, &peer_keys, &peer_entropy)
           .await
@@ -1299,7 +1302,6 @@ mod tests {
         events.clone(),
         revision.clone(),
         peer_sessions,
-        crate::session::stream::AuthorizationBoundary::default(),
         crate::resource::retention::RESOURCE_REMOVAL_RETENTION,
       );
       let local = context.identity().node().clone();
@@ -1571,8 +1573,7 @@ mod tests {
   /// The admitted-but-not-applied heal, row shape: a tombstone row
   /// delivered before its subject's binding skips on arrival, and the
   /// later binding arrival (a store write) re-applies it through the
-  /// plane's derived-view repair (`delayed_content_converges_after_revoke`
-  /// is the behavior-level pin).
+  /// plane's derived-view repair.
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn a_tombstone_row_skipped_for_a_missing_binding_heals_on_its_arrival() {
     use std::sync::atomic::Ordering;

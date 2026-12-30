@@ -3,7 +3,7 @@
 //! This test crate is an external consumer: it exercises the entire
 //! core-only public surface (packet streams over label-selected
 //! destinations, paged member/trust/topology/resource/listener/session
-//! views, resource mutations, revocation, leave, and events) with no
+//! views, resource mutations, removal, leave, and events) with no
 //! business or deployment type ever entering core.
 
 use std::{sync::Arc, time::Duration};
@@ -112,9 +112,9 @@ fn resource_write(name_seed: u8, resource_type: &str, uri: &str) -> ResourceWrit
 }
 
 /// Generic capability resources flow through the facade, every member
-/// converges on them, and revocation and leave preserve the caller's file.
+/// converges on them, and removal and leave preserve the caller's file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn resources_revoke_and_leave() {
+async fn resources_remove_and_leave() {
   // The caller's object the resource URI points at: core must never
   // touch it.
   let caller_object = tempfile::tempdir().unwrap();
@@ -188,26 +188,11 @@ async fn resources_revoke_and_leave() {
     tokio::time::sleep(Duration::from_millis(10)).await;
   }
 
-  // Revoke the publishing member: its committed resource stays eligible,
+  // Remove the publishing member: its committed resource stays eligible,
   // and the referenced file stays intact.
-  let member_key = {
-    let page = issuer
-      .handle
-      .trust()
-      .list(PageSpec::first(8).unwrap())
-      .await
-      .unwrap();
-    page
-      .items()
-      .iter()
-      .find(|view| view.node_id() == &member_id)
-      .expect("member must be trusted")
-      .public_key()
-      .clone()
-  };
   issuer
     .handle
-    .revoke(member_id.clone(), member_key)
+    .remove(member_id)
     .await
     .unwrap()
     .wait()
@@ -226,13 +211,13 @@ async fn resources_revoke_and_leave() {
   assert_eq!(
     still_there.items().len(),
     1,
-    "revocation is not content erasure"
+    "member removal is not content erasure"
   );
   assert_eq!(still_there.items()[0].labels().uri().as_str(), object_uri);
   assert_eq!(
     std::fs::read(&object_path).unwrap(),
     b"caller-owned",
-    "revocation must preserve the caller's file"
+    "member removal must preserve the caller's file"
   );
 
   // The issuer leaves: identity replacement only, with the caller object

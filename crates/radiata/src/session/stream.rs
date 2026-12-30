@@ -18,7 +18,7 @@
 //! they attach to.
 
 use std::{
-  collections::{BTreeMap, BTreeSet},
+  collections::BTreeMap,
   sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -26,7 +26,7 @@ use std::{
   time::Duration,
 };
 
-use tokio::sync::{MutexGuard, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 use tracing::{debug, instrument, trace, warn};
 
 #[cfg(test)]
@@ -205,82 +205,6 @@ impl ConsumerBudget {
   }
 }
 
-/// The in-incarnation ledger of durably revoked subjects: the state the
-/// [`AuthorizationBoundary`] sequences revocation against publication
-/// over. NodeId-keyed by construction: a revocation only commits against
-/// the exact current trusted binding (`revoke_trusted_binding`), so the
-/// subject names the revoked identity; a stale-key revoke fails before it
-/// reaches this ledger.
-#[derive(Default)]
-pub(crate) struct RevokedSubjects(BTreeSet<NodeId>);
-
-impl RevokedSubjects {
-  /// Whether `subject` carries a locally committed revocation: the
-  /// final session-publication gate.
-  pub(crate) fn contains(&self, subject: &NodeId) -> bool {
-    self.0.contains(subject)
-  }
-
-  /// Records one locally committed revocation (a fresh commit and an
-  /// already-revoked replay alike: both leave the subject durably
-  /// revoked).
-  pub(crate) fn record(&mut self, subject: &NodeId) {
-    self.0.insert(subject.clone());
-  }
-
-  /// Forgets one purged revocation: the operator's escape hatch must
-  /// keep working inside the incarnation as well as after a restart.
-  pub(crate) fn forget(&mut self, subject: &NodeId) {
-    self.0.remove(subject);
-  }
-}
-
-/// The node-local authorization boundary between durable revocation and
-/// final session publication.
-///
-/// A handshake authorizes its peer against the durable trusted binding at
-/// admission and then spends network round trips completing. A revocation
-/// that commits inside that window would otherwise retire only the sessions
-/// that existed when it ran, and the finishing handshake would publish a fresh
-/// session for the revoked identity with no further check. This boundary
-/// closes the window with one short exclusive section on each side of it:
-///
-/// - the revocation effect holds its section across the durable commit, the
-///   ledger record, and the subject's session retirement
-///   (`crate::runtime::task_effects`);
-/// - a sync-delivered revocation tombstone (`apply_revocation_record` in
-///   `crate::membership::tombstone`) persists its durable install first and
-///   then holds the same section across the ledger record and the retirement,
-///   so a remote revocation closes the in-flight window exactly like a local
-///   one while the fsync-bound commit stays outside the section;
-/// - session publication (`run_session`) holds its section across the
-///   authorization re-check and the session-table insertion.
-///
-/// Either boundary order is then safe: a publication that wins the section
-/// inserts before the retirement runs (and the retirement removes it), and
-/// one that loses observes the revoked subject and refuses to publish. The
-/// section is short by construction and never spans network negotiation:
-/// only the in-memory ledger and the session table sit inside it.
-///
-/// The ledger is per-incarnation only: revocations from earlier
-/// incarnations are durable and fail handshake admission on their own
-/// (`trusted_binding`'s revocation gate), so the ledger exists solely to
-/// sequence the in-flight window above, which no single durable read on
-/// one side of it can close.
-#[derive(Clone, Default)]
-pub(crate) struct AuthorizationBoundary {
-  revoked: Arc<tokio::sync::Mutex<RevokedSubjects>>,
-}
-
-impl AuthorizationBoundary {
-  /// Acquires the boundary's one exclusive section. Hold it only across
-  /// the short authorization/publication steps the type documents, and
-  /// never across network negotiation (handshake rounds, dials).
-  pub(crate) async fn section(&self) -> MutexGuard<'_, RevokedSubjects> {
-    self.revoked.lock().await
-  }
-}
-
 /// The routing-plane collaborators of one node's packet context: the
 /// forwarding table, the next-hop policy, the terminal route records and
 /// their budgets, and the relay hop deadline.
@@ -366,12 +290,6 @@ pub(crate) struct SessionPacketContext {
   /// delivery leg of this node pumps through: the local counterpart of
   /// one session's read loop, born with this context.
   pub(super) local_delivery: Arc<super::inbound::LocalDelivery>,
-  /// The node's authorization boundary between durable revocation and
-  /// final session publication: born with this
-  /// context, so every session publication, the revocation effect, and
-  /// the sync-delivered tombstone lane serialize on the same section
-  /// through the one shared instance.
-  authorization: AuthorizationBoundary,
 }
 
 impl SessionPacketContext {
@@ -392,7 +310,7 @@ impl SessionPacketContext {
     runtime: crate::runtime::RuntimeClient, clock: Arc<dyn crate::time::WallClock>,
     entropy: Arc<dyn crate::api::Entropy>, events: Arc<crate::node::EventHub>,
     sessions: SessionTable, routing: RoutingPlaneContext,
-    parser_limits: crate::protocol::CborLimits, authorization: AuthorizationBoundary,
+    parser_limits: crate::protocol::CborLimits,
   ) -> Self {
     let pending_admissions = policy.pending_admissions;
     Self {
@@ -409,15 +327,7 @@ impl SessionPacketContext {
       live_consumers: ConsumerBudget::new(MAX_LIVE_CONSUMERS),
       parser_limits,
       local_delivery: Arc::new(super::inbound::LocalDelivery::new(pending_admissions)),
-      authorization,
     }
-  }
-
-  /// The node's authorization boundary (see [`AuthorizationBoundary`]):
-  /// the revocation effect's section, the sync-delivered tombstone lane,
-  /// and every session publication serialize on this one instance.
-  pub(crate) fn authorization_boundary(&self) -> &AuthorizationBoundary {
-    &self.authorization
   }
 
   /// Replaces the node-wide live-consumer budget: regression tests shrink
@@ -492,12 +402,9 @@ pub(crate) enum SessionPublication {
 }
 
 fn publish_session(
-  table: &SessionTable, revoked: &RevokedSubjects, local: &NodeId, peer: &NodeId,
-  mut entry: SessionEntry, shutdown: &watch::Receiver<()>,
-) -> Result<(SessionPublication, Option<RetiredAcks>)> {
-  if revoked.contains(peer) {
-    return Err(Error::revoked("session publication"));
-  }
+  table: &SessionTable, local: &NodeId, peer: &NodeId, mut entry: SessionEntry,
+  shutdown: &watch::Receiver<()>,
+) -> Result<(SessionPublication, Option<SessionEntry>)> {
   let mut sessions = table.lock().map_err(|_| Error::poisoned("session table"))?;
   // Leave and explicit shutdown signal before draining this same table.
   // A handshake finishing after the drain must not repopulate it.
@@ -518,9 +425,12 @@ fn publish_session(
     .map(|previous| previous.meta.generation.saturating_add(1))
     .unwrap_or(1);
   let previous = sessions.insert(peer.clone(), entry);
-  drop(sessions);
-  let retired = previous.as_ref().map(retire_entry);
-  Ok((SessionPublication::Published, retired))
+  if let Some(previous) = &previous {
+    // Invalidate the old incarnation before releasing the writer permit.
+    // Its pending waiters and reader are woken outside both locks.
+    previous.alive.store(false, Ordering::SeqCst);
+  }
+  Ok((SessionPublication::Published, previous))
 }
 
 /// The public session metadata allocated at registration: the
@@ -709,26 +619,18 @@ pub(crate) async fn run_session(
     class,
     retire: grant.retire.clone(),
   };
-  // The final authorization gate: the peer was
-  // admitted against the durable binding before the exchange, but a
-  // revocation may have committed while the handshake was completing.
-  // Publication re-checks the revoked-subject ledger under the boundary
-  // section shared with the revocation effect, so a revoked identity
-  // either is refused here or was already inserted when the revocation's
-  // retirement ran and is removed with it. The section ends with the
-  // insertion: it never spans the connection service below.
-  let revoked = context.authorization_boundary().section().await;
-  let publication = publish_session(&table, &revoked, context.local(), &peer, entry, &shutdown);
-  drop(revoked);
-  let publication = publication.map(|(outcome, retired)| {
+  let publication = session
+    .publish(|| publish_session(&table, context.local(), &peer, entry, &shutdown))
+    .await;
+  let publication = publication.map(|(outcome, previous)| {
+    if let Some(previous) = previous {
+      retire(&previous);
+      debug!("session replaced; drained the previous connection");
+    }
     if outcome == SessionPublication::Published {
       context
         .events
         .emit(crate::SessionChanged::new(peer.clone()));
-    }
-    if let Some(retired) = retired {
-      debug!("session replaced; drained the previous connection");
-      retired.report();
     }
     outcome
   });
@@ -861,36 +763,37 @@ pub(crate) fn clock_seconds(clock: &dyn crate::time::WallClock) -> u64 {
 /// Closes the authenticated session to `peer` from the node side: removes
 /// the entry so no further routing occurs and retires it so its reader and
 /// writer loops end (DisconnectPeer, partition simulation).
-/// A missing or already-dead entry is a no-op.
-pub(crate) fn retire_session(table: &SessionTable, peer: &NodeId) -> Result<()> {
-  retire_session_deferred(table, peer)?.report();
-  Ok(())
-}
-
-/// Retire and enqueue failures inside the authorization section, deferring
-/// only the tracing callbacks until the caller has released its guard.
-pub(crate) fn retire_session_deferred(table: &SessionTable, peer: &NodeId) -> Result<RetiredAcks> {
+/// The caller that removes the entry owns the change notification, even
+/// if the reader has already cleared its liveness flag.
+pub(crate) fn retire_session(table: &SessionTable, peer: &NodeId) -> Result<bool> {
   let entry = table
     .lock()
     .map_err(|_| crate::Error::poisoned("session table"))?
     .remove(peer);
-  Ok(entry.as_ref().map(retire_entry).unwrap_or_default())
+  let Some(entry) = entry else {
+    return Ok(false);
+  };
+  retire(&entry);
+  Ok(true)
 }
 
-/// Tears down every registered session at node shutdown: each entry's
+/// Tears down every registered session on leave or shutdown: each entry's
 /// pending admissions fail exactly once and its frame sender drops, so
 /// even a session task whose abort landed before the graceful shutdown
 /// signal (skipping its exit cleanup) still closes its writer and
 /// connection, and a peer observes the teardown either way.
-pub(crate) fn retire_all_sessions(table: &SessionTable) -> Result<()> {
-  let entries: Vec<SessionEntry> = {
+pub(crate) fn retire_all_sessions(
+  table: &SessionTable, mut on_removed: impl FnMut(NodeId),
+) -> Result<()> {
+  let entries = {
     let mut guard = table
       .lock()
       .map_err(|_| crate::Error::poisoned("session table"))?;
-    std::mem::take(&mut *guard).into_values().collect()
+    std::mem::take(&mut *guard)
   };
-  for entry in &entries {
-    retire(entry);
+  for (peer, entry) in entries {
+    retire(&entry);
+    on_removed(peer);
   }
   Ok(())
 }
@@ -903,41 +806,12 @@ pub(crate) fn retire_all_sessions(table: &SessionTable) -> Result<()> {
 /// key: a reconnect in the scan window replaces the map entry, and the
 /// replacement must not be retired as the old edge).
 pub(crate) fn retire(entry: &SessionEntry) {
-  retire_entry(entry).report();
-}
-
-/// At most one outcome per slot in the session's bounded admission map.
-#[derive(Default)]
-#[must_use]
-pub(crate) struct RetiredAcks(Vec<(BoundedSender, AckFrame, bool)>);
-
-impl RetiredAcks {
-  pub(crate) fn report(self) {
-    for (upstream, ack, queued) in self.0 {
-      if let Some(point) = upstream.point("relay", "out") {
-        point.ack(&ack, if queued { "queued" } else { "failed" });
-      }
-    }
-  }
-}
-
-fn retire_entry(entry: &SessionEntry) -> RetiredAcks {
   entry.alive.store(false, Ordering::SeqCst);
   let (_, relays) = fail_pending_waits(&entry.pending_acks);
-  let outcomes = relays
-    .into_iter()
-    .map(|(trace_id, upstream)| {
-      let ack = AckFrame {
-        trace_id,
-        status: AckStatus::Failed,
-        admitted_at_millis: 0,
-      };
-      let queued = upstream.try_ack(&ack);
-      (upstream, ack, queued)
-    })
-    .collect();
   let _ = entry.retire.send(());
-  RetiredAcks(outcomes)
+  for (trace_id, upstream) in relays {
+    upstream.try_send_status(&trace_id, AckStatus::Failed);
+  }
 }
 
 /// Drains one session's pending admission acks, failing every local
@@ -1132,8 +1006,8 @@ async fn closed_ping_channel_stops_the_writer() {
 #[cfg(test)]
 mod replacement_tests {
   use super::{
-    DialDirection, RevokedSubjects, SessionPublication, SessionTable, keep_connection,
-    publish_session, test_entry,
+    DialDirection, SessionPublication, SessionTable, keep_connection, publish_session, retire,
+    test_entry,
   };
   use crate::{NodeId, api::SystemEntropy};
 
@@ -1144,7 +1018,6 @@ mod replacement_tests {
   #[tokio::test]
   async fn session_end_tracks_replacement_and_writer_exit_per_incarnation() {
     let table = SessionTable::default();
-    let revoked = RevokedSubjects::default();
     let (local, peer) = (node(1), node(2));
     let (_tx, shutdown) = tokio::sync::watch::channel(());
     let (old, _old_writer) = test_entry(&SystemEntropy);
@@ -1153,9 +1026,8 @@ mod replacement_tests {
     assert!(futures_util::poll!(&mut ended).is_pending());
 
     let (new, writer) = test_entry(&SystemEntropy);
-    let (_, retired) =
-      publish_session(&table, &revoked, &local, &peer, new.clone(), &shutdown).unwrap();
-    retired.unwrap().report();
+    let (_, previous) = publish_session(&table, &local, &peer, new.clone(), &shutdown).unwrap();
+    retire(&previous.unwrap());
     // The old writer is still held. Both parked and late waiters see
     // retirement.
     assert!(futures_util::poll!(&mut ended).is_ready());
@@ -1171,14 +1043,13 @@ mod replacement_tests {
   #[test]
   fn crossed_publication_identifies_the_live_winner_but_replaces_a_dead_one() {
     let table = SessionTable::default();
-    let revoked = RevokedSubjects::default();
     let (local, peer) = (node(2), node(1));
     let (mut inbound, _rx) = test_entry(&SystemEntropy);
     inbound.direction = DialDirection::Incoming;
     let winner = inbound.session_id().clone();
     let (_tx, shutdown) = tokio::sync::watch::channel(());
     let publish = |entry| {
-      publish_session(&table, &revoked, &local, &peer, entry, &shutdown)
+      publish_session(&table, &local, &peer, entry, &shutdown)
         .unwrap()
         .0
     };
@@ -1230,64 +1101,74 @@ mod replacement_tests {
 }
 
 #[cfg(test)]
-mod authorization_boundary_tests {
-  use std::{
-    sync::{
-      Arc,
-      atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
+mod retirement_tests {
+  use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
   };
 
-  use super::{AuthorizationBoundary, RevokedSubjects};
   use crate::NodeId;
 
   fn node(value: u8) -> NodeId {
     NodeId::parse(&format!("node-{value:021}")).unwrap()
   }
 
-  /// The ledger is the final publication gate: a recorded subject is
-  /// revoked, and a purged one is admitted again within the incarnation
-  /// (the operator's escape hatch).
   #[test]
-  fn ledger_records_and_forgets_revoked_subjects() {
-    let mut ledger = RevokedSubjects::default();
-    let subject = node(7);
-    assert!(!ledger.contains(&subject));
-    ledger.record(&subject);
-    assert!(ledger.contains(&subject));
-    ledger.forget(&subject);
-    assert!(!ledger.contains(&subject));
+  fn retirement_reports_removal_even_after_the_reader_clears_liveness() {
+    use super::{SessionTable, retire_all_sessions, retire_session, test_entry};
+
+    let table = SessionTable::default();
+    let peer = node(2);
+    for bulk in [false, true] {
+      let (entry, _frames) = test_entry(&crate::api::SystemEntropy);
+      let retirement = entry.retire.subscribe();
+      table.lock().unwrap().insert(peer.clone(), entry.clone());
+      entry.alive.store(false, Ordering::SeqCst);
+      if bulk {
+        let mut removed = Vec::new();
+        for _ in 0..2 {
+          retire_all_sessions(&table, |peer| {
+            assert!(table.try_lock().unwrap().is_empty());
+            removed.push(peer);
+          })
+          .unwrap();
+        }
+        assert_eq!(removed, std::slice::from_ref(&peer));
+      } else {
+        assert!(retire_session(&table, &peer).unwrap());
+        assert!(!retire_session(&table, &peer).unwrap());
+      }
+      assert!(retirement.has_changed().unwrap());
+    }
   }
 
   #[tokio::test]
-  async fn retirement_queues_relay_failures_before_unlock_but_reports_them_afterwards() {
+  async fn retirement_reports_relay_failures_without_holding_the_session_table() {
     use tracing_subscriber::prelude::*;
 
     use super::{
-      BoundedSender, PendingAck, SessionTable, publish_session, retire_session_deferred, test_entry,
+      BoundedSender, PendingAck, SessionTable, publish_session, retire, retire_session, test_entry,
     };
 
-    struct Probe(AuthorizationBoundary, Arc<AtomicBool>);
+    struct Probe(SessionTable, Arc<AtomicBool>);
     impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Probe {
       fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
         if event.metadata().target() == crate::packet::observe::TARGET {
           assert!(
-            self.0.revoked.try_lock().is_ok(),
-            "subscriber under authorization lock"
+            self.0.try_lock().is_ok(),
+            "subscriber under session table lock"
           );
           self.1.store(true, Ordering::SeqCst);
         }
       }
     }
 
-    let boundary = AuthorizationBoundary::default();
+    let table = SessionTable::default();
     let observed = Arc::new(AtomicBool::new(false));
-    let subscriber = tracing_subscriber::registry().with(Probe(boundary.clone(), observed.clone()));
+    let subscriber = tracing_subscriber::registry().with(Probe(table.clone(), observed.clone()));
     let _guard = tracing::subscriber::set_default(subscriber);
     for replace in [true, false] {
       observed.store(false, Ordering::SeqCst);
-      let table = SessionTable::default();
       let peer = node(2);
       let (entry, _frames) = test_entry(&crate::api::SystemEntropy);
       let (upstream, _reader) = BoundedSender::channel(1, 4096, Some((node(1), node(3))));
@@ -1302,60 +1183,19 @@ mod authorization_boundary_tests {
         )
         .unwrap();
       table.lock().unwrap().insert(peer.clone(), entry);
-      let mut revoked = boundary.section().await;
-      let reports = if replace {
+      if replace {
         let (_tx, shutdown) = tokio::sync::watch::channel(());
         let (replacement, _receiver) = test_entry(&crate::api::SystemEntropy);
-        publish_session(&table, &revoked, &node(1), &peer, replacement, &shutdown)
-          .unwrap()
-          .1
-          .unwrap()
+        let (_, previous) =
+          publish_session(&table, &node(1), &peer, replacement, &shutdown).unwrap();
+        retire(&previous.unwrap());
       } else {
-        revoked.record(&peer);
-        retire_session_deferred(&table, &peer).unwrap()
-      };
+        assert!(retire_session(&table, &peer).unwrap());
+        assert!(!retire_session(&table, &peer).unwrap());
+      }
       assert_eq!(upstream.queued_messages(), 1);
-      assert!(!observed.load(Ordering::SeqCst));
-      drop(revoked);
-      reports.report();
       assert!(observed.load(Ordering::SeqCst));
     }
-  }
-
-  /// The boundary is one exclusive section: a
-  /// second acquirer (the other side of the revocation/publication pair)
-  /// waits until the first releases, so the two critical sections can
-  /// never interleave.
-  #[tokio::test]
-  async fn sections_are_exclusive_until_released() {
-    let boundary = AuthorizationBoundary::default();
-    let first = boundary.section().await;
-    let contender_started = Arc::new(AtomicBool::new(false));
-    let contender_entered = Arc::new(AtomicBool::new(false));
-    let contender = {
-      let boundary = boundary.clone();
-      let started = Arc::clone(&contender_started);
-      let entered = Arc::clone(&contender_entered);
-      tokio::spawn(async move {
-        started.store(true, Ordering::SeqCst);
-        let _section = boundary.section().await;
-        entered.store(true, Ordering::SeqCst);
-      })
-    };
-    // The contender runs (it started) but cannot enter while the section
-    // is held; a bounded wait keeps the negative observation honest.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(contender_started.load(Ordering::SeqCst));
-    assert!(
-      !contender_entered.load(Ordering::SeqCst),
-      "the section must stay exclusive while held"
-    );
-    drop(first);
-    tokio::time::timeout(Duration::from_secs(5), contender)
-      .await
-      .expect("the contender must enter after the release")
-      .expect("the contender task must not panic");
-    assert!(contender_entered.load(Ordering::SeqCst));
   }
 }
 

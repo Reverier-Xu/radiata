@@ -49,9 +49,7 @@ use crate::{
   runtime::{Control, LeaveSignal, LifecycleSnapshot, RuntimeClient},
   session::{
     SessionDriver,
-    stream::{
-      AuthorizationBoundary, RoutingPlaneContext, SessionPacketContext, SessionPolicy, SessionTable,
-    },
+    stream::{RoutingPlaneContext, SessionPacketContext, SessionPolicy, SessionTable},
   },
   time::HostWallClock,
 };
@@ -319,19 +317,13 @@ pub(crate) async fn spawn_runtime(
   // The core reconciliation plane rides the same authenticated sessions
   // as the sync lanes: one consumer for the reconcile v1 protocol, one
   // shared plane behind it (the anti-entropy driver ticks the same
-  // plane once the supervisor spawns it). The plane and the packet
-  // context the operation handles build share one authorization
-  // boundary, so a sync-delivered revocation
-  // tombstone and a finishing handshake's publication serialize
-  // exactly like the local revoke effect does.
-  let authorization = AuthorizationBoundary::default();
+  // plane once the supervisor spawns it).
   let reconcile_plane = ReconcilePlane::new(
     Arc::clone(&runtime_context),
     dependencies.entropy.clone(),
     dependencies.events.clone(),
     dependencies.member_revision.clone(),
     dependencies.sessions.clone(),
-    authorization.clone(),
     // The plane's reclaimed-knowledge predicate reads the same removal
     // window the periodic sweep deletes on.
     dependencies.config.resource_removal_retention(),
@@ -373,7 +365,6 @@ pub(crate) async fn spawn_runtime(
     packet_tx.clone(),
     offer,
     registry,
-    authorization,
     leave_signal.clone(),
   )?;
   dependencies.operations = Some(Arc::clone(&operations));
@@ -914,8 +905,8 @@ pub(super) struct Supervisor {
   /// recovery worker's tick, and the effect alike.
   pub(super) recovery: Arc<Mutex<RecoveryController>>,
   /// Memoized departed-members exclusion set, keyed by the store
-  /// revision it was computed at: the set only changes when a leave or
-  /// cleanup tombstone lands or gets GC'd, and every such change commits
+  /// revision it was computed at: the set only changes when a leave
+  /// record lands or gets GC'd, and every such change commits
   /// (advancing the revision). A tick or member view over an unchanged
   /// revision reuses the cached set, never rescanning and decoding
   /// every accumulated tombstone; any other commit also invalidates,
@@ -1058,7 +1049,6 @@ impl TickState {
 fn session_packet_context(
   context: &Arc<LocalIdentityContext>, dependencies: &RuntimeDependencies,
   packet_tx: mpsc::Sender<OutboundRequest>, policy: SessionPolicy,
-  authorization: AuthorizationBoundary,
 ) -> SessionPacketContext {
   // The effective route policy tag was resolved in the registration
   // channel (the node builder) and ships with the dependencies.
@@ -1081,7 +1071,6 @@ fn session_packet_context(
       dependencies.config.relay_hop_deadline(),
     ),
     CONTROL_CBOR_LIMITS,
-    authorization,
   )
 }
 
@@ -1092,8 +1081,7 @@ fn session_packet_context(
 /// build a standalone supervisor without the runtime's task manager.
 pub(super) fn operation_deps(
   dependencies: &RuntimeDependencies, packet_tx: mpsc::Sender<OutboundRequest>,
-  offer: FeatureOffer, features: Arc<FeatureRegistry>, authorization: AuthorizationBoundary,
-  leave_signal: mpsc::Sender<LeaveSignal>,
+  offer: FeatureOffer, features: Arc<FeatureRegistry>, leave_signal: mpsc::Sender<LeaveSignal>,
 ) -> Result<Arc<super::task_effects::OperationDeps>> {
   let Some(context) = dependencies.context.clone() else {
     return Err(Error::internal("runtime context"));
@@ -1104,7 +1092,6 @@ pub(super) fn operation_deps(
     dependencies,
     packet_tx,
     policy,
-    authorization,
   ));
   let driver = SessionDriver::new(
     Arc::clone(&context),
@@ -1310,7 +1297,6 @@ mod receipt_retention_sweep_tests {
       packet_tx.clone(),
       offer,
       registry,
-      crate::session::stream::AuthorizationBoundary::default(),
       leave_signal,
     )
     .expect("operation handles");
@@ -2429,7 +2415,6 @@ pub(crate) mod test_support {
       packet_tx.clone(),
       offer,
       registry,
-      crate::session::stream::AuthorizationBoundary::default(),
       leave_signal,
     )
     .expect("operation handles");

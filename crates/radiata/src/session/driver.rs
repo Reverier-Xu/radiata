@@ -2,9 +2,9 @@
 //!
 //! The driver sequences the private [`Handshake`] state machine over a
 //! [`Connection`] under the configured authentication deadline
-//! (`tokio::time::timeout`, wired from `NodeConfig` through the
-//! runtime dependencies). It owns the two things
-//! the pure state machine deliberately does not:
+//! (`tokio::time::timeout_at`, wired from `NodeConfig` through the
+//! runtime dependencies), shared through final publication. It owns the two
+//! things the pure state machine deliberately does not:
 //!
 //! - signing order: the initiator calls `KeyProvider::sign` for its identity
 //!   signature only after the responder credential proof and identity signature
@@ -23,11 +23,11 @@
 //! `NotReady` category.
 
 use std::{
-  sync::{Arc, Mutex},
+  sync::{Arc, Mutex, Weak},
   time::Duration,
 };
 
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::{
   Error, FeatureTag, NodeId, PublicKey, Result,
@@ -39,7 +39,6 @@ use crate::{
     merge::{MergeId, MergeProposal, MergeView, adopt_merge, commit_merge},
     merge_rate::{AdmissionPool, MergeLimiter, MergeSource},
     records::{LocalIdentity, MergeGrant},
-    revocation,
     trust::store as trust_store,
   },
   protocol::{
@@ -72,7 +71,12 @@ pub(crate) const CLOSE_DRAIN_GRACE: Duration = Duration::from_millis(250);
 #[derive(Clone, Debug)]
 pub(crate) struct EstablishedSession {
   peer: NodeId,
+  peer_key: PublicKey,
+  context: Weak<LocalIdentityContext>,
+  deadline: Instant,
   selected_features: Vec<FeatureTag>,
+  #[cfg(test)]
+  synthetic: bool,
 }
 
 impl EstablishedSession {
@@ -84,20 +88,73 @@ impl EstablishedSession {
     &self.selected_features
   }
 
+  /// Serialize the final binding check and table insertion with leave
+  /// installation and collection. The caller retires any displaced session
+  /// and wakes observers only after this returns.
+  pub(super) async fn publish<T>(&self, insert: impl FnOnce() -> Result<T>) -> Result<T> {
+    #[cfg(test)]
+    if self.synthetic {
+      return insert();
+    }
+    let context = self
+      .context
+      .upgrade()
+      .ok_or_else(|| Error::shutting_down("session publication"))?;
+    let store = context.store();
+    let _permit = timeout_at(self.deadline, async {
+      let permit = store.write_permit().await?;
+      context.require_unblocked()?;
+      let snapshot = store.snapshot().await?;
+      trust_store::require_not_left(snapshot.as_ref(), context.identity().node()).await?;
+      let current = trust_store::trusted_binding_in(snapshot.as_ref(), &self.peer).await?;
+      if current != self.peer_key {
+        return Err(Error::not_trusted("session publication binding"));
+      }
+      Ok(permit)
+    })
+    .await
+    .map_err(|_| authentication_deadline_elapsed())??;
+    // A ready inner future can win timeout_at even on a late first poll.
+    if Instant::now() >= self.deadline {
+      return Err(authentication_deadline_elapsed());
+    }
+    insert()
+  }
+
   /// A minimal session summary for read-loop liveness tests: the peer
   /// identity is the only field those tests observe.
   #[cfg(test)]
   pub(crate) fn test_session(peer: NodeId) -> Self {
     Self {
       peer,
+      peer_key: crate::identity::testing::scripted_public_key(1),
+      context: Weak::new(),
+      deadline: Instant::now(),
       selected_features: Vec::new(),
+      synthetic: true,
+    }
+  }
+
+  #[cfg(test)]
+  pub(crate) fn test_authenticated(
+    context: &Arc<LocalIdentityContext>, peer: NodeId, peer_key: PublicKey,
+  ) -> Self {
+    Self {
+      peer,
+      peer_key,
+      context: Arc::downgrade(context),
+      deadline: Instant::now() + crate::NodeConfig::new().authentication_deadline(),
+      selected_features: Vec::new(),
+      synthetic: false,
     }
   }
 }
 
 /// Extracts the established-session summary from a completed handshake.
-fn established(handshake: &Handshake) -> Result<EstablishedSession> {
-  let (peer, _) = handshake
+fn established(
+  handshake: &Handshake, context: &Arc<LocalIdentityContext>, deadline: Instant,
+) -> Result<EstablishedSession> {
+  let (peer, peer_key) = handshake
     .peer_identity()
     .ok_or_else(|| Error::internal("handshake peer"))?;
   let selected_features = handshake
@@ -105,7 +162,12 @@ fn established(handshake: &Handshake) -> Result<EstablishedSession> {
     .ok_or_else(|| Error::internal("handshake selection"))?;
   Ok(EstablishedSession {
     peer: peer.clone(),
+    peer_key: peer_key.clone(),
+    context: Arc::downgrade(context),
+    deadline,
     selected_features,
+    #[cfg(test)]
+    synthetic: false,
   })
 }
 
@@ -190,6 +252,12 @@ impl SessionDriver {
     )
   }
 
+  fn authentication_expires_at(&self) -> Result<Instant> {
+    Instant::now()
+      .checked_add(self.authentication_deadline)
+      .ok_or_else(|| Error::invalid_input("authentication deadline"))
+  }
+
   /// Runs the responder (listener) side of one accepted connection.
   /// Returns the authenticated session. In join mode this commits
   /// the admission triple and delivers the signed grant before returning.
@@ -218,12 +286,10 @@ impl SessionDriver {
         return Err(Error::authentication_failed("admission source"));
       }
     };
-    let result = timeout(
-      self.authentication_deadline,
-      self.respond_inner(connection, source),
-    )
-    .await
-    .map_err(|_| authentication_deadline_elapsed())?;
+    let deadline = self.authentication_expires_at()?;
+    let result = timeout_at(deadline, self.respond_inner(connection, source, deadline))
+      .await
+      .map_err(|_| authentication_deadline_elapsed())?;
     if result.is_err() {
       // A clean close lets the initiator observe a typed authentication
       // failure. Never wait for another hello after the first read.
@@ -233,7 +299,7 @@ impl SessionDriver {
   }
 
   async fn respond_inner(
-    &self, connection: &mut Connection, source: MergeSource,
+    &self, connection: &mut Connection, source: MergeSource, deadline: Instant,
   ) -> Result<EstablishedSession> {
     // The bounded hello peek classifies the attempt before admission:
     // joins (credentials from strangers) and member reconnects (holders
@@ -254,16 +320,9 @@ impl SessionDriver {
     // mask the typed rejection on some platforms).
     self.require_unblocked()?;
 
-    // A locally revoked or already-left identity never completes a new
-    // merge through this node: the exact revoked or left binding fails
-    // closed before any credential or signing work.
-    if trust_store::peer_is_terminal(self.context.store(), &peek.node_id).await? {
-      return Err(Error::not_trusted("peer left"));
-    }
-    if revocation::is_revoked(self.context.store(), &peek.node_id, &peek.public_key).await? {
-      return Err(Error::revoked("join admission"));
-    }
     let identity = self.context.identity();
+    let snapshot = self.context.store().snapshot().await?;
+    trust_store::require_not_left(snapshot.as_ref(), identity.node()).await?;
 
     // Resolve the mode-specific inputs before the state machine exists. In
     // join mode the generation hint is checked against the single active
@@ -273,6 +332,7 @@ impl SessionDriver {
     // mode the peer must already hold a trusted binding.
     let (expected_peer, generation, credential) = match peek.mode {
       HandshakeMode::Merge => {
+        trust_store::require_not_left(snapshot.as_ref(), &peek.node_id).await?;
         let active = {
           let issuer = self
             .issuer
@@ -294,7 +354,7 @@ impl SessionDriver {
         (None, Some(active.0), Some(active.1))
       }
       HandshakeMode::Member => {
-        let binding = trust_store::trusted_binding(self.context.store(), &peek.node_id).await?;
+        let binding = trust_store::trusted_binding_in(snapshot.as_ref(), &peek.node_id).await?;
         // Early rejection: the advertised public key must match the trusted
         // binding before any signing work. A missing binding already
         // surfaced as the retryable NotFound above; a mismatching one is
@@ -305,6 +365,7 @@ impl SessionDriver {
         (Some((peek.node_id.clone(), binding)), None, None)
       }
     };
+    drop(snapshot);
 
     let mut nonce = [0_u8; 32];
     self.entropy.fill(&mut nonce)?;
@@ -367,7 +428,7 @@ impl SessionDriver {
         .commit_and_deliver(&mut handshake, connection, generation)
         .await?;
     }
-    let session = established(&handshake)?;
+    let session = established(&handshake, &self.context, deadline)?;
     debug_assert_eq!(session.peer(), &peer_id);
     Ok(session)
   }
@@ -394,17 +455,19 @@ impl SessionDriver {
   }
 
   /// Runs the initiator side of a merge-mode connection. Returns the
-  /// authenticated session with the adopted merge view.
+  /// authenticated session, adopted view and whether a prior removal was
+  /// cleared.
   ///
   /// The credential is consumed from the caller; the signing order is
   /// enforced here: the local identity signature is produced only after
   /// the responder proof verifies.
   pub(crate) async fn merge(
     &self, connection: &mut Connection, hint: &MergeHint, credential: CredentialSecret,
-  ) -> Result<(EstablishedSession, MergeView)> {
-    timeout(
-      self.authentication_deadline,
-      self.merge_inner(connection, hint, credential),
+  ) -> Result<(EstablishedSession, MergeView, bool)> {
+    let deadline = self.authentication_expires_at()?;
+    timeout_at(
+      deadline,
+      self.merge_inner(connection, hint, credential, deadline),
     )
     .await
     .map_err(|_| authentication_deadline_elapsed())?
@@ -412,9 +475,15 @@ impl SessionDriver {
 
   async fn merge_inner(
     &self, connection: &mut Connection, hint: &MergeHint, credential: CredentialSecret,
-  ) -> Result<(EstablishedSession, MergeView)> {
+    deadline: Instant,
+  ) -> Result<(EstablishedSession, MergeView, bool)> {
     self.require_unblocked()?;
     let identity = self.context.identity();
+    let removal = crate::identity::leave::prior_removal(
+      self.context.store().snapshot().await?.as_ref(),
+      identity,
+    )
+    .await?;
     let mut nonce = [0_u8; 32];
     self.entropy.fill(&mut nonce)?;
     let mut handshake = Handshake::new(
@@ -451,15 +520,20 @@ impl SessionDriver {
       issuer_key,
       self.context.crypto(),
     )?;
-    // A newly presented raw grant whose issuer is already locally revoked
-    // is rejected even when its signature verifies; bindings accepted
-    // anywhere before the revoke still converge through snapshots.
-    if revocation::is_revoked(self.context.store(), grant.issuer(), issuer_key).await? {
-      return Err(Error::revoked("merge grant issuer"));
-    }
-    adopt_merge(&self.context, self.entropy.as_ref(), &grant, issuer_key).await?;
+    let readmitted = adopt_merge(
+      &self.context,
+      self.entropy.as_ref(),
+      &grant,
+      issuer_key,
+      removal,
+    )
+    .await?;
     let view = MergeView::new(identity.node().clone(), issuer.clone());
-    Ok((established(&handshake)?, view))
+    Ok((
+      established(&handshake, &self.context, deadline)?,
+      view,
+      readmitted,
+    ))
   }
 
   /// Runs the initiator side of a member-mode connection: no credential,
@@ -470,27 +544,28 @@ impl SessionDriver {
   /// A binding that has not spread to this node yet fails with
   /// [`ErrorKind::NotFound`](crate::ErrorKind::NotFound): the retryable
   /// convergence state, distinct from the non-retryable authentication
-  /// failures (a contradicted or revoked binding). The healing planes
+  /// failures (a contradicted binding or a departed peer). The healing planes
   /// (recovery, connection-degree maintenance) re-dial on their own
   /// cadence; a caller that needs the session sooner retries with its
   /// own bounded budget.
   pub(crate) async fn initiate_member(
     &self, connection: &mut Connection, peer: &NodeId,
   ) -> Result<EstablishedSession> {
-    timeout(
-      self.authentication_deadline,
-      self.member_inner(connection, peer),
-    )
-    .await
-    .map_err(|_| authentication_deadline_elapsed())?
+    let deadline = self.authentication_expires_at()?;
+    timeout_at(deadline, self.member_inner(connection, peer, deadline))
+      .await
+      .map_err(|_| authentication_deadline_elapsed())?
   }
 
   async fn member_inner(
-    &self, connection: &mut Connection, peer: &NodeId,
+    &self, connection: &mut Connection, peer: &NodeId, deadline: Instant,
   ) -> Result<EstablishedSession> {
     self.require_unblocked()?;
-    let binding = trust_store::trusted_binding(self.context.store(), peer).await?;
     let identity = self.context.identity();
+    let snapshot = self.context.store().snapshot().await?;
+    trust_store::require_not_left(snapshot.as_ref(), identity.node()).await?;
+    let binding = trust_store::trusted_binding_in(snapshot.as_ref(), peer).await?;
+    drop(snapshot);
     let mut nonce = [0_u8; 32];
     self.entropy.fill(&mut nonce)?;
     let mut handshake = Handshake::new(
@@ -510,7 +585,7 @@ impl SessionDriver {
       self.handshake_registry()?,
     )?;
     self.initiate(connection, &mut handshake, identity).await?;
-    established(&handshake)
+    established(&handshake, &self.context, deadline)
   }
 
   /// Drives the initiator's half of a built handshake: the hello, the
@@ -633,9 +708,13 @@ mod deadline_tests {
   };
 
   async fn responder(deadline: Duration) -> (SessionDriver, Arc<SequenceEntropy>) {
+    driver_at(deadline, 0).await
+  }
+
+  async fn driver_at(deadline: Duration, offset: u64) -> (SessionDriver, Arc<SequenceEntropy>) {
     let (_reference, factory) = fresh_reference();
-    let keys = ScriptedKeys::full();
-    let entropy = Arc::new(SequenceEntropy::default());
+    let keys = ScriptedKeys::full_at(offset);
+    let entropy = Arc::new(SequenceEntropy::starting_at(u128::from(offset) << 32));
     let context = Arc::new(open_context(&factory, &keys, &entropy).await.unwrap());
     ensure_self_binding(&context, entropy.as_ref())
       .await
@@ -677,6 +756,51 @@ mod deadline_tests {
       .await
       .unwrap();
     (client, server)
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn publication_waits_only_for_the_remaining_authentication_budget() {
+    let budget = Duration::from_secs(2);
+    let (receiver, entropy) = responder(budget).await;
+    let (merger, _) = driver_at(budget, 1_000).await;
+    let issued = receiver
+      .issuer()
+      .lock()
+      .unwrap()
+      .rotate(entropy.as_ref(), super::now())
+      .unwrap();
+    let hint = receiver.merge_hint().unwrap().unwrap();
+    let secret = super::CredentialSecret::from_credential(issued.credential());
+    let (mut client, mut server) = raw_peer(Some("127.0.0.1:1234".parse().unwrap())).await;
+
+    // Spend half the initiator's budget before the responder starts.
+    let mut merge = std::pin::pin!(merger.merge(&mut client, &hint, secret));
+    assert!(futures_util::poll!(&mut merge).is_pending());
+    tokio::time::advance(budget / 2).await;
+    let (outbound, inbound) = tokio::join!(merge, receiver.respond(&mut server));
+    let (outbound, ..) = outbound.unwrap();
+    let inbound = inbound.unwrap();
+
+    let permit = merger.context.store().write_permit().await.unwrap();
+    let late_insert = || -> crate::Result<()> { panic!("published after authentication expired") };
+    let start = tokio::time::Instant::now();
+    let result = tokio::time::timeout(budget, outbound.publish(late_insert))
+      .await
+      .unwrap();
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::NotReady);
+    assert_eq!(start.elapsed(), budget / 2);
+    drop(permit);
+    // Ready storage must not let an expired session publish on its first poll.
+    assert_eq!(
+      outbound.publish(late_insert).await.unwrap_err().kind(),
+      ErrorKind::NotReady
+    );
+    inbound.publish(|| Ok(())).await.unwrap();
+    tokio::time::advance(budget / 2).await;
+    assert_eq!(
+      inbound.publish(late_insert).await.unwrap_err().kind(),
+      ErrorKind::NotReady
+    );
   }
 
   #[tokio::test(start_paused = true)]

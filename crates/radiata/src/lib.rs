@@ -15,6 +15,11 @@
 //! deterministic foundation values, provider boundaries, and the node
 //! lifecycle through this crate root and the [`extension`] module; every
 //! implementation module remains private except the task-oriented [`guide`].
+//!
+//! All admitted members are equally trusted. Any member can issue a
+//! signed departure for another member via [`NodeHandle::remove`]. The
+//! host must ensure that members remain trustworthy: radiata has no
+//! privileged roles and does not defend against malicious insiders.
 
 mod api;
 mod audit;
@@ -77,8 +82,7 @@ pub use identity::{
   CredentialIssued, Digest, IssuedMergeCredential, MergeCredential, PublicKey, Signature,
   leave::{IdentityReplaced, LeaveOutcome, ReplaceIdentityAndDeleteOldCoreMetadata},
   merge::MergeView,
-  revocation::{NodeRevoked, RevokeOutcome},
-  trust::{TrustPage, TrustStatus, TrustedIdentityView},
+  trust::{TrustPage, TrustedIdentityView},
 };
 pub use label::{LabelKey, LabelSet, LabelValue};
 pub use membership::{

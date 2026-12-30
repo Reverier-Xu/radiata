@@ -170,6 +170,64 @@ fn credential_secret(issuer: &Arc<Mutex<MergeCredentialIssuer>>) -> CredentialSe
 }
 
 #[tokio::test]
+async fn explicit_join_with_a_fresh_grant_supersedes_a_local_copy_of_the_removal() {
+  use crate::identity::{
+    cleanup::issue_checkpoint,
+    leave::{is_left, persist_leave_record, sign_removal_record},
+    sweep::collect_checkpoint_watermark,
+  };
+
+  let issuer = node().await;
+  let member = node().await;
+  let id = member.context.identity().node();
+  for first in [true, false] {
+    issuer
+      .issuer
+      .lock()
+      .unwrap()
+      .rotate(issuer.entropy.as_ref(), SystemTime::now())
+      .unwrap();
+    let (address, responder) = listen(&issuer, true).await;
+    let mut connection = connect(address).await;
+    let hint = connection.merge_hint().unwrap().clone();
+    let (session, view, readmitted) = member
+      .driver
+      .merge(&mut connection, &hint, credential_secret(&issuer.issuer))
+      .await
+      .unwrap();
+    responder.await.unwrap().unwrap();
+    assert_eq!(view.node(), id);
+    assert_eq!(readmitted, !first);
+    session.publish(|| Ok(())).await.unwrap();
+    assert!(!is_left(member.context.store(), id).await.unwrap());
+    if first {
+      let record = sign_removal_record(&issuer.context, issuer.context.keys(), id)
+        .await
+        .unwrap();
+      for node in [&issuer, &member] {
+        persist_leave_record(node.context.store(), node.entropy.as_ref(), &record)
+          .await
+          .unwrap();
+      }
+      let watermark = issue_checkpoint(&issuer.context, issuer.entropy.as_ref())
+        .await
+        .unwrap();
+      assert_eq!(
+        collect_checkpoint_watermark(issuer.context.store(), issuer.entropy.as_ref(), watermark)
+          .await
+          .unwrap(),
+        1
+      );
+      assert!(is_left(member.context.store(), id).await.unwrap());
+      assert_eq!(
+        session.publish(|| Ok(())).await.unwrap_err().kind(),
+        ErrorKind::NotTrusted
+      );
+    }
+  }
+}
+
+#[tokio::test]
 async fn session_merge_then_member_reconnect_round_trips() {
   let receiver = node().await;
   let merger = node().await;
@@ -183,7 +241,7 @@ async fn session_merge_then_member_reconnect_round_trips() {
   let (address, first_responder) = listen(&receiver, true).await;
   let mut connection = connect(address).await;
   let hint = connection.merge_hint().unwrap().clone();
-  let (session, view) = merger
+  let (session, view, _) = merger
     .driver
     .merge(
       &mut connection,
@@ -204,7 +262,7 @@ async fn session_merge_then_member_reconnect_round_trips() {
   let (address, second_responder) = listen(&receiver, true).await;
   let mut connection = connect(address).await;
   let hint = connection.merge_hint().unwrap().clone();
-  let (second_session, second_view) = second
+  let (second_session, second_view, _) = second
     .driver
     .merge(
       &mut connection,
@@ -232,6 +290,54 @@ async fn session_merge_then_member_reconnect_round_trips() {
     member_responder.await.unwrap().unwrap().peer(),
     &peer_return_marker(&merger)
   );
+}
+
+#[tokio::test]
+async fn session_publication_rechecks_both_ends_after_handshake() {
+  use crate::identity::leave::{persist_leave_record, sign_leave_record};
+
+  let receiver = node().await;
+  let merger = node().await;
+  receiver
+    .issuer
+    .lock()
+    .unwrap()
+    .rotate(receiver.entropy.as_ref(), SystemTime::now())
+    .unwrap();
+  let (address, responder) = listen(&receiver, true).await;
+  let mut connection = connect(address).await;
+  let hint = connection.merge_hint().unwrap().clone();
+  let (outbound, ..) = merger
+    .driver
+    .merge(&mut connection, &hint, credential_secret(&receiver.issuer))
+    .await
+    .unwrap();
+  let inbound = responder.await.unwrap().unwrap();
+
+  // Even a completed handshake waits for the metadata writer, and the
+  // writer is released before the caller observes publication.
+  let store = merger.context.store();
+  {
+    let permit = store.write_permit().await.unwrap();
+    let mut publication = std::pin::pin!(outbound.publish(|| Ok(())));
+    assert!(futures_util::poll!(&mut publication).is_pending());
+    drop(permit);
+    publication.await.unwrap();
+  }
+  assert!(futures_util::poll!(std::pin::pin!(store.write_permit())).is_ready());
+
+  let record = sign_leave_record(&receiver.context, receiver.context.keys())
+    .await
+    .unwrap();
+  for (node, session) in [(&receiver, inbound), (&merger, outbound)] {
+    persist_leave_record(node.context.store(), node.entropy.as_ref(), &record)
+      .await
+      .unwrap();
+    assert_eq!(
+      session.publish(|| Ok(())).await.unwrap_err().kind(),
+      ErrorKind::NotTrusted
+    );
+  }
 }
 
 #[tokio::test]
@@ -324,7 +430,7 @@ async fn session_merge_precommit_abort_releases_generation_for_same_credential_r
   let (address, second_responder) = listen(&receiver, true).await;
   let mut connection = connect(address).await;
   let hint = connection.merge_hint().unwrap().clone();
-  let (session, view) = merger
+  let (session, view, _) = merger
     .driver
     .merge(&mut connection, &hint, secret)
     .await
@@ -416,7 +522,7 @@ async fn session_member_reconnect_preserves_exact_feature_selection() {
   let (address, first_responder) = listen(&receiver, true).await;
   let mut connection = connect(address).await;
   let hint = connection.merge_hint().unwrap().clone();
-  let (merge_session, _) = merger
+  let (merge_session, ..) = merger
     .driver
     .merge(
       &mut connection,
@@ -531,7 +637,7 @@ async fn merge_and_assert_mixed_selection(responder: &Node, initiator: &Node) ->
   let (address, responder_task) = listen(responder, true).await;
   let mut connection = connect(address).await;
   let hint = connection.merge_hint().unwrap().clone();
-  let (session, view) = initiator
+  let (session, view, _) = initiator
     .driver
     .merge(
       &mut connection,

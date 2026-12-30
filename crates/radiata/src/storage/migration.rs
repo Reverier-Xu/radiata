@@ -78,6 +78,15 @@ fn corrupt() -> Error {
 /// closed on open.
 pub(crate) const METADATA_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/metadata";
 
+/// Older pre-release stores had no explicit schema marker. Their signed
+/// exclusions cannot be rewritten as issuer-signed leaves without the
+/// signer's key. Never silently omit them or abandon an in-progress exit.
+pub(crate) const INCOMPATIBLE_NAMESPACES: [&str; 3] = [
+  "radiata.woooo.tech/metadata/v1/leave",
+  "radiata.woooo.tech/metadata/v1/cleanup",
+  "radiata.woooo.tech/metadata/v1/revocation",
+];
+
 /// The open-time schema gate: accept a store at the current version
 /// (including the implicit baseline of an absent record) and fail closed
 /// on a version this build does not know, without mutating anything.
@@ -88,13 +97,22 @@ pub(crate) async fn ensure_open_schema(storage: &dyn Storage) -> Result<()> {
     .await?
     .map(|value| decode_schema_record(&value))
     .transpose()?;
-  drop(snapshot);
-  match existing {
-    // No record: the implicit baseline is current.
-    None => Ok(()),
-    Some(tag) if tag == METADATA_SCHEMA => Ok(()),
-    Some(_) => Err(Error::unsupported_schema("metadata schema version")),
+  if existing.is_some_and(|tag| tag != METADATA_SCHEMA) {
+    return Err(Error::unsupported_schema("metadata schema version"));
   }
+  for tag in INCOMPATIBLE_NAMESPACES {
+    let namespace = families::namespace(tag)?;
+    if snapshot
+      .scan(&namespace, &[])
+      .await?
+      .next()
+      .await?
+      .is_some()
+    {
+      return Err(Error::unsupported_schema("legacy membership records"));
+    }
+  }
+  Ok(())
 }
 
 #[cfg(test)]
@@ -177,6 +195,48 @@ mod tests {
   async fn metadata_open_gate_accepts_fresh_and_reopened_stores_without_writes_per_backend() {
     for case in BACKEND_CASES {
       open_gate_accepts_fresh_and_reopened_stores_without_writes(case).await;
+    }
+  }
+
+  /// A legacy removal or an interrupted local departure must not silently
+  /// disappear from the admission and recovery paths during an upgrade.
+  #[cfg(feature = "redb")]
+  #[tokio::test]
+  async fn incompatible_membership_evidence_blocks_open_without_changing_the_store() {
+    for family in ["leave", "cleanup", "revocation"] {
+      let (_dir, factory) = redb_factory();
+      let raw = factory
+        .open(crate::StoreRequirements::metadata())
+        .await
+        .unwrap();
+      let namespace =
+        families::namespace(&format!("radiata.woooo.tech/metadata/v1/{family}")).unwrap();
+      let key = util::key(b"node-000000000000000000001");
+      let value = util::value(b"incompatible signed evidence");
+      let transaction = StoreTransaction::new(
+        util::transaction_id(911),
+        raw.snapshot().await.unwrap().revision().clone(),
+        vec![StoreOperation::Put {
+          namespace: namespace.clone(),
+          key: key.clone(),
+          expected: StoreExpectation::Absent,
+          value: value.clone(),
+        }],
+      )
+      .unwrap();
+      assert!(matches!(
+        raw.commit(transaction).await.unwrap(),
+        crate::CommitOutcome::Committed(_)
+      ));
+      let before = raw.snapshot().await.unwrap().revision().clone();
+      assert_eq!(
+        ensure_open_schema(raw.as_ref()).await.unwrap_err().kind(),
+        crate::ErrorKind::UnsupportedSchema,
+        "{family}"
+      );
+      let after = raw.snapshot().await.unwrap();
+      assert_eq!(after.revision(), &before);
+      assert_eq!(after.get(&namespace, &key).await.unwrap(), Some(value));
     }
   }
 

@@ -327,7 +327,7 @@ async fn member_status(node: &NodeHandle, member: &NodeId) -> Option<MemberStatu
     .map(|view| view.status())
 }
 
-async fn assert_departure_survives_gc(node: &NodeHandle, former: &NodeId) {
+async fn assert_forgotten_after_gc(node: &NodeHandle, former: &NodeId) {
   assert!(!has_binding(node, former).await);
   let status = member_status(node, former).await;
   let page = node
@@ -342,14 +342,14 @@ async fn assert_departure_survives_gc(node: &NodeHandle, former: &NodeId) {
     .map(|view| view.status());
   let next = node.issue_cleanup_checkpoint().await.unwrap().wait().await;
   assert!(
-    status != Some(MemberStatus::Active) && listed != Some(MemberStatus::Active) && next.is_ok(),
+    status.is_none() && listed.is_none() && next.is_ok(),
     "after checkpoint GC: get={status:?}, list={listed:?}, next={next:?}"
   );
 }
 
 /// The leaver announces its owner-signed leave record before rotating.
-/// The peer sees Left before checkpoint GC and must not count the former
-/// identity as active afterwards, even across restart.
+/// The peer sees Left before checkpoint GC and forgets the former
+/// identity afterwards, even across restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn leave_announces_to_connected_peers_before_rotating() {
   {
@@ -472,7 +472,7 @@ async fn leave_announces_to_connected_peers_before_rotating() {
     .expect("descriptor GC did not advance the member revision")
     .unwrap();
   assert!(revision > before_gc);
-  assert_departure_survives_gc(&listener, &former).await;
+  assert_forgotten_after_gc(&listener, &former).await;
   listener.shutdown().await.unwrap();
   drop(listener);
 
@@ -485,7 +485,7 @@ async fn leave_announces_to_connected_peers_before_rotating() {
     restarted.local_node().await.unwrap().node_id(),
     &listener_id
   );
-  assert_departure_survives_gc(&restarted, &former).await;
+  assert_forgotten_after_gc(&restarted, &former).await;
   restarted.shutdown().await.unwrap();
 }
 

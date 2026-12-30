@@ -5,20 +5,16 @@ use minicbor::{Decode, Encode, bytes::ByteVec};
 use super::{
   canonical::canonical_record,
   credential::GenerationId,
-  lifecycle::{CommitWithReconcile, LocalIdentityContext, commit_with_reconcile},
   merge::MergeId,
-  signature::{MERGE_GRANT_DOMAIN, signature_message, verify_strict},
+  signature::{MERGE_GRANT_DOMAIN, verify_strict},
 };
 use crate::{
-  BoxFuture, CryptoRegistry, Error, KeyHandle, KeyOperationId, NodeId, PublicKey, Result,
-  Signature, StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreRevision, StoreValue,
-  TransactionId,
-  api::Entropy,
-  hex,
+  CryptoRegistry, Error, KeyHandle, KeyOperationId, NodeId, PublicKey, Result, Signature,
+  StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreRevision, StoreValue,
+  TransactionId, hex,
   protocol::{CborLimits, MAX_BODY_BYTES, signature::body_digest},
-  provider::KeyProvider,
   storage::{
-    MetadataStore, RowEnvelope, WriterPermit, families,
+    families,
     pending::{MAX_PURPOSE_LEN, validate_purpose},
     receipt::{ReceiptIdentity, ReceiptReferenceToken, recover_self_referenced_transaction},
   },
@@ -282,213 +278,6 @@ pub(crate) fn key_handle_fresh_checks(handle: &KeyHandle) -> Result<[StoreOperat
     key,
     expected: StoreExpectation::Absent,
   }))
-}
-
-/// The deterministic canonical-winner verdict of one terminal tombstone
-/// family's merge decision: which of two verified records over the same
-/// subject wins the family's single store slot. The family's decider owns
-/// the binding policy: records pinning different subject keys never
-/// compete, they fail closed through their own error.
-pub(crate) enum TerminalWinner {
-  /// The stored record is the canonical winner: the fresh record is
-  /// dropped, and the peer that still holds it converges to the stored
-  /// one through the same decision.
-  Stored,
-  /// The fresh record is the canonical winner: the stored record is
-  /// replaced through a conditional exact-digest put.
-  Fresh,
-}
-
-/// The durable verdict of one terminal-record install: whether the call
-/// changed the family's slot. Notification callers (member and
-/// authorization events) act only on [`Self::Installed`]; an exact replay
-/// or a legitimate losing record is a no-op success whose notification
-/// would fabricate a change.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TerminalInstall {
-  /// The record installed fresh or replaced the stored evidence as the
-  /// canonical winner.
-  Installed,
-  /// The stored evidence already won (exact replay or legitimate loser).
-  Unchanged,
-}
-
-type TerminalDecision = fn(&[u8], &[u8]) -> Result<TerminalWinner>;
-
-/// Install verified terminal evidence under the writer permit that covered
-/// its binding checks. A divergent leave conflicts; cleanup and revocation
-/// supply their own canonical-winner rules. Only an authoritative commit
-/// can advance the sync epoch and let the caller publish a change.
-pub(crate) async fn persist_terminal_record(
-  permit: &WriterPermit<'_>, store: &MetadataStore, entropy: &dyn Entropy,
-  (namespace, key): (StoreNamespace, StoreKey), encoded: Arc<[u8]>, label: &'static str,
-  decides: Option<TerminalDecision>,
-) -> Result<TerminalInstall> {
-  use families::FamilyContest::{CanonicalWinner, GuardedSingleRecord};
-  if !matches!(
-    (families::family_policy(&namespace)?.contest(), decides),
-    (GuardedSingleRecord, None) | (CanonicalWinner, Some(_))
-  ) {
-    return Err(Error::invalid_input("metadata family contest"));
-  }
-  let snapshot = store.snapshot().await?;
-  let expected = match snapshot.get(&namespace, &key).await? {
-    Some(existing) => {
-      let stored_payload = RowEnvelope::open(existing.as_bytes())?;
-      if stored_payload.as_slice() == encoded.as_ref() {
-        return Ok(TerminalInstall::Unchanged);
-      }
-      let decide = decides.ok_or_else(|| Error::conflict(label))?;
-      match decide(&stored_payload, encoded.as_ref())? {
-        TerminalWinner::Stored => return Ok(TerminalInstall::Unchanged),
-        TerminalWinner::Fresh => StoreExpectation::Exact(existing.digest().clone()),
-      }
-    }
-    None => StoreExpectation::Absent,
-  };
-  let revision = snapshot.revision().clone();
-  drop(snapshot);
-  let value = RowEnvelope::seal(
-    &namespace,
-    &key,
-    &revision,
-    &crate::LabelSet::new(),
-    encoded,
-  )?;
-  let transaction = store.prepare_core_verb_transaction(
-    TransactionId::generate(entropy)?,
-    revision,
-    vec![StoreOperation::Put {
-      namespace: namespace.clone(),
-      key,
-      expected,
-      value,
-    }],
-  )?;
-  if commit_with_reconcile(permit, store, transaction).await? == CommitWithReconcile::Aborted {
-    return Err(Error::conflict(label));
-  }
-  store.note_local_write_in(&namespace);
-  Ok(TerminalInstall::Installed)
-}
-
-/// The scan skip predicate for families whose namespace carries no extra
-/// singleton keys.
-pub(crate) fn skip_none(_: &StoreKey) -> bool {
-  false
-}
-
-/// The shared bounded known-records scan for the terminal tombstone
-/// families: one ordered namespace scan decoded through `decode`, capped
-/// at `cap` records, skipping keys `skip` excludes (the leave intent
-/// singleton shares its family's namespace). Function pointers keep the
-/// returned future's Send proof simple; the decoders are associated
-/// functions already returning crate results.
-pub(crate) fn scan_decoded_records<'a, T>(
-  snapshot: &'a dyn crate::provider::StoreSnapshot, namespace: StoreNamespace, cap: usize,
-  skip: fn(&StoreKey) -> bool, decode: fn(&[u8]) -> Result<T>,
-) -> BoxFuture<'a, Result<Vec<T>>>
-where
-  T: Send + 'a, {
-  Box::pin(async move {
-    let mut scan = snapshot.scan(&namespace, &[]).await?;
-    let mut records = Vec::new();
-    while let Some(entry) = scan.next().await? {
-      if skip(entry.key()) {
-        continue;
-      }
-      // The stored row is the envelope; the record codec decodes its
-      // payload element.
-      let record = decode(&RowEnvelope::open(entry.value().as_bytes())?)?;
-      records.push(record);
-      if records.len() >= cap {
-        break;
-      }
-    }
-    Ok(records)
-  })
-}
-
-/// The shared signed-tombstone driver behind the leave, cleanup, and
-/// revocation signers: encodes the canonical body through `body` against
-/// the local identity, signs it under `domain`, and returns the
-/// signature. Provider signing faults surface as the provider's own
-/// error; correctness of the emitted signature is the provider's contract
-/// (end-to-end tests catch a broken one), never re-verified here.
-pub(crate) async fn sign_tombstone(
-  context: &LocalIdentityContext, keys: &Arc<dyn KeyProvider>, domain: &str,
-  body: impl FnOnce(&LocalIdentity) -> Result<Vec<u8>>,
-) -> Result<Signature> {
-  let identity = context.identity();
-  let body = body(identity)?;
-  keys
-    .sign(identity.handle(), &signature_message(domain, &body))
-    .await
-}
-
-/// The shared shape of one issuer-signed terminal tombstone (the cleanup
-/// and revocation records): the retained-binding admission check below
-/// runs over this one view, so the two families' issuer and subject
-/// rules cannot drift apart.
-pub(crate) trait IssuerSignedTombstone {
-  /// The tombstone's issuer node.
-  fn issuer_node(&self) -> &NodeId;
-  /// The tombstone's subject node.
-  fn subject_node(&self) -> &NodeId;
-  /// The exact subject key the tombstone pins.
-  fn pinned_subject_key(&self) -> &PublicKey;
-  /// Verifies the issuer signature against `issuer_key`.
-  fn verify_issuer_signature(&self, issuer_key: &PublicKey, crypto: &CryptoRegistry) -> Result<()>;
-}
-
-/// The retained-binding admission check behind the cleanup and
-/// revocation persists: the issuer must hold a locally retained binding
-/// whose key verifies the record's signature, and a retained subject
-/// binding, when present, must equal the record's pinned subject key
-/// (a divergent retained binding is conflicting evidence and fails
-/// closed; an absent subject binding stays fail-open for the adoption
-/// case each family documents). The two error contexts keep the typed
-/// refusals distinguishable per family.
-pub(crate) async fn verify_retained_bindings<T: IssuerSignedTombstone>(
-  store: &MetadataStore, record: &T, issuer_context: &'static str, subject_context: &'static str,
-) -> Result<()> {
-  let bindings = crate::identity::trust::store::trusted_bindings(store).await?;
-  let issuer_key = bindings
-    .get(record.issuer_node())
-    .cloned()
-    .ok_or_else(|| Error::not_trusted(issuer_context))?;
-  record.verify_issuer_signature(&issuer_key, store.crypto())?;
-  if let Some(bound) = bindings.get(record.subject_node())
-    && bound != record.pinned_subject_key()
-  {
-    return Err(Error::not_trusted(subject_context));
-  }
-  Ok(())
-}
-
-/// Whether one exact key is present in a metadata namespace (snapshot
-/// read only).
-pub(crate) async fn key_present(
-  store: &MetadataStore, namespace: &StoreNamespace, key: &StoreKey,
-) -> Result<bool> {
-  let snapshot = store.snapshot().await?;
-  Ok(snapshot.get(namespace, key).await?.is_some())
-}
-
-/// The subjects of one terminal tombstone family's known records, in the
-/// ordered set the exclusion sweeps consume: one ordered namespace scan
-/// decoded through `decode`, each record projected to its subject.
-pub(crate) async fn known_subjects<T: Send>(
-  snapshot: &dyn crate::provider::StoreSnapshot, namespace: StoreNamespace,
-  skip: fn(&StoreKey) -> bool, decode: fn(&[u8]) -> Result<T>, subject: fn(&T) -> &NodeId,
-) -> Result<std::collections::BTreeSet<NodeId>> {
-  let records = scan_decoded_records(snapshot, namespace, usize::MAX, skip, decode).await?;
-  Ok(
-    records
-      .iter()
-      .map(|record| subject(record).clone())
-      .collect(),
-  )
 }
 
 canonical_record! {
@@ -989,6 +778,7 @@ mod tests {
   use super::*;
   use crate::{
     ErrorKind, QualifiedTag, TransactionId,
+    api::Entropy,
     identity::testing::{ScriptedSigningKey, scripted_public_key_from_seed},
     protocol::encode_canonical,
   };
@@ -1785,100 +1575,5 @@ mod tests {
     assert!(KeyOperationId::generate(&FailingEntropy).is_err());
     assert!(GenerationId::generate(&FailingEntropy).is_err());
     assert!(MergeId::generate(&FailingEntropy).is_err());
-  }
-
-  /// The convergent terminal-record install is deterministic regardless
-  /// of delivery order: a fresh record installs once, the exact record is
-  /// idempotent, the decider's winner replaces the loser through the
-  /// exact-digest conditional put, and the decider's own fail-closed
-  /// binding error surfaces as Conflict without mutation.
-  #[tokio::test]
-  async fn convergent_terminal_record_replaces_the_decided_winner_deterministically() {
-    use crate::{
-      api::SystemEntropy,
-      provider::StorageFactory,
-      storage::{
-        MetadataStore,
-        contract::{ReferenceFactory, required_capabilities},
-      },
-    };
-
-    // A test decider standing in for a family's merge policy: records
-    // share a binding when their first byte agrees, and the canonical
-    // winner is the lexicographic minimum.
-    fn decides(stored: &[u8], fresh: &[u8]) -> Result<TerminalWinner> {
-      if stored.first() != fresh.first() {
-        return Err(Error::conflict("test terminal binding"));
-      }
-      Ok(if fresh < stored {
-        TerminalWinner::Fresh
-      } else {
-        TerminalWinner::Stored
-      })
-    }
-
-    let factory: Arc<dyn StorageFactory> = Arc::new(ReferenceFactory::new(required_capabilities()));
-    let store = MetadataStore::open(&factory, std::time::Duration::from_secs(10))
-      .await
-      .unwrap();
-    // Any family namespace: the install is family-agnostic.
-    let namespace = families::namespace(crate::identity::revocation::REVOCATION_NAMESPACE).unwrap();
-    let key = store_key(b"subject");
-
-    let permit = store.write_permit().await.unwrap();
-    let install = |encoded: Vec<u8>| {
-      persist_terminal_record(
-        &permit,
-        &store,
-        &SystemEntropy,
-        (namespace.clone(), key.clone()),
-        Arc::from(encoded),
-        "test terminal record",
-        Some(decides),
-      )
-    };
-    let stored = || async {
-      store
-        .snapshot()
-        .await
-        .unwrap()
-        .get(&namespace, &key)
-        .await
-        .unwrap()
-        // The stored row is the envelope; the assertions compare payloads.
-        .map(|value| RowEnvelope::open(value.as_bytes()).unwrap())
-    };
-
-    // A fresh record installs exactly once; the exact record is a no-op.
-    assert_eq!(
-      install(vec![0x01, 0x02, 0x03]).await.unwrap(),
-      TerminalInstall::Installed
-    );
-    assert_eq!(
-      install(vec![0x01, 0x02, 0x03]).await.unwrap(),
-      TerminalInstall::Unchanged
-    );
-    assert_eq!(stored().await.as_deref(), Some(&[0x01, 0x02, 0x03][..]));
-
-    // A losing fresh record (same binding, greater encoding) is dropped.
-    assert_eq!(
-      install(vec![0x01, 0x09]).await.unwrap(),
-      TerminalInstall::Unchanged
-    );
-    assert_eq!(stored().await.as_deref(), Some(&[0x01, 0x02, 0x03][..]));
-
-    // A winning fresh record (same binding, smaller encoding) replaces
-    // the stored one and reports the install.
-    assert_eq!(
-      install(vec![0x01, 0x00]).await.unwrap(),
-      TerminalInstall::Installed
-    );
-    assert_eq!(stored().await.as_deref(), Some(&[0x01, 0x00][..]));
-
-    // The decider's fail-closed binding refusal surfaces as Conflict and
-    // never mutates the stored record.
-    let error = install(vec![0x07, 0x00]).await.unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Conflict);
-    assert_eq!(stored().await.as_deref(), Some(&[0x01, 0x00][..]));
   }
 }

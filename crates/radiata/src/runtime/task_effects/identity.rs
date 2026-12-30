@@ -11,30 +11,26 @@ use super::{
 };
 use crate::{
   ConnectivityStatus, DeclareInterruptedTransactionUncommitted, Endpoint, Error, ErrorKind,
-  IdentityReplaced, IssuedMergeCredential, LeaveOutcome, ListenerId, MemberChanged, MemberStatus,
-  MemberView, MergeView, NodeId, NodeMetadataPatch, NodeRevoked, PublicKey,
-  ReplaceIdentityAndDeleteOldCoreMetadata, Result, RevokeOutcome, SessionChanged, Task, TaskKind,
-  TransactionId,
+  IdentityReplaced, IssuedMergeCredential, LeaveOutcome, ListenerId, MemberChanged, MemberView,
+  MergeView, NodeId, NodeMetadataPatch, ReplaceIdentityAndDeleteOldCoreMetadata, Result, Task,
+  TaskKind, TransactionId,
   audit::{DialInitiator, dial_settled, dial_started},
   extension_registry::ExtensionRegistry,
   identity::{
-    cleanup::{encode_checkpoint, issue_checkpoint, persist_cleanup_record, sign_cleanup_record},
+    cleanup::{encode_checkpoint, issue_checkpoint},
     credential::MergeCredential,
-    leave::{encode_leave, journal_leave, run_leave},
+    leave::{encode_leave, journal_leave, persist_leave_record, run_leave, sign_removal_record},
     merge::encode_join,
-    records::TerminalInstall,
-    revocation::{
-      encode_revoke, purge_revocation_record, revoke_trusted_binding, sign_revocation_record,
-    },
   },
   membership::{
     apply_metadata_patch, descriptor_namespace, encode_member, member_view,
     page::decode_stored_row,
     store as membership_store,
     sync::{PublishedEndpoints, announce_leave},
+    tombstone::leave_installed,
   },
   protocol::credential::CredentialSecret,
-  session::stream::{DialClass, retire_all_sessions, retire_session_deferred},
+  session::stream::{DialClass, retire_all_sessions},
   task::encode_unit,
   time::now,
   transport::registry::Transport,
@@ -89,7 +85,14 @@ async fn reconcile_join(
       .cloned()
       .ok_or_else(|| Error::authentication_failed("join hint"))?;
     let secret = CredentialSecret::from_credential(&credential);
-    let (session, view) = planes.driver.merge(&mut connection, &hint, secret).await?;
+    let (session, view, readmitted) = planes.driver.merge(&mut connection, &hint, secret).await?;
+    if readmitted {
+      crate::membership::sync::member_changed(
+        deps.events(),
+        &planes.member_revision,
+        view.node().clone(),
+      );
+    }
     // Keep the merge session open so both sides can stream packets over it.
     // The view returns only after the session table registers the entry, so
     // the caller's first packet cannot race registration.
@@ -115,170 +118,43 @@ async fn reconcile_join(
   result
 }
 
-/// Admits one revocation of an exact subject binding. The effect signs and
-/// commits the tombstone, closes the subject's sessions, and announces the
-/// revocation.
-///
-/// Admission-time failures are the pure shape checks only (a stopped
-/// node); the frozen-store refusal, the self-subject refusal, and the
-/// expected-key pin are effect-time and surface on the task's
-/// [`Task::wait`].
-pub(crate) async fn revoke(
-  tasks: &TaskClient, subject: NodeId, expected_key: PublicKey,
-) -> Result<Task<RevokeOutcome>> {
-  // The pinned key rides the payload, not just the effect closure: a
-  // coalesced submission joins the in-flight revoke only when it pins
-  // the same key: a different key for the same subject conflicts, since
-  // the effect checks only the first caller's comparand.
-  let payload = TaskPayload::Revoke {
-    subject: subject.clone(),
-    expected_key: expected_key.clone(),
-  };
-  let effect: TaskEffect = Arc::new(move |deps, _attempt| {
-    let subject = subject.clone();
-    let expected_key = expected_key.clone();
-    Box::pin(async move { reconcile_revoke(deps, subject, expected_key).await })
-  });
-  let id = tasks
-    .submit(TaskSpec::new(TaskKind::REVOKE, payload), effect)
-    .await?;
-  Ok(Task::from_parts(
-    id,
-    TaskKind::REVOKE,
-    tasks.observer.clone(),
-  ))
-}
-
-/// The revoke effect: sign the tombstone against the pinned expected key,
-/// commit it, then close the exact identity's sessions and announce the
-/// revocation (skipped when the binding was already revoked: the record
-/// is permanent until an explicit local purge).
-async fn reconcile_revoke(
-  deps: Arc<OperationDeps>, subject: NodeId, expected_key: PublicKey,
-) -> Result<EffectOutcome> {
-  let planes = deps.planes();
-  planes.context.require_unblocked()?;
-  let context = &planes.context;
-  if &subject == context.identity().node() {
-    // Self-removal is the explicit leave path, never a self-revoke.
-    return Err(Error::invalid_input("revoke subject"));
-  }
-  // The tombstone is issuer-signed and converges through the sync plane:
-  // any member may expel a compromised binding cluster-wide, and the
-  // record is permanent until an explicit local purge.
-  let record = sign_revocation_record(context, context.keys(), &subject, &expected_key).await?;
-  // The shared authorization boundary: the
-  // durable commit, the ledger record, and the session retirement run as
-  // ONE exclusive section against session publication. A handshake whose
-  // admission predated this revoke either published before the section
-  // ran (the retirement below removes it) or re-checks the ledger after
-  // the section and refuses to publish: the revoked identity never
-  // survives as a fresh session either way. The section is short and
-  // touches no network negotiation.
-  let mut revoked = planes.packet.authorization_boundary().section().await;
-  let outcome = revoke_trusted_binding(context.store(), planes.entropy.as_ref(), &record).await?;
-  revoked.record(&subject);
-  let transition = outcome.transition();
-  // The execution plane is independent of the evidence verdict: a revoked
-  // identity must never keep a live session, so the exact identity's
-  // sessions retire on every outcome (retiring an already-retired peer is
-  // a no-op). Redial is impossible by construction: the revoked binding
-  // is gone, so neither recovery candidates nor an inbound handshake can
-  // admit this identity again, and a finishing handshake is refused at
-  // the publication gate above.
-  let retired = retire_session_deferred(&planes.sessions, &subject)?;
-  drop(revoked);
-  retired.report();
-  if transition.changed_authorization() {
-    deps.events().emit(SessionChanged::new(subject.clone()));
-    deps.events().emit(NodeRevoked::new(subject.clone()));
-  }
-  Ok(EffectOutcome::new(encode_revoke(&RevokeOutcome::new(
-    subject,
-    !transition.changed_authorization(),
-  ))?))
-}
-
-/// Admits one local revocation-record purge. The effect deletes the
-/// record; the purge is local-only and idempotent.
-///
-/// Admission-time failures are the pure shape checks only (a stopped
-/// node); the frozen-store refusal is effect-time and surfaces on the
-/// task's [`Task::wait`].
-pub(crate) async fn purge_revocation(tasks: &TaskClient, subject: NodeId) -> Result<Task<()>> {
+/// Signs a leave record for another member without erasing its local data.
+/// The frozen-store and self-removal checks run on the admitted task.
+pub(crate) async fn remove(tasks: &TaskClient, subject: NodeId) -> Result<Task<()>> {
   let payload = TaskPayload::Peer(subject.clone());
   let effect: TaskEffect = Arc::new(move |deps, _attempt| {
     let subject = subject.clone();
-    Box::pin(async move { reconcile_purge_revocation(deps, subject).await })
+    Box::pin(async move { reconcile_remove(deps, subject).await })
   });
   let id = tasks
-    .submit(TaskSpec::new(TaskKind::PURGE_REVOCATION, payload), effect)
+    .submit(TaskSpec::new(TaskKind::REMOVE, payload), effect)
     .await?;
   Ok(Task::from_parts(
     id,
-    TaskKind::PURGE_REVOCATION,
+    TaskKind::REMOVE,
     tasks.observer.clone(),
   ))
 }
 
-/// The purge effect: clear the local revocation record (local-only,
-/// idempotent, deliberate).
-async fn reconcile_purge_revocation(
-  deps: Arc<OperationDeps>, subject: NodeId,
-) -> Result<EffectOutcome> {
-  let planes = deps.planes();
-  planes.context.require_unblocked()?;
-  // The purge crosses the same authorization boundary as the revoke: the
-  // ledger forgets the subject in the same section as the durable clear,
-  // so a post-purge reconnection in this incarnation is never refused by
-  // a stale ledger entry.
-  let mut revoked = planes.packet.authorization_boundary().section().await;
-  purge_revocation_record(planes.context.store(), planes.entropy.as_ref(), &subject).await?;
-  revoked.forget(&subject);
-  drop(revoked);
-  Ok(EffectOutcome::new(encode_unit()?))
-}
-
-/// Admits one convergent issuer-signed cleanup tombstone for a
-/// decommissioned node. The effect signs and persists the record.
-///
-/// Admission-time failures are the pure shape checks only (a stopped
-/// node); the frozen-store refusal and the self-subject refusal are
-/// effect-time and surface on the task's [`Task::wait`].
-pub(crate) async fn cleanup(tasks: &TaskClient, subject: NodeId) -> Result<Task<()>> {
-  let payload = TaskPayload::Peer(subject.clone());
-  let effect: TaskEffect = Arc::new(move |deps, _attempt| {
-    let subject = subject.clone();
-    Box::pin(async move { reconcile_cleanup(deps, subject).await })
-  });
-  let id = tasks
-    .submit(TaskSpec::new(TaskKind::CLEANUP, payload), effect)
-    .await?;
-  Ok(Task::from_parts(
-    id,
-    TaskKind::CLEANUP,
-    tasks.observer.clone(),
-  ))
-}
-
-/// The cleanup effect: sign and persist one convergent cleanup tombstone,
-/// then announce the member change.
-async fn reconcile_cleanup(deps: Arc<OperationDeps>, subject: NodeId) -> Result<EffectOutcome> {
+async fn reconcile_remove(deps: Arc<OperationDeps>, subject: NodeId) -> Result<EffectOutcome> {
   let planes = deps.planes();
   planes.context.require_unblocked()?;
   let context = &planes.context;
-  if &subject == context.identity().node() {
-    // Self-removal is the explicit leave path, never a self-cleanup.
-    return Err(Error::invalid_input("cleanup subject"));
+  let record = sign_removal_record(context, context.keys(), &subject).await?;
+  let install = persist_leave_record(context.store(), planes.entropy.as_ref(), &record).await?;
+  if install == crate::identity::leave::TerminalInstall::Collected {
+    return Err(Error::not_ready(
+      "remove timestamp at or before cleanup checkpoint",
+    ));
   }
-  let record = sign_cleanup_record(context, context.keys(), &subject).await?;
-  let install = persist_cleanup_record(context.store(), planes.entropy.as_ref(), &record).await?;
-  // An exact replay or a legitimate losing record changed nothing: the
-  // member set may be notified only for a real install.
-  if install == TerminalInstall::Installed {
-    deps.events().emit(MemberChanged::new(subject));
-    planes.member_revision.bump();
-  }
+  leave_installed(
+    &planes.sessions,
+    deps.events(),
+    &planes.member_revision,
+    context.identity().node(),
+    &subject,
+    install,
+  )?;
   Ok(EffectOutcome::new(encode_unit()?))
 }
 
@@ -317,14 +193,9 @@ async fn reconcile_issue_cleanup_checkpoint(deps: Arc<OperationDeps>) -> Result<
   Ok(EffectOutcome::new(encode_checkpoint(watermark)?))
 }
 
-/// The checkpoint issue precondition: every known member other than self
-/// whose removal record is not terminal (left or cleaned) must hold at
-/// least one live authenticated session: the crate's own any-one-route
-/// connectivity contract. A non-terminal member is still owed tombstone
-/// deliveries, so an epoch issued while it is unreachable could collect
-/// records it has not received yet; a member with a terminal removal
-/// record is exactly what the epoch may collect and never blocks. A
-/// singleton cluster passes trivially (no other member).
+/// Every active member other than self must have a live authenticated
+/// session. An unreachable member could miss leave records collected under
+/// the new epoch. Departed members never block collection.
 async fn require_members_connected(planes: &EffectPlanes) -> Result<()> {
   // Snapshot the live-session peers under the lock, then release it
   // before any await so the effect future stays `Send`.
@@ -355,7 +226,7 @@ async fn require_members_connected(planes: &EffectPlanes) -> Result<()> {
       }
     };
     let node = descriptor.node();
-    if node == planes.context.identity().node() || departed.status(node) != MemberStatus::Active {
+    if node == planes.context.identity().node() || departed.contains(node) {
       continue;
     }
     if !live.contains(node) {
@@ -507,7 +378,7 @@ pub(crate) async fn issue_merge_credential(
 }
 
 /// Admits one rotation of the live join credential generation. The
-/// effect replaces the generation (the revocation/upgrade step) and
+/// effect replaces the generation and
 /// hands the replacement secret to the first [`Task::wait`] caller only.
 ///
 /// Admission-time failures are the pure shape checks only (a stopped
@@ -592,8 +463,8 @@ pub(crate) async fn leave(
 /// rotation resumes at startup with the same journaled record, so the
 /// leave is never forgotten and never diverges from what peers may
 /// already hold. A receipt-less budget expires into the documented
-/// silent leave, which the cleanup path covers. The task's terminal
-/// publication lands before the manager signals the supervisor's
+/// silent leave, which another member can record with `remove`. The task's
+/// terminal publication lands before the manager signals the supervisor's
 /// active-leave shutdown. A failure before the network teardown
 /// (journal, announcement) is the caller's to retry and leaves the node
 /// running; a failure once the teardown began reports the fatal shutdown
@@ -633,7 +504,9 @@ async fn reconcile_leave(deps: Arc<OperationDeps>) -> Result<EffectOutcome> {
     for listener in listener_ids {
       stop_listener_for_leave(&planes.listeners, &planes.published_endpoints, &listener).await?;
     }
-    retire_all_sessions(&planes.sessions)?;
+    // The active leave is already shutting down. As in ordinary shutdown,
+    // this final drain does not publish session changes on a stopped node.
+    retire_all_sessions(&planes.sessions, |_| {})?;
 
     run_leave(
       context.store(),
@@ -753,6 +626,49 @@ mod leave_teardown_tests {
       },
     },
   };
+
+  #[tokio::test]
+  async fn removal_covered_by_the_checkpoint_cannot_report_success() {
+    use crate::identity::{
+      cleanup::{CleanupCheckpoint, persist_checkpoint},
+      leave::is_left,
+      testing::{node, scripted_public_key},
+      trust::store::adopt_binding,
+    };
+    let (factory, config) = reference_and_config();
+    let fixture = runtime_fixture_over(factory, config, |_| {}).await;
+    let deps = fixture.dependencies.operations.unwrap();
+    let planes = deps.planes();
+    let store = planes.context.store();
+    let subject = node(81);
+    let entropy = planes.entropy.as_ref();
+    adopt_binding(store, entropy, &subject, &scripted_public_key(81))
+      .await
+      .unwrap();
+    persist_checkpoint(store, entropy, &CleanupCheckpoint::new(i64::MAX, node(82)))
+      .await
+      .unwrap();
+    let result = super::reconcile_remove(Arc::clone(&deps), subject.clone()).await;
+    assert!(matches!(result, Err(error) if error.kind() == ErrorKind::NotReady));
+    assert!(!is_left(store, &subject).await.unwrap());
+  }
+
+  #[tokio::test]
+  async fn remove_cannot_bypass_the_local_leave_acknowledgement() {
+    let (factory, config) = reference_and_config();
+    let fixture = runtime_fixture_over(factory, config, |_| {}).await;
+    let deps = fixture.dependencies.operations.unwrap();
+    let context = &deps.planes().context;
+    let local = context.identity().node();
+    let result = super::reconcile_remove(Arc::clone(&deps), local.clone()).await;
+    assert!(matches!(result, Err(error) if error.kind() == ErrorKind::InvalidInput));
+    assert!(
+      !crate::identity::leave::is_left(context.store(), local)
+        .await
+        .unwrap()
+    );
+    assert!(!deps.planes().shutdown_rx.has_changed().unwrap());
+  }
 
   /// The leave teardown is idempotent per listener: a listener a
   /// concurrent stop already removed is already down, so the leave

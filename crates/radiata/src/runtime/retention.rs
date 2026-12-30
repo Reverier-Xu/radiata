@@ -127,11 +127,8 @@ impl TickState {
     }
   }
 
-  /// One bounded identity-tombstone GC pass, run by the generic sweep
-  /// engine: every row the catalog declares checkpoint-collected (the
-  /// leave and cleanup tombstones) at or before the local
-  /// cleanup-checkpoint watermark leaves, together with the bindings it
-  /// pins where the families declare the retirement. The checkpoint is
+  /// One bounded GC pass collects leave records at or before the local
+  /// watermark with their matching bindings and descriptors. The checkpoint is
   /// the pass's gate: a node that never issued or received one has no
   /// eligible watermark, so the sweep stays off the tick entirely. The
   /// pass itself is bounded by its record

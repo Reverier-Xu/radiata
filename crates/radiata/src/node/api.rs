@@ -323,8 +323,7 @@ impl Credentials {
   /// it: the issued credential admits any number of joins until the
   /// generation is rotated or expires (ten minutes), so concurrent joins
   /// share one generation. With no live generation, one is created.
-  /// [`Credentials::rotate`](Credentials::rotate) remains the
-  /// revocation/upgrade step.
+  /// Use [`Self::rotate`] to invalidate the current generation.
   ///
   /// The credential is deliberately once-only: exactly the *first*
   /// [`Task::wait`] on the returned task collects the secret, any later
@@ -341,8 +340,7 @@ impl Credentials {
 
   /// Replaces the live join credential generation: the issued
   /// replacement admits joins from now on and the former generation
-  /// admits none: the revocation/upgrade step next to
-  /// [`Credentials::issue`](Credentials::issue).
+  /// admits none. Rotation does not remove existing members.
   ///
   /// The replacement is deliberately once-only: exactly the *first*
   /// [`Task::wait`] on the returned task collects the secret, any later

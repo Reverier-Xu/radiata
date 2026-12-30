@@ -21,14 +21,10 @@ use super::{
   task_effects::{kick_self_descriptor_publication, track_connection_task},
 };
 use crate::{
-  DialObservation, Endpoint, Error, MemberStatus, NodeId, Result, SessionChanged, StoreRevision,
-  TaskOutput,
-  identity::{
-    cleanup::cleaned_nodes, leave::left_nodes, revocation::exclude_revoked_bindings,
-    trust::store::trusted_bindings_in,
-  },
+  DialObservation, Endpoint, Error, NodeId, Result, SessionChanged, StoreRevision, TaskOutput,
+  identity::{leave::left_nodes_through, trust::store::trusted_bindings_in},
   membership::{
-    descriptor_namespace, member_status,
+    descriptor_namespace,
     page::decode_stored_row,
     recovery::{RecoveryController, RecoveryState},
   },
@@ -187,39 +183,6 @@ async fn recovery_pass(state: &TickState) {
   state.collected_tombstone_sweep().await;
 }
 
-/// The cleaned and left node sets behind the recovery exclusions and the
-/// member status annotations, kept distinct so a cleaned member still
-/// annotates as [`MemberStatus::Cleaned`] even when it also left.
-#[derive(Clone, Default)]
-pub(super) struct Departed {
-  cleaned: BTreeSet<NodeId>,
-  left: BTreeSet<NodeId>,
-}
-
-impl Departed {
-  async fn compute(snapshot: &dyn StoreSnapshot) -> Result<Self> {
-    Ok(Self {
-      cleaned: cleaned_nodes(snapshot).await?,
-      left: left_nodes(snapshot).await?,
-    })
-  }
-
-  /// The union exclusion set for the recovery plane.
-  pub(super) fn union(&self) -> BTreeSet<NodeId> {
-    self
-      .cleaned
-      .iter()
-      .chain(self.left.iter())
-      .cloned()
-      .collect()
-  }
-
-  /// The member status annotation for one node.
-  pub(super) fn status(&self, node: &NodeId) -> MemberStatus {
-    member_status(self.cleaned.contains(node), self.left.contains(node))
-  }
-}
-
 /// Recovery-tick cooldown between pruning two recovery-dialed redundant
 /// edges: one cut per four 2s ticks (8s) drains a post-partition mesh
 /// gradually enough to observe stability between cuts while still
@@ -233,11 +196,7 @@ impl Supervisor {
   pub(super) fn recovery_view(&self) -> RecoveryView {
     controller_view(&self.recovery)
   }
-  /// The departed-members exclusion state (cleaned + left), memoized per
-  /// store revision: rescanning and decoding every accumulated tombstone
-  /// on every two-second tick (and every member page) is unbounded work
-  /// for an answer that only changes when a tombstone commit moves the
-  /// revision. A poisoned cache only costs a recompute.
+  /// Reads the same leave set as recovery for this snapshot.
   pub(super) async fn departed_exclusions(&self, snapshot: &dyn StoreSnapshot) -> Result<Departed> {
     departed_exclusions(&self.exclusion_cache, snapshot).await
   }
@@ -262,21 +221,17 @@ fn controller_view(recovery: &Arc<Mutex<RecoveryController>>) -> RecoveryView {
 pub(super) async fn known_online_member_endpoints(
   cache: &ExclusionCache, store: &MetadataStore, local: &NodeId,
 ) -> Result<(usize, BTreeMap<NodeId, Vec<Endpoint>>)> {
-  // Departed identities (left or cleaned) are no longer cluster
-  // members: they never enter the member table, so the recovery plane
-  // cannot count one as pending: that would keep the controller
-  // Recovering forever, never quiescent, attempts unbounded, and peg
-  // the dial backoff at its maximum for every future partition.
+  // A departed member cannot reconnect. Counting it as pending would
+  // keep the controller recovering forever at maximum backoff.
   let snapshot = store.snapshot().await?;
-  let excluded = departed_exclusions(cache, snapshot.as_ref()).await?.union();
+  let excluded = departed_exclusions(cache, snapshot.as_ref()).await?;
   // The member table IS the recovery universe: every member with a
   // trusted binding, a live descriptor, and a published endpoint is a
   // retry candidate while the node is isolated. Scanning it every tick
   // (not once at startup) is what lets a first-join leaf (whose
   // descriptor table filled only after its first recovery tick)
   // still dial a different member after its bootstrap dies.
-  let mut bindings = trusted_bindings_in(snapshot.as_ref()).await?;
-  exclude_revoked_bindings(snapshot.as_ref(), &mut bindings).await?;
+  let bindings = trusted_bindings_in(snapshot.as_ref()).await?;
   let namespace = descriptor_namespace()?;
   let mut scan = snapshot.scan_from(&namespace, &[], None).await?;
   // Count self once even before the local descriptor is published.
@@ -645,6 +600,8 @@ fn report_recovery_dial_failure(peer: &NodeId, error: &Error) {
 /// memo serves one truth per incarnation.
 pub(super) type ExclusionCache = Arc<Mutex<Option<(StoreRevision, Departed)>>>;
 
+type Departed = Arc<BTreeSet<NodeId>>;
+
 /// The public recovery observation over one controller snapshot:
 /// whether every known online member has an authenticated path, how
 /// many members remain unreachable, and the next scheduled attempt.
@@ -659,12 +616,8 @@ pub(super) fn recovery_view(controller: &RecoveryController) -> RecoveryView {
   )
 }
 
-/// The departed-members exclusion state (cleaned + left), memoized per
-/// store revision in the shared cache: rescanning and decoding every
-/// accumulated tombstone on every two-second tick (and every member
-/// page) is unbounded work for an answer that only changes when a
-/// tombstone commit moves the revision. A poisoned cache only costs a
-/// recompute.
+/// Share one leave scan per store revision across ticks, member views
+/// and the checkpoint guard. A poisoned cache only costs a recompute.
 pub(super) async fn departed_exclusions(
   cache: &ExclusionCache, snapshot: &dyn StoreSnapshot,
 ) -> Result<Departed> {
@@ -675,7 +628,7 @@ pub(super) async fn departed_exclusions(
   {
     return Ok(cached.clone());
   }
-  let departed = Departed::compute(snapshot).await?;
+  let departed = Arc::new(left_nodes_through(snapshot, i64::MAX).await?);
   if let Ok(mut guard) = cache.lock() {
     *guard = Some((revision, departed.clone()));
   }
@@ -982,45 +935,35 @@ mod tests {
   #[tokio::test]
   async fn recovery_worker_collects_identity_tombstones_only_under_a_checkpoint() {
     use crate::identity::{
-      cleanup::{is_cleaned, issue_checkpoint, persist_cleanup_record, sign_cleanup_record},
-      lifecycle::ensure_self_binding,
-      testing::fresh_reference,
+      cleanup::issue_checkpoint, leave::is_left, testing::fresh_reference,
       trust::store::adopt_binding,
     };
 
     let (_reference, factory) = fresh_reference();
     let (supervisor, entropy, _sessions) = supervisor_over(factory, NodeConfig::new()).await;
     let ticks = supervisor.tick_state().unwrap();
-    let context = Arc::clone(ticks.context());
+    let context = ticks.context();
     let store = context.store();
-    ensure_self_binding(&context, entropy.as_ref())
-      .await
-      .unwrap();
     let subject = member_id(9_000);
     adopt_binding(store, entropy.as_ref(), &subject, &member_key(9_000))
       .await
       .unwrap();
-    let record = sign_cleanup_record(&context, context.keys(), &subject)
-      .await
-      .unwrap();
-    persist_cleanup_record(store, entropy.as_ref(), &record)
-      .await
-      .unwrap();
-    assert!(is_cleaned(store, &subject).await.unwrap());
+    record_removal(&ticks, &subject).await;
+    assert!(is_left(store, &subject).await.unwrap());
 
     // No checkpoint: the pass is a no-op and the tombstone stays.
     ticks.collected_tombstone_sweep().await;
     assert!(
-      is_cleaned(store, &subject).await.unwrap(),
+      is_left(store, &subject).await.unwrap(),
       "without a checkpoint the sweep must not collect"
     );
 
     // A checkpoint makes the tombstone eligible: the recovery pass
     // collects it.
-    issue_checkpoint(&context, entropy.as_ref()).await.unwrap();
+    issue_checkpoint(context, entropy.as_ref()).await.unwrap();
     recovery_pass(&ticks).await;
     assert!(
-      !is_cleaned(store, &subject).await.unwrap(),
+      !is_left(store, &subject).await.unwrap(),
       "the recovery pass must collect an eligible tombstone"
     );
   }
@@ -1687,11 +1630,27 @@ mod tests {
     .expect("recovery must keep dialing after a panicking transport");
   }
 
-  #[tokio::test]
-  async fn revocation_excludes_the_peer_from_recovery_degree_and_probes_until_purged() {
-    use crate::identity::revocation::{
-      is_revoked, purge_revocation_record, revoke_trusted_binding, sign_revocation_record,
+  async fn record_removal(ticks: &super::TickState, peer: &crate::NodeId) {
+    use crate::identity::{
+      leave::{persist_leave_record, sign_removal_record},
+      lifecycle::ensure_self_binding,
     };
+
+    let context = ticks.context();
+    ensure_self_binding(context, ticks.entropy().as_ref())
+      .await
+      .unwrap();
+    let record = sign_removal_record(context, context.keys(), peer)
+      .await
+      .unwrap();
+    persist_leave_record(context.store(), ticks.entropy().as_ref(), &record)
+      .await
+      .unwrap();
+  }
+
+  #[tokio::test]
+  async fn removal_excludes_the_peer_from_recovery_degree_and_probes_until_readmitted() {
+    use crate::identity::{cleanup::issue_checkpoint, leave::is_left};
 
     // No session: recovery. One session: exercise the derived target,
     // a healthy bridge probe (1) and an explicit deficit (2).
@@ -1716,23 +1675,20 @@ mod tests {
           DialClass::Caller,
         );
       }
-      let record = sign_revocation_record(context, context.keys(), &peer, &member_key(101))
-        .await
-        .unwrap();
-      revoke_trusted_binding(context.store(), ticks.entropy().as_ref(), &record)
-        .await
-        .unwrap();
-      assert!(
-        is_revoked(context.store(), &peer, &member_key(101))
-          .await
-          .unwrap()
-      );
+      record_removal(&ticks, &peer).await;
+      assert!(is_left(context.store(), &peer).await.unwrap());
       for now in [100, 1000, 2000, 3000] {
-        let purged = now == 3000;
-        if purged {
-          purge_revocation_record(context.store(), ticks.entropy().as_ref(), &peer)
+        let readmitted = now == 3000;
+        if now == 2000 {
+          issue_checkpoint(context, ticks.entropy().as_ref())
             .await
             .unwrap();
+          ticks.collected_tombstone_sweep().await;
+          assert!(!is_left(context.store(), &peer).await.unwrap());
+          assert!(supervisor.member(peer.clone()).await.unwrap().is_none());
+        }
+        if readmitted {
+          install_member(&supervisor, &reference, 101, &[101]).await;
         }
         if connected {
           ticks.bridge_probe_ticks.store(1, Ordering::Relaxed);
@@ -1744,7 +1700,7 @@ mod tests {
         for task in tasks {
           task.await.unwrap();
         }
-        if purged {
+        if readmitted {
           assert_eq!(connects.try_recv().unwrap().as_str(), "wss://127.0.0.1:101");
         }
         assert!(
@@ -1757,7 +1713,7 @@ mod tests {
           if target != 0 {
             target
           } else {
-            usize::from(connected) + usize::from(purged)
+            usize::from(connected) + usize::from(readmitted)
           }
         );
       }
@@ -1765,20 +1721,27 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn unreadable_revocation_excludes_only_its_own_peer() {
-    use crate::identity::revocation::{REVOCATION_NAMESPACE, revocation_key};
+  async fn a_retained_leave_excludes_only_its_subject_from_recovery() {
     let (reference, config) = reference_and_config();
     let (supervisor, mut connects) = recording_supervisor(reference.clone(), config, vec![]).await;
     for port in [101_u16, 102] {
       install_member(&supervisor, &reference, port.into(), &[port]).await;
     }
-    crate::identity::testing::inject_enveloped_entry(
-      &reference,
-      &crate::storage::families::namespace(REVOCATION_NAMESPACE).unwrap(),
-      &revocation_key(&member_id(101)),
-      vec![0xFF],
-    );
     let ticks = supervisor.tick_state().unwrap();
+    let peer = member_id(101);
+    record_removal(&ticks, &peer).await;
+    let member = supervisor.member(peer.clone()).await.unwrap().unwrap();
+    assert_eq!(member.status(), crate::MemberStatus::Left);
+    let page = supervisor
+      .page_members(crate::PageSpec::first(8).unwrap())
+      .await
+      .unwrap();
+    assert!(
+      page
+        .items()
+        .iter()
+        .any(|item| item.node_id() == &peer && item.status() == crate::MemberStatus::Left)
+    );
     ticks.recovery_tick_inner(|| 100).await.unwrap();
     let tasks = std::mem::take(&mut *ticks.connection_tasks().lock().unwrap());
     for task in tasks {

@@ -6,8 +6,6 @@
 
 use std::sync::Arc;
 
-#[cfg(all(test, unix, feature = "redb"))]
-use crate::StoreRequirements;
 use crate::{QualifiedTag, StoreKey, StoreNamespace, StoreValue, TransactionId};
 
 pub(crate) fn namespace(name: &str) -> StoreNamespace {
@@ -24,14 +22,6 @@ pub(crate) fn value(bytes: &[u8]) -> StoreValue {
 
 pub(crate) fn transaction_id(index: u64) -> TransactionId {
   TransactionId::parse(&format!("txn-{index:021}")).unwrap()
-}
-
-/// The store requirements of the subprocess durability lanes (single
-/// source): the crash matrices are unix-only, where directory barriers
-/// make the plain metadata profile sufficient.
-#[cfg(all(test, unix, feature = "redb"))]
-pub(crate) fn crash_requirements() -> StoreRequirements {
-  StoreRequirements::metadata()
 }
 
 #[cfg(all(test, feature = "redb"))]
@@ -205,12 +195,7 @@ fn captured_tail(path: &Path) -> String {
   format!("…{tail}")
 }
 
-/// The crash matrices' lock-window reopen helpers, compiled only where
-/// their caller matrices exist (test builds with the redb
-/// backend): a SIGKILLed crash child releases its lock when the process
-/// dies, but a loaded runner may schedule the parent's reopen before
-/// the release lands. Crash-matrix parents reopen through these, never
-/// through a bare open.
+/// Provider-level reopen for redb crash tests.
 #[cfg(all(test, feature = "redb"))]
 pub(crate) mod crash_reopen {
   use std::{
@@ -223,42 +208,8 @@ pub(crate) mod crash_reopen {
     provider::{Storage, StorageFactory},
   };
 
-  /// Opens the store retrying the cross-process lock window: the
-  /// crashed child releases its lock when the process dies, but a
-  /// loaded or overlay-filesystem runner may schedule the reopen before
-  /// the release lands. Parents AND crash children reopen through this,
-  /// never through a bare open: a bare open in a child aborts it before
-  /// its scripted crash point, which the crash matrices read as
-  /// a spurious abort and report as a non-monotonic boundary.
-  ///
-  /// Unix-gated with its callers: every store-level crash matrix is
-  /// unix-only (its children need the directory-barrier crash hooks),
-  /// while the provider-level twin below is used by the all-platform
-  /// adapter children.
-  #[cfg(all(test, unix))]
-  pub(crate) async fn open_store_with_lock_retry(
-    factory: &Arc<dyn StorageFactory>,
-  ) -> crate::storage::MetadataStore {
-    use crate::storage::MetadataStore;
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-      match MetadataStore::open(factory, Duration::from_secs(10)).await {
-        Ok(store) => return store,
-        Err(error) if error.kind() == ErrorKind::StorageLocked => {
-          assert!(
-            Instant::now() < deadline,
-            "store lock never released: {error:?}"
-          );
-          tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        Err(error) => panic!("crash-store reopen failed: {error:?}"),
-      }
-    }
-  }
-
-  /// The provider-level twin: the same lock-window retry for matrices
-  /// that assert on the raw provider.
+  /// Retry the cross-process lock window: a loaded runner may schedule
+  /// the reopen before the crashed child's lock release lands.
   pub(crate) async fn open_provider_with_lock_retry(
     factory: &Arc<dyn StorageFactory>, requirements: StoreRequirements,
   ) -> Box<dyn Storage> {
