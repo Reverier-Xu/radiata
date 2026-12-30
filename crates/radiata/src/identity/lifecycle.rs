@@ -7,14 +7,13 @@
 //! 1. open the metadata store classified by the `local-identity` pending
 //!    journal; a recovered journal must reconcile to `Committed` and is then
 //!    cleaned up with at most one retry under a fresh transaction ID;
-//! 2. refuse key providers without the configured signature algorithm,
-//!    reconciliation, and deletion capabilities before any key operation;
+//! 2. sample the provider's capabilities before any key operation;
 //! 3. discover the exact local-identity singleton and at most one key-creation
 //!    intent, failing closed on multiples, malformed values, or a local record
 //!    coexisting with an intent;
-//! 4. load an existing identity only when the provider returns the persisted
-//!    public key for the persisted handle, without any create, sign, delete, or
-//!    replacement;
+//! 4. require support for the persisted algorithm on reopen, or the configured
+//!    algorithm for creation, and load an existing identity only when the
+//!    provider returns the persisted public key;
 //! 5. otherwise commit a `KeyCreationIntent` (journaling its own receipt
 //!    coordinates) before asking the provider to create the key, so a crash or
 //!    unknown outcome always resumes through `reconcile_create` with the same
@@ -198,9 +197,8 @@ pub(crate) async fn open_local_identity(
 /// `keys` is the caller's custody injection; `None` assembles the default
 /// [`MetadataKeyStore`](crate::keys::metadata::MetadataKeyStore) over the
 /// opened store's own storage handle, so identity and its key share one durable
-/// root. Either way the provider must report the configured signature
-/// algorithm, reconciliation,
-/// and deletion capabilities before any key operation runs. `entropy`
+/// root. The provider must support the identity's algorithm, reconciliation
+/// and deletion before any key operation runs. `entropy`
 /// supplies every generated node, operation, and transaction ID.
 /// `receipt_retention` is forwarded to the metadata store's
 /// receipt-retention policy.
@@ -230,11 +228,20 @@ pub(crate) async fn open_local_identity_with_crypto(
     Some(keys) => keys.clone(),
     None => Arc::new(keys::metadata::MetadataKeyStore::new(store.provider())),
   };
-  require_key_capabilities(&keys, &signature_algorithm)?;
-
+  let capabilities = keys.capabilities();
   let snapshot = store.snapshot().await?;
   let local = discover_local_identity(snapshot.as_ref()).await?;
   let intent = discover_key_creation_intent(snapshot.as_ref()).await?;
+  let algorithm = if let Some((_, identity)) = &local {
+    // The configured creation default need not match the stored key.
+    // Reject a missing verifier before resuming or accepting an exit.
+    let algorithm = identity.public_key().algorithm();
+    store.crypto().signature_scheme(algorithm)?;
+    algorithm
+  } else {
+    &signature_algorithm
+  };
+  require_key_capabilities(&capabilities, algorithm)?;
   let context = match (local, intent) {
     (Some(_), Some(_)) => Err(discovery_corrupt()),
     (Some((_, identity)), None) => load_existing_identity(store, &keys, identity).await,
@@ -319,9 +326,8 @@ pub(crate) async fn cleanup_pending_exact(
 }
 
 fn require_key_capabilities(
-  keys: &Arc<dyn KeyProvider>, algorithm: &SignatureAlgorithmId,
+  capabilities: &crate::KeyCapabilities, algorithm: &SignatureAlgorithmId,
 ) -> Result<()> {
-  let capabilities = keys.capabilities();
   if !capabilities.has_signature_algorithm(algorithm)
     || !capabilities.has_reconciliation()
     || !capabilities.has_deletion()

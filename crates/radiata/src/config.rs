@@ -614,6 +614,8 @@ impl NodeConfig {
 
   /// Selects the signature algorithm used for a newly created identity.
   /// The algorithm must be registered in the node's extension registry.
+  /// Reopening keeps the stored identity: its algorithm must still be
+  /// registered and supported by the key provider, even if the default changed.
   pub fn with_signature_algorithm(mut self, algorithm: SignatureAlgorithmId) -> Self {
     self.signature_algorithm = algorithm;
     self
