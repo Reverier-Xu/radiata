@@ -17,13 +17,24 @@ The nodes expose HTTP ports `18081`–`18089`. `up.sh` starts the processes; the
 
 `POST /stream-probe` and `POST /packets/routed` report `admission_ack_us`: the sender's elapsed time until the destination admits the stream. The destination's `GET /status` counts `probe_streams_consumed` once per stream after a clean end, regardless of chunk count. Interrupted bodies do not count. The probe discards the bytes; neither observation is an application receipt or proof of storage.
 
+## Membership changes
+
+Every admitted member can sign a leave for another member. The host must keep all members trusted, restrict access to these HTTP endpoints, and decide when it is safe to issue a checkpoint.
+
+`POST /join` on the joining node takes `{"bootstrap_http":"n1:8080","bootstrap_wss":"wss://n1:9443"}`. It fetches the bootstrap's current credential from `GET /join-token` without rotating it, so distinct nodes can join concurrently. Each request submits one join task; the task manager retries transient dial failures. For `/join` and `/connect`, HTTP 403 with JSON `kind` of `NotTrusted` or `AuthenticationFailed` indicates a local trust refusal or a failed authentication handshake, respectively. HTTP 502 can indicate a network failure and does not prove exclusion.
+
+- `POST /leave` acknowledges irreversible local identity replacement and deletion of the old identity's core metadata. The node shuts down; restart it to join with the replacement identity.
+- `POST /remove` with `{"node_id":"<peer ID>"}` signs the same leave for a peer. It neither shuts down the peer nor erases its data. `GET /status` shows `left` as the record spreads. `GET /trust` still lists the key needed for verification. The peer cannot reconnect while the leave is retained.
+- `POST /cleanup-checkpoint` advances the collection watermark. Issue it only after all remaining nodes are online, have converged, and their clocks agree within one second. The issuer needs a session to each of them. The response confirms the watermark, not collection. Each node automatically forgets covered leaves, descriptors and bindings.
+- To readmit the same identity after collection, send `POST /rotate-join-token` with no body to the bootstrap, then `POST /join` to the removed node with the bootstrap addresses above. The original admission under the same credential generation cannot reactivate that identity. Rotation retires the previous generation for all joiners; do not rotate for each ordinary join.
+
 ## Other scenarios
 
 Start a fresh cluster for each suite and run `./down.sh` afterwards.
 
 | Start | Run | What it covers |
 | --- | --- | --- |
-| `./up.sh` | `python3 test_governance.py` | Resource queries, conditional removal, revocation, and cleanup |
+| `./up.sh` | `python3 test_governance.py` | Resource queries, conditional resource removal, member removal, checkpoint collection, and readmission |
 | `./up.sh` | `python3 test_lifecycle.py` | Joining two clusters, leaving, rejoining, and recovering from partitions |
 | `SLO=1 ./up.sh` | `python3 test_slo.py` | Join, packet admission, and metadata convergence times |
 

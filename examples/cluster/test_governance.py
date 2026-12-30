@@ -7,9 +7,7 @@ with the remaining public-surface features and their corner conditions:
 
 Phases
 ------
-S0 join       - n2..n9 merge through the n1 bootstrap (the harness
-                joins sequentially: credential rotation invalidates
-                previously issued tokens, so concurrent joins race)
+S0 join        - n2..n9 merge through the n1 bootstrap sequentially
 S1 selectors   - label-selector queries converge to identical result
                  sets on every node (exists, =, !=, in, notin, !exists);
                  malformed selectors fail closed with 400
@@ -21,14 +19,12 @@ S3 pagination  - a >64-resource catalog walks cleanly through cursor
                  trailing empty page
 S4 validation  - malformed names, labels, selectors, and reads of
                  absent names fail closed through the HTTP surface
-S5 revocation  - one identity's binding is revoked: sessions close
-                 cluster-wide, re-merge fails closed, the member page
-                 keeps the descriptor ACTIVE (revocation is an
-                 authorization boundary, not a departure), and stored
-                 resources stay selectable
-S6 cleanup     - the revoked node is cleaned (terminal) and a checkpoint
-                 epoch is issued; the descriptor annotates CLEANED on
-                 every node and the cleaned identity can never re-merge
+S5 remove      - n2 signs a leave for n9. All survivors mark n9 left,
+                 drop its sessions and reject rejoin without erasing
+                 n9's local identity or data
+S6 checkpoint  - survivors collect the leave, descriptor and binding.
+                 n1 rotates its credential generation; an explicit join
+                 restores n9 with its original key
 
 Run: python3 test_governance.py   (after ./down.sh && ./up.sh)
 """
@@ -43,6 +39,7 @@ import urllib.request
 
 N = 9
 BASE_PORT = 18080
+BOOTSTRAP = {"bootstrap_http": "n1:8080", "bootstrap_wss": "wss://n1:9443"}
 
 
 def http(method: str, node: int, path: str, body: dict | None = None, timeout: float = 10.0):
@@ -165,49 +162,24 @@ def page_all(node: int, path: str, body: dict | None):
             return items, pages
 
 
-def wait_trust_status(subject: str, expected: str, observers: list[int], deadline_s: float = 90):
-    """Revocation and cleanup records sync as ordinary metadata, so the
-    trust view converges on every observer with a bound."""
-    started = time.monotonic()
-    while True:
-        states = {}
-        for node in observers:
-            trust = try_http("GET", node, "/trust", timeout=3) or {"items": []}
-            states[node] = next(
-                (entry["status"] for entry in trust["items"] if entry["node_id"] == subject),
-                None,
-            )
-        if all(state == expected for state in states.values()):
-            print(f"[trust] {subject[:16]}.. = {expected} on {len(observers)} observers "
-                  f"({time.monotonic() - started:.1f}s)")
-            return
-        if time.monotonic() - started > deadline_s:
-            raise SystemExit(f"{subject} never reached {expected} on trust views: {states}")
-        time.sleep(1)
-
-
-def member_status(node: int, subject: str) -> str | None:
+def observed_member(node: int, subject: str, expected: str | None, binding: dict | None) -> bool:
+    """Missing evidence counts only on successful reads of the full survivor set."""
     status = try_http("GET", node, "/status", timeout=3)
-    if status is None:
-        return None
-    return status.get("member_statuses", {}).get(subject)
+    trust = try_http("GET", node, "/trust", timeout=3)
+    if status is None or trust is None:
+        return False
+    observed = next((item for item in trust["items"] if item["node_id"] == subject), None)
+    return (status["members"] == (N if expected is not None else N - 1)
+            and status["member_statuses"].get(subject) == expected and observed == binding)
 
 
 def phase_join() -> None:
     print("=== S0 join: n2..n9 merge through n1, one at a time ===")
     for node in range(2, N + 1):
-        deadline = time.monotonic() + 120
-        while True:
-            status, payload = http_status("POST", node, "/join", {
-                "bootstrap_http": "n1:8080",
-                "bootstrap_wss": "wss://n1:9443",
-            }, timeout=60)
-            if status == 200 and payload is not None and payload.get("merged"):
-                print(f"[join] n{node} merged")
-                break
-            if time.monotonic() > deadline:
-                raise SystemExit(f"n{node} never merged")
-            time.sleep(1)
+        status, payload = http_status("POST", node, "/join", BOOTSTRAP, timeout=120)
+        assert status == 200 and payload and payload.get("merged"), \
+            f"n{node} join failed: {status} {payload}"
+        print(f"[join] n{node} merged")
     wait(lambda: all(
         (try_http("GET", node, "/status", timeout=3) or {}).get("members") == N
         for node in range(1, N + 1)
@@ -361,120 +333,94 @@ def phase_validation() -> None:
     print("[validation] malformed writes, reads, removals, and selectors all fail closed")
 
 
-def join_must_fail(node: int, description: str) -> None:
-    """A revoked or cleaned identity's re-merge fails closed on every
-    lane: the joiner-side refusal and the responder-side admission check
-    both reject, so the HTTP join surfaces an error instead of merged."""
-    deadline = time.monotonic() + 120
-    while time.monotonic() < deadline:
-        status, payload = http_status("POST", node, "/join", {
-            "bootstrap_http": "n1:8080",
-            "bootstrap_wss": "wss://n1:9443",
-        }, timeout=60)
-        if status is None:
-            time.sleep(2)
-            continue
-        assert status != 200 or not payload.get("merged"), \
-            f"{description}: a decommissioned identity must never re-merge"
-        if status is not None and status >= 400:
-            print(f"[denied] {description}: join rejected ({status})")
-            return
-        time.sleep(2)
-    raise SystemExit(f"{description}: join neither merged nor failed closed within the bound")
+def assert_refused(status: int | None, payload: dict | None, description: str) -> None:
+    # A remote refusal crosses the wire as AuthenticationFailed. Neither
+    # token fetch failures nor network errors prove membership exclusion.
+    assert status == 403 and (payload or {}).get("kind") in ("NotTrusted", "AuthenticationFailed"), \
+        f"{description}: expected a membership refusal, got {status} {payload}"
 
 
-def phase_revocation(report: dict) -> None:
-    print("=== S5 revocation closes the authorization boundary ===")
+def join_must_fail(description: str) -> None:
+    status, payload = http_status("POST", 9, "/join", BOOTSTRAP, timeout=120)
+    assert_refused(status, payload, description)
+    assert http("GET", 9, "/status")["sessions"] == 0, f"{description}: n9 reconnected"
+
+
+def phase_remove_member(report: dict) -> dict:
+    print("=== S5 n2 signs a leave for n9 ===")
     subject = node_id(9)
-    print(f"[revoke] subject n9 = {subject}")
+    binding = next(item for item in http("GET", 1, "/trust")["items"] if item["node_id"] == subject)
+    assert binding["algorithm"] and binding["public_key"]
+    name = "demo.org/resources/before-remove"
+    digest = write_resource(9, name, {"demo.org/labels/value": "kept"})
+    converge(list(range(1, N + 1)), name, digest)
 
-    # The member commits one resource while still trusted: revocation is
-    # an authorization boundary that leaves stored content in place, so
-    # this record must stay selectable everywhere afterwards.
-    kept_digest = write_resource(9, "demo.org/resources/revoke-keeps",
-                                {"demo.org/labels/value": "kept"})
-    converge(list(range(1, N + 1)), "demo.org/resources/revoke-keeps", kept_digest)
-
-    status, payload = http_status("POST", 1, "/revoke", {"node_id": subject})
-    assert status == 200 and payload["revoked"], f"revoke failed: {status} {payload}"
-    assert not payload["already"], "a fresh revoke must not report idempotent replay"
-
-    # Idempotent replay: the exact revoke twice reports no transition.
-    status, payload = http_status("POST", 1, "/revoke", {"node_id": subject})
-    assert status == 200 and payload["already"], "a repeated exact revoke must be idempotent"
-
-    # The binding flips to revoked on every observer through ordinary sync.
-    wait_trust_status(subject, "revoked", list(range(2, 9)))
-
-    # The revoked member's sessions close and stay closed even though its
-    # recovery plane keeps retrying: every lane fails closed.
-    wait(lambda: (try_http("GET", 9, "/status", timeout=3) or {}).get("sessions") == 0,
+    # Removing another member needs no bootstrap role. Removing oneself
+    # must not bypass the explicit identity replacement acknowledgement.
+    status, _ = http_status("POST", 2, "/remove", {"node_id": node_id(2)})
+    assert status == 400, f"self-removal must be refused, got {status}"
+    started = time.monotonic()
+    for _ in range(2):
+        result = http("POST", 2, "/remove", {"node_id": subject})
+        assert result["removed"], "repeating removal must still leave the same member departed"
+    wait(lambda: all(observed_member(node, subject, "left", binding) for node in range(1, N)),
+         "all survivors mark n9 left and retain its verification key")
+    report["leave_propagation_s"] = time.monotonic() - started
+    report["removed_subject"] = subject
+    wait(lambda: (try_http("GET", 9, "/status") or {}).get("sessions") == 0,
          "n9's sessions closed", deadline_s=60)
-    time.sleep(10)
-    assert (try_http("GET", 9, "/status", timeout=3) or {}).get("sessions") == 0, \
-        "the revoked member re-established a session"
 
-    # Revocation leaves the membership in place: the descriptor stays
-    # stored with the ACTIVE member status while the trust view says
-    # revoked.
-    assert member_status(2, subject) == "active", \
-        "revocation must not fabricate a leave record"
-
-    # Stored metadata stays eligible: the resource the revoked member
-    # committed while trusted remains readable on every survivor.
-    converge(list(range(1, 9)), "demo.org/resources/revoke-keeps", kept_digest)
-    print("[revoke] pre-revocation content stays synced among the eight trusted members")
-
-    # Re-merge denial, both warm and after a full container restart (the
-    # persisted identity is the revoked one).
-    join_must_fail(9, "warm revoked join")
+    # The bootstrap learned the leave through sync. Its local dial must
+    # fail with NotTrusted, and it must not admit n9 via /join-token.
+    status, payload = http_status("POST", 1, "/connect", {"node_id": subject, "endpoint": "wss://n9:9443"})
+    assert status == 403 and (payload or {}).get("kind") == "NotTrusted", \
+        f"dial to a left member must be refused locally, got {status} {payload}"
+    join_must_fail("warm join")
     podman("kill", "n9")
     podman("start", "n9")
-    wait(lambda: try_http("GET", 9, "/status", timeout=3) is not None,
-         "n9's http api answered after restart")
-    join_must_fail(9, "restarted revoked join")
-    report["revoked_subject"] = subject
-    print("[revoke] re-merge denied warm and cold")
+    wait(lambda: try_http("GET", 9, "/status") is not None, "n9 restarted")
+    assert node_id(9) == subject, "removal replaced the remote identity"
+    join_must_fail("join after restart")
+    converge(list(range(1, N + 1)), name, digest)
+    return binding
 
 
-def phase_cleanup(report: dict) -> None:
-    print("=== S6 cleanup is terminal ===")
-    subject = report["revoked_subject"]
-
-    status, _ = http_status("POST", 1, "/cleanup", {"node_id": subject})
-    assert status == 200, f"cleanup failed: {status}"
-
-    # The tombstone converges first: every survivor annotates CLEANED
-    # while the descriptor stays stored as verification evidence. The
-    # checkpoint epoch is issued only AFTER full convergence - the
-    # deployment contract (a checkpoint GC against a non-converged
-    # cluster would collect a tombstone that has not propagated yet).
-    started = time.monotonic()
-    wait(lambda: all(member_status(node, subject) == "cleaned" for node in range(1, 9)),
-         "member pages annotate cleaned on all survivors", deadline_s=120)
-    report["cleanup_propagation_s"] = time.monotonic() - started
-
+def phase_checkpoint(report: dict, binding: dict) -> None:
+    print("=== S6 checkpoint collection and explicit readmission ===")
+    subject = binding["node_id"]
+    # The issuer must have a session to every remaining member. All
+    # containers share the host clock, and S5 checked leave convergence.
+    for peer in range(2, N):
+        http("POST", 1, "/connect", {"node_id": node_id(peer), "endpoint": f"wss://n{peer}:9443"})
     status, payload = http_status("POST", 1, "/cleanup-checkpoint")
     assert status == 200 and isinstance(payload.get("watermark"), int) and payload["watermark"] >= 1, \
         f"checkpoint epoch failed: {status} {payload}"
     report["checkpoint_watermark"] = payload["watermark"]
-    # The checkpoint GC collects the propagated tombstones (hygiene):
-    # the local status annotation may revert, but the decommission
-    # guarantee lives in the admission plane - verified by the rejoin
-    # denial below.
+    wait(lambda: all(observed_member(node, subject, None, None) for node in range(1, N)),
+         "all survivors forgot n9's descriptor and key")
 
-    # The decommissioned identity can never come back.
-    podman("kill", "n9")
-    podman("start", "n9")
-    wait(lambda: try_http("GET", 9, "/status", timeout=3) is not None,
-         "n9's http api answered after restart")
-    join_must_fail(9, "cleaned rejoin")
+    # The old member-mode handshake used for recovery cannot substitute
+    # for a new admission even once the leave itself has been forgotten.
+    status, payload = http_status("POST", 9, "/connect", {
+        "node_id": node_id(1), "endpoint": BOOTSTRAP["bootstrap_wss"],
+    }, timeout=60)
+    assert_refused(status, payload, "member-mode reconnect after collection")
+    name = "demo.org/resources/after-checkpoint"
+    digest = write_resource(2, name, {"demo.org/labels/value": "alive"})
+    converge(list(range(1, N)), name, digest)
+    assert http_status("GET", 9, f"/resources/{name}")[0] == 404, "n9 received data before rejoining"
+    assert http("GET", 9, "/status")["sessions"] == 0, "checkpoint alone restored n9's sessions"
 
-    # The surviving eight keep working.
-    write_digest = write_resource(2, "demo.org/resources/post-cleanup",
-                                {"demo.org/labels/value": "alive"})
-    converge(list(range(1, 9)), "demo.org/resources/post-cleanup", write_digest)
-    print("[cleanup] survivors converge; the cleaned identity stays decommissioned")
+    # /join fetches the current generation without rotating it. Reusing
+    # n9's original admission cannot reactivate the collected identity.
+    rotated = http("POST", 1, "/rotate-join-token")
+    assert rotated["rotated"] and rotated["node_id"] == node_id(1)
+    joined = http("POST", 9, "/join", BOOTSTRAP, timeout=120)
+    assert joined["merged"] and joined["peer"] == node_id(1) and node_id(9) == subject
+    wait(lambda: all(observed_member(node, subject, "active", binding) for node in range(1, N)),
+         "survivors admitted n9 with its original key")
+    converge(list(range(1, N + 1)), name, digest)
+    report["readmitted_subject"] = node_id(9)
 
 
 def main() -> None:
@@ -489,8 +435,8 @@ def main() -> None:
     phase_removal(report)
     phase_pagination(report)
     phase_validation()
-    phase_revocation(report)
-    phase_cleanup(report)
+    binding = phase_remove_member(report)
+    phase_checkpoint(report, binding)
 
     print("\n=== governance report ===")
     print(json.dumps(report, indent=2))

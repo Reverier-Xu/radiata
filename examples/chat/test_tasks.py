@@ -50,12 +50,11 @@ IMAGE = os.environ.get("IMAGE", "radiata-chat-node:latest")
 # container CLI; every flag used here exists in both engines.
 ENGINE = os.environ.get("CONTAINER_ENGINE", "podman")
 
-# The core TaskKind Debug renderings /tasks can emit (the example
-# registers no custom task reconcilers, so Extension kinds must not
-# appear).
+# The core task tag names /tasks renders in PascalCase. This example
+# registers no custom task reconcilers.
 EXPECTED_KINDS = {
-    "Join", "Leave", "Connect", "Disconnect", "Revoke", "PurgeRevocation",
-    "Cleanup", "IssueCleanupCheckpoint", "ResolveFrozenJournal", "Listen",
+    "Join", "Leave", "Remove", "Connect", "Disconnect",
+    "IssueCleanupCheckpoint", "ResolveFrozenJournal", "Listen",
     "StopListener", "PutResource", "DeleteResource", "PatchNodeMetadata",
     "IssueCredential", "RotateCredential", "StartRecovery",
     "ApplyReceiptRetention", "SyncRound",
@@ -205,19 +204,12 @@ def s1_concurrent_join_storm() -> None:
         # credential is non-rotating, so the joins race through the same
         # bootstrap, and every join is a task on the joiner's manager.
         def join(node: int) -> None:
-            deadline = time.monotonic() + 90
-            while True:
-                status, payload = http_status("POST", node, "/join-chat",
-                                              {"bootstrap_http": "c1:8080",
-                                               "bootstrap_wss": "wss://c1:9443"},
-                                              timeout=60)
-                if status == 200 and payload and payload.get("joined"):
-                    return
-                if status is not None and status != 502:
-                    raise SystemExit(f"c{node} join failed permanently: {status} {payload}")
-                if time.monotonic() > deadline:
-                    raise SystemExit(f"c{node} never joined")
-                time.sleep(1)
+            status, payload = http_status("POST", node, "/join-chat",
+                                          {"bootstrap_http": "c1:8080",
+                                           "bootstrap_wss": "wss://c1:9443"},
+                                          timeout=90)
+            assert status == 200 and payload and payload.get("joined"), \
+                f"c{node} join failed: {status} {payload}"
 
         with ThreadPoolExecutor(max_workers=len(STORM_NODES)) as pool:
             list(pool.map(join, STORM_NODES))
@@ -244,10 +236,9 @@ def s2_wedged_join_does_not_block_data_plane() -> None:
     print("=== S2 wedged join does not block the data plane ===")
     wedged: dict = {}
 
-    # c4's join task dials a dead endpoint: every attempt fails typed
-    # (the dial contract), the task manager retries within the bounded
-    # budget, the task terminalizes Failed, and the /join-chat caller's
-    # own bounded retry loop then returns the typed failure.
+    # One request submits one join task. Only the task manager retries
+    # the dead endpoint, and the handler returns that task's failure.
+    previous = {t["id"] for t in http("GET", 4, "/tasks") if t["kind"] == "Join"}
     def wedge() -> None:
         started = time.monotonic()
         status, payload = http_status("POST", 4, "/join-chat",
@@ -268,7 +259,8 @@ def s2_wedged_join_does_not_block_data_plane() -> None:
     assert "status" in wedged, "the wedged join-chat call never returned"
     assert wedged["status"] == 502 and wedged["payload"], \
         f"the wedged join must return a typed failure: {wedged}"
-    assert "error" in wedged["payload"], f"the failure must carry the typed error: {wedged['payload']}"
+    assert "error" in wedged["payload"] and wedged["payload"].get("kind") == "Io", \
+        f"the dead endpoint must report a network error: {wedged['payload']}"
     assert wedged["elapsed"] <= 120, \
         f"the wedged join must fail within the bounded box, took {wedged['elapsed']:.1f}s"
     print(f"[wedged] join-chat failed typed after {wedged['elapsed']:.1f}s "
@@ -276,11 +268,11 @@ def s2_wedged_join_does_not_block_data_plane() -> None:
 
     tasks = http("GET", 4, "/tasks")
     assert isinstance(tasks, list) and tasks, "the task page must be a non-empty array"
-    failed = [t for t in tasks if t["kind"] == "Join" and t["phase"] == "Failed"]
-    assert failed, f"c4's task table must hold the failed join task: {tasks}"
-    assert failed[-1]["attempts"] >= 2, \
-        f"the failed join must show its retry attempts: {failed[-1]}"
-    print(f"[wedged] /tasks shows the join task Failed after {failed[-1]['attempts']} attempts")
+    joins = [t for t in tasks if t["kind"] == "Join" and t["id"] not in previous]
+    assert len(joins) == 1 and joins[0]["phase"] == "Failed", \
+        f"one request must produce one failed join task: {joins}"
+    assert joins[0]["attempts"] >= 2, f"the failed join must show its retry attempts: {joins[0]}"
+    print(f"[wedged] /tasks shows the join task Failed after {joins[0]['attempts']} attempts")
 
 
 def s3_task_observability() -> None:
@@ -308,7 +300,7 @@ def s4_leave_terminal_semantics() -> None:
     status, payload = http_status("POST", 5, "/leave", timeout=120)
     assert status == 200 and payload and payload.get("left"), \
         f"the leave must succeed: {status} {payload}"
-    assert payload["replacement_identity"] != former_id, \
+    assert payload["former_identity"] == former_id and payload["replacement_identity"] != former_id, \
         f"the leave must replace the identity: {payload}"
 
     wait(lambda: all(
@@ -318,9 +310,8 @@ def s4_leave_terminal_semantics() -> None:
        "(every survivor sees exactly the other survivors)", deadline_s=120)
     # Degree health is deliberately not asserted here: the storm nodes
     # were torn down as containers (no leave records), so the member
-    # universes still carry them and inflate the derived target until
-    # liveness and the tombstone lane retire them. The leave contract is
-    # the leaver's removal, asserted exactly above.
+    # universes still carry them and inflate the derived target. Going
+    # offline alone does not remove a member.
 
     # The node is already shut down behind the live HTTP surface; a stop
     # must therefore terminate the container cleanly, with the log line

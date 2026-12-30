@@ -120,7 +120,7 @@ def members_of(node: int) -> int:
 
 
 def member_statuses(node: int) -> dict:
-    """node_id -> "active" | "left" | "cleaned" from /status."""
+    """node_id -> "active" | "left" from /status."""
     try:
         return http_any("GET", node, "/status", timeout=3).get("member_statuses", {})
     except Exception:
@@ -313,6 +313,8 @@ def main() -> None:
     if left is None:
         raise SystemExit(f"leave never succeeded: {leave_error}")
     replacement_id = left["replacement_identity"]
+    assert left["left"] and left["former_identity"] == former_id and replacement_id != former_id, \
+        f"leave must replace the current identity: {left}"
     print(f"[leave] n9: {left['former_identity']} -> {replacement_id}")
     report["leave"] = left
     # Member pages annotate lifecycle status, so the left identity is
@@ -329,7 +331,7 @@ def main() -> None:
     join(9, "n1:8080", "wss://n1:9443")
     wait(lambda node: members_of(node) == 10, "replacement identity counted: 10 members (9 live + 1 left)", list(range(1, N + 1)))
     new_id = node_id_of(9)
-    assert new_id != former_id, "rejoin reused the left identity"
+    assert new_id == replacement_id, "restart did not retain the replacement identity"
     print(f"[rejoin] n9 now runs {new_id} (former {former_id} stays left)")
     # The replacement identity is live everywhere; the former identity is
     # still only departed evidence.

@@ -780,7 +780,7 @@ async fn send_group_message(
 
 /// Issues one merge credential. Issuing is non-rotating: the same live
 /// generation admits any number of concurrent joins until it is rotated
-/// (explicit revocation) or expires.
+/// or expires.
 async fn join_token(state: State<SharedState>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
   let issued = state
     .node
@@ -799,9 +799,8 @@ async fn join_token(state: State<SharedState>) -> Result<Json<Value>, (StatusCod
 
 /// Rotates this issuer's join credential generation: the retired
 /// generation stops admitting immediately, and the returned credential
-/// is the new generation's first issue. Callers that fetched the old
-/// token mid-join re-fetch on their retry, so an in-flight merge
-/// survives a rotation by re-issuing.
+/// is the new generation's first issue. A caller whose in-flight join
+/// used the retired generation must submit a new join.
 async fn rotate_token(state: State<SharedState>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
   let issued = state
     .node
@@ -827,55 +826,54 @@ pub struct JoinRequest {
   pub bootstrap_wss: String,
 }
 
-/// Merges this node into the chat cluster through the bootstrap peer:
-/// the token is fetched live (issuing is non-rotating, so concurrent
-/// joins share the generation), then the merge command runs with
-/// bounded retries.
+fn dial_error(error: radiata::Error) -> (StatusCode, Json<Value>) {
+  let status = match error.kind() {
+    radiata::ErrorKind::NotTrusted | radiata::ErrorKind::AuthenticationFailed => {
+      StatusCode::FORBIDDEN
+    }
+    _ => StatusCode::BAD_GATEWAY,
+  };
+  (
+    status,
+    Json(json!({"error": error.to_string(), "kind": format!("{:?}", error.kind())})),
+  )
+}
+
+/// Concurrent joins share the bootstrap's live credential generation.
+/// The task manager retries transient dial failures within one join task.
 async fn join_chat(
   state: State<SharedState>, Json(request): Json<JoinRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-  let mut attempt = 0_u32;
-  loop {
-    attempt += 1;
-    let token = crate::http_client::get_json(&request.bootstrap_http, "/join-token")
-      .await
-      .map_err(|error| {
-        (
-          StatusCode::BAD_GATEWAY,
-          Json(json!({"error": error.to_string()})),
-        )
-      })?;
-    let secret = token["credential"].as_str().ok_or_else(|| {
-      (
-        StatusCode::BAD_GATEWAY,
-        Json(json!({"error": "no credential"})),
-      )
-    })?;
-    let credential = radiata::MergeCredential::parse(secret).map_err(|error| {
+  let endpoint = radiata::Endpoint::parse(&request.bootstrap_wss).map_err(name_error)?;
+  let token = crate::http_client::get_json(&request.bootstrap_http, "/join-token")
+    .await
+    .map_err(|error| {
       (
         StatusCode::BAD_GATEWAY,
         Json(json!({"error": error.to_string()})),
       )
     })?;
-    let endpoint = radiata::Endpoint::parse(&request.bootstrap_wss).map_err(name_error)?;
-    let outcome = match state.node.join(endpoint, credential).await {
-      Ok(task) => task.wait().await,
-      Err(error) => Err(error),
-    };
-    match outcome {
-      Ok(_) => return Ok(Json(json!({"joined": true}))),
-      Err(error) => {
-        if attempt >= 10 {
-          return Err((
-            StatusCode::BAD_GATEWAY,
-            Json(json!({"error": format!("merge failed after {attempt} attempts: {error:?}")})),
-          ));
-        }
-        tracing::warn!(attempt, ?error, "merge attempt failed; retrying");
-        tokio::time::sleep(std::time::Duration::from_millis(250 * u64::from(attempt))).await;
-      }
-    }
-  }
+  let secret = token["credential"].as_str().ok_or_else(|| {
+    (
+      StatusCode::BAD_GATEWAY,
+      Json(json!({"error": "no credential"})),
+    )
+  })?;
+  let credential = radiata::MergeCredential::parse(secret).map_err(|error| {
+    (
+      StatusCode::BAD_GATEWAY,
+      Json(json!({"error": error.to_string()})),
+    )
+  })?;
+  state
+    .node
+    .join(endpoint, credential)
+    .await
+    .map_err(dial_error)?
+    .wait()
+    .await
+    .map_err(dial_error)?;
+  Ok(Json(json!({"joined": true})))
 }
 
 /// The node's full session table plus its connection-degree contract,
@@ -927,7 +925,7 @@ async fn mesh_sessions(
 /// declarative async model, where every mutating verb admits a task that
 /// walks the phase machine to a terminal verdict inside the task
 /// manager, is observable from the user seat without any library
-/// internals. Kinds render via Debug.
+/// internals. Kinds render as the short names of their tags.
 async fn tasks(state: State<SharedState>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
   let mut tasks: Vec<Value> = Vec::new();
   let mut next = Some(PageSpec::first(64).map_err(name_error)?);
@@ -1107,10 +1105,10 @@ async fn connect(
     .node
     .connect(endpoint, node_id)
     .await
-    .map_err(internal)?
+    .map_err(dial_error)?
     .wait()
     .await
-    .map_err(internal)?;
+    .map_err(dial_error)?;
   Ok(Json(json!({"connected": connected.as_str()})))
 }
 

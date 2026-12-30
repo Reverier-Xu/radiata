@@ -43,6 +43,8 @@ async fn main() -> Result<()> {
 
 Run `cargo run`. The program checks the peer's identity and exits silently on success. Each node keeps its identity and metadata in its own `.redb` file. Protect these files and share join credentials only with trusted peers. Use redb in production; `memory_store()` is for debugging and tests only.
 
+All admitted members have equal authority. Your application must ensure they remain trustworthy. `node.leave(ack)` irreversibly replaces the local identity, deletes its old core metadata, and shuts down the node. `node.remove(subject)` signs the same leave for a peer without erasing its data. Once a [cleanup checkpoint](examples/cluster/#membership-changes) has led to collection of the leave and binding, the peer can join again with a valid credential.
+
 - [Chat example](examples/chat/) — groups, direct messages, offline queues, and read receipts.
 - [Cluster example](examples/cluster/) — joining, leaving, and recovering from node failures.
 - For the API reference and `radiata::guide`, run `cargo doc -p radiata --no-deps --open` in a clone of this repository.

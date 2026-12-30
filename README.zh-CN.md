@@ -43,6 +43,8 @@ async fn main() -> Result<()> {
 
 运行 `cargo run`。程序会核对对端身份，成功后正常退出，不输出消息。每个节点都将身份和元数据保存在各自的 `.redb` 文件中。请妥善保管这些文件，只向可信节点提供加入凭据。生产环境请使用 redb，`memory_store()` 仅用于调试和测试。
 
+所有已加入的成员权限相同，宿主应用须保证它们持续可信。`node.leave(ack)` 会不可逆地替换本机身份、删除旧身份的核心元数据并停机。`node.remove(subject)` 为其他成员签发同样的退出记录，不会擦除对方的数据。[清理检查点](examples/cluster/#membership-changes)触发自动回收后，退出记录和密钥绑定会被遗忘，被移除的节点可凭有效凭据重新加入。
+
 - [聊天示例](examples/chat/)：群组、私信、离线队列和已读回执。
 - [集群示例](examples/cluster/)：节点加入、退出和故障恢复。
 - 在本仓库的本地副本中运行 `cargo doc -p radiata --no-deps --open`，查看 API 参考和 `radiata::guide` 集成指南。

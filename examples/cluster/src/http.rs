@@ -95,7 +95,7 @@ async fn status(state: State<SharedState>) -> Json<Value> {
   let members: Option<MemberPage> = node.members().list(PageSpec::first(64).unwrap()).await.ok();
   let member_count = members.as_ref().map_or(0, |page| page.items().len());
   // The library annotates every member page entry with its lifecycle
-  // status (active / left / cleaned), so an operator and the scenario
+  // status (active / left), so an operator and the scenario
   // tests can tell live members from departed evidence.
   let member_statuses: std::collections::BTreeMap<String, String> = members
     .as_ref()
@@ -131,6 +131,7 @@ async fn status(state: State<SharedState>) -> Json<Value> {
   }))
 }
 
+/// Concurrent joins by distinct members share the live generation.
 async fn join_token(state: State<SharedState>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
   let issued = state
     .node
@@ -147,6 +148,25 @@ async fn join_token(state: State<SharedState>) -> Result<Json<Value>, (StatusCod
   })))
 }
 
+/// Explicitly retire the bootstrap's current generation before readmission.
+/// The next /join fetches the new credential through /join-token as usual.
+async fn rotate_join_token(
+  state: State<SharedState>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+  state
+    .node
+    .credentials()
+    .rotate()
+    .await
+    .map_err(internal_error)?
+    .wait()
+    .await
+    .map_err(internal_error)?;
+  Ok(Json(
+    json!({"rotated": true, "node_id": state.node_id.as_str()}),
+  ))
+}
+
 #[derive(serde::Deserialize)]
 pub struct JoinRequest {
   /// Bootstrap node's HTTP address, e.g. "n1:8080".
@@ -155,67 +175,56 @@ pub struct JoinRequest {
   pub bootstrap_wss: String,
 }
 
+fn dial_error(error: radiata::Error) -> (StatusCode, Json<Value>) {
+  let status = match error.kind() {
+    radiata::ErrorKind::NotTrusted | radiata::ErrorKind::AuthenticationFailed => {
+      StatusCode::FORBIDDEN
+    }
+    _ => StatusCode::BAD_GATEWAY,
+  };
+  (
+    status,
+    Json(json!({"error": error.to_string(), "kind": format!("{:?}", error.kind())})),
+  )
+}
+
 async fn join(
   state: State<SharedState>, Json(request): Json<JoinRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-  let mut attempt = 0_u32;
-  loop {
-    attempt += 1;
-    let token = http_client::get_json(&request.bootstrap_http, "/join-token")
-      .await
-      .map_err(|error| {
-        (
-          StatusCode::BAD_GATEWAY,
-          Json(json!({"error": error.to_string()})),
-        )
-      })?;
-    let secret = token["credential"].as_str().ok_or_else(|| {
-      (
-        StatusCode::BAD_GATEWAY,
-        Json(json!({"error": "no credential"})),
-      )
-    })?;
-    let credential = MergeCredential::parse(secret).map_err(|error| {
+  let endpoint = radiata::Endpoint::parse(&request.bootstrap_wss).map_err(bad_request)?;
+  let token = http_client::get_json(&request.bootstrap_http, "/join-token")
+    .await
+    .map_err(|error| {
       (
         StatusCode::BAD_GATEWAY,
         Json(json!({"error": error.to_string()})),
       )
     })?;
-    let outcome = match state
-      .node
-      .join(
-        radiata::Endpoint::parse(&request.bootstrap_wss).map_err(|error| {
-          (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": error.to_string()})),
-          )
-        })?,
-        credential,
-      )
-      .await
-    {
-      Ok(task) => task.wait().await,
-      Err(error) => Err(error),
-    };
-    match outcome {
-      Ok(view) => {
-        return Ok(Json(json!({
-          "merged": true,
-          "peer": view.peer().as_str(),
-        })));
-      }
-      Err(error) => {
-        if attempt >= 10 {
-          return Err((
-            StatusCode::BAD_GATEWAY,
-            Json(json!({"error": format!("merge failed after {attempt} attempts: {error:?}")})),
-          ));
-        }
-        tracing::warn!(attempt, ?error, "merge attempt failed; retrying");
-        tokio::time::sleep(std::time::Duration::from_millis(250 * u64::from(attempt))).await;
-      }
-    }
-  }
+  let secret = token["credential"].as_str().ok_or_else(|| {
+    (
+      StatusCode::BAD_GATEWAY,
+      Json(json!({"error": "no credential"})),
+    )
+  })?;
+  let credential = MergeCredential::parse(secret).map_err(|error| {
+    (
+      StatusCode::BAD_GATEWAY,
+      Json(json!({"error": error.to_string()})),
+    )
+  })?;
+  // The task manager owns the retry budget for transient dial failures.
+  let view = state
+    .node
+    .join(endpoint, credential)
+    .await
+    .map_err(dial_error)?
+    .wait()
+    .await
+    .map_err(dial_error)?;
+  Ok(Json(json!({
+    "merged": true,
+    "peer": view.peer().as_str(),
+  })))
 }
 
 #[derive(serde::Deserialize)]
@@ -243,32 +252,23 @@ async fn connect(
     .node
     .connect(endpoint, node_id)
     .await
-    .map_err(|error| {
-      (
-        StatusCode::BAD_GATEWAY,
-        Json(json!({"error": error.to_string()})),
-      )
-    })?
+    .map_err(dial_error)?
     .wait()
     .await
-    .map_err(|error| {
-      (
-        StatusCode::BAD_GATEWAY,
-        Json(json!({"error": error.to_string()})),
-      )
-    })?;
+    .map_err(dial_error)?;
   Ok(Json(json!({"connected": connected.as_str()})))
 }
 
 #[derive(serde::Deserialize)]
-pub struct DisconnectRequest {
+pub struct SubjectRequest {
   pub node_id: String,
 }
+
 /// Tears down the session to one peer: the topology shaper uses it to
 /// drop the join-phase legs through the bootstrap once the sparse graph
 /// is dialed.
 async fn disconnect(
-  state: State<SharedState>, Json(request): Json<DisconnectRequest>,
+  state: State<SharedState>, Json(request): Json<SubjectRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
   let node_id = NodeId::parse(&request.node_id).map_err(|error| {
     (
@@ -596,8 +596,8 @@ async fn remove_resource(
   })))
 }
 
-/// The trust plane view: the exact node-to-key bindings this node
-/// verifies signatures against, with each binding's status.
+/// Verification bindings, not membership status: a left member's key
+/// stays available until its leave evidence is collected.
 async fn trust(state: State<SharedState>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
   let page = state
     .node
@@ -611,73 +611,32 @@ async fn trust(state: State<SharedState>) -> Result<Json<Value>, (StatusCode, Js
     .map(|view| {
       json!({
         "node_id": view.node_id().as_str(),
-        "status": format!("{:?}", view.status()).to_lowercase(),
+        "algorithm": view.public_key().algorithm().as_str(),
+        "public_key": to_hex(view.public_key().as_bytes()),
       })
     })
     .collect();
   Ok(Json(json!({"items": items, "count": items.len()})))
 }
 
-#[derive(serde::Deserialize)]
-pub struct SubjectRequest {
-  pub node_id: String,
-}
-
-/// Revokes one identity's exact binding: its sessions close and its
-/// new sessions, admissions, and dials fail closed. Stored metadata
-/// stays eligible for ordinary sync: revocation is an authorization
-/// boundary.
-async fn revoke(
-  state: State<SharedState>, Json(request): Json<SubjectRequest>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-  let subject = NodeId::parse(&request.node_id).map_err(bad_request)?;
-  let page = state
-    .node
-    .trust()
-    .list(PageSpec::first(PAGE_LIMIT).map_err(bad_request)?)
-    .await
-    .map_err(internal_error)?;
-  let binding = page
-    .items()
-    .iter()
-    .find(|view| view.node_id() == &subject)
-    .ok_or_else(|| {
-      (
-        StatusCode::NOT_FOUND,
-        Json(json!({"error": "no trust binding observed for subject"})),
-      )
-    })?;
-  let outcome = state
-    .node
-    .revoke(subject, binding.public_key().clone())
-    .await
-    .map_err(internal_error)?
-    .wait()
-    .await
-    .map_err(internal_error)?;
-  Ok(Json(json!({
-    "revoked": true,
-    "already": outcome.was_already_revoked(),
-    "subject": outcome.subject().as_str(),
-  })))
-}
-
-/// Issues the convergent issuer-signed cleanup tombstone for one
-/// decommissioned node. Cleanup is terminal and the deployment owns the
-/// decision, so a merely offline node is never cleaned automatically.
-async fn cleanup(
+/// Signs a leave for another member. Completion confirms local persistence,
+/// not cluster-wide convergence or deletion of any remote data.
+async fn remove_member(
   state: State<SharedState>, Json(request): Json<SubjectRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
   let subject = NodeId::parse(&request.node_id).map_err(bad_request)?;
   state
     .node
-    .cleanup(subject)
+    .remove(subject)
     .await
     .map_err(internal_error)?
     .wait()
     .await
-    .map_err(internal_error)?;
-  Ok(Json(json!({"cleaned": true})))
+    .map_err(|error| match error.kind() {
+      radiata::ErrorKind::InvalidInput => bad_request(error),
+      _ => internal_error(error),
+    })?;
+  Ok(Json(json!({"removed": true})))
 }
 
 /// Starts a cleanup checkpoint GC epoch at the current wall clock
@@ -881,6 +840,7 @@ pub fn router(state: SharedState) -> Router {
   Router::new()
     .route("/status", get(status))
     .route("/join-token", get(join_token))
+    .route("/rotate-join-token", post(rotate_join_token))
     .route("/join", post(join))
     .route("/connect", post(connect))
     .route("/disconnect", post(disconnect))
@@ -892,8 +852,7 @@ pub fn router(state: SharedState) -> Router {
     )
     .route("/resources/select", post(select_resources))
     .route("/trust", get(trust))
-    .route("/revoke", post(revoke))
-    .route("/cleanup", post(cleanup))
+    .route("/remove", post(remove_member))
     .route("/cleanup-checkpoint", post(cleanup_checkpoint))
     .route("/recovery", get(recovery))
     .route("/stream-probe", post(stream_probe))

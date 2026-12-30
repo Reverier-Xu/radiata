@@ -43,6 +43,8 @@ async fn main() -> Result<()> {
 
 執行 `cargo run`。程式會核對對方的身分，成功後正常結束，不會輸出訊息。每個節點都將身分和中繼資料儲存在各自的 `.redb` 檔案中。請妥善保管這些檔案，並只將加入憑證交給可信任的節點。正式環境請使用 redb，`memory_store()` 僅供除錯和測試。
 
+所有已加入的成員權限相同，主應用程式必須確保它們持續可信。`node.leave(ack)` 會不可逆地替換本機身分、刪除舊身分的核心中繼資料並關閉節點。`node.remove(subject)` 為其他成員簽發相同的離開紀錄，不會清除對方的資料。[清理檢查點](examples/cluster/#membership-changes)觸發自動回收後，離開紀錄和金鑰繫結會被移除，該節點可憑有效憑證重新加入。
+
 - [聊天範例](examples/chat/)：群組、私訊、離線佇列和已讀回條。
 - [叢集範例](examples/cluster/)：節點加入、離開和故障復原。
 - 在本機的專案根目錄執行 `cargo doc -p radiata --no-deps --open`，即可查看 API 參考文件和 `radiata::guide` 整合指南。
