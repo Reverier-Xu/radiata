@@ -311,9 +311,7 @@ impl PendingTransaction {
     })
   }
 
-  /// Test-only accessors over the decoded record.
-  #[cfg(test)]
-  pub(super) fn purpose(&self) -> &str {
+  pub(crate) fn purpose(&self) -> &str {
     &self.purpose
   }
 
@@ -634,13 +632,7 @@ pub(crate) async fn discover_frozen_journal_purpose(
   let mut scan = snapshot.scan(&namespace, &[]).await?;
   let mut found = None;
   while let Some(entry) = scan.next().await? {
-    if entry.namespace() != &namespace {
-      return Err(super::storage_corrupt(
-        ProviderErrorContext::StorageSnapshot,
-      ));
-    }
-    let record = PendingTransaction::decode(entry.value().as_bytes())
-      .map_err(|_| super::storage_corrupt(ProviderErrorContext::StorageSnapshot))?;
+    let record = decode_pending_entry(&entry)?;
     let identity = record.recover_identity(entry.value())?;
     if identity.transaction() == transaction && identity.operation_digest() == digest {
       if found.is_some() {
@@ -654,6 +646,18 @@ pub(crate) async fn discover_frozen_journal_purpose(
   Ok(found)
 }
 
+/// Every recovery path binds the decoded purpose to the exact stored key.
+pub(crate) fn decode_pending_entry(entry: &crate::StoreEntry) -> Result<PendingTransaction> {
+  let corrupt = || super::storage_corrupt(ProviderErrorContext::StorageSnapshot);
+  let record = PendingTransaction::decode(entry.value().as_bytes()).map_err(|_| corrupt())?;
+  if entry.namespace().as_str() != PENDING_NAMESPACE
+    || entry.key().as_bytes() != record.purpose.as_bytes()
+  {
+    return Err(corrupt());
+  }
+  Ok(record)
+}
+
 /// Discovers zero or one pending record for `purpose` from a snapshot.
 ///
 /// Any prefix-extended key, duplicate entry, malformed value, or purpose
@@ -663,30 +667,17 @@ pub(crate) async fn discover_pending(
 ) -> Result<Option<(StoreValue, PendingTransaction)>> {
   validate_purpose(purpose, "pending transaction purpose")?;
   let namespace = pending_namespace()?;
-  let key = pending_key(purpose);
-  let mut scan = snapshot.scan(&namespace, key.as_bytes()).await?;
-  let mut found = None;
-  while let Some(entry) = scan.next().await? {
-    if entry.namespace() != &namespace || entry.key().as_bytes() != key.as_bytes() {
-      return Err(super::storage_corrupt(
-        ProviderErrorContext::StorageSnapshot,
-      ));
-    }
-    if found.is_some() {
-      return Err(super::storage_corrupt(
-        ProviderErrorContext::StorageSnapshot,
-      ));
-    }
-    let record = PendingTransaction::decode(entry.value().as_bytes())
-      .map_err(|_| super::storage_corrupt(ProviderErrorContext::StorageSnapshot))?;
-    if record.purpose != purpose {
-      return Err(super::storage_corrupt(
-        ProviderErrorContext::StorageSnapshot,
-      ));
-    }
-    found = Some((entry.value().clone(), record));
+  let mut scan = snapshot.scan(&namespace, purpose.as_bytes()).await?;
+  let Some(entry) = scan.next().await? else {
+    return Ok(None);
+  };
+  let record = decode_pending_entry(&entry)?;
+  if record.purpose != purpose || scan.next().await?.is_some() {
+    return Err(super::storage_corrupt(
+      ProviderErrorContext::StorageSnapshot,
+    ));
   }
-  Ok(found)
+  Ok(Some((entry.value().clone(), record)))
 }
 
 fn inject_self_token(
@@ -743,7 +734,7 @@ fn validate_planned_operations(purpose: &str, operations: &[StoreOperation]) -> 
   Ok(())
 }
 
-pub(super) fn pending_namespace() -> Result<StoreNamespace> {
+pub(crate) fn pending_namespace() -> Result<StoreNamespace> {
   super::families::namespace(PENDING_NAMESPACE)
 }
 

@@ -62,6 +62,16 @@ struct PendingCommit {
   journal_proven: bool,
 }
 
+impl PendingCommit {
+  fn journaled(identity: &receipt::ReceiptIdentity) -> Self {
+    Self {
+      transaction: identity.transaction().clone(),
+      digest: identity.operation_digest().clone(),
+      journal_proven: true,
+    }
+  }
+}
+
 #[derive(Debug)]
 enum CommitState {
   Ready,
@@ -694,11 +704,7 @@ impl MetadataStore {
           "metadata store frozen on a recovered pending journal"
         );
         *state = CommitState::Occupied {
-          pending: PendingCommit {
-            transaction: identity.transaction().clone(),
-            digest: identity.operation_digest().clone(),
-            journal_proven: true,
-          },
+          pending: PendingCommit::journaled(identity),
           phase: CommitPhase::InDoubt,
         };
         Ok(())
@@ -711,6 +717,37 @@ impl MetadataStore {
         Ok(())
       }
       CommitState::Occupied { .. } => Err(Error::not_ready("metadata storage journal recovery")),
+    }
+  }
+
+  async fn journal_evidence(&self, pending: &PendingCommit) -> Result<ReconcileOutcome> {
+    let outcome = self
+      .provider
+      .reconcile(&pending.transaction, &pending.digest)
+      .await?;
+    if let ReconcileOutcome::Committed(receipt) = &outcome {
+      self.validate_receipt(pending, receipt, ProviderErrorContext::StorageReconcile)?;
+    }
+    Ok(outcome)
+  }
+
+  /// At exclusive open, inspect every journal before any cleanup. Only one
+  /// unresolved identity can be handed to the operator; a second would be
+  /// left unguarded when the first is resolved.
+  pub(crate) async fn reconcile_journal_at_open(
+    &self, stored: &StoreValue, record: &pending::PendingTransaction,
+  ) -> Result<()> {
+    let identity = record.recover_identity(stored)?;
+    let pending = PendingCommit::journaled(&identity);
+    match self.journal_evidence(&pending).await? {
+      ReconcileOutcome::Committed(_) => {
+        crate::audit::journal_resolved(pending::purpose_category(record.purpose()), true);
+        Ok(())
+      }
+      ReconcileOutcome::Aborted | ReconcileOutcome::Unknown if !self.is_blocked()? => {
+        self.freeze_journaled(&identity)
+      }
+      _ => Err(storage_corrupt(ProviderErrorContext::StorageReconcile)),
     }
   }
 
@@ -742,18 +779,9 @@ impl MetadataStore {
     let Some(identity) = self.recover_pending(purpose).await? else {
       return Ok(false);
     };
-    let pending = PendingCommit {
-      transaction: identity.transaction().clone(),
-      digest: identity.operation_digest().clone(),
-      journal_proven: true,
-    };
-    match self
-      .provider
-      .reconcile(identity.transaction(), identity.operation_digest())
-      .await
-    {
-      Ok(ReconcileOutcome::Committed(receipt)) => {
-        self.validate_receipt(&pending, &receipt, ProviderErrorContext::StorageReconcile)?;
+    let pending = PendingCommit::journaled(&identity);
+    match self.journal_evidence(&pending).await {
+      Ok(ReconcileOutcome::Committed(_)) => {
         self.finish_journal_recovery(&pending)?;
         crate::audit::journal_resolved(pending::purpose_category(purpose), true);
         Ok(true)

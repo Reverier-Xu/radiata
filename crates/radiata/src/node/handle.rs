@@ -397,8 +397,11 @@ impl NodeHandle {
   /// reconciliation re-derives the same contradiction and the store
   /// refuses all admission-sensitive operations.
   ///
-  /// Restart-based reconciliation is the first remedy and stays
-  /// authoritative whenever the evidence resolves; this command is the
+  /// Restart first. When exactly one pending join has an absent or
+  /// indeterminate receipt, the node can reopen frozen so the operator
+  /// can use this command. Multiple unresolved joins, corrupt records
+  /// or conflicting digests require storage repair before startup.
+  /// Authoritative reconciliation takes precedence; this command is the
   /// operator-confirmed last resort for the permanent-contradiction
   /// case. The acknowledgement asserts the interrupted journaled
   /// transaction did not durably commit; the node re-checks the durable

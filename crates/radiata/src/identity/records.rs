@@ -41,12 +41,24 @@ pub(crate) enum JournalPurpose {
 }
 
 impl JournalPurpose {
+  pub(super) const MERGE_PREFIX: &str = "merge-";
+  const ADOPTION: &str = "adoption-";
+
+  pub(super) fn adoption_id(purpose: &str) -> Option<MergeId> {
+    let id = purpose
+      .strip_prefix(Self::MERGE_PREFIX)?
+      .strip_prefix(Self::ADOPTION)?;
+    MergeId::parse(id).ok()
+  }
+
   /// The durable purpose text. The non-hex `v2-` marker keeps digest
   /// keys disjoint from all legacy keys, including prefix scans.
   pub(crate) fn text(&self) -> String {
     match self {
-      Self::Merge(generation) => format!("merge-{}", generation.as_str()),
-      Self::MergeAdoption(merge) => format!("merge-adoption-{}", merge.as_str()),
+      Self::Merge(generation) => format!("{}{}", Self::MERGE_PREFIX, generation.as_str()),
+      Self::MergeAdoption(merge) => {
+        format!("{}{}{}", Self::MERGE_PREFIX, Self::ADOPTION, merge.as_str())
+      }
       Self::KeyDeletion(handle) => {
         let digest = body_digest(handle.expose_provider_handle());
         format!("key-delete-v2-{}", hex::encode(digest.as_bytes()))

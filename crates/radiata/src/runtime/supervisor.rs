@@ -27,7 +27,7 @@ use crate::{
   extension_registry::ExtensionRegistry,
   identity::{
     credential::MergeCredentialIssuer,
-    lifecycle::{LocalIdentityContext, ensure_self_binding, open_local_identity_with_crypto},
+    lifecycle::{LocalIdentityContext, initialize_membership, open_local_identity_with_crypto},
   },
   membership::{
     recovery::RecoveryController,
@@ -286,14 +286,8 @@ pub(crate) async fn spawn_runtime(
     dependencies.config.signature_algorithm().clone(),
   )
   .await?;
-  let context = {
-    // Born-with-cluster: every started node holds
-    // its own immutable identity binding, so it is a singleton cluster of
-    // one and merge union needs no genesis ceremony.
-    ensure_self_binding(&context, dependencies.entropy.as_ref()).await?;
-    Arc::new(context)
-  };
-  dependencies.context = Some(context);
+  initialize_membership(&context, dependencies.entropy.as_ref()).await?;
+  dependencies.context = Some(Arc::new(context));
   // The core membership sync protocol is registered before the runtime is
   // marked ready: a caller that registered the same tag fails `start`
   // with a typed conflict.

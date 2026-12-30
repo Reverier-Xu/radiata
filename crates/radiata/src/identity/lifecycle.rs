@@ -112,6 +112,16 @@ impl LocalIdentityContext {
   }
 }
 
+/// Establish the current singleton before recovering old join journals.
+/// A leave can wipe every binding. If an old receipt is unresolved the
+/// operator still needs a startable (but frozen) replacement node.
+pub(crate) async fn initialize_membership(
+  context: &LocalIdentityContext, entropy: &dyn Entropy,
+) -> Result<()> {
+  ensure_self_binding(context, entropy).await?;
+  super::merge::recover_pending_merges(context, entropy).await
+}
+
 /// Ensures the born-with-cluster self binding exists:
 /// every started node holds its own immutable `IdentityBinding`, so a fresh
 /// node is a singleton cluster of one and merge needs no genesis ceremony.
@@ -270,24 +280,6 @@ pub(crate) async fn reconcile_recovered_journal(store: &MetadataStore) -> Result
     ReconcileOutcome::Aborted | ReconcileOutcome::DigestConflict => Err(reconcile_corrupt()),
     ReconcileOutcome::Unknown => Err(reconcile_unknown()),
   }
-}
-
-/// The shared journal-recovery prologue of every journaled identity
-/// mutation: a recovered pending journal for `purpose` resolves against
-/// durable provider evidence and cleans up before classification (returns
-/// `true`); otherwise a frozen store reconciles before any new work
-/// (returns `false`). Runs inside the caller's writer section, whose
-/// permit it receives.
-pub(crate) async fn recover_journal_prologue(
-  permit: &WriterPermit<'_>, store: &MetadataStore, entropy: &dyn Entropy, purpose: &str,
-  context: &'static str,
-) -> Result<bool> {
-  if store.resolve_pending_journal(purpose).await? {
-    cleanup_pending_exact(permit, store, entropy, purpose, context).await?;
-    return Ok(true);
-  }
-  store.reconcile_if_frozen().await?;
-  Ok(false)
 }
 
 /// Deletes a pending journal record exactly once, tolerating one proven

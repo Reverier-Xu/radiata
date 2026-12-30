@@ -222,7 +222,7 @@ async fn admission_runtime_indeterminate_blocks_rotation_reuse_and_listening() {
   receiver.handle.shutdown().await.unwrap();
 }
 
-/// The permanent-contradiction freeze: the journaled adoption committed but
+/// The permanent-contradiction freeze: the issuer's merge committed but
 /// the provider's receipt is gone, so every reopen re-derives the same
 /// contradiction and the store stays blocked. The acknowledged
 /// `resolve_frozen_journal` declaration resolves the frozen journal as
@@ -232,6 +232,12 @@ async fn admission_runtime_indeterminate_blocks_rotation_reuse_and_listening() {
 /// rejection, never an accidental unfreeze.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn admission_runtime_declared_uncommitted_resolution_unfreezes_permanent_contradiction() {
+  for restart in [false, true] {
+    resolve_contradiction(restart).await;
+  }
+}
+
+async fn resolve_contradiction(restart: bool) {
   let memory = Arc::new(MemoryStorageFactory::new(required_capabilities()));
   let fault = Arc::new(FaultingFactory::new(Arc::clone(&memory), Vec::new()));
   fault.add_reconcile_unknowns(1);
@@ -261,7 +267,7 @@ async fn admission_runtime_declared_uncommitted_resolution_unfreezes_permanent_c
   assert_eq!(healthy.kind(), ErrorKind::Conflict);
   let issued = rotate_with_retry(&receiver).await;
 
-  // Freeze the receiver on the journaled adoption: the commit lands
+  // Freeze the receiver on its journaled merge: the commit lands
   // (journal and receipt) but answers unknown, and the in-process
   // reconciliation stays unknown too. The journal-targeted fault passes
   // every plain commit (credential use) through unfaulted, so the
@@ -282,10 +288,25 @@ async fn admission_runtime_declared_uncommitted_resolution_unfreezes_permanent_c
   .unwrap_err();
   assert_eq!(blocked.kind(), ErrorKind::NotReady);
 
-  // Make the contradiction permanent: the adoption receipt disappears,
+  // Make the contradiction permanent: the merge receipt disappears,
   // so every reconcile re-derives journal-present, receipt-absent.
-  let adopted = fault.last_unknown_applied().expect("applied unknown");
-  memory.forget_receipt(&adopted);
+  let merged = fault.last_unknown_applied().expect("applied unknown");
+  memory.forget_receipt(&merged);
+  let receiver = if restart {
+    let receiver_keys = receiver.keys.clone();
+    receiver.handle.shutdown().await.unwrap();
+    drop(receiver);
+    let reopened = start(provider.clone(), receiver_keys).await;
+    let blocked = match reopened.handle.credentials().rotate().await {
+      Ok(task) => task.wait().await,
+      Err(error) => Err(error),
+    }
+    .unwrap_err();
+    assert_eq!(blocked.kind(), ErrorKind::NotReady);
+    reopened
+  } else {
+    receiver
+  };
 
   // The acknowledged declaration resolves the frozen journal: the store
   // unfreezes and admission-sensitive verbs work again.

@@ -61,16 +61,17 @@ const FRESH_START_EVENTS: &[&str] = &[
   "get",
   "scan",
   "commit",
-  // The leave-intent discovery read closes startup: a pending
-  // leave resumes before the node serves.
+  // A pending leave resumes before the node serves.
   "snapshot",
   "get",
-  // Born-with-cluster: the self-binding check and its
-  // conditional commit close startup.
+  // Born-with-cluster: install the self binding before checking for
+  // old join journals, which can leave the node frozen for the operator.
   "snapshot",
   "get",
   "entropy",
   "commit",
+  "snapshot",
+  "scan",
 ];
 
 struct Providers {

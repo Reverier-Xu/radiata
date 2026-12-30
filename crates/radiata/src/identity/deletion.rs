@@ -14,7 +14,7 @@ use std::sync::Arc;
 use super::{
   lifecycle::{
     CommitWithReconcile, cleanup_pending_exact, commit_with_reconcile, discover_local_identity,
-    discovery_corrupt, recover_journal_prologue,
+    discovery_corrupt,
   },
   records::{
     JournalPurpose, KeyDeleted, KeyDeletionIntent, key_deleted_key, key_deletion_intent_key,
@@ -56,14 +56,16 @@ pub(crate) async fn delete_unreferenced_key(
   // original journal key before accepting the tombstone on either format.
   let legacy = legacy_deletion_purpose(handle);
   for journal in std::iter::once(purpose.as_str()).chain(legacy.as_deref()) {
-    recover_journal_prologue(
-      permit,
-      store,
-      entropy,
-      journal,
-      "key deletion pending cleanup",
-    )
-    .await?;
+    if store.resolve_pending_journal(journal).await? {
+      cleanup_pending_exact(
+        permit,
+        store,
+        entropy,
+        journal,
+        "key deletion pending cleanup",
+      )
+      .await?;
+    }
   }
   store.reconcile_if_frozen().await?;
 

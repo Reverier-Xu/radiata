@@ -23,24 +23,24 @@ use super::{
   id::{Id, IdFamily, IdGenerator, Sealed},
   lifecycle::{
     CommitWithReconcile, LocalIdentityContext, cleanup_pending_exact, commit_with_reconcile,
-    discover_local_identity, discovery_corrupt, recover_journal_prologue,
+    discover_local_identity, discovery_corrupt,
   },
   records::{
-    CREDENTIAL_USE_NAMESPACE, CredentialUse, IdentityBinding, JournalPurpose,
-    MERGE_GRANT_NAMESPACE, MergeGrant, credential_use_key, identity_binding_key,
+    CREDENTIAL_USE_NAMESPACE, CredentialUse, IDENTITY_BINDING_NAMESPACE, IdentityBinding,
+    JournalPurpose, MERGE_GRANT_NAMESPACE, MergeGrant, credential_use_key, identity_binding_key,
     local_identity_key, merge_grant_key,
   },
   signature::{MERGE_GRANT_DOMAIN, signature_message},
   trust::store::require_not_left,
 };
 use crate::{
-  Error, LabelSet, NodeId, PublicKey, Result, StoreExpectation, StoreOperation, StoreValue,
-  TaskOutput, TransactionId,
+  Error, LabelSet, NodeId, PublicKey, Result, StoreExpectation, StoreKey, StoreOperation,
+  StoreValue, TaskOutput, TransactionId,
   api::Entropy,
   provider::{KeyProvider, StoreSnapshot},
   storage::{
-    RowEnvelope,
-    pending::discover_pending,
+    RowEnvelope, WriterPermit,
+    pending::{PendingTransaction, decode_pending_entry, discover_pending, pending_namespace},
     receipt::{ReceiptReferenceChange, ReceiptReferenceToken},
   },
   task::output::{decode, decode_field, encode},
@@ -197,14 +197,7 @@ pub(crate) async fn commit_merge(
   // The section's helpers receive this permit.
   let permit = store.write_permit().await?;
   let purpose = merge_purpose(&proposal.generation);
-  if store.resolve_pending_journal(&purpose).await? {
-    // The journal is generation-wide. Validate its own committed subject
-    // before removing the evidence, then classify this proposal separately.
-    verify_pending_merge(context, &purpose).await?;
-    cleanup_pending_exact(&permit, store, entropy, &purpose, "merge pending cleanup").await?;
-  } else {
-    store.reconcile_if_frozen().await?;
-  }
+  recover_pending_merge(&permit, context, entropy, &purpose).await?;
 
   // A leave may have landed during the handshake. Recheck both sides
   // under the writer permit before even an idempotent re-admission.
@@ -412,14 +405,7 @@ pub(crate) async fn adopt_merge(
   // Same-purpose serialization: see the note on `commit_merge`.
   let permit = store.write_permit().await?;
   let purpose = merge_adoption_purpose(grant.merge());
-  let recovered = recover_journal_prologue(
-    &permit,
-    store,
-    entropy,
-    &purpose,
-    "merge adoption pending cleanup",
-  )
-  .await?;
+  let recovered = recover_pending_merge(&permit, context, entropy, &purpose).await?;
   let identity = context.identity();
   let snapshot = store.snapshot().await?;
   let removal = super::leave::prior_removal(snapshot.as_ref(), identity).await?;
@@ -626,36 +612,179 @@ fn merge_adoption_purpose(merge: &MergeId) -> String {
   JournalPurpose::MergeAdoption(merge.clone()).text()
 }
 
-/// The receipt proves the original plan. Only its use and grant are
-/// immutable: checkpoint collection may already have retired the binding.
-async fn verify_pending_merge(context: &LocalIdentityContext, purpose: &str) -> Result<()> {
-  let snapshot = context.store().snapshot().await?;
-  let (_, pending) = discover_pending(snapshot.as_ref(), purpose)
-    .await?
-    .ok_or_else(discovery_corrupt)?;
-  for family in [CREDENTIAL_USE_NAMESPACE, MERGE_GRANT_NAMESPACE] {
-    let mut puts = pending
-      .planned_operations()
-      .iter()
-      .filter_map(|op| match op {
-        StoreOperation::Put {
-          namespace,
-          key,
-          value,
-          ..
-        } if namespace.as_str() == family => Some((namespace, key, value)),
-        _ => None,
-      });
-    let (namespace, key, expected) = puts.next().ok_or_else(discovery_corrupt)?;
-    let stored = snapshot
-      .get(namespace, key)
-      .await?
-      .ok_or_else(discovery_corrupt)?;
-    if puts.next().is_some() || stored.as_bytes() != expected.as_bytes() {
+/// A restart need never see the same generation or adoption id again. Verify
+/// the whole batch before cleanup: a frozen slot prevents all writes, and
+/// resolving it must never expose another unchecked merge.
+pub(super) async fn recover_pending_merges(
+  context: &LocalIdentityContext, entropy: &dyn Entropy,
+) -> Result<()> {
+  let store = context.store();
+  let permit = store.write_permit().await?;
+  let snapshot = store.snapshot().await?;
+  let mut purposes = Vec::new();
+  let namespace = pending_namespace()?;
+  let mut scan = snapshot
+    .scan(&namespace, JournalPurpose::MERGE_PREFIX.as_bytes())
+    .await?;
+  while let Some(entry) = scan.next().await? {
+    let pending = decode_pending_entry(&entry)?;
+    if purposes
+      .last()
+      .is_some_and(|last: &String| last.as_str() >= pending.purpose())
+    {
       return Err(discovery_corrupt());
+    }
+    store
+      .reconcile_journal_at_open(entry.value(), &pending)
+      .await?;
+    verify_pending_merge(context, snapshot.as_ref(), &pending).await?;
+    purposes.push(pending.purpose().to_owned());
+  }
+  drop(scan);
+  drop(snapshot);
+  if !store.is_blocked()? {
+    for purpose in purposes {
+      cleanup_pending_exact(&permit, store, entropy, &purpose, "merge pending cleanup").await?;
     }
   }
   Ok(())
+}
+
+async fn recover_pending_merge(
+  permit: &WriterPermit<'_>, context: &LocalIdentityContext, entropy: &dyn Entropy, purpose: &str,
+) -> Result<bool> {
+  let store = context.store();
+  if !store.resolve_pending_journal(purpose).await? {
+    store.reconcile_if_frozen().await?;
+    return Ok(false);
+  }
+  // A generation-wide journal may belong to a different subject than the retry.
+  let snapshot = store.snapshot().await?;
+  let (_, pending) = discover_pending(snapshot.as_ref(), purpose)
+    .await?
+    .ok_or_else(discovery_corrupt)?;
+  verify_pending_merge(context, snapshot.as_ref(), &pending).await?;
+  drop(snapshot);
+  cleanup_pending_exact(permit, store, entropy, purpose, "merge pending cleanup").await?;
+  Ok(true)
+}
+
+fn planned_put<'a>(
+  operations: &'a [StoreOperation], family: &str,
+) -> Result<Option<(&'a StoreKey, &'a StoreValue)>> {
+  let mut puts = operations.iter().filter_map(|op| match op {
+    StoreOperation::Put {
+      namespace,
+      key,
+      value,
+      ..
+    } if namespace.as_str() == family => Some((key, value)),
+    _ => None,
+  });
+  let put = puts.next();
+  if puts.next().is_some() {
+    return Err(discovery_corrupt());
+  }
+  Ok(put)
+}
+
+/// Only the plan's use and grant are immutable: checkpoint collection may
+/// already have retired the binding.
+async fn verify_pending_merge(
+  context: &LocalIdentityContext, snapshot: &dyn StoreSnapshot, pending: &PendingTransaction,
+) -> Result<()> {
+  let purpose = pending.purpose();
+  let operations = pending.planned_operations();
+  // Both plans start with the exact local singleton guard. Only a local
+  // leave replaces that singleton, wiping the old use and grant families.
+  let (local_namespace, local_key) = local_identity_key()?;
+  let Some(StoreOperation::Check {
+    namespace,
+    key,
+    expected: StoreExpectation::Exact(digest),
+  }) = operations.first()
+  else {
+    return Err(discovery_corrupt());
+  };
+  let (stored, identity) = discover_local_identity(snapshot)
+    .await?
+    .ok_or_else(discovery_corrupt)?;
+  if namespace != &local_namespace || key != &local_key || &identity != context.identity() {
+    return Err(discovery_corrupt());
+  }
+  let same_identity = stored.digest() == digest;
+  let usage = planned_put(operations, CREDENTIAL_USE_NAMESPACE)?;
+  let Some((key, value)) = planned_put(operations, MERGE_GRANT_NAMESPACE)? else {
+    // Adoption can reuse an existing grant and put only the issuer binding.
+    // The planned binding still authenticates the grant after binding GC.
+    let merge = JournalPurpose::adoption_id(purpose).ok_or_else(discovery_corrupt)?;
+    let (key, value) =
+      planned_put(operations, IDENTITY_BINDING_NAMESPACE)?.ok_or_else(discovery_corrupt)?;
+    let binding =
+      IdentityBinding::decode(&open_row(value.as_bytes())?).map_err(|_| discovery_corrupt())?;
+    if usage.is_some() || key != &identity_binding_key(binding.node())?.1 {
+      return Err(discovery_corrupt());
+    }
+    if same_identity {
+      verify_reused_grant(context, snapshot, &merge, &binding).await?;
+    }
+    return Ok(());
+  };
+
+  let grant = MergeGrant::decode(&open_row(value.as_bytes())?).map_err(|_| discovery_corrupt())?;
+  let (namespace, grant_key) = merge_grant_key(grant.merge())?;
+  let (expected_purpose, local) = if usage.is_some() {
+    (merge_purpose(grant.generation()), grant.issuer())
+  } else {
+    (merge_adoption_purpose(grant.merge()), grant.subject())
+  };
+  if purpose != expected_purpose || key != &grant_key || same_identity != (identity.node() == local)
+  {
+    return Err(discovery_corrupt());
+  }
+  if !same_identity {
+    return Ok(());
+  }
+  if snapshot.get(&namespace, key).await?.as_ref() != Some(value) {
+    return Err(discovery_corrupt());
+  }
+  if let Some((key, value)) = usage {
+    let (namespace, use_key) =
+      credential_use_key(grant.issuer(), grant.generation(), grant.subject())?;
+    if key != &use_key || snapshot.get(&namespace, key).await?.as_ref() != Some(value) {
+      return Err(discovery_corrupt());
+    }
+  } else if grant.subject_key() != identity.public_key() {
+    return Err(discovery_corrupt());
+  }
+  Ok(())
+}
+
+async fn verify_reused_grant(
+  context: &LocalIdentityContext, snapshot: &dyn StoreSnapshot, merge: &MergeId,
+  binding: &IdentityBinding,
+) -> Result<()> {
+  let (namespace, key) = merge_grant_key(merge)?;
+  let value = snapshot
+    .get(&namespace, &key)
+    .await?
+    .ok_or_else(discovery_corrupt)?;
+  let grant = MergeGrant::decode(&open_row(value.as_bytes())?).map_err(|_| discovery_corrupt())?;
+  if grant.merge() != merge
+    || grant.issuer() != binding.node()
+    || grant.subject() != context.identity().node()
+    || grant.subject_key() != context.identity().public_key()
+  {
+    return Err(discovery_corrupt());
+  }
+  // A missing peer verifier on restart is a configuration error, not
+  // evidence that the stored grant is corrupt.
+  context
+    .crypto()
+    .signature_scheme(binding.public_key().algorithm())?;
+  grant
+    .verify_with(binding.public_key(), context.crypto())
+    .map_err(|_| discovery_corrupt())
 }
 
 /// Re-admission classification: the (generation, subject) pair is already
@@ -813,7 +942,7 @@ mod tests {
     ErrorKind, PublicKey,
     identity::{
       credential::GenerationId,
-      lifecycle::{LocalIdentityContext, ensure_self_binding},
+      lifecycle::{LocalIdentityContext, initialize_membership},
       records::{
         CredentialUse, MergeGrant, credential_use_key, identity_binding_key, merge_grant_key,
       },
@@ -821,12 +950,22 @@ mod tests {
       testing::{
         CommitFault, CommitFault::Pass, FaultingFactory, ScriptedKeys, ScriptedSigningKey,
         SequenceEntropy, assert_never_deleted, commit_calls, entry, fresh_reference, node,
-        open_context, pending_keys, remove_entry, scripted_public_key, scripted_signing,
+        open_context as open_unbound, pending_keys, remove_entry, scripted_public_key,
+        scripted_signing,
       },
     },
     provider::KeyProvider,
     storage::contract::ReferenceFactory,
   };
+
+  async fn open_context(
+    factory: &Arc<dyn crate::provider::StorageFactory>, keys: &Arc<ScriptedKeys>,
+    entropy: &Arc<SequenceEntropy>,
+  ) -> crate::Result<LocalIdentityContext> {
+    let context = open_unbound(factory, keys, entropy).await?;
+    initialize_membership(&context, entropy.as_ref()).await?;
+    Ok(context)
+  }
 
   fn provider_of(keys: &Arc<ScriptedKeys>) -> Arc<dyn KeyProvider> {
     keys.as_provider()
@@ -842,19 +981,25 @@ mod tests {
   /// A started node: identity opened and the born-with-cluster self
   /// binding ensured.
   async fn bound() -> Fixture {
-    let (reference, factory) = fresh_reference();
+    bound_with_faults().await.0
+  }
+
+  async fn bound_with_faults() -> (Fixture, Arc<FaultingFactory>) {
+    let (reference, _) = fresh_reference();
+    let faults = FaultingFactory::new(&reference, vec![]);
+    let factory = faults.as_factory();
     let keys = ScriptedKeys::full();
     let entropy = Arc::new(SequenceEntropy::default());
     let context = open_context(&factory, &keys, &entropy).await.unwrap();
-    ensure_self_binding(&context, entropy.as_ref())
-      .await
-      .unwrap();
-    Fixture {
-      reference,
-      keys,
-      entropy,
-      context,
-    }
+    (
+      Fixture {
+        reference,
+        keys,
+        entropy,
+        context,
+      },
+      faults,
+    )
   }
 
   fn proposal(seed: u64, entropy: &SequenceEntropy) -> MergeProposal {
@@ -1020,9 +1165,6 @@ mod tests {
     let context = open_context(&faulting.as_factory(), &keys, &entropy)
       .await
       .unwrap();
-    ensure_self_binding(&context, entropy.as_ref())
-      .await
-      .unwrap();
     let first = proposal(61, &entropy);
     let grant = commit_merge(&context, &provider_of(&keys), entropy.as_ref(), &first)
       .await
@@ -1100,9 +1242,6 @@ mod tests {
     let keys = ScriptedKeys::full();
     let entropy = Arc::new(SequenceEntropy::default());
     let context = open_context(&faulting.as_factory(), &keys, &entropy)
-      .await
-      .unwrap();
-    ensure_self_binding(&context, entropy.as_ref())
       .await
       .unwrap();
 
@@ -1332,9 +1471,6 @@ mod tests {
     let context = open_context(&faulting.as_factory(), &keys, &entropy)
       .await
       .unwrap();
-    ensure_self_binding(&context, entropy.as_ref())
-      .await
-      .unwrap();
     let mut attempt = proposal(16, &entropy);
     let grant = commit_merge(&context, &provider_of(&keys), entropy.as_ref(), &attempt)
       .await
@@ -1378,9 +1514,6 @@ mod tests {
       let context = open_context(&faulting.as_factory(), &keys, &entropy)
         .await
         .unwrap();
-      ensure_self_binding(&context, entropy.as_ref())
-        .await
-        .unwrap();
       let first = proposal(17, &entropy);
 
       let result = commit_merge(&context, &provider_of(&keys), entropy.as_ref(), &first).await;
@@ -1415,31 +1548,21 @@ mod tests {
   }
 
   async fn reopen_pending_merge() -> (Fixture, MergeProposal) {
-    let (reference, _factory) = fresh_reference();
-    let faulting = FaultingFactory::new(
-      &reference,
-      vec![
-        CommitFault::Pass,
-        CommitFault::Pass,
-        CommitFault::Pass,
-        CommitFault::Pass,
-        CommitFault::HangApplied,
-      ],
-    );
-    faulting.pad_hooks(4);
+    let (
+      Fixture {
+        reference,
+        keys,
+        entropy,
+        context,
+      },
+      faulting,
+    ) = bound_with_faults().await;
+    faulting.push_commit_fault(CommitFault::HangApplied);
     let committed = Arc::new(Notify::new());
     {
       let committed = Arc::clone(&committed);
       faulting.push_hook(Box::new(move || committed.notify_one()));
     }
-    let keys = ScriptedKeys::full();
-    let entropy = Arc::new(SequenceEntropy::default());
-    let context = open_context(&faulting.as_factory(), &keys, &entropy)
-      .await
-      .unwrap();
-    ensure_self_binding(&context, entropy.as_ref())
-      .await
-      .unwrap();
     let first = proposal(19, &entropy);
 
     let task = tokio::spawn({
@@ -1462,6 +1585,7 @@ mod tests {
     let context = open_context(&faulting.as_factory(), &keys, &entropy)
       .await
       .unwrap();
+    assert!(pending_keys(&reference).is_empty());
     (
       Fixture {
         reference,
@@ -1471,6 +1595,71 @@ mod tests {
       },
       first,
     )
+  }
+
+  // Fail cleanup, not the journaled transaction, to exercise same-process
+  // retries and changes that land before startup can reclaim the journal.
+  async fn pending_merge() -> (Fixture, MergeProposal) {
+    let (fixture, faulting) = bound_with_faults().await;
+    faulting.push_commit_fault(Pass);
+    faulting.push_commit_fault(CommitFault::PureConflict);
+    let first = proposal(19, &fixture.entropy);
+    let error = commit_merge(
+      &fixture.context,
+      &provider_of(&fixture.keys),
+      fixture.entropy.as_ref(),
+      &first,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Conflict);
+    assert_eq!(pending_keys(&fixture.reference).len(), 1);
+    (fixture, first)
+  }
+
+  async fn reopen(
+    reference: &Arc<ReferenceFactory>, keys: &Arc<ScriptedKeys>, entropy: &Arc<SequenceEntropy>,
+  ) -> crate::Result<LocalIdentityContext> {
+    let factory: Arc<dyn crate::provider::StorageFactory> = reference.clone();
+    open_context(&factory, keys, entropy).await
+  }
+
+  #[tokio::test]
+  async fn identity_records_merge_new_generation_after_restart_does_not_strand_a_committed_merge() {
+    let (fixture, first) = reopen_pending_merge().await;
+    let MergeState::Consumed(_, original) = merge_state(&fixture.context, &first).await.unwrap()
+    else {
+      panic!("first merge actually committed");
+    };
+    original
+      .verify(fixture.context.identity().public_key())
+      .unwrap();
+    let second = proposal(20, &fixture.entropy);
+    assert_ne!(first.generation, second.generation);
+    let other = commit_merge(
+      &fixture.context,
+      &provider_of(&fixture.keys),
+      fixture.entropy.as_ref(),
+      &second,
+    )
+    .await
+    .unwrap();
+    other
+      .verify(fixture.context.identity().public_key())
+      .unwrap();
+    assert_eq!(other.subject(), second.subject());
+    let before = commit_calls(&fixture.reference);
+    drop(fixture.context);
+    let context = reopen(&fixture.reference, &fixture.keys, &fixture.entropy)
+      .await
+      .unwrap();
+    assert!(!context.store().is_blocked().unwrap());
+    assert_eq!(
+      pending_keys(&fixture.reference).len(),
+      0,
+      "a confirmed merge journal survived two opens and a fresh generation"
+    );
+    assert_eq!(commit_calls(&fixture.reference), before);
   }
 
   #[tokio::test]
@@ -1510,21 +1699,17 @@ mod tests {
     assert_never_deleted(&keys);
   }
 
-  #[tokio::test]
-  async fn identity_records_merge_pending_journal_allows_retired_prior_binding() {
+  async fn collect_binding(fixture: &Fixture, subject: &crate::NodeId) {
     use crate::identity::{
       cleanup::issue_checkpoint,
       leave::{persist_leave_record, sign_removal_record},
       sweep::collect_checkpoint_watermark,
     };
 
-    let (fixture, first) = reopen_pending_merge().await;
     let context = &fixture.context;
     let keys = provider_of(&fixture.keys);
     let entropy = fixture.entropy.as_ref();
-    let tombstone = sign_removal_record(context, &keys, first.subject())
-      .await
-      .unwrap();
+    let tombstone = sign_removal_record(context, &keys, subject).await.unwrap();
     persist_leave_record(context.store(), entropy, &tombstone)
       .await
       .unwrap();
@@ -1535,10 +1720,31 @@ mod tests {
         .unwrap(),
       1
     );
-    let (namespace, key) = identity_binding_key(first.subject()).unwrap();
+    let (namespace, key) = identity_binding_key(subject).unwrap();
     assert!(entry(&fixture.reference, &namespace, &key).is_none());
     assert_eq!(pending_keys(&fixture.reference).len(), 1);
+  }
 
+  #[tokio::test]
+  async fn identity_records_merge_reopen_after_gc_does_not_restore_binding() {
+    let (fixture, first) = pending_merge().await;
+    collect_binding(&fixture, first.subject()).await;
+    drop(fixture.context);
+    reopen(&fixture.reference, &fixture.keys, &fixture.entropy)
+      .await
+      .unwrap();
+    assert!(pending_keys(&fixture.reference).is_empty());
+    let (namespace, key) = identity_binding_key(first.subject()).unwrap();
+    assert!(entry(&fixture.reference, &namespace, &key).is_none());
+  }
+
+  #[tokio::test]
+  async fn identity_records_merge_pending_journal_allows_retired_prior_binding() {
+    let (fixture, first) = pending_merge().await;
+    collect_binding(&fixture, first.subject()).await;
+    let context = &fixture.context;
+    let keys = provider_of(&fixture.keys);
+    let entropy = fixture.entropy.as_ref();
     let mut second = proposal(20, entropy);
     second.generation = first.generation.clone();
     let grant = commit_merge(context, &keys, entropy, &second)
@@ -1557,7 +1763,7 @@ mod tests {
   #[tokio::test]
   async fn identity_records_merge_pending_journal_rejects_incomplete_prior_subject() {
     for missing_grant in [true, false] {
-      let (fixture, first) = reopen_pending_merge().await;
+      let (fixture, first) = pending_merge().await;
       let context = &fixture.context;
       let (namespace, key) = if missing_grant {
         merge_grant_key(first.merge()).unwrap()
@@ -1584,6 +1790,141 @@ mod tests {
       assert_eq!(error.kind(), ErrorKind::StorageCorrupt);
       assert_eq!(commit_calls(&fixture.reference), before);
       assert_eq!(pending_keys(&fixture.reference).len(), 1);
+      drop(fixture.context);
+      assert_eq!(
+        reopen(&fixture.reference, &fixture.keys, &fixture.entropy)
+          .await
+          .unwrap_err()
+          .kind(),
+        ErrorKind::StorageCorrupt
+      );
+      assert_eq!(commit_calls(&fixture.reference), before);
+      assert_eq!(pending_keys(&fixture.reference).len(), 1);
+    }
+  }
+
+  #[tokio::test]
+  async fn identity_records_merge_reopen_unknown_receipt_keeps_pending_evidence() {
+    let (fixture, _) = pending_merge().await;
+    let factory = FaultingFactory::new(&fixture.reference, vec![]);
+    drop(fixture.context);
+    factory.push_reconcile_fault(crate::ReconcileOutcome::Unknown);
+    let before = commit_calls(&fixture.reference);
+    let frozen = open_context(&factory.as_factory(), &fixture.keys, &fixture.entropy)
+      .await
+      .unwrap();
+    assert!(frozen.store().is_blocked().unwrap());
+    // Once the receipt is visible, only a restart may clear the journal.
+    let operation = crate::TransactionId::generate(fixture.entropy.as_ref()).unwrap();
+    let error = frozen
+      .store()
+      .resolve_frozen_journal_uncommitted(operation)
+      .await
+      .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::StorageCorrupt);
+    assert!(frozen.store().is_blocked().unwrap());
+    assert_eq!(commit_calls(&fixture.reference), before);
+    assert_eq!(pending_keys(&fixture.reference).len(), 1);
+    drop(frozen);
+    let healed = open_context(&factory.as_factory(), &fixture.keys, &fixture.entropy)
+      .await
+      .unwrap();
+    assert!(!healed.store().is_blocked().unwrap());
+    assert!(pending_keys(&fixture.reference).is_empty());
+  }
+
+  #[tokio::test]
+  async fn identity_records_merge_reopen_frozen_still_checks_other_journals() {
+    use crate::ReconcileOutcome::{Aborted, DigestConflict, Unknown};
+
+    let (fixture, faulting) = bound_with_faults().await;
+    let first = proposal(19, &fixture.entropy);
+    for attempt in [&first, &proposal(20, &fixture.entropy)] {
+      faulting.push_commit_fault(Pass);
+      faulting.push_commit_fault(CommitFault::PureConflict);
+      let error = commit_merge(
+        &fixture.context,
+        &provider_of(&fixture.keys),
+        fixture.entropy.as_ref(),
+        attempt,
+      )
+      .await
+      .unwrap_err();
+      assert_eq!(error.kind(), ErrorKind::Conflict);
+    }
+    drop(fixture.context);
+    let before = commit_calls(&fixture.reference);
+    let factory = FaultingFactory::new(&fixture.reference, vec![]);
+    factory.push_reconcile_fault(Aborted);
+    factory.fail_next_get(merge_grant_key(first.merge()).unwrap());
+    let error = open_context(&factory.as_factory(), &fixture.keys, &fixture.entropy)
+      .await
+      .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotReady);
+    for second in [Unknown, DigestConflict] {
+      factory.push_reconcile_fault(Aborted);
+      factory.push_reconcile_fault(second);
+      let error = open_context(&factory.as_factory(), &fixture.keys, &fixture.entropy)
+        .await
+        .unwrap_err();
+      assert_eq!(error.kind(), ErrorKind::StorageCorrupt);
+    }
+    factory.push_reconcile_fault(Aborted);
+    let frozen = open_context(&factory.as_factory(), &fixture.keys, &fixture.entropy)
+      .await
+      .unwrap();
+    assert!(frozen.store().is_blocked().unwrap());
+    assert_eq!(commit_calls(&fixture.reference), before);
+    assert_eq!(pending_keys(&fixture.reference).len(), 2);
+  }
+
+  #[tokio::test]
+  async fn identity_records_merge_reopen_after_leave_does_not_restore_old_records() {
+    use crate::identity::leave::{journal_leave, run_leave};
+
+    for interrupted in [false, true] {
+      let (fixture, first) = pending_merge().await;
+      let context = &fixture.context;
+      let former = context.identity().node().clone();
+      let keys = provider_of(&fixture.keys);
+      let entropy = fixture.entropy.as_ref();
+      let leave = journal_leave(context, &keys, entropy).await.unwrap();
+      if !interrupted {
+        run_leave(
+          context.store(),
+          &keys,
+          entropy,
+          &leave.stored,
+          &leave.intent,
+        )
+        .await
+        .unwrap();
+      }
+      assert_eq!(pending_keys(&fixture.reference).len(), 1);
+      drop(fixture.context);
+      if !interrupted {
+        let factory = FaultingFactory::new(&fixture.reference, vec![]);
+        factory.push_reconcile_fault(crate::ReconcileOutcome::Unknown);
+        let frozen = open_context(&factory.as_factory(), &fixture.keys, &fixture.entropy)
+          .await
+          .unwrap();
+        assert!(frozen.store().is_blocked().unwrap());
+        let (namespace, key) = identity_binding_key(frozen.identity().node()).unwrap();
+        assert!(entry(&fixture.reference, &namespace, &key).is_some());
+        assert_eq!(pending_keys(&fixture.reference).len(), 1);
+      }
+      let reopened = reopen(&fixture.reference, &fixture.keys, &fixture.entropy)
+        .await
+        .unwrap();
+      assert_ne!(reopened.identity().node(), &former);
+      assert!(pending_keys(&fixture.reference).is_empty());
+      for (namespace, key) in [
+        identity_binding_key(first.subject()).unwrap(),
+        credential_use_key(&former, first.generation(), first.subject()).unwrap(),
+        merge_grant_key(first.merge()).unwrap(),
+      ] {
+        assert!(entry(&fixture.reference, &namespace, &key).is_none());
+      }
     }
   }
 
@@ -1604,9 +1945,6 @@ mod tests {
       let keys = ScriptedKeys::full();
       let entropy = Arc::new(SequenceEntropy::default());
       let context = open_context(&faulting.as_factory(), &keys, &entropy)
-        .await
-        .unwrap();
-      ensure_self_binding(&context, entropy.as_ref())
         .await
         .unwrap();
       let first = proposal(37, &entropy);
@@ -1638,7 +1976,7 @@ mod tests {
     let (_reference, factory) = fresh_reference();
     let keys = ScriptedKeys::full();
     let entropy = Arc::new(SequenceEntropy::default());
-    let standalone = open_context(&factory, &keys, &entropy).await.unwrap();
+    let standalone = open_unbound(&factory, &keys, &entropy).await.unwrap();
     let attempt = proposal(29, &entropy);
     assert_eq!(
       commit_merge(&standalone, &provider_of(&keys), entropy.as_ref(), &attempt)
@@ -1698,9 +2036,6 @@ mod tests {
       let keys = ScriptedKeys::full();
       let entropy = Arc::new(SequenceEntropy::default());
       let context = open_context(&faulting.as_factory(), &keys, &entropy)
-        .await
-        .unwrap();
-      ensure_self_binding(&context, entropy.as_ref())
         .await
         .unwrap();
       let first = proposal(41, &entropy);
@@ -1763,9 +2098,6 @@ mod tests {
       let context = open_context(&faulting.as_factory(), &keys, &entropy)
         .await
         .unwrap();
-      ensure_self_binding(&context, entropy.as_ref())
-        .await
-        .unwrap();
       let first = proposal(53, &entropy);
       let _ = commit_merge(&context, &provider_of(&keys), entropy.as_ref(), &first).await;
 
@@ -1794,6 +2126,64 @@ mod tests {
   }
 
   // ---- Adoption (the merging node's persistence boundary) ----
+
+  #[tokio::test]
+  async fn identity_records_merge_adoption_reopen_verifies_new_and_reused_grants_after_gc() {
+    for reuse in [false, true] {
+      let (fixture, faulting) = bound_with_faults().await;
+      let issuer = node(77_000);
+      let grant = signed_grant(
+        &scripted_signing(77),
+        issuer.clone(),
+        fixture.context.identity(),
+        &fixture.entropy,
+      );
+      let issuer_key = scripted_public_key(77);
+      let adopt = || {
+        adopt_merge(
+          &fixture.context,
+          fixture.entropy.as_ref(),
+          &grant,
+          &issuer_key,
+          None,
+        )
+      };
+      let (namespace, key) = identity_binding_key(&issuer).unwrap();
+      if reuse {
+        adopt().await.unwrap();
+        remove_entry(&fixture.reference, &namespace, &key);
+      }
+      faulting.push_commit_fault(Pass);
+      faulting.push_commit_fault(CommitFault::PureConflict);
+      assert_eq!(adopt().await.unwrap_err().kind(), ErrorKind::Conflict);
+      collect_binding(&fixture, &issuer).await;
+      let (grants, id) = merge_grant_key(grant.merge()).unwrap();
+      let stored = entry(&fixture.reference, &grants, &id).unwrap();
+      remove_entry(&fixture.reference, &grants, &id);
+      let before = commit_calls(&fixture.reference);
+      drop(fixture.context);
+      assert_eq!(
+        reopen(&fixture.reference, &fixture.keys, &fixture.entropy)
+          .await
+          .unwrap_err()
+          .kind(),
+        ErrorKind::StorageCorrupt
+      );
+      assert_eq!(commit_calls(&fixture.reference), before);
+      assert_eq!(pending_keys(&fixture.reference).len(), 1);
+      crate::identity::testing::inject_entry(
+        &fixture.reference,
+        (grants.clone(), id.clone()),
+        stored.as_bytes().to_vec(),
+      );
+      reopen(&fixture.reference, &fixture.keys, &fixture.entropy)
+        .await
+        .unwrap();
+      assert!(pending_keys(&fixture.reference).is_empty());
+      assert!(entry(&fixture.reference, &namespace, &key).is_none());
+      assert_eq!(entry(&fixture.reference, &grants, &id), Some(stored));
+    }
+  }
 
   /// Adoption commits the issuer binding and the grant atomically,
   /// replays idempotently, and rejects foreign subjects, self-issuance,
