@@ -280,9 +280,10 @@ async fn session_merge_then_member_reconnect_round_trips() {
   // Member-mode reconnect: no credential, trusted bindings on both sides.
   let (address, member_responder) = listen(&receiver, false).await;
   let mut connection = connect(address).await;
+  let expected = merger.driver.member_binding(&issuer_id).await.unwrap();
   let session = merger
     .driver
-    .initiate_member(&mut connection, &issuer_id)
+    .initiate_member(&mut connection, expected)
     .await
     .unwrap();
   assert_eq!(session.peer(), &issuer_id);
@@ -496,9 +497,14 @@ async fn session_adoption_result_loss_recovers_via_member_reconnect() {
   // credential, proving its stored grant is usable.
   let (address, member_responder) = listen(&receiver, false).await;
   let mut connection = connect(address).await;
+  let expected = merger
+    .driver
+    .member_binding(&peer_return_marker(&receiver))
+    .await
+    .unwrap();
   let session = merger
     .driver
-    .initiate_member(&mut connection, &peer_return_marker(&receiver))
+    .initiate_member(&mut connection, expected)
     .await
     .unwrap();
   assert_eq!(session.peer(), &peer_return_marker(&receiver));
@@ -538,9 +544,10 @@ async fn session_member_reconnect_preserves_exact_feature_selection() {
   // Member reconnect: key trust only, no credential, same feature policy.
   let (address, member_responder) = listen(&receiver, false).await;
   let mut connection = connect(address).await;
+  let expected = merger.driver.member_binding(&issuer_id).await.unwrap();
   let reconnect = merger
     .driver
-    .initiate_member(&mut connection, &issuer_id)
+    .initiate_member(&mut connection, expected)
     .await
     .unwrap();
   assert_eq!(reconnect.peer(), &issuer_id);
@@ -731,9 +738,10 @@ async fn mixed_member_reconnect_preserves_selection_and_replaces_state() {
   // The reconnect must negotiate the identical intersection.
   let (address, member_responder) = listen(&current, false).await;
   let mut connection = connect(address).await;
+  let expected = prior.driver.member_binding(&issuer_id).await.unwrap();
   let reconnect = prior
     .driver
-    .initiate_member(&mut connection, &issuer_id)
+    .initiate_member(&mut connection, expected)
     .await
     .unwrap();
   assert_eq!(

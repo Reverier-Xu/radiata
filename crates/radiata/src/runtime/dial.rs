@@ -21,17 +21,17 @@ use crate::{
 };
 
 /// Dials one transport connection under the configured dial deadline: the
-/// deadline bounds the whole connect (TCP dial, TLS handshake, and
-/// WebSocket upgrade), so a peer that accepts and then goes silent
+/// deadline bounds local target resolution, TCP dial, TLS handshake and
+/// WebSocket upgrade, so a peer that accepts and then goes silent
 /// cannot stall the supervisor's control loop or hold a recovery slot
 /// forever. An elapsed deadline maps onto the same coarse typed
 /// transport-connect failure as any other dial error; the connect
 /// future is cancelled, so the deadline and endpoint are the only real
 /// cause a diagnostic can carry.
-pub(super) async fn connect_with_deadline(
-  transport: &Arc<dyn Transport>, receiver: Endpoint, deadline: Duration,
-) -> Result<Connection> {
-  match tokio::time::timeout(deadline, transport.connect(receiver.clone())).await {
+pub(super) async fn connect_with_deadline<T>(
+  receiver: &Endpoint, deadline: Duration, dial: impl Future<Output = Result<T>>,
+) -> Result<T> {
+  match tokio::time::timeout(deadline, dial).await {
     Ok(result) => result,
     Err(_) => {
       tracing::debug!(
@@ -70,11 +70,13 @@ pub(super) async fn dial_member(
   };
   dial_started(peer.as_str(), initiator);
   let result = async {
-    // The member dial dials the endpoint's transport directly: the
-    // member handshake's identity proof authenticates the peer over the
-    // fresh channel binding.
-    let mut connection = connect_with_deadline(&transport, receiver.clone(), dial_deadline).await?;
-    let session = driver.initiate_member(&mut connection, peer).await?;
+    let (mut connection, expected) = connect_with_deadline(&receiver, dial_deadline, async {
+      let expected = driver.member_binding(peer).await?;
+      let connection = transport.connect(receiver.clone()).await?;
+      Ok((connection, expected))
+    })
+    .await?;
+    let session = driver.initiate_member(&mut connection, expected).await?;
     let authenticated = session.peer().clone();
     // The member-mode dial returns only after the session table settles, so
     // the caller's first packet cannot race registration (including the
@@ -261,7 +263,7 @@ mod dial_deadline_tests {
     let endpoint = Endpoint::parse(&format!("wss://127.0.0.1:{}", address.port())).unwrap();
     let deadline = Duration::from_millis(100);
     let started = Instant::now();
-    let error = connect_with_deadline(&transport, endpoint, deadline)
+    let error = connect_with_deadline(&endpoint, deadline, transport.connect(endpoint.clone()))
       .await
       .unwrap_err();
     let elapsed = started.elapsed();

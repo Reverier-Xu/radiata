@@ -536,10 +536,8 @@ impl SessionDriver {
     ))
   }
 
-  /// Runs the initiator side of a member-mode connection: no credential,
-  /// the expected peer's trusted binding must already exist from an earlier
-  /// join or sync, and both sides prove their identity keys over the fresh
-  /// transcript. Returns the authenticated session.
+  /// Resolve the expected identity before opening a transport. An offline
+  /// endpoint must not mask a locally known departure as a retryable IO error.
   ///
   /// A binding that has not spread to this node yet fails with
   /// [`ErrorKind::NotFound`](crate::ErrorKind::NotFound): the retryable
@@ -548,24 +546,30 @@ impl SessionDriver {
   /// (recovery, connection-degree maintenance) re-dial on their own
   /// cadence; a caller that needs the session sooner retries with its
   /// own bounded budget.
+  pub(crate) async fn member_binding(&self, peer: &NodeId) -> Result<(NodeId, PublicKey)> {
+    self.require_unblocked()?;
+    let snapshot = self.context.store().snapshot().await?;
+    trust_store::require_not_left(snapshot.as_ref(), self.context.identity().node()).await?;
+    let binding = trust_store::trusted_binding_in(snapshot.as_ref(), peer).await?;
+    Ok((peer.clone(), binding))
+  }
+
+  /// Authenticate the peer against the pre-dial binding. Final session
+  /// publication rechecks both members under the writer permit.
   pub(crate) async fn initiate_member(
-    &self, connection: &mut Connection, peer: &NodeId,
+    &self, connection: &mut Connection, expected: (NodeId, PublicKey),
   ) -> Result<EstablishedSession> {
     let deadline = self.authentication_expires_at()?;
-    timeout_at(deadline, self.member_inner(connection, peer, deadline))
+    timeout_at(deadline, self.member_inner(connection, expected, deadline))
       .await
       .map_err(|_| authentication_deadline_elapsed())?
   }
 
   async fn member_inner(
-    &self, connection: &mut Connection, peer: &NodeId, deadline: Instant,
+    &self, connection: &mut Connection, expected: (NodeId, PublicKey), deadline: Instant,
   ) -> Result<EstablishedSession> {
     self.require_unblocked()?;
     let identity = self.context.identity();
-    let snapshot = self.context.store().snapshot().await?;
-    trust_store::require_not_left(snapshot.as_ref(), identity.node()).await?;
-    let binding = trust_store::trusted_binding_in(snapshot.as_ref(), peer).await?;
-    drop(snapshot);
     let mut nonce = [0_u8; 32];
     self.entropy.fill(&mut nonce)?;
     let mut handshake = Handshake::new(
@@ -574,7 +578,7 @@ impl SessionDriver {
         role: Role::Initiator,
         local_id: identity.node().clone(),
         local_key: identity.public_key().clone(),
-        expected_peer: Some((peer.clone(), binding)),
+        expected_peer: Some(expected),
         generation: None,
         credential: None,
         local_nonce: nonce,

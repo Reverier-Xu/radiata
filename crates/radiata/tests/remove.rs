@@ -483,7 +483,7 @@ async fn offline_removal_is_idempotent_until_checkpoint_gc() {
   let issuer = start_node(25).await;
   let endpoint = listen(&issuer).await;
   let subject = start_node(26).await;
-  listen(&subject).await;
+  let offline = listen(&subject).await;
   common::merge_with_retry(&subject.handle, &issuer.handle, endpoint).await;
   let subject_id = local_id(&subject.handle).await;
   let node = &issuer.handle;
@@ -506,6 +506,13 @@ async fn offline_removal_is_idempotent_until_checkpoint_gc() {
   assert!(
     matches!(changes.try_recv().unwrap(), radiata::EventReceive::Item(change) if change.node_id() == &subject_id)
   );
+  // A local departure decision takes precedence over the now-closed
+  // listener. It must not spend the network retry budget.
+  let dial = node.connect(offline, subject_id.clone()).await.unwrap();
+  let id = dial.id().clone();
+  let error = dial.wait().await.unwrap_err();
+  let attempts = node.tasks().get(id).await.unwrap().unwrap().attempts();
+  assert_eq!((error.kind(), attempts), (ErrorKind::NotTrusted, 1));
   let mut revisions = node.member_revision();
   let before_gc = revisions.current();
   node

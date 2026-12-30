@@ -44,7 +44,7 @@ const LOCAL_WRITE_BOX: Duration = Duration::from_secs(2);
 /// dials fill the whole channel deterministically (the same shape a
 /// shared pool would offer every effect).
 const NETWORK_SLOTS: usize = 4;
-/// The box the saturation drive (every dial reaching `Running`) and the
+/// The box the saturation drive (every connection accepted) and the
 /// shutdown must fit in.
 const DRIVE_BOX: Duration = Duration::from_secs(10);
 
@@ -131,20 +131,12 @@ async fn wait_for_local_descriptor(node: &NodeHandle) {
   .expect("the local descriptor must be committed before the starvation probes");
 }
 
-/// The silent-peer fixture from the supervisor's dial-deadline tests:
-/// accepts the TCP connection and then never speaks, so the TLS
-/// handshake stalls until the configured deadline.
-async fn silent_peer() -> (u16, tokio::task::JoinHandle<()>) {
+/// Hold the accepted socket without ever speaking TLS, so the transport
+/// deadline rather than an early reset settles the dial.
+async fn silent_peer() -> (Endpoint, tokio::net::TcpListener) {
   let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let port = listener.local_addr().unwrap().port();
-  let holder = tokio::spawn(async move {
-    let (_held, _) = listener.accept().await.unwrap();
-    // Hold the socket open without ever speaking TLS: an early drop
-    // would reset the connection and fail the dial fast, bypassing the
-    // wedge this test needs.
-    tokio::time::sleep(Duration::from_secs(60)).await;
-  });
-  (port, holder)
+  let endpoint = Endpoint::parse(&format!("wss://{}", listener.local_addr().unwrap())).unwrap();
+  (endpoint, listener)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -177,12 +169,16 @@ async fn reads_and_packets_flow_while_a_join_is_wedged_on_a_silent_peer() {
   wait_for_local_descriptor(&member).await;
 
   // The wedge: a join against a peer that accepts TCP and never speaks.
-  let (port, holder) = silent_peer().await;
-  let wedged_endpoint = Endpoint::parse(&format!("wss://127.0.0.1:{port}")).unwrap();
+  let (wedged_endpoint, silent) = silent_peer().await;
   let mut join_events = member
     .watch::<radiata::TaskChanged>(EventOptions::new())
     .unwrap();
   let join = member.join(wedged_endpoint, credential).await.unwrap();
+  let (held, _) = tokio::time::timeout(DRIVE_BOX, silent.accept())
+    .await
+    .expect("join must reach the silent peer")
+    .unwrap();
+  drop(silent);
 
   // Drive to Running through the task event (value-based and exact,
   // no polling race): the dial is now wedged for the full deadline, and
@@ -293,15 +289,7 @@ async fn reads_and_packets_flow_while_a_join_is_wedged_on_a_silent_peer() {
     "shutdown drained the cancellable wedged join too slowly"
   );
   issuer.shutdown().await.unwrap();
-  holder.abort();
-}
-
-/// One fabricated dial subject for the saturation scenario: a valid id
-/// shape that never matches a real peer, so every wedged connect dials a
-/// distinct subject (no coalescing) and the handshake never runs (the
-/// dial wedges on the silent peer first).
-fn dial_subject(index: usize) -> radiata::NodeId {
-  radiata::NodeId::parse(&format!("node-0000000000000000000{index:02x}")).unwrap()
+  drop(held);
 }
 
 /// The saturation shape: four wedged network
@@ -342,39 +330,36 @@ async fn reads_packets_and_local_writes_flow_while_four_dials_hold_every_network
 
   wait_for_local_descriptor(&member).await;
 
-  // The wedge, fourfold: four silent peers, four distinct dial
-  // subjects, so four connect tasks each hold a network slot for the
-  // whole dial deadline.
-  let mut holders = Vec::new();
-  let mut wedged = Vec::new();
+  // Member dials resolve the binding before opening a socket. Admit
+  // four distinct peers (no coalescing) and stop them without leaving.
+  let bootstrap = member
+    .listeners()
+    .create(Endpoint::parse("wss://127.0.0.1:0").unwrap())
+    .await
+    .unwrap()
+    .wait()
+    .await
+    .unwrap();
+  let mut subjects = Vec::new();
   for index in 0..NETWORK_SLOTS {
-    let (port, holder) = silent_peer().await;
-    holders.push(holder);
-    let endpoint = Endpoint::parse(&format!("wss://127.0.0.1:{port}")).unwrap();
-    wedged.push(member.connect(endpoint, dial_subject(index)).await.unwrap());
+    let peer = start(10 + index as u64).await;
+    common::merge_with_retry(&peer, &member, bootstrap.endpoint().clone()).await;
+    subjects.push(peer.local_node().await.unwrap().node_id().clone());
+    peer.shutdown().await.unwrap();
   }
-  // Drive every dial to `Running`: the task view is the exact signal
-  // that the dial holds a network slot (the attempt publishes `Running`
-  // only after its permit draw).
-  let deadline = Instant::now() + DRIVE_BOX;
-  for task in &wedged {
-    loop {
-      let view = member
-        .tasks()
-        .get(task.id().clone())
-        .await
-        .unwrap()
-        .unwrap();
-      if view.phase() == radiata::TaskPhase::Running {
-        break;
-      }
-      assert!(
-        Instant::now() < deadline,
-        "a wedged dial never reached running"
-      );
-      tokio::time::sleep(Duration::from_millis(25)).await;
+  let mut wedged = Vec::new();
+  let mut held = Vec::new();
+  tokio::time::timeout(DRIVE_BOX, async {
+    for subject in subjects {
+      let (endpoint, silent) = silent_peer().await;
+      wedged.push(member.connect(endpoint, subject).await.unwrap());
+      // Running also covers retry backoff. Only an accepted TCP connection
+      // proves this attempt actually reached the silent TLS endpoint.
+      held.push(silent.accept().await.unwrap().0);
     }
-  }
+  })
+  .await
+  .expect("all four silent endpoints must accept a dial");
 
   // The read plane: a member read answers from the loop's own lane.
   let started = Instant::now();
@@ -445,9 +430,11 @@ async fn reads_packets_and_local_writes_flow_while_four_dials_hold_every_network
       .await
       .unwrap()
       .unwrap();
-    assert!(
-      !view.phase().is_terminal(),
-      "the wedged dials must still hold their network slots"
+    assert_eq!(view.phase(), radiata::TaskPhase::Running);
+    assert_eq!(
+      view.attempts(),
+      1,
+      "the original attempt must still be wedged"
     );
   }
 
@@ -463,9 +450,7 @@ async fn reads_packets_and_local_writes_flow_while_four_dials_hold_every_network
     "shutdown drained the cancellable wedged dials too slowly"
   );
   issuer.shutdown().await.unwrap();
-  for holder in holders {
-    holder.abort();
-  }
+  drop(held);
 }
 
 /// An echo consumer that counts completed deliveries, so the test can

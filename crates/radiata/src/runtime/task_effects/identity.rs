@@ -78,8 +78,12 @@ async fn reconcile_join(
   let peer = receiver.to_string();
   dial_started(&peer, DialInitiator::Caller);
   let result = async {
-    let mut connection =
-      connect_with_deadline(&transport, receiver.clone(), planes.config.dial_deadline()).await?;
+    let mut connection = connect_with_deadline(
+      &receiver,
+      planes.config.dial_deadline(),
+      transport.connect(receiver.clone()),
+    )
+    .await?;
     let hint = connection
       .merge_hint()
       .cloned()
