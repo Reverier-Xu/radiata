@@ -393,7 +393,9 @@ impl Tasks {
   /// does not affect this wait. [`crate::ErrorKind::ShuttingDown`] if
   /// the node stops before the effect settles (a kind the shutdown drain
   /// awaits to terminality still resolves with its real outcome, exactly
-  /// like [`crate::Task::wait`]). No timeout is built in: callers compose
+  /// like [`crate::Task::wait`]). On first poll, waiting on unfinished work in
+  /// the current reconciler's own pool returns [`crate::ErrorKind::Conflict`].
+  /// No timeout is built in: callers compose
   /// `tokio::time::timeout` over the runtime's own bounded retry
   /// schedules.
   pub async fn wait(&self, id: TaskId) -> Result<TaskView> {
@@ -415,8 +417,9 @@ impl Tasks {
   /// initiate [`NodeHandle::shutdown`]. A caller's separately held handle
   /// is unaffected.
   ///
-  /// Admission-time failures are the pure shape checks (a stopped node,
-  /// the reserved domain, an unregistered kind); every reconciler error
+  /// Admission can reject a stopped node, a reserved or unregistered kind,
+  /// or a nested submission from this node's extension pool
+  /// ([`crate::ErrorKind::Conflict`]); every reconciler error
   /// is effect-time and surfaces on the task's `wait`. Only the
   /// reconciler's explicit
   /// [`ReconcileDecision::Retry`](ReconcileDecision::Retry)

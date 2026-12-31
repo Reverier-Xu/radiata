@@ -332,21 +332,8 @@ pub(crate) struct Submission {
   pub(crate) spec: TaskSpec,
   pub(crate) effect: TaskEffect,
   pub(crate) reply: oneshot::Sender<Result<TaskId>>,
-  /// The slot class of the effect this submission was made from, when
-  /// any: the attempt body scopes the running effect's class onto its
-  /// tokio task (see `RUNNING_EFFECT_CLASS`), and the admission refuses
-  /// a submission into that same class: the nested-submit refusal that
-  /// turns the same-class recursive-waiting deadlock into a typed
-  /// caller error.
+  /// The submitting effect's class, only if it occupies a slot on this node.
   pub(crate) from_class: Option<SlotClass>,
-}
-
-// The slot class of the reconcile effect running on the current tokio
-// task, set by the attempt body around the effect invocation. A
-// submission read off a task without this scope (a verb call from
-// ordinary caller code) carries no class and is never refused.
-tokio::task_local! {
-  static RUNNING_EFFECT_CLASS: SlotClass;
 }
 
 /// The caller's submission half over the manager: the bounded admission
@@ -381,7 +368,7 @@ impl TaskClient {
         spec,
         effect,
         reply,
-        from_class: RUNNING_EFFECT_CLASS.try_with(|class| *class).ok(),
+        from_class: self.observer.table.running_class(),
       })
       .await
       .map_err(|_| Error::shutting_down("task admission"))?;
@@ -1061,8 +1048,9 @@ impl Worker {
     let slots = self.shared.slots.for_class(self.policy.slot_class);
     let permit = if cancellable {
       tokio::select! {
-        permit = slots.acquire() => permit,
+        biased;
         _ = self.cancel.changed() => return WorkerReport::Cancelled,
+        permit = slots.acquire() => permit,
       }
     } else {
       slots.acquire().await
@@ -1081,6 +1069,10 @@ impl Worker {
         };
       }
     };
+    // Shutdown can land between polling the watch and taking the slot.
+    if cancellable && *self.cancel.borrow() {
+      return WorkerReport::Cancelled;
+    }
     // The leave effect is irreversible. Its decision must outlive both
     // history eviction and a panic after success in the spawned body.
     let leave_signal = (self.kind == TaskKind::LEAVE).then(|| Arc::new(OnceLock::new()));
@@ -1108,7 +1100,7 @@ impl Worker {
           last_error: self.last_error,
         },
       }
-      .run(),
+      .run(cancellable.then(|| self.cancel.clone())),
     ));
     let joined = if cancellable {
       tokio::select! {
@@ -1130,6 +1122,7 @@ impl Worker {
       body.await
     };
     match joined {
+      Ok(AttemptOutcome::Cancelled) => return WorkerReport::Cancelled,
       Ok(AttemptOutcome::Terminal) => {}
       Ok(AttemptOutcome::Retry { delay, last_error }) => {
         return WorkerReport::Retry {
@@ -1174,6 +1167,8 @@ impl Worker {
 /// One attempt body, run as its own spawned task (see
 /// [`Worker::run_attempt`]).
 enum AttemptOutcome {
+  /// Shutdown preceded the body's first poll.
+  Cancelled,
   /// The task terminalized.
   Terminal,
   /// The attempt failed retryably; the manager re-arms the delay.
@@ -1194,7 +1189,12 @@ struct Attempt {
 }
 
 impl Attempt {
-  async fn run(self) -> AttemptOutcome {
+  async fn run(self, cancel: Option<watch::Receiver<bool>>) -> AttemptOutcome {
+    // This first-poll check is the start boundary: the spawned body may
+    // run before the worker can abort it. Draining kinds have no watch.
+    if cancel.is_some_and(|stop| *stop.borrow()) {
+      return AttemptOutcome::Cancelled;
+    }
     if !self
       .shared
       .publish_running(&self.id, &self.kind, self.attempt.attempt)
@@ -1203,14 +1203,12 @@ impl Attempt {
       // poisoned: there is no state left to publish onto.
       return AttemptOutcome::Terminal;
     }
-    // The running effect's slot class is scoped onto this task so a
-    // nested submission reads it and the admission can refuse a
-    // same-class recursive wait (the nested-submit refusal).
-    let class = self.policy.slot_class;
     let attempt = self.attempt.attempt;
-    let outcome = RUNNING_EFFECT_CLASS
-      .scope(
-        class,
+    let outcome = self
+      .shared
+      .table
+      .run_in_slot(
+        self.policy.slot_class,
         (self.effect)(Arc::clone(&self.shared.operations), self.attempt),
       )
       .await;
@@ -2178,23 +2176,142 @@ mod tests {
     assert_eq!(refused.kind(), ErrorKind::Conflict);
   }
 
+  async fn pending_worker() -> (
+    super::Worker,
+    watch::Sender<bool>,
+    Arc<Scripted>,
+    super::ObservationLanes,
+  ) {
+    let deps = deps().await;
+    let observations = super::ObservationLanes::new();
+    let shared = Arc::new(super::ManagerShared {
+      table: super::TaskTable::new(),
+      entropy: deps.entropy,
+      clock: deps.clock,
+      operations: deps.operations,
+      leave_signal: deps.leave_signal,
+      slots: super::ReconcileChannels::new(1, 1, 1, 1),
+      observations: observations.scheduler(),
+    });
+    let kind = TaskKind::SYNC_ROUND;
+    let policy = shared
+      .extensions()
+      .task_reconciler_policy(&kind)
+      .expect("policy");
+    let id = TaskId::generate(shared.entropy.as_ref()).expect("id");
+    assert!(shared.table.insert_pending(
+      &id,
+      super::TaskOrdinal::new(0),
+      kind.clone(),
+      policy,
+      shared.clock.now(),
+    ));
+    let (stop, cancel) = watch::channel(false);
+    let scripted = Scripted::new(vec![]);
+    let worker = super::Worker {
+      shared,
+      reports: mpsc::unbounded_channel().0,
+      id,
+      kind,
+      policy,
+      effect: scripted.effect(),
+      attempt: 1,
+      last_error: None,
+      cancel,
+    };
+    (worker, stop, scripted, observations)
+  }
+
+  #[tokio::test]
+  async fn shutdown_beats_a_simultaneously_available_permit() {
+    use std::task::{Context, Poll, Waker};
+
+    let (worker, stop, _, observations) = pending_worker().await;
+    let slots = worker.shared.slots.local.clone();
+    let permit = slots.acquire().await.expect("only slot");
+    let mut run = std::pin::pin!(worker.run_attempt());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    stop.send(true).expect("shutdown");
+    drop(permit);
+    // Spawning even an immediately aborted body would require a join.
+    assert!(matches!(
+      run.as_mut().poll(&mut cx),
+      Poll::Ready(super::WorkerReport::Cancelled)
+    ));
+    observations.shutdown().await;
+  }
+
+  struct WorkerWake(mpsc::UnboundedSender<()>);
+  impl std::task::Wake for WorkerWake {
+    fn wake(self: Arc<Self>) {
+      let _ = self.0.send(());
+    }
+  }
+
+  #[tokio::test]
+  async fn shutdown_before_the_first_body_poll_keeps_a_queued_attempt_pending() {
+    use std::task::{Context, Waker};
+
+    let (worker, stop, scripted, observations) = pending_worker().await;
+    let table = worker.shared.table.clone();
+    let id = worker.id.clone();
+    let slots = worker.shared.slots.local.clone();
+    let permit = slots.acquire().await.expect("only slot");
+    let mut run = std::pin::pin!(worker.run_attempt());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    drop(permit);
+    // On this current-thread runtime, the worker spawns the body but it
+    // cannot be polled until the test yields. Park the worker until the
+    // join wakes it so abort cannot mask a late start.
+    let (wake, mut wakes) = mpsc::unbounded_channel();
+    let waker = Waker::from(Arc::new(WorkerWake(wake)));
+    let mut cx = Context::from_waker(&waker);
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    stop.send(true).expect("shutdown");
+    wakes.try_recv().expect("cancel wake");
+    tokio::time::timeout(Duration::from_secs(5), wakes.recv())
+      .await
+      .expect("body join wake")
+      .expect("worker wake");
+    let report = run.await;
+    let phase = table.status(&id).expect("status").phase();
+    assert_eq!((phase, scripted.attempts()), (TaskPhase::Pending, vec![]));
+    assert!(matches!(report, super::WorkerReport::Cancelled));
+    observations.shutdown().await;
+  }
+
   #[tokio::test]
   async fn shutdown_cancels_cancellable_kinds_and_awaits_the_journaled_ones() {
     let (client, manager) = spawn_task_manager(deps().await);
-    // A cancellable kind wedged mid-effect.
+    // Hold both local slots. The wedged effect owns the sender until
+    // its future is dropped, independently of the task's public status.
+    let (started, mut running) = mpsc::unbounded_channel();
     let wedged = client
       .submit(
         TaskSpec::new(TaskKind::SYNC_ROUND, TaskPayload::None),
-        wedged_effect(),
+        Arc::new(move |_, _| {
+          let started = started.clone();
+          Box::pin(async move {
+            let (_held, dropped) = tokio::sync::oneshot::channel::<()>();
+            started.send(dropped).expect("started");
+            std::future::pending().await
+          })
+        }),
       )
       .await
       .expect("admission");
     // A journaled kind whose effect completes only when released.
     let release = Arc::new(Notify::new());
     let gate = release.clone();
+    let ready = Arc::new(Notify::new());
+    let started = ready.clone();
     let journaled_effect: TaskEffect = Arc::new(move |_deps, _attempt| {
       let gate = gate.clone();
+      let started = started.clone();
       Box::pin(async move {
+        started.notify_one();
         gate.notified().await;
         Ok(EffectOutcome::new(unit_output()))
       })
@@ -2207,14 +2324,44 @@ mod tests {
       .await
       .expect("admission");
 
-    manager.begin_shutdown();
-    // The cancellable task's wait resolves ShuttingDown without the
-    // effect ever settling, and the task stays non-terminal.
-    let error = handle::<()>(&client, &wedged, TaskKind::SYNC_ROUND)
-      .wait()
+    let (_, dropped) = tokio::time::timeout(Duration::from_secs(5), async {
+      tokio::join!(ready.notified(), running.recv())
+    })
+    .await
+    .expect("both local slots occupied");
+    let mut dropped = dropped.expect("wedged effect started");
+    let queued = client
+      .submit(
+        TaskSpec::new(TaskKind::SYNC_ROUND, TaskPayload::None),
+        ok_effect(unit_output()),
+      )
       .await
-      .expect_err("cancelled");
-    assert_eq!(error.kind(), ErrorKind::ShuttingDown);
+      .expect("queued admission");
+    let mut waits =
+      [&wedged, &queued].map(|id| Box::pin(handle::<()>(&client, id, TaskKind::SYNC_ROUND).wait()));
+    let wakes = waits.each_mut().map(|wait| {
+      let (tx, rx) = mpsc::unbounded_channel();
+      let waker = std::task::Waker::from(Arc::new(WorkerWake(tx)));
+      assert!(
+        wait
+          .as_mut()
+          .poll(&mut std::task::Context::from_waker(&waker))
+          .is_pending()
+      );
+      rx
+    });
+    manager.begin_shutdown();
+    for (wait, mut wake) in waits.into_iter().zip(wakes) {
+      tokio::time::timeout(Duration::from_secs(5), wake.recv())
+        .await
+        .expect("shutdown wake")
+        .expect("waiter notified");
+      let error = tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("shutdown wakes waiters")
+        .expect_err("cancelled");
+      assert_eq!(error.kind(), ErrorKind::ShuttingDown);
+    }
     assert_eq!(
       handle::<()>(&client, &wedged, TaskKind::SYNC_ROUND)
         .status()
@@ -2241,6 +2388,12 @@ mod tests {
       .await
       .expect("drain completes")
       .expect("drain join");
+    assert_eq!(
+      dropped.try_recv(),
+      Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    );
+    let status = client.observer.table.status(&queued).expect("queued");
+    assert_eq!(status.phase(), TaskPhase::Pending);
   }
 
   #[tokio::test]

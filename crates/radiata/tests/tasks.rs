@@ -472,12 +472,20 @@ async fn an_unregistered_task_kind_is_refused_typed_and_named() {
 
 /// The same-class nested-submit reconciler: it submits its own kind
 /// through the handle and turns the outcome into its decision.
-#[derive(Debug)]
-struct NestedSubmitReconciler;
+struct NestedSubmitReconciler(NodeHandle);
+
+impl std::fmt::Debug for NestedSubmitReconciler {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str("NestedSubmitReconciler")
+  }
+}
 
 impl TaskReconciler for NestedSubmitReconciler {
   fn reconcile<'a>(&'a self, ctx: ReconcileContext) -> BoxFuture<'a, Result<ReconcileDecision>> {
     Box::pin(async move {
+      // Another node's extension slot is independent, even while this
+      // attempt is running in the same Tokio task.
+      self.0.tasks().submit(probe_spec()).await?.wait().await?;
       let spec = CustomTaskSpec::new(ctx.spec().kind().clone(), LabelSet::new());
       match ctx.handle().tasks().submit(spec).await {
         // The same-class nested submit is the typed refusal, never a
@@ -502,11 +510,13 @@ impl TaskReconciler for NestedSubmitReconciler {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_same_class_nested_submit_is_refused_typed() {
   common::init_tracing();
+  let (other_extensions, log, _) = probe_extensions(vec![Step::Succeed]);
+  let other = start_node(22, other_extensions, NodeConfig::new()).await;
   let mut extensions = ExtensionRegistry::new();
   extensions
     .register_task_reconciler(
       QualifiedTag::parse(NESTED_KIND).unwrap(),
-      Arc::new(NestedSubmitReconciler),
+      Arc::new(NestedSubmitReconciler(other.clone())),
     )
     .unwrap();
   let node = start_node(23, extensions, NodeConfig::new()).await;
@@ -522,6 +532,75 @@ async fn a_same_class_nested_submit_is_refused_typed() {
     .await
     .expect("the nested submit must be refused, never deadlocked")
     .expect("the reconciler completes on the typed refusal");
+  assert_eq!(log.contexts.lock().unwrap().len(), 1);
+  node.shutdown().await.unwrap();
+  other.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_extension_can_read_a_terminal_sibling_but_not_wait_on_its_own_queue() {
+  #[derive(Debug)]
+  struct WaitOnSibling {
+    ready: tokio::sync::Notify,
+    siblings: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<radiata::Task<()>>>,
+  }
+  impl TaskReconciler for WaitOnSibling {
+    fn reconcile<'a>(&'a self, ctx: ReconcileContext) -> BoxFuture<'a, Result<ReconcileDecision>> {
+      Box::pin(async move {
+        self.ready.notify_one();
+        let mut siblings = self.siblings.lock().await;
+        let done = siblings.recv().await.unwrap();
+        let queued = siblings.recv().await.unwrap();
+        let tasks = ctx.handle().tasks();
+        assert_eq!(
+          tasks.wait(done.id().clone()).await?.phase(),
+          TaskPhase::Succeeded
+        );
+        done.wait().await?;
+        let typed = queued.clone().wait().await.unwrap_err();
+        let by_id = tasks.wait(queued.id().clone()).await.unwrap_err();
+        assert_eq!(
+          (typed.kind(), by_id.kind()),
+          (ErrorKind::Conflict, ErrorKind::Conflict)
+        );
+        Ok(ReconcileDecision::Succeeded)
+      })
+    }
+  }
+  let (mut extensions, log, _) = probe_extensions(vec![Step::Succeed; 2]);
+  let (send, receive) = tokio::sync::mpsc::channel(2);
+  let parent = Arc::new(WaitOnSibling {
+    ready: tokio::sync::Notify::new(),
+    siblings: tokio::sync::Mutex::new(receive),
+  });
+  let kind = QualifiedTag::parse(NESTED_KIND).unwrap();
+  extensions
+    .register_task_reconciler(kind.clone(), parent.clone())
+    .unwrap();
+  let config = NodeConfig::new()
+    .with_task_reconcile_extension_slots(1)
+    .unwrap();
+  let node = start_node(25, extensions, config).await;
+  let tasks = node.tasks();
+  let done = tasks.submit(probe_spec()).await.unwrap();
+  done.clone().wait().await.unwrap();
+  let outer = tasks
+    .submit(CustomTaskSpec::new(kind, LabelSet::new()))
+    .await
+    .unwrap();
+  tokio::time::timeout(Duration::from_secs(5), parent.ready.notified())
+    .await
+    .unwrap();
+  let queued = tasks.submit(probe_spec()).await.unwrap();
+  assert_eq!(queued.status().unwrap().phase(), TaskPhase::Pending);
+  send.send(done).await.unwrap();
+  send.send(queued.clone()).await.unwrap();
+  tokio::time::timeout(Duration::from_secs(5), outer.wait())
+    .await
+    .expect("same-pool wait deadlocked")
+    .unwrap();
+  queued.wait().await.unwrap();
+  assert_eq!(log.contexts.lock().unwrap().len(), 2);
   node.shutdown().await.unwrap();
 }
 

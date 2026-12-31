@@ -664,7 +664,24 @@ struct TaskTableInner {
   order: BTreeMap<TaskOrdinal, TaskId>,
 }
 
+// Each manager has one table and one set of slot budgets. Equal class
+// names on distinct nodes (or incarnations) do not identify the same pool.
+tokio::task_local! {
+  static RUNNING_EFFECT: (TaskTable, SlotClass);
+}
+
 impl TaskTable {
+  pub(crate) async fn run_in_slot<F: Future>(&self, class: SlotClass, effect: F) -> F::Output {
+    RUNNING_EFFECT.scope((self.clone(), class), effect).await
+  }
+
+  pub(crate) fn running_class(&self) -> Option<SlotClass> {
+    RUNNING_EFFECT
+      .try_with(|(table, class)| Arc::ptr_eq(&self.inner, &table.inner).then_some(*class))
+      .ok()
+      .flatten()
+  }
+
   pub(crate) fn new() -> Self {
     Self::default()
   }
@@ -705,6 +722,13 @@ impl TaskTable {
       .entries
       .get(id)
       .ok_or_else(|| Error::not_found("task"))?;
+    // The target may have been submitted by an unrelated caller. The
+    // submission guard alone cannot prevent waiting on our own pool.
+    if self.running_class() == Some(entry.policy.slot_class)
+      && !entry.status.borrow().phase.is_terminal()
+    {
+      return Err(Error::conflict("nested task wait"));
+    }
     Ok((entry.status.subscribe(), entry.policy.drains_on_shutdown))
   }
 
@@ -1091,7 +1115,8 @@ impl<T: TaskResult> Task<T> {
   /// its real outcome: the manager publishes it before the drain
   /// completes. The first poll subscribes to the result. Eviction before
   /// subscription returns [`ErrorKind::NotFound`]; later eviction has no
-  /// effect on this wait.
+  /// effect on this wait. The first poll returns [`ErrorKind::Conflict`]
+  /// inside a reconciler if the unfinished task uses its own execution pool.
   pub async fn wait(self) -> Result<T> {
     let record = self.observer.await_terminal(&self.id).await?;
     match record.phase {
@@ -1448,21 +1473,6 @@ pub(crate) fn notify_resource_observers(
   );
 }
 
-/// The caller-supplied effect behind one custom task kind: the
-/// reconcile half of a caller-registered [`TaskKind`] tag. Registered
-/// through
-/// [`ExtensionRegistry::register_task_reconciler`](crate::ExtensionRegistry::register_task_reconciler)
-/// under a caller-owned tag and dispatched by the `tasks().submit`
-/// admission.
-///
-/// A reconciler runs on the extension slot channel: it may freely await
-/// core verbs (the local and network classes) through its handle, but
-/// never another extension-kind task: the extension channel's bounded
-/// budget is not reentrant, and same-class recursive waiting can
-/// self-deadlock. The refusal is enforced: a submission
-/// made from inside an effect of the same slot class fails admission
-/// with a typed conflict error (see `SlotClass`).
-///
 /// One reconciler registration record: the reconciler itself (the core
 /// verbs declare policy-only records: their effects are the runtime's
 /// own closures, never registered reconcilers) plus the execution
@@ -1472,6 +1482,16 @@ pub(crate) struct TaskReconcilerRegistration {
   pub(crate) policy: TaskReconcilePolicy,
 }
 
+/// The effect registered for a caller-owned task kind through
+/// [`ExtensionRegistry::register_task_reconciler`](crate::ExtensionRegistry::register_task_reconciler).
+///
+/// An attempt can await core operations and tasks on other nodes. Directly
+/// submitting another extension task on this node, or waiting for one that
+/// has not finished, returns [`ErrorKind::Conflict`]: both tasks need the
+/// same bounded execution pool. Already-terminal results remain readable.
+/// The check runs on the first poll in the attempt's Tokio task. It does
+/// not follow an already-polled future or an independently spawned task.
+/// Avoid dependencies that lead back to a slot you still hold.
 pub trait TaskReconciler: Debug + Send + Sync + 'static {
   /// Produces the effect for one attempt. `Ok(Succeeded)` completes the
   /// task with an empty output payload, `Ok(SucceededWithOutput)`
