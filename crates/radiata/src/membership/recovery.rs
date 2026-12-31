@@ -148,10 +148,11 @@ impl RecoveryController {
   /// A full dial window must not advance the cursor or arm a new backoff.
   pub(crate) fn step_if_due(
     &mut self, now: u64, candidates: &BTreeSet<NodeId>, in_flight: usize, entropy: &dyn Entropy,
+    eligible: impl Fn(&NodeId) -> bool,
   ) -> Option<RecoveryStep> {
     let available = self.policy.fan_out.max(1).saturating_sub(in_flight);
     (available != 0 && self.due(now))
-      .then(|| self.next_step_with_budget(now, candidates, available, entropy))
+      .then(|| self.next_step_with_budget(now, candidates, available, entropy, eligible))
   }
 
   /// A step with every slot available for controller tests and simulations.
@@ -159,7 +160,9 @@ impl RecoveryController {
   pub(crate) fn next_step(
     &mut self, now: u64, candidates: &BTreeSet<NodeId>, entropy: &dyn Entropy,
   ) -> RecoveryStep {
-    self.next_step_with_budget(now, candidates, self.policy.fan_out.max(1), entropy)
+    self.next_step_with_budget(now, candidates, self.policy.fan_out.max(1), entropy, |_| {
+      true
+    })
   }
 
   /// Computes the next recovery step: a bounded set of targets within the
@@ -169,24 +172,26 @@ impl RecoveryController {
   /// upon activation, so the first retry waits the doubled initial.
   ///
   /// The target window ROTATES: each step starts at the cursor's offset
-  /// in the deterministic candidate order and advances by the width
-  /// taken, so consecutive steps cover disjoint members until the sweep
+  /// in the deterministic candidate order and advances by the number
+  /// inspected. Busy peers keep their positions but spend no slot. The sweep
   /// wraps and a prefix of permanently-down members cannot starve the
   /// rest of the table.
   fn next_step_with_budget(
     &mut self, now: u64, candidates: &BTreeSet<NodeId>, available: usize, entropy: &dyn Entropy,
+    eligible: impl Fn(&NodeId) -> bool,
   ) -> RecoveryStep {
     let count = candidates.len();
-    let take = available.min(count);
     let start = if count == 0 { 0 } else { self.cursor % count };
-    let targets = candidates
-      .iter()
-      .cycle()
-      .skip(start)
-      .take(take)
-      .cloned()
-      .collect();
-    self.cursor = self.cursor.wrapping_add(take);
+    let mut targets = Vec::with_capacity(available.min(count));
+    for peer in candidates.iter().cycle().skip(start).take(count) {
+      self.cursor = self.cursor.wrapping_add(1);
+      if eligible(peer) {
+        targets.push(peer.clone());
+        if targets.len() == available {
+          break;
+        }
+      }
+    }
     self.attempts = self.attempts.saturating_add(1);
     let sampled = self.sample_jitter(self.base_seconds(), entropy);
     let step = RecoveryStep {
@@ -330,7 +335,7 @@ mod tests {
     assert_eq!(controller.state(), RecoveryState::Recovering);
 
     let first = controller
-      .step_if_due(100, &online, 0, &WordEntropy(0))
+      .step_if_due(100, &online, 0, &WordEntropy(0), |_| true)
       .unwrap();
     assert!(!first.targets.is_empty());
     assert!(!controller.due(100));
@@ -349,7 +354,7 @@ mod tests {
     assert_eq!(controller.next_attempt_seconds(100), Some(100));
     assert!(
       controller
-        .step_if_due(100, &online, 0, &WordEntropy(0))
+        .step_if_due(100, &online, 0, &WordEntropy(0), |_| true)
         .is_some()
     );
 

@@ -300,11 +300,11 @@ impl TickState {
       .collect();
     // Only this worker admits dials. Completions can only free more slots
     // after this snapshot, so the controller's full window fits the budget.
-    let in_flight = self
+    let pending = self
       .recovery_pending
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
-      .len();
+      .clone();
     let now = clock();
     let step = {
       let mut controller = self
@@ -315,7 +315,23 @@ impl TickState {
       if immediate {
         controller.immediate(now);
       }
-      controller.step_if_due(now, &known, in_flight, self.entropy().as_ref())
+      // In-flight members still count in the observation. Exclude them
+      // from the dial window only if *every* published endpoint is busy.
+      // Keep the full endpoint list for the policy's stable index rotation.
+      controller.step_if_due(
+        now,
+        &known,
+        pending.len(),
+        self.entropy().as_ref(),
+        |peer| {
+          pending.is_empty()
+            || known_members.get(peer).is_some_and(|endpoints| {
+              endpoints
+                .iter()
+                .any(|endpoint| !pending.contains(&(peer.clone(), endpoint.clone())))
+            })
+        },
+      )
     };
     let Some(step) = step else {
       if immediate {
@@ -1454,6 +1470,53 @@ mod tests {
       assert!(ticks.recovery_pending.lock().unwrap().is_empty());
     }
     holder.abort();
+  }
+
+  #[tokio::test]
+  async fn a_stalled_member_cannot_consume_the_last_free_slot_twice() {
+    use std::time::Duration;
+    let (reference, config) = reference_and_config();
+    let config = config
+      .with_dial_deadline(Duration::from_secs(30))
+      .unwrap()
+      .with_recovery_policy(
+        crate::RecoveryConfig::new(2, Duration::from_secs(1), Duration::from_secs(2)).unwrap(),
+      );
+    let (supervisor, ..) = supervisor_over(reference.clone(), config).await;
+    let ticks = supervisor.tick_state().unwrap();
+    let (stalled, accepted, holder) = silent_peer().await;
+    let (refused, rejecting) = refusing_peer().await;
+    install_member(&supervisor, &reference, 101, &[stalled]).await;
+    install_member(&supervisor, &reference, 102, &[refused]).await;
+    ticks.observe_recovery(true).await.unwrap();
+    let mut first = ticks.connection_tasks().take();
+    assert_eq!(first.len(), 2);
+    tokio::time::timeout(Duration::from_secs(5), first.join_next())
+      .await
+      .unwrap()
+      .unwrap()
+      .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+      while accepted.load(Ordering::Relaxed) == 0 {
+        tokio::task::yield_now().await;
+      }
+    })
+    .await
+    .expect("the first peer must still be holding the connection");
+    assert_eq!(ticks.recovery_pending.lock().unwrap().len(), 1);
+    let view = ticks.observe_recovery(true).await.unwrap();
+    assert_eq!(view.unreachable_members(), 2);
+    let mut retry = ticks.connection_tasks().take();
+    assert_eq!(retry.len(), 1, "the free slot must retry the other member");
+    tokio::time::timeout(Duration::from_secs(5), retry.join_next())
+      .await
+      .unwrap()
+      .unwrap()
+      .unwrap();
+    assert_eq!(accepted.load(Ordering::Relaxed), 1);
+    first.shutdown().await;
+    holder.abort();
+    rejecting.abort();
   }
 
   /// The in-flight bound, through the real recovery tick: while a
