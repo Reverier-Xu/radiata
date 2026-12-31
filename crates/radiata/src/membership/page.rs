@@ -230,7 +230,7 @@ mod label_fixture_tests {
       ErrorKind, StoreExpectation, StoreKey, StoreOperation, TransactionId,
       api::SystemEntropy,
       membership::{descriptor_namespace, store, testing},
-      storage::{RowEnvelope, RowVersion},
+      storage::{RowEnvelope, RowVersion, row::unsupported_envelopes},
     };
 
     let incoming = base(2);
@@ -252,22 +252,29 @@ mod label_fixture_tests {
     .unwrap();
     let mut future = incoming.wire();
     future.record_version = 3;
-    for bytes in [old, encode_canonical(&future, CONTROL_CBOR_LIMITS).unwrap()] {
-      assert_eq!(
-        decode_descriptor(&bytes).unwrap_err().kind(),
-        ErrorKind::UnsupportedSchema
-      );
-      let store = testing::open_store(&super::tests::factory()).await.unwrap();
-      let namespace = descriptor_namespace().unwrap();
-      let key = StoreKey::new(Arc::from(incoming.node().as_str().as_bytes()));
-      let value = RowEnvelope::seal_versioned(
+    let namespace = descriptor_namespace().unwrap();
+    let key = StoreKey::new(Arc::from(incoming.node().as_str().as_bytes()));
+    let seal = |bytes: Vec<u8>| {
+      RowEnvelope::seal_versioned(
         &namespace,
         &key,
         RowVersion::record_revision(1),
         incoming.labels(),
         Arc::from(bytes),
       )
-      .unwrap();
+      .unwrap()
+    };
+    let unsupported_payloads =
+      [old, encode_canonical(&future, CONTROL_CBOR_LIMITS).unwrap()].map(|bytes| {
+        assert_eq!(
+          decode_descriptor(&bytes).unwrap_err().kind(),
+          ErrorKind::UnsupportedSchema
+        );
+        seal(bytes)
+      });
+    let envelopes = unsupported_envelopes(seal(incoming.encode().unwrap()));
+    for value in unsupported_payloads.into_iter().chain(envelopes) {
+      let store = testing::open_store(&super::tests::factory()).await.unwrap();
       let transaction = store
         .prepare_core_verb_transaction(
           TransactionId::generate(&SystemEntropy).unwrap(),
@@ -281,6 +288,13 @@ mod label_fixture_tests {
         )
         .unwrap();
       store.commit(transaction).await.unwrap();
+      assert_eq!(
+        store::read_descriptor(&store, incoming.node())
+          .await
+          .unwrap_err()
+          .kind(),
+        ErrorKind::UnsupportedSchema
+      );
       let page = [incoming.clone()];
       assert_eq!(
         store::store_descriptor(&store, &SystemEntropy, &incoming)

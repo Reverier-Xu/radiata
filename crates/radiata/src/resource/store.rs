@@ -502,6 +502,7 @@ mod tests {
       storage::{
         RowEnvelope,
         contract::{ReferenceFactory, required_capabilities},
+        row::{unsupported_envelopes, with_extended_layout},
       },
     };
 
@@ -520,31 +521,21 @@ mod tests {
     let mut unknown_version: ResourceRecordWire = minicbor::decode(&bytes).unwrap();
     unknown_version.record_version += 1;
 
-    let payloads = |wire: ResourceRecordWire| {
-      let original = encode_canonical(&wire, RECORD_LIMITS).unwrap();
-      // Extend the encoded array by one field without assuming its layout.
-      let mut decoder = minicbor::Decoder::new(&original);
-      let count = decoder.array().unwrap().unwrap();
-      let mut extended = Vec::new();
-      minicbor::Encoder::new(&mut extended)
-        .array(count + 1)
-        .unwrap();
-      extended.extend_from_slice(&original[decoder.position()..]);
-      minicbor::Encoder::new(&mut extended).u8(1).unwrap();
-      [original, extended]
-    };
-    for payload in [unknown_version, unknown_schema]
-      .into_iter()
-      .flat_map(payloads)
-    {
-      let value = RowEnvelope::seal_versioned(
+    let seal = |payload: Vec<u8>| {
+      RowEnvelope::seal_versioned(
         &namespace,
         &key,
         super::register_row_version(&stored),
         stored.labels(),
         Arc::from(payload),
       )
-      .unwrap();
+      .unwrap()
+    };
+    let unsupported_payloads = [unknown_version, unknown_schema]
+      .into_iter()
+      .flat_map(|wire| with_extended_layout(encode_canonical(&wire, RECORD_LIMITS).unwrap()))
+      .map(seal);
+    for value in unsupported_payloads.chain(unsupported_envelopes(seal(bytes))) {
       let inject = || {
         inject_entry(
           &reference,

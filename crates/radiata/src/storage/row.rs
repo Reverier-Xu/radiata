@@ -24,7 +24,7 @@ use minicbor::{
 use crate::{
   Digest, Error, LabelKey, LabelSet, LabelValue, NodeId, Result, StoreKey, StoreNamespace,
   StoreRevision, StoreValue,
-  protocol::{CborLimits, Type, decode_canonical_strict, encode_canonical},
+  protocol::{CborLimits, Type, check_record_header, decode_canonical_strict, encode_canonical},
 };
 
 /// The canonical row-envelope record schema.
@@ -349,14 +349,17 @@ impl RowEnvelope {
   /// labels, empty revisions or payloads, and out-of-grammar version
   /// elements before the caller can decode the payload.
   pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
+    check_record_header(
+      bytes,
+      ROW_ENVELOPE_SCHEMA,
+      ROW_ENVELOPE_VERSION,
+      "row envelope schema",
+    )?;
     let wire: RowEnvelopeWire = decode_canonical_strict(
       bytes,
       ROW_ENVELOPE_LIMITS.for_size(bytes.len()),
       "row envelope canonical",
     )?;
-    if wire.schema != ROW_ENVELOPE_SCHEMA || wire.envelope_version != ROW_ENVELOPE_VERSION {
-      return Err(Error::invalid_input("row envelope schema"));
-    }
     let namespace = super::families::namespace(&wire.namespace)?;
     let mut labels = LabelSet::new();
     for (key, value) in wire.labels {
@@ -421,6 +424,32 @@ impl fmt::Debug for RowEnvelope {
       .field("payload", &self.payload.len())
       .finish()
   }
+}
+
+/// Pair a CBOR record with the same array extended by one field.
+#[cfg(test)]
+pub(crate) fn with_extended_layout(original: Vec<u8>) -> [Vec<u8>; 2] {
+  let mut decoder = minicbor::Decoder::new(&original);
+  let count = decoder.array().unwrap().unwrap();
+  let mut extended = Vec::new();
+  minicbor::Encoder::new(&mut extended)
+    .array(count + 1)
+    .unwrap();
+  extended.extend_from_slice(&original[decoder.position()..]);
+  minicbor::Encoder::new(&mut extended).u8(1).unwrap();
+  [original, extended]
+}
+
+#[cfg(test)]
+pub(crate) fn unsupported_envelopes(value: StoreValue) -> impl Iterator<Item = StoreValue> {
+  let mut unknown_version: RowEnvelopeWire = minicbor::decode(value.as_bytes()).unwrap();
+  unknown_version.envelope_version += 1;
+  let mut unknown_schema: RowEnvelopeWire = minicbor::decode(value.as_bytes()).unwrap();
+  unknown_schema.schema.push_str("-unknown");
+  [unknown_version, unknown_schema]
+    .into_iter()
+    .flat_map(|wire| with_extended_layout(encode_canonical(&wire, ROW_ENVELOPE_LIMITS).unwrap()))
+    .map(|bytes| StoreValue::new(Arc::from(bytes)))
 }
 
 #[cfg(test)]
@@ -573,7 +602,7 @@ mod tests {
       let reencoded = crate::protocol::encode_canonical(&wire, ROW_ENVELOPE_LIMITS).unwrap();
       assert_eq!(
         RowEnvelope::decode(&reencoded).unwrap_err().kind(),
-        crate::ErrorKind::InvalidInput,
+        crate::ErrorKind::UnsupportedSchema,
         "envelope version {version} must fail closed"
       );
     }
@@ -586,7 +615,10 @@ mod tests {
       .unwrap();
     let mut forged_schema = bytes.clone();
     forged_schema[position] ^= 0x01;
-    assert!(RowEnvelope::decode(&forged_schema).is_err());
+    assert_eq!(
+      RowEnvelope::decode(&forged_schema).unwrap_err().kind(),
+      crate::ErrorKind::UnsupportedSchema
+    );
 
     // A non-metadata namespace fails closed at the family grammar.
     let mut foreign: super::RowEnvelopeWire = minicbor::decode(&bytes).unwrap();
@@ -608,9 +640,18 @@ mod tests {
       assert!(RowEnvelope::decode(&reencoded).is_err(), "{empty}");
     }
 
-    // Truncation and one-byte padding fail closed (canonical strictness).
-    assert!(RowEnvelope::decode(&bytes[..bytes.len() - 1]).is_err());
-    let mut padded = bytes.clone();
+    // Damage or extra fields with a current header remain corruption.
+    assert_eq!(
+      RowEnvelope::decode(&bytes[..bytes.len() - 1])
+        .unwrap_err()
+        .kind(),
+      crate::ErrorKind::InvalidInput
+    );
+    let [mut padded, extended] = super::with_extended_layout(bytes.clone());
+    assert_eq!(
+      RowEnvelope::decode(&extended).unwrap_err().kind(),
+      crate::ErrorKind::InvalidInput
+    );
     padded.push(0);
     assert!(RowEnvelope::decode(&padded).is_err());
     assert!(
