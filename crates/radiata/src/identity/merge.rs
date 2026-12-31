@@ -13,6 +13,10 @@
 //! Merge is a binding-set union: a subject binding that already exists with
 //! the exact same key is left in place (re-merging an already-merged pair is
 //! idempotent), while a conflicting key fails closed without mutation.
+//!
+//! For both issuance and adoption only the pending journal needs the
+//! provider receipt. After recovery, retries verify the durable rows and
+//! signatures directly, even if checkpoint collection retires a binding.
 
 use std::sync::Arc;
 
@@ -41,7 +45,6 @@ use crate::{
   storage::{
     RowEnvelope, WriterPermit,
     pending::{PendingTransaction, decode_pending_entry, discover_pending, pending_namespace},
-    receipt::{ReceiptReferenceChange, ReceiptReferenceToken},
   },
   task::output::{decode, decode_field, encode},
 };
@@ -305,7 +308,6 @@ pub(crate) async fn commit_merge(
       expected: StoreExpectation::Exact(issuer_binding_value.digest().clone()),
     },
   ];
-  let mut tokens = Vec::new();
   if !binding_present {
     caller_operations.push(StoreOperation::Put {
       namespace: binding_namespace.clone(),
@@ -319,10 +321,6 @@ pub(crate) async fn commit_merge(
         Arc::from(binding.encode()?),
       )?,
     });
-    tokens.push(ReceiptReferenceToken::for_record(
-      &binding_namespace,
-      &binding_key,
-    ));
   }
   caller_operations.push(StoreOperation::Put {
     namespace: use_namespace.clone(),
@@ -348,11 +346,6 @@ pub(crate) async fn commit_merge(
       Arc::from(grant.encode()?),
     )?,
   });
-  tokens.push(ReceiptReferenceToken::for_record(&use_namespace, &use_key));
-  tokens.push(ReceiptReferenceToken::for_record(
-    &grant_namespace,
-    &grant_key,
-  ));
   let transaction = TransactionId::generate(entropy)?;
   let prepared = store
     .prepare_journaled_transaction(
@@ -360,7 +353,7 @@ pub(crate) async fn commit_merge(
       transaction,
       &purpose,
       caller_operations,
-      vec![ReceiptReferenceChange::AddSelf(tokens)],
+      vec![],
     )
     .await?;
   drop(snapshot);
@@ -485,7 +478,6 @@ pub(crate) async fn adopt_merge(
       expected,
     });
   }
-  let mut tokens = Vec::new();
   if !binding_present {
     caller_operations.push(StoreOperation::Put {
       namespace: binding_namespace.clone(),
@@ -499,10 +491,6 @@ pub(crate) async fn adopt_merge(
         Arc::from(binding.encode()?),
       )?,
     });
-    tokens.push(ReceiptReferenceToken::for_record(
-      &binding_namespace,
-      &binding_key,
-    ));
   }
   if !grant_present {
     caller_operations.push(StoreOperation::Put {
@@ -517,10 +505,6 @@ pub(crate) async fn adopt_merge(
         Arc::from(grant.encode()?),
       )?,
     });
-    tokens.push(ReceiptReferenceToken::for_record(
-      &grant_namespace,
-      &grant_key,
-    ));
   }
   let transaction = TransactionId::generate(entropy)?;
   let prepared = store
@@ -529,7 +513,7 @@ pub(crate) async fn adopt_merge(
       transaction,
       &purpose,
       caller_operations,
-      vec![ReceiptReferenceChange::AddSelf(tokens)],
+      vec![],
     )
     .await?;
   drop(snapshot);
@@ -950,12 +934,18 @@ mod tests {
       testing::{
         CommitFault, CommitFault::Pass, FaultingFactory, ScriptedKeys, ScriptedSigningKey,
         SequenceEntropy, assert_never_deleted, commit_calls, entry, fresh_reference, node,
-        open_context as open_unbound, pending_keys, remove_entry, scripted_public_key,
+        open_context as open_unbound, pending_keys, receipt_ids, remove_entry, scripted_public_key,
         scripted_signing,
       },
     },
     provider::KeyProvider,
-    storage::contract::ReferenceFactory,
+    storage::{
+      contract::ReferenceFactory,
+      receipt::{
+        FORGOTTEN_MARKER_VALUE, ReceiptReferenceToken, internal_namespace, reference_edge_key,
+        reference_head_key, used_id_key,
+      },
+    },
   };
 
   async fn open_context(
@@ -1110,7 +1100,7 @@ mod tests {
   /// commits only the use and grant records.
   #[tokio::test]
   async fn identity_records_remerge_reuses_the_existing_binding() {
-    let fixture = bound().await;
+    let (fixture, faulting) = bound_with_faults().await;
     let first = proposal(51, &fixture.entropy);
     commit_merge(
       &fixture.context,
@@ -1140,6 +1130,12 @@ mod tests {
       MergeState::Aborted => panic!("re-merge must be consumed"),
     }
     assert!(pending_keys(&fixture.reference).is_empty());
+    let cleanup = faulting.committed_ops().pop().unwrap();
+    let receipt = cleanup.iter().find_map(|op| match op {
+      crate::StoreOperation::ForgetReceipt { transaction, .. } => Some(transaction),
+      _ => None,
+    });
+    assert_forgotten(&fixture.reference, receipt.unwrap());
     assert_never_deleted(&fixture.keys);
   }
 
@@ -1617,11 +1613,116 @@ mod tests {
     (fixture, first)
   }
 
+  // Identify the actual provider receipt by its edge to the only pending row.
+  fn pending_receipt(reference: &Arc<ReferenceFactory>, owners: u64) -> crate::TransactionId {
+    let keys = pending_keys(reference);
+    assert_eq!(keys.len(), 1);
+    let token = ReceiptReferenceToken::for_record(
+      &super::pending_namespace().unwrap(),
+      &crate::StoreKey::new(Arc::from(keys[0].as_slice())),
+    );
+    let namespace = internal_namespace().unwrap();
+    let mut receipts = receipt_ids(reference).into_iter().filter(|id| {
+      let edge = reference_edge_key(id, &token).unwrap();
+      entry(reference, &namespace, &edge).is_some()
+    });
+    let id = receipts.next().unwrap();
+    assert!(receipts.next().is_none());
+    let head = entry(reference, &namespace, &reference_head_key(&id).unwrap()).unwrap();
+    assert_eq!(
+      head,
+      crate::storage::receipt::encode_reference_count(owners)
+    );
+    id
+  }
+
+  fn assert_forgotten(reference: &Arc<ReferenceFactory>, id: &crate::TransactionId) {
+    let namespace = internal_namespace().unwrap();
+    assert!(!receipt_ids(reference).contains(id));
+    assert!(entry(reference, &namespace, &reference_head_key(id).unwrap()).is_none());
+    assert_eq!(
+      entry(reference, &namespace, &used_id_key(id).unwrap())
+        .unwrap()
+        .as_bytes(),
+      FORGOTTEN_MARKER_VALUE
+    );
+  }
+
   async fn reopen(
     reference: &Arc<ReferenceFactory>, keys: &Arc<ScriptedKeys>, entropy: &Arc<SequenceEntropy>,
   ) -> crate::Result<LocalIdentityContext> {
     let factory: Arc<dyn crate::provider::StorageFactory> = reference.clone();
     open_context(&factory, keys, entropy).await
+  }
+
+  #[tokio::test]
+  async fn identity_records_merge_reopens_legacy_pending_without_guessing_owners() {
+    use crate::storage::receipt::{ReceiptReferenceChange, encode_reference_count};
+
+    let (fixture, faulting) = bound_with_faults().await;
+    let first = proposal(19, &fixture.entropy);
+    let entropy = fixture.entropy.as_ref();
+    // Capture the real guards and signed rows without committing the new plan.
+    faulting.push_commit_fault(CommitFault::PureConflict);
+    let error = commit_merge(
+      &fixture.context,
+      &provider_of(&fixture.keys),
+      entropy,
+      &first,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Conflict);
+    let mut operations = faulting.committed_ops().pop().unwrap();
+    let mut expected = std::collections::BTreeSet::from([
+      super::IDENTITY_BINDING_NAMESPACE,
+      super::CREDENTIAL_USE_NAMESPACE,
+      super::MERGE_GRANT_NAMESPACE,
+    ]);
+    let mut tokens = Vec::new();
+    operations.retain(|op| match op {
+      crate::StoreOperation::Check { .. } => true,
+      crate::StoreOperation::Put { namespace, key, .. } if expected.remove(namespace.as_str()) => {
+        tokens.push(ReceiptReferenceToken::for_record(namespace, key));
+        true
+      }
+      _ => false,
+    });
+    assert!(expected.is_empty());
+    let store = fixture.context.store();
+    let prepared = store
+      .prepare_journaled_transaction(
+        store.snapshot().await.unwrap().as_ref(),
+        crate::TransactionId::generate(entropy).unwrap(),
+        &super::merge_purpose(first.generation()),
+        operations,
+        vec![ReceiptReferenceChange::AddSelf(tokens)],
+      )
+      .await
+      .unwrap();
+    assert!(matches!(
+      store.commit(prepared).await.unwrap(),
+      crate::CommitOutcome::Committed(_)
+    ));
+    let id = pending_receipt(&fixture.reference, 4);
+    drop(fixture.context);
+    let reopened = reopen(&fixture.reference, &fixture.keys, &fixture.entropy)
+      .await
+      .unwrap();
+    assert!(pending_keys(&fixture.reference).is_empty());
+    assert!(matches!(
+      merge_state(&reopened, &first).await.unwrap(),
+      MergeState::Consumed(..)
+    ));
+    assert!(receipt_ids(&fixture.reference).contains(&id));
+    assert_eq!(
+      entry(
+        &fixture.reference,
+        &internal_namespace().unwrap(),
+        &reference_head_key(&id).unwrap()
+      ),
+      Some(encode_reference_count(3))
+    );
   }
 
   #[tokio::test]
@@ -1729,13 +1830,28 @@ mod tests {
   async fn identity_records_merge_reopen_after_gc_does_not_restore_binding() {
     let (fixture, first) = pending_merge().await;
     collect_binding(&fixture, first.subject()).await;
+    let id = pending_receipt(&fixture.reference, 1);
     drop(fixture.context);
-    reopen(&fixture.reference, &fixture.keys, &fixture.entropy)
+    let reopened = reopen(&fixture.reference, &fixture.keys, &fixture.entropy)
       .await
       .unwrap();
     assert!(pending_keys(&fixture.reference).is_empty());
+    assert_forgotten(&fixture.reference, &id);
     let (namespace, key) = identity_binding_key(first.subject()).unwrap();
     assert!(entry(&fixture.reference, &namespace, &key).is_none());
+    let mut next = proposal(20, &fixture.entropy);
+    next.subject = first.subject;
+    next.subject_key = first.subject_key;
+    commit_merge(
+      &reopened,
+      &provider_of(&fixture.keys),
+      fixture.entropy.as_ref(),
+      &next,
+    )
+    .await
+    .unwrap();
+    assert!(entry(&fixture.reference, &namespace, &key).is_some());
+    assert_forgotten(&fixture.reference, &id);
   }
 
   #[tokio::test]
@@ -1805,7 +1921,13 @@ mod tests {
 
   #[tokio::test]
   async fn identity_records_merge_reopen_unknown_receipt_keeps_pending_evidence() {
-    let (fixture, _) = pending_merge().await;
+    let (fixture, first) = pending_merge().await;
+    let store = fixture.context.store();
+    assert_eq!(
+      store.apply_receipt_retention().await.unwrap().forgotten(),
+      0
+    );
+    let id = pending_receipt(&fixture.reference, 1);
     let factory = FaultingFactory::new(&fixture.reference, vec![]);
     drop(fixture.context);
     factory.push_reconcile_fault(crate::ReconcileOutcome::Unknown);
@@ -1824,13 +1946,70 @@ mod tests {
     assert_eq!(error.kind(), ErrorKind::StorageCorrupt);
     assert!(frozen.store().is_blocked().unwrap());
     assert_eq!(commit_calls(&fixture.reference), before);
-    assert_eq!(pending_keys(&fixture.reference).len(), 1);
+    assert_eq!(pending_receipt(&fixture.reference, 1), id);
     drop(frozen);
     let healed = open_context(&factory.as_factory(), &fixture.keys, &fixture.entropy)
       .await
       .unwrap();
     assert!(!healed.store().is_blocked().unwrap());
     assert!(pending_keys(&fixture.reference).is_empty());
+    assert_forgotten(&fixture.reference, &id);
+    assert!(matches!(
+      merge_state(&healed, &first).await.unwrap(),
+      MergeState::Consumed(..)
+    ));
+    let report = healed.store().apply_receipt_retention().await.unwrap();
+    assert_eq!(report.forgotten(), 0);
+  }
+
+  #[tokio::test]
+  async fn identity_records_merge_declared_unknown_receipt_expires_after_retention() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use crate::storage::contract::helpers::{ManualClock, open_engine};
+
+    let (fixture, first) = pending_merge().await;
+    let id = pending_receipt(&fixture.reference, 1);
+    drop(fixture.context);
+    // Both the reopen and the operator's fresh evidence check see Unknown,
+    // even though the provider still holds the receipt.
+    let factory = FaultingFactory::new(&fixture.reference, vec![]);
+    factory.push_reconcile_fault(crate::ReconcileOutcome::Unknown);
+    let frozen = open_context(&factory.as_factory(), &fixture.keys, &fixture.entropy)
+      .await
+      .unwrap();
+    factory.push_reconcile_fault(crate::ReconcileOutcome::Unknown);
+    let operation = crate::TransactionId::generate(fixture.entropy.as_ref()).unwrap();
+    frozen
+      .store()
+      .resolve_frozen_journal_uncommitted(operation)
+      .await
+      .unwrap();
+    assert!(pending_keys(&fixture.reference).is_empty());
+    drop(frozen);
+
+    let retention = Duration::from_secs(10);
+    let clock = Arc::new(ManualClock::new(UNIX_EPOCH));
+    let store = open_engine(&fixture.reference, retention, Arc::clone(&clock)).await;
+    assert_eq!(
+      store.apply_receipt_retention().await.unwrap().forgotten(),
+      0
+    );
+    assert!(receipt_ids(&fixture.reference).contains(&id));
+    clock.set(UNIX_EPOCH + retention);
+    assert_eq!(
+      store.apply_receipt_retention().await.unwrap().forgotten(),
+      1
+    );
+    assert_forgotten(&fixture.reference, &id);
+    drop(store);
+    let reopened = reopen(&fixture.reference, &fixture.keys, &fixture.entropy)
+      .await
+      .unwrap();
+    assert!(matches!(
+      merge_state(&reopened, &first).await.unwrap(),
+      MergeState::Consumed(..)
+    ));
   }
 
   #[tokio::test]
@@ -1882,8 +2061,17 @@ mod tests {
   async fn identity_records_merge_reopen_after_leave_does_not_restore_old_records() {
     use crate::identity::leave::{journal_leave, run_leave};
 
-    for interrupted in [false, true] {
-      let (fixture, first) = pending_merge().await;
+    for (interrupted, recover_first) in [(false, true), (false, false), (true, false)] {
+      let (mut fixture, first) = pending_merge().await;
+      let id = pending_receipt(&fixture.reference, 1);
+      if recover_first {
+        drop(fixture.context);
+        fixture.context = reopen(&fixture.reference, &fixture.keys, &fixture.entropy)
+          .await
+          .unwrap();
+        assert!(pending_keys(&fixture.reference).is_empty());
+        assert_forgotten(&fixture.reference, &id);
+      }
       let context = &fixture.context;
       let former = context.identity().node().clone();
       let keys = provider_of(&fixture.keys);
@@ -1900,9 +2088,11 @@ mod tests {
         .await
         .unwrap();
       }
-      assert_eq!(pending_keys(&fixture.reference).len(), 1);
+      if !recover_first {
+        assert_eq!(pending_receipt(&fixture.reference, 1), id);
+      }
       drop(fixture.context);
-      if !interrupted {
+      if !interrupted && !recover_first {
         let factory = FaultingFactory::new(&fixture.reference, vec![]);
         factory.push_reconcile_fault(crate::ReconcileOutcome::Unknown);
         let frozen = open_context(&factory.as_factory(), &fixture.keys, &fixture.entropy)
@@ -1918,6 +2108,7 @@ mod tests {
         .unwrap();
       assert_ne!(reopened.identity().node(), &former);
       assert!(pending_keys(&fixture.reference).is_empty());
+      assert_forgotten(&fixture.reference, &id);
       for (namespace, key) in [
         identity_binding_key(first.subject()).unwrap(),
         credential_use_key(&former, first.generation(), first.subject()).unwrap(),
@@ -2153,10 +2344,11 @@ mod tests {
         adopt().await.unwrap();
         remove_entry(&fixture.reference, &namespace, &key);
       }
-      faulting.push_commit_fault(Pass);
+      faulting.push_commit_fault(CommitFault::UnknownApplied);
       faulting.push_commit_fault(CommitFault::PureConflict);
       assert_eq!(adopt().await.unwrap_err().kind(), ErrorKind::Conflict);
       collect_binding(&fixture, &issuer).await;
+      let receipt = pending_receipt(&fixture.reference, 1);
       let (grants, id) = merge_grant_key(grant.merge()).unwrap();
       let stored = entry(&fixture.reference, &grants, &id).unwrap();
       remove_entry(&fixture.reference, &grants, &id);
@@ -2180,6 +2372,7 @@ mod tests {
         .await
         .unwrap();
       assert!(pending_keys(&fixture.reference).is_empty());
+      assert_forgotten(&fixture.reference, &receipt);
       assert!(entry(&fixture.reference, &namespace, &key).is_none());
       assert_eq!(entry(&fixture.reference, &grants, &id), Some(stored));
     }
