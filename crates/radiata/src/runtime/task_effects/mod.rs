@@ -37,7 +37,7 @@ pub(crate) use identity::{
 pub(crate) use listener::{listen, start_recovery, stop_listener};
 pub(crate) use resource::{delete_resource, put_resource};
 pub(crate) use retention::{admit_core_controller, apply_receipt_retention};
-pub(crate) use session::{connect, disconnect, sync_round};
+pub(crate) use session::{connect, sync_round};
 use tokio::sync::watch;
 pub(crate) use trigger::{register_trigger, remove_trigger};
 

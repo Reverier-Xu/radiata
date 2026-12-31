@@ -995,7 +995,6 @@ impl TaskResult for () {
     kind: &TaskKind, output: TaskOutput, _secret: Option<IssuedMergeCredential>,
   ) -> Result<Self> {
     let unit = [
-      TaskKind::DISCONNECT,
       TaskKind::REMOVE,
       TaskKind::RESOLVE_FROZEN_JOURNAL,
       TaskKind::STOP_LISTENER,

@@ -53,7 +53,7 @@ ENGINE = os.environ.get("CONTAINER_ENGINE", "podman")
 # The core task tag names /tasks renders in PascalCase. This example
 # registers no custom task reconcilers.
 EXPECTED_KINDS = {
-    "Join", "Leave", "Remove", "Connect", "Disconnect",
+    "Join", "Leave", "Remove", "Connect",
     "IssueCleanupCheckpoint", "ResolveFrozenJournal", "Listen",
     "StopListener", "PutResource", "DeleteResource", "PatchNodeMetadata",
     "IssueCredential", "RotateCredential", "StartRecovery",

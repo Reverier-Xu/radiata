@@ -27,7 +27,6 @@ pub type SessionId = Id<SessionFamily>;
 
 crate::task::declare_core_tasks! {
   CONNECT, TASK_CONNECT_TAG, "radiata.woooo.tech/tasks/connect", Network, false, Network, PeerDial;
-  DISCONNECT, TASK_DISCONNECT_TAG, "radiata.woooo.tech/tasks/disconnect", Local, false, Once, Peer;
 }
 
 /// One session-scoped selected feature: the negotiated tag and its exact

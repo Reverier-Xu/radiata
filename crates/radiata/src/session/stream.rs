@@ -762,7 +762,7 @@ pub(crate) fn clock_seconds(clock: &dyn crate::time::WallClock) -> u64 {
 
 /// Closes the authenticated session to `peer` from the node side: removes
 /// the entry so no further routing occurs and retires it so its reader and
-/// writer loops end (DisconnectPeer, partition simulation).
+/// writer loops end.
 /// The caller that removes the entry owns the change notification, even
 /// if the reader has already cleared its liveness flag.
 pub(crate) fn retire_session(table: &SessionTable, peer: &NodeId) -> Result<bool> {

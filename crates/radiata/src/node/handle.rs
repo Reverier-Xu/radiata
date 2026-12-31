@@ -308,20 +308,6 @@ impl NodeHandle {
     runtime::connect(&self.extensions, self.runtime.admit()?, receiver, peer).await
   }
 
-  /// Closes the authenticated session to one peer: the session is torn
-  /// down by the admitted task and the peer leaves the recovery plane
-  /// until a later session restores it. The peer's membership (binding
-  /// and descriptor) is untouched; to end the peer's membership, use
-  /// [`Self::remove`].
-  ///
-  /// The verb's only failure is the admission-time shutdown gate; the
-  /// teardown itself is idempotent (a peer with no session is not an
-  /// error), so a `wait` on the task fails only with a store or session
-  /// table failure.
-  pub async fn disconnect(&self, peer: NodeId) -> Result<Task<()>> {
-    runtime::disconnect(self.runtime.admit()?, peer).await
-  }
-
   /// Updates the local node's own descriptor (owner-only node
   /// metadata): endpoint candidates and capability labels are applied at
   /// a strictly higher revision than `expected_revision`, and the updated

@@ -972,7 +972,7 @@
 //!
 //! # 8. Operations are tasks
 //!
-//! Every mutating verb (`join`, `leave`, `connect`, `disconnect`,
+//! Every mutating verb (`join`, `leave`, `connect`,
 //! `remove`, `issue_cleanup_checkpoint`, the resource writes, `patch_metadata`,
 //! the listener and credential verbs) has the same two-step shape:
 //! **admission** is fast and does no IO, and the **effect** runs as an

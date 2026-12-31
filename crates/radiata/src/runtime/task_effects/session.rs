@@ -8,12 +8,9 @@ use super::{
   OperationDeps,
 };
 use crate::{
-  Endpoint, Error, NodeId, Result, SessionChanged, Task, TaskKind,
+  Endpoint, Error, NodeId, Result, Task, TaskKind,
   extension_registry::ExtensionRegistry,
-  session::{
-    encode_connect,
-    stream::{DialClass, retire_session},
-  },
+  session::{encode_connect, stream::DialClass},
   task::encode_unit,
   transport::registry::Transport,
 };
@@ -76,37 +73,6 @@ async fn reconcile_connect(
   .await?;
   super::kick_self_descriptor_publication(&deps);
   Ok(EffectOutcome::new(encode_connect(&authenticated)?))
-}
-
-/// Admits one session teardown for one peer. The effect closes the
-/// session now; the peer's membership is untouched.
-///
-/// Admission keeps only the shutdown gate; the teardown itself is
-/// idempotent (a peer with no session is not an error), so the task's
-/// [`Task::wait`] fails only with a session-table failure.
-pub(crate) async fn disconnect(tasks: &TaskClient, peer: NodeId) -> Result<Task<()>> {
-  let payload = TaskPayload::Peer(peer.clone());
-  let effect: TaskEffect = Arc::new(move |deps, _attempt| {
-    let peer = peer.clone();
-    Box::pin(async move { reconcile_disconnect(deps, peer).await })
-  });
-  let id = tasks
-    .submit(TaskSpec::new(TaskKind::DISCONNECT, payload), effect)
-    .await?;
-  Ok(Task::from_parts(
-    id,
-    TaskKind::DISCONNECT,
-    tasks.observer.clone(),
-  ))
-}
-
-/// The disconnect effect: tear the peer's session down and emit the
-/// session change.
-async fn reconcile_disconnect(deps: Arc<OperationDeps>, peer: NodeId) -> Result<EffectOutcome> {
-  let planes = deps.planes();
-  retire_session(&planes.sessions, &peer)?;
-  deps.events().emit(SessionChanged::new(peer));
-  Ok(EffectOutcome::new(encode_unit()?))
 }
 
 /// Admits one immediate anti-entropy round. The effect forwards the

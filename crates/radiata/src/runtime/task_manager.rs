@@ -262,7 +262,7 @@ pub(crate) type TaskEffect = Arc<
 pub(crate) enum TaskPayload {
   /// No coalescing subject: the kind never coalesces.
   None,
-  /// The peer to disconnect or remove.
+  /// The peer to remove.
   Peer(NodeId),
   /// The full dial intent for Connect: the endpoint plus the dialed
   /// peer. The endpoint is part of the compared payload: a coalesced
