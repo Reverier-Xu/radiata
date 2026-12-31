@@ -653,8 +653,9 @@ pub(crate) async fn run_session(
   debug!("session established; serving packet streams");
   // Own the writer in this select: cancelling the session also drops a
   // blocked write, even if the table still holds a frame sender.
+  let mut relays = super::inbound::PendingRelays::default();
   tokio::select! {
-    () = read_loop(
+    pending = read_loop(
       &mut reader,
       &grant,
       &context,
@@ -662,6 +663,7 @@ pub(crate) async fn run_session(
       &pending_acks,
       &activity.received,
     ) => {
+      relays = pending;
       trace!("session reader ended");
     }
     () = shutdown_observer(shutdown) => {
@@ -696,6 +698,7 @@ pub(crate) async fn run_session(
     &identity,
     &grant.alive,
     &pending_acks,
+    relays,
   )
   .await;
 }
@@ -708,6 +711,7 @@ pub(crate) async fn run_session(
 async fn teardown_ended_session(
   context: &SessionPacketContext, table: &SessionTable, peer: &NodeId,
   identity: &forward::SessionIdentity, alive: &AtomicBool, pending_acks: &PendingAdmissions,
+  relays: super::inbound::PendingRelays<'_>,
 ) {
   alive.store(false, Ordering::SeqCst);
   // Remove this session's entry when it is still the registered one, so a
@@ -731,15 +735,21 @@ async fn teardown_ended_session(
   // session incarnation terminates downstream explicitly; the winner's
   // routes registered by a replacement session for the same peer are a
   // different identity and stay untouched.
-  let (interrupted, relays) = fail_pending_waits(pending_acks);
+  let (interrupted, waiters) = fail_pending_waits(pending_acks);
   forward::close_drained_attempts(&context.routing.forwarding, pending_acks);
   if interrupted > 0 {
     debug!(interrupted, "session closed pending admissions");
   }
-  for (trace_id, upstream) in relays {
+  for (trace_id, upstream) in waiters {
     upstream.try_send_status(&trace_id, crate::packet::wire::AckStatus::Failed);
   }
-  forward::close_for_session(&context.routing.forwarding, identity).await;
+  // On reader exit the relays already own their FIFO positions. Drive
+  // them alongside teardown so a received End precedes any interruption
+  // and a full queue cannot delay unrelated legs.
+  tokio::join!(
+    relays.drain(),
+    forward::close_for_session(&context.routing.forwarding, identity)
+  );
 }
 
 /// Resolves when the runtime signals or drops the shutdown channel.

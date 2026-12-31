@@ -28,6 +28,7 @@ use std::{
   time::Duration,
 };
 
+use futures_util::{StreamExt as _, stream};
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
@@ -364,7 +365,9 @@ pub(crate) async fn relay_chunk(
   // Dropping the guard before `send_waiting` would let a closing session
   // enqueue its end while this chunk is still waiting, breaking the strict
   // chunk-then-end order downstream.
-  let relay = owner.lock().await;
+  // The reader polls each new relay once in wire order. Enter the FIFO
+  // before yielding to the cooperative budget; the send itself still yields.
+  let relay = tokio::task::unconstrained(owner.lock()).await;
   let Some(downstream) = locked(table)
     .get(&frame.trace_id)
     .filter(|hop| Arc::ptr_eq(&hop.relay_lock, &owner))
@@ -454,7 +457,8 @@ pub(super) fn interrupt_open(
 async fn send_end(
   table: &ForwardingTable, owner: &RelayLock, frame: &EndFrame, stage: &str,
 ) -> bool {
-  let _relay = owner.lock().await;
+  // As with chunks, enter the per-hop FIFO on the first poll.
+  let _relay = tokio::task::unconstrained(owner.lock()).await;
   let Some(downstream) = locked(table)
     .get(&frame.trace_id)
     .filter(|hop| Arc::ptr_eq(&hop.relay_lock, owner))
@@ -539,16 +543,17 @@ pub(crate) async fn close_for_session(table: &ForwardingTable, upstream: &Sessio
     .filter(|(_, hop)| hop.upstream_session == *upstream)
     .map(|(trace, hop)| (trace.clone(), Arc::clone(&hop.relay_lock)))
     .collect();
-  for (trace_id, owner) in candidates {
-    // The feeding leg died mid-stream: the synthesized end carries the
-    // typed interruption discriminant, which the destination maps to a
-    // `StreamInterrupted` body error.
-    let end = EndFrame {
-      trace_id,
-      reason: EndReason::Interrupted,
-    };
-    send_end(table, &owner, &end, "synthesized").await;
-  }
+  // The snapshot is bounded by forwarding capacity. Drive every leg
+  // here: one full queue must not delay unrelated consumers' terminals.
+  stream::iter(candidates)
+    .for_each_concurrent(None, |(trace_id, owner)| async move {
+      let end = EndFrame {
+        trace_id,
+        reason: EndReason::Interrupted,
+      };
+      send_end(table, &owner, &end, "synthesized").await;
+    })
+    .await;
 }
 
 /// A full forwarding table is load, not a protocol violation. A duplicate
@@ -822,7 +827,8 @@ async fn dispatch_open(
 /// destination is one hop, otherwise the registered route policy plans the
 /// path (the built-in policy answers from the learned topology, or with
 /// one trace-keyed relay hop while nothing has been learned). Check the
-/// first hop's liveness here; `RouteContext::forward` checks path shape.
+/// first hop's liveness here; `plan_of` checks shape and `forward` checks
+/// the proposed suffix against the route so far.
 async fn plan_path(
   registry: &RoutingRegistry, route_policy: &QualifiedTag, trace: &TraceId, destination: &NodeId,
   local: &NodeId, peers: &[NodeId], remaining_hops: u32,
@@ -1500,16 +1506,32 @@ mod tests {
     let mut downstreams = Vec::new();
     for seed in [4_u32, 5] {
       let (upstream_tx, _) = crate::session::stream::test_queue(16, usize::MAX);
-      let (downstream_tx, downstream_drain) = crate::session::stream::test_queue(16, usize::MAX);
+      let (downstream_tx, downstream_drain) = crate::session::stream::test_queue(1, usize::MAX);
       super::register(
         &table,
         trace(seed),
-        hop_between(upstream_tx, downstream_tx, 9, 7),
+        hop_between(upstream_tx, downstream_tx, 9, seed as u8),
       )
       .unwrap();
       downstreams.push(downstream_drain);
     }
-    super::close_for_session(&table, &feeder).await;
+    // Saturate whichever leg the table visits first. Its interruption
+    // must wait behind the chunk without delaying the other consumer.
+    let slow = if super::locked(&table).keys().next() == Some(&trace(4)) {
+      4
+    } else {
+      5
+    };
+    assert!(relay_chunk(&table, &feeder, &chunk(slow, 0, 1)).await);
+    let mut close = Box::pin(super::close_for_session(&table, &feeder));
+    assert!(futures_util::poll!(&mut close).is_pending());
+    assert!(
+      !super::contains(&table, &trace(9 - slow)),
+      "a full leg held up an unrelated interruption"
+    );
+    let queued = downstreams[(slow - 4) as usize].recv().await.unwrap();
+    assert_eq!(queued.kind, PacketKind::Chunk);
+    close.await;
     assert!(!super::contains(&table, &trace(4)));
     assert!(!super::contains(&table, &trace(5)));
     // Both downstream legs received the typed interruption end (never a

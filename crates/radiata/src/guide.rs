@@ -630,10 +630,12 @@
 //!
 //! Dial, authentication and hop admission deadlines bound those stages,
 //! not the total duration of the body. Radiata bounds queued messages and
-//! bytes per session and propagates downstream backpressure. Streams on
-//! the same session share capacity; there is no per-stream bandwidth
-//! guarantee. Network congestion control belongs to the transport (TCP
-//! for all built-in transports). Route acknowledgements signal admission,
+//! bytes per session and propagates downstream backpressure. A relay can
+//! continue forwarding other traces while one downstream waits for space,
+//! up to a separate read-ahead window using the same message and byte
+//! limits. A full window stalls the shared transport; there is no per-stream
+//! bandwidth guarantee. Network congestion control belongs to the transport
+//! (TCP for all built-in transports). Route acknowledgements signal admission,
 //! not a byte window or a request to retransmit data.
 //!
 //! ## Returning a stream

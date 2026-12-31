@@ -20,6 +20,7 @@ use std::{
   time::Duration,
 };
 
+use futures_util::{FutureExt as _, StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, trace, warn};
 
@@ -158,20 +159,82 @@ impl Drop for IncomingStreams<'_> {
   }
 }
 
+/// Only relays waiting for downstream capacity or an earlier frame stay
+/// here. This is a read-ahead window, not an independent flow-control
+/// protocol: exhausting either session budget backpressures the reader.
+#[derive(Default)]
+pub(super) struct PendingRelays<'a> {
+  waiting: FuturesUnordered<BoxFuture<'a, usize>>,
+  bytes: usize,
+}
+
+impl<'a> PendingRelays<'a> {
+  // The first poll identifies the exact owner and enters its FIFO lock
+  // before we read another frame. A non-relay returns its frame immediately
+  // to the local stream table. No task or worker outlives the session.
+  async fn dispatch<T: Send + 'a>(
+    &mut self, bytes: usize, limit: usize, relay: impl Future<Output = Option<T>> + Send + 'a,
+  ) -> Option<T> {
+    // The current frame is already in hand. If it cannot fit in the
+    // remaining window, handle it inline and don't read another.
+    if bytes > limit - self.bytes {
+      return self.drive(relay).await;
+    }
+    let mut relay = Box::pin(relay);
+    if let std::task::Poll::Ready(local) = futures_util::poll!(&mut relay) {
+      return local;
+    }
+    self.bytes += bytes;
+    self.waiting.push(relay.map(move |_| bytes).boxed());
+    None
+  }
+
+  /// A later Open, consumer stall or partial transport read must not
+  /// strand ready relays. Never cancel the operation on a relay wake.
+  async fn drive<F: Future>(&mut self, operation: F) -> F::Output {
+    tokio::pin!(operation);
+    while !self.waiting.is_empty() {
+      tokio::select! {
+        biased;
+        Some(sent) = self.waiting.next() => self.bytes -= sent,
+        result = &mut operation => return result,
+      }
+    }
+    operation.await
+  }
+
+  async fn receive(
+    &mut self, source: &mut impl FrameSource, policy: &super::stream::SessionPolicy,
+  ) -> Result<Option<Received>> {
+    while self.waiting.len() >= policy.queue_messages || self.bytes >= policy.queue_bytes {
+      let Some(sent) = self.waiting.next().await else {
+        break;
+      };
+      self.bytes -= sent;
+    }
+    self.drive(source.receive_event()).await
+  }
+
+  pub(super) async fn drain(mut self) {
+    while self.waiting.next().await.is_some() {}
+  }
+}
+
 /// Serves incoming packet frames until the connection closes or a frame
 /// violates the wire contract. Admitted consumers belong to the node,
 /// so cancelling this loop only closes their remaining body senders.
-pub(super) async fn read_loop(
-  source: &mut impl FrameSource, grant: &SessionGrant, context: &SessionPacketContext,
+pub(super) async fn read_loop<'a>(
+  source: &mut impl FrameSource, grant: &'a SessionGrant, context: &'a SessionPacketContext,
   frames: &BoundedSender, pending_acks: &PendingAdmissions, last_activity: &AtomicU64,
-) {
+) -> PendingRelays<'a> {
+  let mut relays = PendingRelays::default();
   let mut incoming = IncomingStreams {
     node: context.local(),
     peer: grant.peer(),
     streams: HashMap::new(),
   };
   loop {
-    let message = match source.receive_event().await {
+    let message = match relays.receive(source, &context.policy).await {
       Ok(Some(Received::Message(message))) => message,
       Ok(Some(Received::Pong)) => {
         frames.rtt().on_pong();
@@ -204,7 +267,15 @@ pub(super) async fn read_loop(
     trace!(kind = ?kind, "session frame received");
     let open_session = match kind {
       PacketKind::Open | PacketKind::RequestOpen => {
-        handle_open(&message, grant, context, frames, &mut incoming.streams).await
+        relays
+          .drive(handle_open(
+            &message,
+            grant,
+            context,
+            frames,
+            &mut incoming.streams,
+          ))
+          .await
       }
       PacketKind::Chunk => {
         handle_chunk(
@@ -213,6 +284,7 @@ pub(super) async fn read_loop(
           context,
           &mut incoming.streams,
           frames,
+          &mut relays,
         )
         .await
       }
@@ -222,10 +294,20 @@ pub(super) async fn read_loop(
           grant.identity(),
           context,
           &mut incoming.streams,
+          &mut relays,
         )
         .await
       }
-      PacketKind::Ack => handle_ack(&message.body, context, grant.peer(), pending_acks).await,
+      PacketKind::Ack => {
+        relays
+          .drive(handle_ack(
+            &message.body,
+            context,
+            grant.peer(),
+            pending_acks,
+          ))
+          .await
+      }
       PacketKind::Topology => {
         crate::routing::links::negotiated(grant.selected_features())
           && context
@@ -240,6 +322,9 @@ pub(super) async fn read_loop(
       break;
     }
   }
+  // Even a later malformed frame or reset cannot revoke a previously
+  // received prefix or completed End. Teardown owns their final drain.
+  relays
 }
 
 /// One frame-kind handler's verdict for the session: `true` keeps the
@@ -306,25 +391,35 @@ async fn handle_open(
 /// relayed downstream; otherwise it flows in sequence into the admitted
 /// incoming stream. A malformed chunk, or a sequence violation, closes
 /// the session.
-async fn handle_chunk(
-  body: &[u8], source: &SessionIdentity, context: &SessionPacketContext,
+async fn handle_chunk<'a>(
+  body: &[u8], source: &'a SessionIdentity, context: &'a SessionPacketContext,
   incoming: &mut HashMap<TraceId, AdmittedStream>, frames: &BoundedSender,
+  relays: &mut PendingRelays<'a>,
 ) -> FrameVerdict {
   let Ok(chunk) = wire::decode_chunk(body, context.parser_limits()) else {
     warn!("malformed packet chunk frame");
     return false;
   };
-  let trace = chunk.trace_id.clone();
-  if forward::relay_chunk(&context.routing.forwarding, source, &chunk).await {
+  // A stalled send can hold both the decoded payload (for tracing) and
+  // its encoded outbound frame. Charge both even while waiting for FIFO.
+  let bytes = SessionFrame::encoded_bytes(body.len()).saturating_add(chunk.bytes.len());
+  let Some(chunk) = relays
+    .dispatch(bytes, context.policy.queue_bytes, async move {
+      (!forward::relay_chunk(&context.routing.forwarding, source, &chunk).await).then_some(chunk)
+    })
+    .await
+  else {
     return true;
-  }
-  if !deliver_chunk_local(
-    chunk,
-    incoming,
-    frames,
-    context.policy.stream_drain_patience,
-  )
-  .await
+  };
+  let trace = chunk.trace_id.clone();
+  if !relays
+    .drive(deliver_chunk_local(
+      chunk,
+      incoming,
+      frames,
+      context.policy.stream_drain_patience,
+    ))
+    .await
   {
     warn!(trace_id = %trace, "incoming chunk sequence violation; closing session");
     return false;
@@ -335,17 +430,26 @@ async fn handle_chunk(
 /// The `End` handler: an end for a forwarded trace is relayed
 /// downstream; otherwise it terminates the admitted incoming stream with
 /// its typed terminal. A malformed end closes the session.
-async fn handle_end(
-  body: &[u8], source: &SessionIdentity, context: &SessionPacketContext,
-  incoming: &mut HashMap<TraceId, AdmittedStream>,
+async fn handle_end<'a>(
+  body: &[u8], source: &'a SessionIdentity, context: &'a SessionPacketContext,
+  incoming: &mut HashMap<TraceId, AdmittedStream>, relays: &mut PendingRelays<'a>,
 ) -> FrameVerdict {
   let Ok(end) = wire::decode_end(body, context.parser_limits()) else {
     warn!("malformed packet end frame");
     return false;
   };
-  if forward::relay_end(&context.routing.forwarding, source, &end).await {
+  let Some(end) = relays
+    .dispatch(
+      SessionFrame::encoded_bytes(body.len()),
+      context.policy.queue_bytes,
+      async move {
+        (!forward::relay_end(&context.routing.forwarding, source, &end).await).then_some(end)
+      },
+    )
+    .await
+  else {
     return true;
-  }
+  };
   let point = Point::new(context.local(), source.peer(), "destination", "in");
   if let Some(admitted) = incoming.remove(&end.trace_id) {
     let terminal = terminal_item(end.reason);

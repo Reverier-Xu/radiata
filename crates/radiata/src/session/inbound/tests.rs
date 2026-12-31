@@ -1421,7 +1421,16 @@ mod slow_consumer_tests {
     );
     let end = wire.recv().now_or_never().flatten().unwrap();
     assert_eq!(end.kind, PacketKind::End);
-    assert!(handle_end(&end.body, grant.identity(), &context, &mut incoming).await);
+    assert!(
+      handle_end(
+        &end.body,
+        grant.identity(),
+        &context,
+        &mut incoming,
+        &mut Default::default()
+      )
+      .await
+    );
     assert!(incoming.is_empty());
     assert_eq!(
       consumer.body_of(&trace(1)).await,
@@ -1513,6 +1522,139 @@ mod slow_consumer_tests {
     }
     assert_eq!(clock.0.load(Ordering::Relaxed), 43);
     assert_eq!(context.live_consumers.in_use(), 1);
+  }
+
+  #[tokio::test]
+  async fn a_blocked_relay_does_not_hold_the_next_trace_on_the_same_reader() {
+    for reset in [false, true] {
+      relay_pair(reset, true, false).await;
+      relay_pair(reset, false, false).await;
+    }
+  }
+
+  #[tokio::test]
+  async fn a_later_operation_drives_ready_relays_without_overbooking_the_window() {
+    let mut relays = crate::session::inbound::PendingRelays::default();
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let (finished, mut done) = tokio::sync::oneshot::channel();
+    relays
+      .dispatch(7, 10, async move {
+        gate.await.unwrap();
+        finished.send(()).unwrap();
+        None::<()>
+      })
+      .await;
+    assert_eq!(relays.bytes, 7);
+    // A second frame would take the window to 11. It must be handled
+    // inline, with the original relay still able to progress.
+    let mut second = Box::pin(relays.dispatch(4, 10, std::future::pending::<Option<()>>()));
+    assert!(futures_util::poll!(&mut second).is_pending());
+    release.send(()).unwrap();
+    assert!(futures_util::poll!(&mut second).is_pending());
+    done.try_recv().unwrap();
+    drop(second);
+    assert_eq!(relays.bytes, 0);
+    assert!(relays.waiting.is_empty());
+  }
+
+  #[tokio::test]
+  async fn one_frame_larger_than_the_read_ahead_window_is_not_parked() {
+    relay_pair(false, true, true).await;
+  }
+
+  async fn relay_pair(reset: bool, complete: bool, tiny: bool) {
+    use crate::{
+      packet::wire::EndReason,
+      routing::forward::{self, ForwardingHop, HopPhase},
+    };
+    struct Feeder(FramesSource, bool);
+    impl FrameSource for Feeder {
+      fn receive_event(&mut self) -> BoxFuture<'_, crate::Result<Option<Received>>> {
+        if self.1 && self.0.messages.is_empty() {
+          return Box::pin(async {
+            Err(crate::Error::provider(
+              crate::ProviderErrorKind::Io,
+              crate::ProviderErrorContext::TransportReceive,
+            ))
+          });
+        }
+        self.0.receive_event()
+      }
+    }
+    let mut context = session_for(Arc::new(DrainingConsumer::new(None)));
+    if tiny {
+      context.policy.queue_bytes = 1;
+    }
+    let grant = grant();
+    let (frames, _acks) = test_queue(8, usize::MAX);
+    let register = |seed, capacity| {
+      let (downstream, rx) = test_queue(capacity, usize::MAX);
+      forward::register(
+        &context.routing.forwarding,
+        trace(seed),
+        ForwardingHop {
+          upstream: frames.clone(),
+          downstream,
+          downstream_acks: PendingAdmissions::new(8),
+          upstream_session: grant.identity().clone(),
+          downstream_session: SessionIdentity::new(
+            node(seed as u8),
+            crate::SessionId::parse(&format!("session-{seed:021}")).unwrap(),
+          ),
+          relay_lock: Arc::default(),
+          phase: HopPhase::Admitted,
+          deadline: None,
+        },
+      )
+      .unwrap();
+      rx
+    };
+    let mut slow = register(3, 1);
+    let mut fast = register(4, 2);
+    let mut messages = std::collections::VecDeque::from([chunk_frame(3, 0), chunk_frame(3, 1)]);
+    if complete {
+      messages.push_back(end_frame(3));
+    }
+    messages.extend([chunk_frame(4, 0), end_frame(4)]);
+    let mut source = Feeder(FramesSource { messages }, reset);
+    let pending = PendingAdmissions::new(8);
+    let activity = std::sync::atomic::AtomicU64::default();
+    let mut reader = Box::pin(async {
+      let relays = read_loop(&mut source, &grant, &context, &frames, &pending, &activity).await;
+      assert!(relays.bytes <= context.policy.queue_bytes);
+      tokio::join!(
+        relays.drain(),
+        forward::close_for_session(&context.routing.forwarding, grant.identity())
+      );
+    });
+    assert!(futures_util::poll!(&mut reader).is_pending());
+    assert_eq!(
+      forward::contains(&context.routing.forwarding, &trace(4)),
+      tiny
+    );
+    for sequence in 0..2 {
+      let frame = slow.recv().await.unwrap();
+      assert_eq!(frame.body, chunk_frame(3, sequence).body);
+      if sequence == 0 {
+        assert!(futures_util::poll!(&mut reader).is_pending());
+      }
+    }
+    reader.await;
+    assert_eq!(fast.recv().await.unwrap().kind, PacketKind::Chunk);
+    assert_eq!(fast.recv().await.unwrap().kind, PacketKind::End);
+    let last = slow.recv().await.unwrap();
+    let end = crate::packet::wire::decode_end(&last.body, CONTROL_CBOR_LIMITS).unwrap();
+    assert_eq!(end.trace_id, trace(3));
+    assert_eq!(
+      end.reason,
+      if complete {
+        EndReason::Completed
+      } else {
+        EndReason::Interrupted
+      }
+    );
+    assert!(slow.recv().await.is_none());
+    assert!(!forward::contains(&context.routing.forwarding, &trace(3)));
   }
 
   #[tokio::test]
@@ -2453,7 +2595,7 @@ mod consumer_lifecycle_tests {
     let grant_a = grant(2, 1);
     tokio::select! {
       biased;
-      () = read_loop(&mut source, &grant_a, &context, &frames_a, &pending_acks, &last_activity) => panic!("read loop ended"),
+      _ = read_loop(&mut source, &grant_a, &context, &frames_a, &pending_acks, &last_activity) => panic!("read loop ended"),
       () = std::future::ready(()) => {}
     }
     assert!(source.0.messages.is_empty());
