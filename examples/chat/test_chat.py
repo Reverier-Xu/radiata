@@ -25,9 +25,8 @@ C5 groups         - create/join converge; group fan-out reaches every
 C6 dissolve       - the removal tombstone converges (group reads gone on
                     every node), sends fail closed, re-dissolve is
                     idempotent
-C7 chaos          - SIGKILL mid-flow with a queued DM, session-level
-                    disconnect with automatic redial, and a group message
-                    during the gap - everything converges with receipts
+C7 chaos          - SIGKILL mid-flow with a queued DM, then a WSS link
+                    cut followed by a DM - both converge with receipts
 
 Run: python3 test_chat.py   (after ./up.sh)
 """
@@ -40,7 +39,13 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from link_fault import cut_link
+
+NAME_PREFIX = os.environ.get("NAME_PREFIX", "")
+NETWORK = os.environ.get("NETWORK", "radiata-chat")
 N = 5
 BASE_PORT = 19080
 # The per-sample decision deadline the library's SLO claims are asserted
@@ -454,6 +459,54 @@ def phase_dissolve() -> None:
     print("[dissolve] tombstone convergence, fail-closed sends, idempotence")
 
 
+def cut_chat_link(preferred: int) -> int:
+    """Cut a current c1 edge; recovery need not restore the last peer."""
+    ids = {node: node_id_of(node) for node in range(1, N + 1)}
+    candidates = [preferred] + [node for node in ids if node not in (1, preferred)]
+    recipient = preferred
+
+    def connected():
+        nonlocal recipient
+        peers = http("GET", 1, "/mesh-sessions")["peers"]
+        for node in candidates:
+            if ids[node] in peers and ids[1] in http("GET", node, "/mesh-sessions")["peers"]:
+                recipient = node
+                return True
+        return False
+
+    wait(connected, "c1 has a mutually visible session to cut", deadline_s=60)
+    cut_link(1, recipient, ids, http, prefix=f"{NAME_PREFIX}c", network=NETWORK,
+             sessions_path="/mesh-sessions")
+    return recipient
+
+
+def wait_dm_read(recipient: int, msg_id: str, body: str) -> None:
+    """Drive the existing DM and its user-triggered receipt, never a new DM."""
+    def viewable():
+        view = http("GET", recipient, "/messages?unread=true")
+        if any(m["msg_id"] == msg_id for m in view["messages"]):
+            return True
+        if outbox_state(1, msg_id) == "pending":
+            http("POST", 1, "/flush")
+        return False
+
+    def receipted():
+        if outbox_state(1, msg_id) == "read":
+            return True
+        outbox = http("GET", recipient, "/messages?box=outbox")["messages"]
+        if any(m.get("original_msg_id") == msg_id and m["to_user"] == "u1"
+               and m["kind"] == "read" and m["state"] == "pending" for m in outbox):
+            http("POST", recipient, "/flush")
+        return False
+
+    wait(viewable, f"u{recipient} received {msg_id}", deadline_s=60)
+    wait(receipted, f"u1's outbox {msg_id} -> read", deadline_s=60)
+    inbox = http("GET", recipient, "/messages?box=inbox")["messages"]
+    copies = [m for m in inbox if m["body"] == body or m["msg_id"] == msg_id]
+    assert len(copies) == 1, f"{msg_id}: {len(copies)} copies of {body!r}"
+    assert copies[0]["msg_id"] == msg_id and copies[0]["body"] == body
+
+
 def phase_chaos(report: dict) -> None:
     print("=== C7 chaos: SIGKILL, session disconnect, mid-gap traffic ===")
     # SIGKILL c2 while a DM is being queued for it.
@@ -464,24 +517,17 @@ def phase_chaos(report: dict) -> None:
     podman("start", "c2")
     wait(lambda: sessions_via_status(2) >= 1 and len(roster(2)) == N and mesh_healthy(2),
          "c2 re-meshed after SIGKILL", deadline_s=240)
-    assert http("POST", 1, "/flush")["delivered"] >= 1
-    view = http("GET", 2, "/messages?unread=true")
-    assert any(m["body"] == "sent into the void" for m in view["messages"])
-    assert view["receipts_sent"] >= 1
-    wait_outbox_state(1, queued["msg_id"], "read")
+    wait_dm_read(2, queued["msg_id"], "sent into the void")
     print("[chaos] SIGKILL -> queued dm -> healed -> receipted")
 
     # Session-level disconnect: the edge is gone on purpose, and the
     # "any one route" contract covers delivery - the message either goes
     # out over an alternate route immediately or queues and flushes.
-    http("POST", 1, "/disconnect", {"node_id": node_id_of(3)})
-    during_gap = http("POST", 1, "/dm", {"to": "u3", "body": "across the gap"})
-    if during_gap["state"] == "pending":
-        assert http("POST", 1, "/flush")["delivered"] >= 1
-    view = http("GET", 3, "/messages?unread=true")
-    assert any(m["body"] == "across the gap" for m in view["messages"])
-    assert view["receipts_sent"] >= 1
-    wait_outbox_state(1, during_gap["msg_id"], "read")
+    recipient = cut_chat_link(preferred=3)
+    during_gap = http("POST", 1, "/dm", {"to": f"u{recipient}", "body": "across the gap"})
+    assert during_gap["state"] in ("pending", "sent"), during_gap
+    wait_dm_read(recipient, during_gap["msg_id"], "across the gap")
+    wait(lambda: mesh_healthy(1) and mesh_healthy(recipient), "both cut endpoints healthy", deadline_s=120)
     report["chaos"] = "kill+disconnect all healed"
     print("[chaos] session disconnect survived, mid-gap traffic delivered and receipted")
 

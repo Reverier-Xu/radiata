@@ -7,13 +7,17 @@ This example starts nine nodes and exposes cluster operations over HTTP. The tes
 Run these commands from `examples/cluster/` with Bash, Podman, curl, and Python 3.10 or newer. Keep the example HTTP ports on a trusted test network: the API can issue credentials and change cluster membership.
 
 ```sh
-./up.sh
+FIXED_TOPOLOGY=1 ./up.sh
 curl http://127.0.0.1:18081/status
 python3 test_cluster.py
 ./down.sh
 ```
 
 The nodes expose HTTP ports `18081`–`18089`. `up.sh` starts the processes; the Python tests drive the joins. See [node setup](src/main.rs) and [the HTTP handlers](src/http.rs) for the radiata calls behind each operation.
+
+`FIXED_TOPOLOGY=1` sets `DEGREE_SCHEDULE` to a non-firing schedule for this exact-graph test. Automatic recovery remains active. Other scenarios use the default degree schedule.
+
+`GET /status` exposes read-only `links` keyed by peer node ID, each with a local session `id` and `endpoint`. The tests use a temporary `socat` relay to cut selected WSS links without changing membership. `test_cluster.py` sends only n3, n5, n6 and n8 through the relay during concurrent joins, then verifies each node's four ring and chord neighbors after closing it.
 
 `POST /stream-probe` and `POST /packets/routed` report `admission_ack_us`: the sender's elapsed time until the destination admits the stream. The destination's `GET /status` counts `probe_streams_consumed` once per stream after a clean end, regardless of chunk count. Interrupted bodies do not count. The probe discards the bytes; neither observation is an application receipt or proof of storage.
 
@@ -35,7 +39,7 @@ Start a fresh cluster for each suite and run `./down.sh` afterwards.
 | Start | Run | What it covers |
 | --- | --- | --- |
 | `./up.sh` | `python3 test_governance.py` | Resource queries, conditional resource removal, member removal, checkpoint collection, and readmission |
-| `./up.sh` | `python3 test_lifecycle.py` | Joining two clusters, leaving, rejoining, and recovering from partitions |
+| `./up.sh` | `python3 test_lifecycle.py` | Joining two clusters, leaving, rejoining, and recovering from partitions and single-link loss |
 | `SLO=1 ./up.sh` | `python3 test_slo.py` | Join, packet admission, and metadata convergence times |
 
 `SLO=1` enables the `audit` feature and captures node logs under `.run/logs/`. The timing suite checks those logs alongside elapsed times and writes `slo-report.json`.

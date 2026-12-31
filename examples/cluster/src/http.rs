@@ -10,10 +10,10 @@ use axum::{
   routing::{get, post},
 };
 use radiata::{
-  Digest, LabelKey, LabelValue, MemberPage, MergeCredential, NodeHandle, NodeId, NodeMetadataPatch,
-  PageCursor, PageSpec, ProtocolTag, QualifiedTag, ReplaceIdentityAndDeleteOldCoreMetadata,
-  ResourceLabels, ResourceName, ResourceUri, ResourceVersion, ResourceWrite, RoutingPolicy,
-  Selector, StreamPolicy, StreamTarget,
+  Digest, LabelKey, LabelValue, MergeCredential, NodeHandle, NodeId, NodeMetadataPatch, PageCursor,
+  PageSpec, ProtocolTag, QualifiedTag, ReplaceIdentityAndDeleteOldCoreMetadata, ResourceLabels,
+  ResourceName, ResourceUri, ResourceVersion, ResourceWrite, RoutingPolicy, Selector, StreamPolicy,
+  StreamTarget,
 };
 use serde_json::{Value, json};
 
@@ -89,46 +89,60 @@ fn page_spec(
   }
 }
 
-async fn status(state: State<SharedState>) -> Json<Value> {
+async fn status(state: State<SharedState>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
   let node = &state.node;
   let observability = node.metrics().await;
-  let members: Option<MemberPage> = node.members().list(PageSpec::first(64).unwrap()).await.ok();
-  let member_count = members.as_ref().map_or(0, |page| page.items().len());
+  let members = node
+    .members()
+    .list(PageSpec::first(PAGE_LIMIT).map_err(internal_error)?)
+    .await
+    .map_err(internal_error)?;
   // The library annotates every member page entry with its lifecycle
   // status (active / left), so an operator and the scenario
   // tests can tell live members from departed evidence.
   let member_statuses: std::collections::BTreeMap<String, String> = members
-    .as_ref()
-    .map(|page| {
-      page
-        .items()
-        .iter()
-        .map(|view| {
-          (
-            view.node_id().as_str().to_owned(),
-            format!("{:?}", view.status()).to_lowercase(),
-          )
-        })
-        .collect()
+    .items()
+    .iter()
+    .map(|view| {
+      (
+        view.node_id().as_str().to_owned(),
+        format!("{:?}", view.status()).to_lowercase(),
+      )
     })
-    .unwrap_or_default();
+    .collect();
+  let sessions = node
+    .sessions()
+    .list(PageSpec::first(PAGE_LIMIT).map_err(internal_error)?)
+    .await
+    .map_err(internal_error)?;
+  let links: serde_json::Map<String, Value> = sessions
+    .items()
+    .iter()
+    .map(|session| {
+      (
+        session.peer().as_str().to_owned(),
+        json!({"id": session.id().as_str(), "endpoint": session.endpoint().as_str()}),
+      )
+    })
+    .collect();
   let counter = |name: &str| {
     observability
       .as_ref()
       .ok()
       .and_then(|snapshot| snapshot.counter(&status_tag(name)))
   };
-  Json(json!({
+  Ok(Json(json!({
     "node_id": state.node_id.as_str(),
     "uptime_secs": state.started.elapsed().as_secs(),
-    "members": member_count,
+    "members": members.items().len(),
     "member_statuses": member_statuses,
     "sessions": counter("sessions"),
+    "links": links,
     "listeners": counter("listeners"),
     "store_available": counter("metadata-store-available"),
     "queued_session_messages": counter("queued-session-messages"),
     "probe_streams_consumed": state.probe.streams_consumed.load(std::sync::atomic::Ordering::Relaxed),
-  }))
+  })))
 }
 
 /// Concurrent joins by distinct members share the live generation.
@@ -262,39 +276,6 @@ async fn connect(
 #[derive(serde::Deserialize)]
 pub struct SubjectRequest {
   pub node_id: String,
-}
-
-/// Tears down the session to one peer: the topology shaper uses it to
-/// drop the join-phase legs through the bootstrap once the sparse graph
-/// is dialed.
-async fn disconnect(
-  state: State<SharedState>, Json(request): Json<SubjectRequest>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-  let node_id = NodeId::parse(&request.node_id).map_err(|error| {
-    (
-      StatusCode::BAD_REQUEST,
-      Json(json!({"error": error.to_string()})),
-    )
-  })?;
-  state
-    .node
-    .disconnect(node_id)
-    .await
-    .map_err(|error| {
-      (
-        StatusCode::BAD_GATEWAY,
-        Json(json!({"error": error.to_string()})),
-      )
-    })?
-    .wait()
-    .await
-    .map_err(|error| {
-      (
-        StatusCode::BAD_GATEWAY,
-        Json(json!({"error": error.to_string()})),
-      )
-    })?;
-  Ok(Json(json!({"disconnected": true})))
 }
 
 /// Leaves the cluster: the node's identity is replaced and the old
@@ -843,7 +824,6 @@ pub fn router(state: SharedState) -> Router {
     .route("/rotate-join-token", post(rotate_join_token))
     .route("/join", post(join))
     .route("/connect", post(connect))
-    .route("/disconnect", post(disconnect))
     .route("/leave", post(leave))
     .route("/resources", get(list_resources))
     .route(
@@ -907,11 +887,12 @@ mod tests {
         .await
         .unwrap();
       assert_eq!(ack.destination(), &state.node_id);
-      let before = status(State(state.clone())).await;
+      let before = status(State(state.clone())).await.unwrap();
+      assert_eq!(before["links"], serde_json::json!({}));
       assert_eq!(before["probe_streams_consumed"], 0);
       finish.send(()).unwrap();
       loop {
-        let after = status(State(state.clone())).await;
+        let after = status(State(state.clone())).await.unwrap();
         if after["probe_streams_consumed"] != 0 {
           assert_eq!(after["probe_streams_consumed"], 1);
           break;

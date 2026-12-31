@@ -17,10 +17,11 @@ Phases
                     and the restarted instance must catch back up
 7. availability   - writes keep succeeding while instances are down
 
-Run: python3 test_cluster.py   (after ./up.sh)
+Run: python3 test_cluster.py   (after FIXED_TOPOLOGY=1 ./up.sh)
 """
 
 import json
+import os
 import random
 import statistics
 import subprocess
@@ -29,8 +30,14 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from link_fault import relay
 
 N = 9
+# n1's ring/chord neighbors (2, 4, 7, 9) join directly and stay connected.
+RELAY_JOINERS = {3, 5, 6, 8}
 BASE_PORT = 18080  # instance i serves http://127.0.0.1:{BASE_PORT + i}
 
 
@@ -88,7 +95,7 @@ def node_id(node: int) -> str:
     return http("GET", node, "/status")["node_id"]
 
 
-def join_phase() -> None:
+def join_phase(bootstrap: str) -> None:
     """Joins n2..n9 CONCURRENTLY: issuing a credential is non-rotating
     and one live generation admits every subject, so the joins race
     through the same bootstrap without serializing."""
@@ -99,7 +106,7 @@ def join_phase() -> None:
         while True:
             result = try_http("POST", node, "/join", {
                 "bootstrap_http": "n1:8080",
-                "bootstrap_wss": "wss://n1:9443",
+                "bootstrap_wss": bootstrap if node in RELAY_JOINERS else "wss://n1:9443",
             }, timeout=45)
             if result is not None and result.get("merged"):
                 print(f"[join] n{node} merged")
@@ -128,8 +135,8 @@ def wait_members(expected: int, deadline_s: float = 120) -> None:
         time.sleep(0.5)
 
 
-def shape_topology() -> None:
-    ids = {node: node_id(node) for node in range(1, N + 1)}
+def shape_topology(ids: dict[int, str]) -> dict[int, set[str]]:
+    neighbors = {node: set() for node in ids}
     edges = []
     for node in range(1, N + 1):
         successor = node % N + 1        # ring edge
@@ -141,30 +148,36 @@ def shape_topology() -> None:
             "endpoint": f"wss://n{peer}:9443",
             "node_id": ids[peer],
         })
-    time.sleep(3)
-    sessions = {}
-    for node in range(1, N + 1):
-        status = try_http("GET", node, "/status")
-        sessions[node] = status.get("sessions")
-    print(f"[topology] ring+chords dialed: {len(edges)} directed dials; sessions per node: {sessions}")
+        neighbors[node].add(ids[peer])
+        neighbors[peer].add(ids[node])
+    print(f"[topology] ring+chords dialed: {len(edges)} directed dials")
+    return neighbors
 
 
-    # Drop the join-phase legs through the bootstrap that are not part of
-    # the shaped graph: n1's ring/chord neighbors
-    # (2, 4, 7, 9) keep their sessions, so the sparse graph stays
-    # connected while the partial star around n1 disappears.
-    print("[topology] dropping join legs through the bootstrap")
-    shaped_n1_neighbors = {2, 4, 7, 9}
-    for node in range(2, N + 1):
-        if node in shaped_n1_neighbors:
-            continue
-        http("POST", node, "/disconnect", {"node_id": ids[1]})
-    time.sleep(3)
-    sessions = {}
-    for node in range(1, N + 1):
-        status = try_http("GET", node, "/status")
-        sessions[node] = status.get("sessions")
-    print(f"[topology] sessions after dropping bootstrap legs: {sessions}")
+def wait_topology(ids: dict[int, str], neighbors: dict[int, set[str]], bootstrap: str | None = None) -> None:
+    expected = {node: peers.copy() for node, peers in neighbors.items()}
+    if bootstrap is not None:
+        for node in RELAY_JOINERS:
+            expected[1].add(ids[node])
+            expected[node].add(ids[1])
+    deadline = time.monotonic() + 45
+    while True:
+        statuses = {node: http("GET", node, "/status") for node in ids}
+        links = {node: status["links"] for node, status in statuses.items()}
+        if all(set(links[node]) == peers and statuses[node]["sessions"] == len(peers)
+               for node, peers in expected.items()):
+            if bootstrap is not None:
+                for node in RELAY_JOINERS:
+                    link = links[node][ids[1]]
+                    if link["endpoint"] != bootstrap or not link["id"] or not links[1][ids[node]]["id"]:
+                        raise SystemExit(f"n{node} did not join n1 through {bootstrap}: {link}")
+                print("[topology] verified ring+chords and all four relayed bootstrap links")
+            else:
+                print("[topology] verified exact ring+chord neighbors after relay shutdown")
+            return
+        if time.monotonic() > deadline:
+            raise SystemExit(f"topology did not converge: expected={expected}, links={links}")
+        time.sleep(0.2)
 
 
 def put_and_converge(writer: int, name: str, value: str) -> tuple[float, str, list[int]]:
@@ -355,9 +368,13 @@ def phase_observability(report: dict) -> None:
 def main() -> None:
     random.seed(20260910)
     wait_ready()
-    join_phase()
-    wait_members(N)
-    shape_topology()
+    with relay("n1", network=os.environ.get("NETWORK", "radiata-cluster"), engine="podman") as bootstrap:
+        join_phase(bootstrap)
+        wait_members(N)
+        ids = {node: node_id(node) for node in range(1, N + 1)}
+        neighbors = shape_topology(ids)
+        wait_topology(ids, neighbors, bootstrap)
+    wait_topology(ids, neighbors)
 
     print("[correctness] verifying the shaped graph stays converged")
     put_and_converge(3, "demo.org/resources/bootstrap-check", "post-topology")

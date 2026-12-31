@@ -886,17 +886,17 @@ async fn mesh_sessions(
   state: State<SharedState>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
   let mut raw = 0_usize;
-  let mut peers: Vec<String> = Vec::new();
+  let mut links = serde_json::Map::new();
   let mut next = Some(PageSpec::first(64).map_err(name_error)?);
   while let Some(page) = next {
     let view = state.node.sessions().list(page).await.map_err(internal)?;
     raw += view.items().len();
-    peers.extend(
-      view
-        .items()
-        .iter()
-        .map(|session| session.peer().as_str().to_owned()),
-    );
+    for session in view.items() {
+      links.insert(
+        session.peer().as_str().to_owned(),
+        json!({"id": session.id().as_str(), "endpoint": session.endpoint().as_str()}),
+      );
+    }
     next = view
       .next()
       .cloned()
@@ -904,13 +904,14 @@ async fn mesh_sessions(
       .transpose()
       .map_err(name_error)?;
   }
+  let mut peers: Vec<_> = links.keys().collect();
   peers.sort();
-  peers.dedup();
   let degree = state.node.connection_degree().await.map_err(internal)?;
   Ok(Json(json!({
     "sessions": raw,
     "distinct": peers.len(),
     "peers": peers,
+    "links": links,
     "target": degree.target(),
     "healthy": degree.state() == ConnectionDegreeState::Healthy,
   })))
@@ -1060,29 +1061,6 @@ async fn update_metadata(
 }
 
 #[derive(serde::Deserialize)]
-pub struct DisconnectRequest {
-  pub node_id: String,
-}
-
-/// Tears one session down on purpose. The recovery plane re-dials the
-/// peer while the node is otherwise isolated, so this is a temporary
-/// break and the peer stays a cluster member.
-async fn disconnect(
-  state: State<SharedState>, Json(request): Json<DisconnectRequest>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-  let peer = NodeId::parse(&request.node_id).map_err(name_error)?;
-  state
-    .node
-    .disconnect(peer)
-    .await
-    .map_err(internal)?
-    .wait()
-    .await
-    .map_err(internal)?;
-  Ok(Json(json!({"disconnected": true})))
-}
-
-#[derive(serde::Deserialize)]
 pub struct ConnectRequest {
   pub endpoint: String,
   pub node_id: String,
@@ -1161,7 +1139,6 @@ pub fn router(state: SharedState) -> Router {
     .route("/labels/{user}", get(member_labels))
     .route("/mesh-sessions", get(mesh_sessions))
     .route("/tasks", get(tasks))
-    .route("/disconnect", post(disconnect))
     .route("/connect", post(connect))
     .route("/leave", post(leave))
     .with_state(state)

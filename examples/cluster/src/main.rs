@@ -119,9 +119,15 @@ async fn main() {
   // pass with the node's learned topology; the config's route policy tag
   // selects it for label-selected sends.
 
+  let mut policy = radiata::NodeConfig::new();
+  if let Ok(schedule) = std::env::var("DEGREE_SCHEDULE") {
+    policy = policy
+      .with_degree_schedule(&schedule)
+      .expect("DEGREE_SCHEDULE");
+  }
   let node = NodeBuilder::new(storage)
     .config(
-      radiata::NodeConfig::new()
+      policy
         .with_session_liveness(
           Duration::from_secs(30),
           "{*}-{*}-{*}T{*}:{*}:{0,5,10,15,20,25,30,35,40,45,50,55}Z",

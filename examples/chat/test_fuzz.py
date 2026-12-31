@@ -35,6 +35,10 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from link_fault import cut_link
 
 # Same env knobs as up.sh: the harness must address exactly the mesh the
 # launcher started, at any cluster size and port offset.
@@ -42,6 +46,7 @@ BASE_HTTP_PORT = int(os.environ.get("BASE_HTTP_PORT", "19080"))
 N = int(os.environ.get("N", "5"))
 # Container names carry the parallel-mesh prefix (hostnames stay c$i).
 NAME_PREFIX = os.environ.get("NAME_PREFIX", "")
+NETWORK = os.environ.get("NETWORK", "radiata-chat")
 # The container CLI the harness drives: CONTAINER_ENGINE selects the
 # engine (podman locally, docker in CI); the log and lifecycle flags used
 # here exist in both.
@@ -135,12 +140,18 @@ class Model:
 
   def __init__(self, n: int):
     self.n = n
+    # The preflight ids survive restarts; nodes that leave never return.
+    self.node_ids: dict[int, str] = {}
     self.alive: set[int] = set(range(1, n + 1))  # nodes running
     self.merged: set[int] = {1}                  # members of the cluster
     self.left: set[int] = set()                  # nodes that left: gone for the run
     self.labels: dict[int, dict[str, str]] = {i: {} for i in self.alive}
     self.group_exists = False                    # g-fuzz created somewhere
     self.group_members: set[int] = set()         # users in the g-fuzz roster
+    # Count cuts, not sampled operations or repeated checkpoint polls.
+    self.existing_edge_cuts = 0
+    self.isolating_cuts = 0
+    self.cuts_with_verified_post_cut_dials = 0
 
   def roster(self) -> set[int]:
     """Users whose profiles every live merged node must expose."""
@@ -342,45 +353,77 @@ def op_leave(model: Model, rng: random.Random, node: int):
   ]
 
 
+def link_http(method: str, node: int, path: str, body: dict | None = None) -> dict:
+  status, payload = http(node, method, path, body, timeout=30)
+  if status != 200 or not isinstance(payload, dict):
+    raise HarnessError(f"c{node} {method} {path} failed: {status} {payload}")
+  return payload
+
+
 def op_disconnect(model: Model, rng: random.Random, node: int):
-  """Tears one session down; recovery heals it only when the teardown
-  actually isolates the node (any-one-route: a node with other live
-  sessions stays connected and must NOT re-dial)."""
-  if not model.merged or node not in model.alive:
+  """Cut a real WSS session. Only isolation requires a new route."""
+  live = model.merged & model.alive
+  if node not in live or len(live) < 2:
     return None, []
-  peer_pool = sorted(other for other in model.merged if other != node and other in model.alive)
-  if not peer_pool:
-    return None, []
-  peer = rng.choice(peer_pool)
-  peer_node_id = node_id_of(node, f"u{peer}")
-  if not peer_node_id:
-    return None, []
-  before_ok, before_sessions = sessions_of(node)
-  status, _ = http(node, "POST", "/disconnect", {"node_id": peer_node_id})
-  if status != 200 or not before_ok or before_sessions < 1:
-    return None, []
-  # Wait for the teardown to surface in the mesh count. Tearing an edge
-  # the node does not hold (e.g. a non-hub peer in a star) is a no-op:
-  # nothing to assert, and no redial may be expected.
-  deadline = time.monotonic() + 10
-  after = before_sessions
-  while time.monotonic() < deadline:
-    ok, after = sessions_of(node)
-    if ok and after < before_sessions:
+  ids = model.node_ids
+  neighbors = link_http("GET", node, "/mesh-sessions")["peers"]
+  candidates = [i for i in sorted(live - {node}) if ids[i] in neighbors]
+  rng.shuffle(candidates)
+  for peer in candidates:
+    if ids[node] in link_http("GET", peer, "/mesh-sessions")["peers"]:
       break
-    time.sleep(POLL)
   else:
+    # In a no-wait run a recovering node may not yet have a live edge.
     return None, []
-  if after == 0:
-    # Fully isolated: the recovery plane heals the cut, but EITHER side
-    # may win the race: the isolated node dials out, or the (also
-    # isolated) peer dials back in and the node quiesces over the
-    # inbound route. Assert the heal dial on either endpoint.
-    return None, [((node, peer), "member dial settled", None,
-                   "recovery re-established after isolation")]
-  # Partial break: the node holds other routes and must stay connected
-  # without redialing; the shared checkpoint asserts liveness.
-  return None, []
+  # Use the same observations that prove the proxy was live and then
+  # gone. A fast heal can precede even the first post-cut poll.
+  samples = {node: [], peer: []}
+
+  def observe(method, node, path, body=None):
+    payload = link_http(method, node, path, body)
+    if path == "/mesh-sessions":
+      samples[node].append((time.time(), payload["sessions"]))
+    return payload
+
+  cut_at = cut_link(node, peer, ids, observe, prefix=f"{NAME_PREFIX}c", network=NETWORK,
+                    sessions_path="/mesh-sessions")
+  model.existing_edge_cuts += 1
+  isolated = []
+  for i, observations in samples.items():
+    before = [count for stamp, count in observations if stamp <= cut_at]
+    if before[-1] == 1 or any(count == 0 for stamp, count in observations if stamp > cut_at):
+      isolated.append(i)
+  if not isolated:
+    return None, []  # The shared checkpoint still gates every live node.
+
+  model.isolating_cuts += 1
+  # Any autonomous dial plane can restore a route in either direction.
+  # The operation log window would also include the proxy's own /connect.
+  def dialed(source, target):
+    logs = re.sub(r"\x1b\[[0-9;]*m", "", podman_logs(source, cut_at))
+    return any(
+      ids[target] in line and "connected=true" in line
+      for line in path_lines(logs, "member dial settled")
+    )
+
+  def recovered():
+    for i in isolated:
+      mesh = link_http("GET", i, "/mesh-sessions")
+      if mesh["sessions"] < 1:
+        return False, f"c{i} remains isolated"
+      for other in live - {i}:
+        if ids[other] not in mesh["peers"]:
+          continue
+        if ids[i] not in link_http("GET", other, "/mesh-sessions")["peers"]:
+          continue
+        if dialed(i, other) or dialed(other, i):
+          break
+      else:
+        return False, f"c{i} lacks a successful post-cut dial for its live peers {mesh['peers']}"
+    model.cuts_with_verified_post_cut_dials += 1
+    return True, f"recovered: {isolated}"
+
+  return ("isolated nodes regained an authenticated route after the cut", recovered), []
 
 
 def op_dm(model: Model, rng: random.Random, node: int):
@@ -465,7 +508,7 @@ def op_join_group(model: Model, rng: random.Random, node: int):
   # `already` (a committed join whose ack the harness missed) still
   # means the roster carries this user: the model must match.
   model.group_members.add(node)
-  return group_roster_matches(model), []
+  return None, []
 
 
 def op_group_message(model: Model, rng: random.Random, node: int):
@@ -501,7 +544,6 @@ def op_group_message(model: Model, rng: random.Random, node: int):
   if created_now:
     model.group_exists = True
     model.group_members.add(node)
-    return group_roster_matches(model), []
   return None, []
 
 
@@ -647,7 +689,13 @@ def op_start(model: Model, rng: random.Random, node: int):
   """Starts a stopped container; the node rejoins through persisted state.
   Membership is unchanged: a killed member auto-rejoins via recovery, a
   never-merged node stays standalone."""
-  subprocess.run([ENGINE, "start", f"{NAME_PREFIX}c{node}"], capture_output=True, check=False)
+  subprocess.run([ENGINE, "start", f"{NAME_PREFIX}c{node}"], capture_output=True, check=True)
+  # Even a no-wait run needs a live control plane, not a completed heal.
+  deadline = time.monotonic() + 30
+  while not sessions_of(node)[0]:
+    if time.monotonic() >= deadline:
+      raise HarnessError(f"c{node} failed to start its HTTP server")
+    time.sleep(POLL)
   model.alive.add(node)
   model.labels.setdefault(node, {})
   return None, []
@@ -737,6 +785,12 @@ def checkpoint(checker: Checker, model: Model, state_check, path_expectations: l
     return True, f"roster={sorted(users)}"
 
   checker.wait_state("cluster state matches the model", state_ok, deadline_s=60)
+  # A restarted node may have a session but still hold a stale group
+  # revision. Check the full model after every checked operation, not
+  # just a join. No-wait operations can still race local roster updates.
+  if model.group_exists:
+    description, predicate = group_roster_matches(model)
+    checker.wait_state(description, predicate, deadline_s=60)
   if state_check is not None:
     description, predicate = state_check
     checker.wait_state(description, predicate, deadline_s=60)
@@ -788,10 +842,11 @@ def main() -> None:
   # With a pre-shaped graph the configured edges are the harness's own
   # doings, so the sessions check is skipped but liveness stays checked.
   for node in range(1, N + 1):
-    ok, payload = http(node, "GET", "/whoami")
-    if not ok:
+    status, payload = http(node, "GET", "/whoami")
+    if status != 200 or not (payload or {}).get("node_id"):
       print(f"[fuzz] c{node} is not responding; run ./down.sh && FUZZ=1 ./up.sh first")
       sys.exit(1)
+    model.node_ids[node] = payload["node_id"]
   if args.graph_seed is None:
     for node in range(args.node_start, N + 1):
       ok, sessions = sessions_of(node)
@@ -810,14 +865,8 @@ def main() -> None:
   # covered by the pure-star lanes.
   if args.graph_seed is not None:
     graph_rng = random.Random(args.graph_seed)
-    ids: dict[int, str] = {}
-    hosts: dict[int, str] = {}
-    for node in range(1, N + 1):
-      ok, payload = http(node, "GET", "/whoami")
-      if not ok:
-        raise HarnessError(f"c{node} /whoami failed during graph shaping")
-      ids[node] = payload["node_id"]
-      hosts[node] = f"{NAME_PREFIX}c{node}" if NAME_PREFIX else f"c{node}"
+    ids = model.node_ids
+    hosts = {node: f"{NAME_PREFIX}c{node}" for node in ids}
     bootstrap_host = hosts[1]
     wave_started = time.monotonic()
     for node in range(2, N + 1):
@@ -914,6 +963,9 @@ def main() -> None:
     history[-1] += f" ({time.time() - started:.1f}s)"
     print(f"[done {step:04d}] {name} c{node} {time.time() - started:.1f}s", flush=True)
 
+  print(f"[fuzz] existing_edge_cuts={model.existing_edge_cuts} "
+        f"isolating_cuts={model.isolating_cuts} "
+        f"cuts_with_verified_post_cut_dials={model.cuts_with_verified_post_cut_dials}")
   print(f"[fuzz] seed={args.seed}: {args.ops} operations, zero violations")
 
 

@@ -16,6 +16,11 @@ N=${N:-9}
 IMAGE=${IMAGE:-radiata-cluster-node:latest}
 BASE_HTTP_PORT=${BASE_HTTP_PORT:-18080}
 SLO=${SLO:-0}
+EXTRA_ENV=()
+if [ "${FIXED_TOPOLOGY:-0}" = 1 ]; then
+  # No degree tick can add a chord during construction. Recovery stays on.
+  EXTRA_ENV=(-e 'DEGREE_SCHEDULE={*}-02-30T{*}:{*}:{*}Z')
+fi
 
 podman network create "$NETWORK" 2>/dev/null || true
 
@@ -43,7 +48,7 @@ start_node() {
     echo "starting $name (joins are driven by the test harness, one at a time)..."
   fi
   podman run -d --name "$name" --hostname "$name" --network "$NETWORK" \
-    -v "radiata-data-$i:/data" \
+    -v "radiata-data-$i:/data" "${EXTRA_ENV[@]}" \
     -e "LISTEN=wss://$name:9443" -e "RUST_LOG=${RUST_LOG:-$LOG_LEVEL}" \
     -p "$((BASE_HTTP_PORT + i)):8080" \
     "$IMAGE"
@@ -72,4 +77,6 @@ for i in $(seq 2 "$N"); do
 done
 
 echo "cluster up: $N instances; http on 127.0.0.1:$((BASE_HTTP_PORT + 1))..$((BASE_HTTP_PORT + N))"
-echo "next: python3 test_cluster.py"
+if [ "${FIXED_TOPOLOGY:-0}" = 1 ]; then
+  echo "next: python3 test_cluster.py"
+fi

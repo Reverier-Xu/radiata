@@ -19,6 +19,8 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
+from test_chat import NAME_PREFIX, cut_chat_link, node_id_of, podman, wait_dm_read
+
 N = 5
 BASE_PORT = 19080
 CHUNK_BYTES = 32 * 1024  # the wire's per-chunk payload cap
@@ -218,7 +220,30 @@ def b_receipt_plane_edges():
     # the scenario matrix, so its outbox is guaranteed empty here).
     flushed = http("POST", 5, "/flush")
     assert flushed["delivered"] == 0, f"an empty outbox must flush zero: {flushed}"
-    print("[b9] unknown-message read and empty flush are typed no-ops")
+    # Stop the author before the first view so the receipt must queue.
+    author = node_id_of(4)
+    result = http("POST", 4, "/dm", {"to": "u5", "body": "offline receipt"})
+    assert result["state"] == "sent", result
+    msg_id = result["msg_id"]
+    podman("stop", "-t", "5", f"{NAME_PREFIX}c4")
+    try:
+        wait(lambda: author not in http("GET", 5, "/mesh-sessions")["peers"],
+             "u5 no longer has a session to the author")
+        wait_viewable(5, msg_id)
+        pending = [m for m in http("GET", 5, "/messages?box=outbox")["messages"]
+                   if m["kind"] == "read" and m.get("original_msg_id") == msg_id
+                   and m["state"] == "pending"]
+        assert len(pending) == 1 and pending[0]["to_node"] == author, pending
+    finally:
+        podman("start", f"{NAME_PREFIX}c4")
+    wait(lambda: sessions_via(4) >= 1, "u4 reconnected", deadline_s=120)
+    assert outbox_state(4, msg_id) == "sent"
+    flushed = http("POST", 5, "/flush")
+    assert flushed["delivered"] >= 1, flushed
+    wait_outbox_state(4, msg_id, "read")
+    assert any(m["msg_id"] == pending[0]["msg_id"] and m["state"] == "sent"
+               for m in http("GET", 5, "/messages?box=outbox")["messages"])
+    print("[b9] unknown read and empty flush are no-ops; queued receipt reaches the author")
 
 
 def b_concurrent_burst():
@@ -271,27 +296,14 @@ def b_rapid_disconnect_loop():
     per-msg_id dedup cannot absorb - exactly-once needs one id per
     logical message. No round may wedge the mesh, and every accepted
     message lands exactly once."""
-    target = http("GET", 1, "/identities")["identities"]
-    hub_id = next(e["node_id"] for e in target if e["user"] == "u1")
     for round_index in range(3):
-        http("POST", 2, "/disconnect", {"node_id": hub_id})
+        recipient = cut_chat_link(preferred=2)
         marker = f"gap round {round_index}"
-        msg_id = http("POST", 1, "/dm", {"to": "u2", "body": marker})["msg_id"]
-
-        def redrive_pending():
-            if any(m["msg_id"] == msg_id for m in inbox(2)["messages"]):
-                return True
-            # Recovery is scheduled independently of the send. A fixed
-            # attempt count can expire before even the first recovery tick.
-            if outbox_state(1, msg_id) == "pending":
-                http("POST", 1, "/flush")
-            return False
-
-        wait(redrive_pending, f"round {round_index}: {msg_id} arrived across disconnect")
-        copies = [m for m in inbox(2)["messages"] if m["body"] == marker]
-        assert len(copies) == 1, f"round {round_index}: {len(copies)} copies of one retry"
-        assert copies[0]["msg_id"] == msg_id
-        wait(lambda: sessions_via(2) >= 1, f"round {round_index}: edge re-formed", deadline_s=60)
+        result = http("POST", 1, "/dm", {"to": f"u{recipient}", "body": marker})
+        assert result["state"] in ("pending", "sent"), result
+        wait_dm_read(recipient, result["msg_id"], marker)
+        wait(lambda: sessions_via(recipient) >= 1,
+             f"round {round_index}: c{recipient} connected", deadline_s=60)
     print("[b11] 3x disconnect+immediate-send rounds converged via the retry pattern")
 
 

@@ -25,25 +25,30 @@ E8 heal        - network restored; the cluster must self-heal without
                  operator action (recovery dials), then all writes,
                  including the partition-time conflict, converge, and
                  every partition-time write is visible everywhere
-E8.5 disconnect - tearing a session is not a membership operation: the
-                 other side's recovery plane dials the edge back
-                 without operator action
+E8.5 link loss - cutting a relayed WSS session leaves membership intact;
+                 isolated nodes recover and connected nodes can route
+                 around the missing edge
 
 Run: python3 test_lifecycle.py   (after ./down.sh && ./up.sh)
 """
 
 import json
+import os
 import random
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from link_fault import cut_link
 
 N = 9
 BASE_PORT = 18080
 SPLIT_NETWORK = "radiata-split"
-MAIN_NETWORK = "radiata-cluster"
+MAIN_NETWORK = os.environ.get("NETWORK", "radiata-cluster")
 
 
 def http(method: str, node: int, path: str, body: dict | None = None, timeout: float = 10.0):
@@ -141,13 +146,6 @@ def wait_member_status(node_id: str, expected: str, nodes: list[int], deadline_s
         if time.monotonic() - started > deadline_s:
             raise SystemExit(f"{node_id} never annotated {expected}: {states}")
         time.sleep(0.5)
-
-
-def sessions_of(node: int) -> int:
-    try:
-        return http_any("GET", node, "/status", timeout=3).get("sessions", -1)
-    except Exception:
-        return -1
 
 
 def digest_of(node: int, name: str) -> str | None:
@@ -423,54 +421,29 @@ def main() -> None:
     wait(lambda node: members_of(node) == 10, "membership records restored", list(range(1, N + 1)),
          deadline_s=120)
 
-    print("=== E8.5 disconnect is not a departure ===")
-    # Owner decisions: DisconnectPeer only tears the session down and
-    # leaves the peer a cluster member; and under the any-one-route
-    # contract a node that keeps any authenticated path stays Connected
-    # and never re-expands its topology, so only a fully isolated member
-    # re-dials. So after a one-sided teardown the edge returns only when
-    # the drop isolated an endpoint; otherwise the cluster simply routes
-    # around it. Either way both nodes stay members and converge. The
-    # n1-n2 edge provably exists (n2 joined through n1 in E2).
+    print("=== E8.5 link loss is not a departure ===")
     ids = {node: node_id_of(node) for node in range(1, N + 1)}
-    before = (sessions_of(1), sessions_of(2))
-    http("POST", 1, "/disconnect", {"node_id": ids[2]})
-    # The teardown lands before /disconnect returns, but a reconnecting
-    # recovery plane could re-heal within seconds, so the drop is
-    # observed with a fast poll.
-    observed_drop = False
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        if sessions_of(1) < before[0] or sessions_of(2) < before[1]:
-            observed_drop = True
-            break
-        time.sleep(0.1)
-    assert observed_drop, f"the disconnect never dropped the edge: before={before}"
+    # After the partition heals, n2 need not have a direct route to n1.
+    neighbors = http("GET", 2, "/status")["links"]
+    peer = next(node for node, identity in ids.items() if identity in neighbors)
+    report["cut_edge"] = [2, peer]
+    cut_link(peer, 2, ids, http, prefix="n", network=MAIN_NETWORK, sessions_path="/status", engine="podman")
     healed = time.monotonic()
-    if sessions_of(1) == 0 or sessions_of(2) == 0:
-        # The drop isolated an endpoint: recovery re-dials until any one
-        # route exists (the original edge or another member).
-        deadline = healed + 150
-        while time.monotonic() < deadline:
-            if sessions_of(1) > 0 and sessions_of(2) > 0:
-                break
-            time.sleep(1)
-        else:
-            raise SystemExit("the isolated endpoint never re-connected through recovery")
+    links = {node: http("GET", node, "/status")["links"] for node in (peer, 2)}
+    if not all(links.values()):
+        # Recovery only needs one route, not necessarily the original peer.
+        wait(lambda node: bool(http("GET", node, "/status")["links"]),
+             "isolated endpoint reconnected without operator action", [peer, 2], deadline_s=150)
         report["disconnect_self_heal_seconds"] = time.monotonic() - healed
-        print(f"[heal] isolated endpoint re-connected by recovery in "
-              f"{report['disconnect_self_heal_seconds']:.0f}s")
     else:
-        # Both sides kept other routes: the any-one-route contract leaves
-        # the dropped edge down and the cluster routes around it; assert
-        # exactly that.
+        # Other paths suffice; degree maintenance may also add a new edge.
         report["disconnect_self_heal_seconds"] = None
-        print(f"[heal] both endpoints stayed connected (sessions "
-              f"{sessions_of(1)}/{sessions_of(2)}); the dropped edge is not re-dialed")
-    # And the whole cluster still converges after the edge dance.
+        print(f"[heal] both endpoints have routes (sessions {len(links[peer])}/{len(links[2])})")
+    for node in (peer, 2):
+        wait_member_status(ids[node], "active", list(range(1, N + 1)))
     digest = write_resource(2, "demo.org/resources/post-heal-check", "converged")
     converge(list(range(1, N + 1)), "demo.org/resources/post-heal-check", digest)
-    print("[heal] post-disconnect write converged on all 9 nodes")
+    print("[heal] post-cut write converged on all 9 nodes")
 
     print("\n=== lifecycle report ===")
     print(json.dumps(report, indent=2))
