@@ -2,8 +2,7 @@ use super::{super::supervisor::Supervisor, connected_peers};
 use crate::{
   MemberPage, MemberView, NodeId, PageCursor, PageSpec, Result,
   membership::{
-    descriptor_namespace, member_connectivity, member_status, member_view, page::decode_stored_row,
-    store as membership_store,
+    descriptor_namespace, observed_member, page::decode_stored_row, store as membership_store,
   },
   paging::{finish_page, scan_paged},
 };
@@ -39,11 +38,7 @@ impl Supervisor {
       return Ok(None);
     };
     let departed = self.departed_exclusions(snapshot.as_ref()).await?;
-    let status = member_status(departed.contains(&node));
-    let connectivity = member_connectivity(connected);
-    Ok(Some(
-      member_view(&descriptor, connectivity)?.with_status(status),
-    ))
+    observed_member(&descriptor, connected, departed.contains(&node)).map(Some)
   }
   /// Pages the signed descriptors, annotating connectivity from the
   /// session table.
@@ -65,9 +60,13 @@ impl Supervisor {
       page.limit(),
       |_key, bytes| {
         let descriptor = decode_stored_row(bytes)?;
-        let status = member_status(departed.contains(descriptor.node()));
-        let connectivity = member_connectivity(connected.contains(descriptor.node()));
-        member_view(&descriptor, connectivity).map(|view| Some(view.with_status(status)))
+        let node = descriptor.node();
+        observed_member(
+          &descriptor,
+          connected.contains(node),
+          departed.contains(node),
+        )
+        .map(Some)
       },
     )
     .await?;
@@ -82,55 +81,45 @@ mod connectivity_tests {
   use crate::{
     ConnectivityStatus, PageSpec,
     runtime::supervisor::test_support::{
-      install_member, member_id, reference_and_config, supervisor_over,
+      insert_live_session, install_member, member_id, reference_and_config, supervisor_over,
     },
   };
 
-  /// A session entry whose reader loop ended (`alive == false`, entry not
-  /// yet removed) is not a connected peer: the exact member lookup and
-  /// the member page report the same `Reachable` connectivity for it.
   #[tokio::test]
-  async fn a_dead_session_entry_is_not_reported_connected() {
+  async fn member_connectivity_uses_live_sessions_then_descriptor_endpoints() {
+    use crate::session::stream::{DialClass, retire};
+
     let (reference, config) = reference_and_config();
     let (supervisor, entropy, sessions) = supervisor_over(
       Arc::clone(&reference) as Arc<dyn crate::provider::StorageFactory>,
       config,
     )
     .await;
-    let peer = member_id(7);
-    install_member(&supervisor, &reference, 7, &[9_443]).await;
-
-    // The session's reader loop ended: the entry stays in the table until
-    // its teardown removes it, but it no longer serves the connection.
-    let entry = crate::session::stream::SessionEntry::synthetic_entry(
-      entropy.as_ref(),
-      crate::Endpoint::parse("wss://127.0.0.1:9").expect("test endpoint"),
-      crate::session::stream::DialClass::Caller,
-    )
-    .expect("synthetic session entry");
-    crate::session::stream::retire(&entry);
-    assert!(!entry.alive(), "the fixture entry must be dead");
-    sessions
-      .lock()
-      .expect("session table")
-      .insert(peer.clone(), entry);
-
-    let view = supervisor
-      .member(peer.clone())
-      .await
-      .expect("member lookup")
-      .expect("the installed member has a descriptor");
-    assert_eq!(view.connectivity(), ConnectivityStatus::Reachable);
-
-    let page = supervisor
-      .page_members(PageSpec::first(8).expect("page spec"))
-      .await
-      .expect("member page");
-    let paged = page
-      .items()
-      .iter()
-      .find(|view| view.node_id() == &peer)
-      .expect("the installed member is on the page");
-    assert_eq!(paged.connectivity(), ConnectivityStatus::Reachable);
+    for (seed, ports, disconnected) in [
+      (7, &[9_443][..], ConnectivityStatus::Reachable),
+      (8, &[][..], ConnectivityStatus::Unknown),
+    ] {
+      let peer = member_id(seed);
+      install_member(&supervisor, &reference, seed, ports).await;
+      insert_live_session(&sessions, peer.clone(), entropy.as_ref(), DialClass::Caller);
+      for expected in [ConnectivityStatus::Connected, disconnected] {
+        let view = supervisor.member(peer.clone()).await.unwrap().unwrap();
+        let page = supervisor
+          .page_members(PageSpec::first(8).unwrap())
+          .await
+          .unwrap();
+        let paged = page
+          .items()
+          .iter()
+          .find(|view| view.node_id() == &peer)
+          .unwrap();
+        assert_eq!(paged, &view);
+        assert_eq!(view.connectivity(), expected);
+        // A retired entry can remain in the table until teardown.
+        if expected == ConnectivityStatus::Connected {
+          retire(&sessions.lock().unwrap()[&peer]);
+        }
+      }
+    }
   }
 }

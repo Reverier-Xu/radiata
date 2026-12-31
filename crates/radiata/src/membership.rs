@@ -41,7 +41,8 @@ crate::task::declare_core_tasks! {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ConnectivityStatus {
-  /// No observation yet.
+  /// No live session or candidate endpoint observed, or connectivity not
+  /// evaluated (descriptor-only load-balancing candidates).
   Unknown,
   /// Has candidate endpoints but no authenticated session.
   Reachable,
@@ -596,24 +597,24 @@ pub(crate) fn apply_metadata_patch(
   )
 }
 
-pub(crate) fn member_status(left: bool) -> MemberStatus {
-  if left {
+/// Membership reads and patch results project departure independently of
+/// the live session and the descriptor's candidate endpoints.
+pub(crate) fn observed_member(
+  descriptor: &NodeDescriptor, connected: bool, left: bool,
+) -> Result<MemberView> {
+  let connectivity = if connected {
+    ConnectivityStatus::Connected
+  } else if descriptor.endpoints().is_empty() {
+    ConnectivityStatus::Unknown
+  } else {
+    ConnectivityStatus::Reachable
+  };
+  let status = if left {
     MemberStatus::Left
   } else {
     MemberStatus::Active
-  }
-}
-
-/// The single session-table -> connectivity rule for member views: an
-/// authenticated session is `Connected`, and every other observed
-/// member is at least `Reachable`. The exact lookup and the paged
-/// population read both flow through here so the decision cannot drift.
-pub(crate) fn member_connectivity(connected: bool) -> ConnectivityStatus {
-  if connected {
-    ConnectivityStatus::Connected
-  } else {
-    ConnectivityStatus::Reachable
-  }
+  };
+  Ok(member_view(descriptor, connectivity)?.with_status(status))
 }
 
 /// The single descriptor -> public member view mapper: annotates the
@@ -773,10 +774,18 @@ pub(crate) mod store {
   pub(crate) async fn store_descriptor(
     store: &MetadataStore, entropy: &dyn Entropy, descriptor: &NodeDescriptor,
   ) -> Result<()> {
-    use crate::identity::lifecycle::{CommitWithReconcile, commit_with_reconcile};
     let permit = store.write_permit().await?;
-    let namespace = super::descriptor_namespace()?;
     let snapshot = store.snapshot().await?;
+    store_descriptor_under(&permit, store, entropy, snapshot, descriptor).await
+  }
+
+  /// A patch projects its result from the same writer snapshot used for CAS.
+  pub(crate) async fn store_descriptor_under(
+    permit: &crate::storage::WriterPermit<'_>, store: &MetadataStore, entropy: &dyn Entropy,
+    snapshot: Box<dyn StoreSnapshot>, descriptor: &NodeDescriptor,
+  ) -> Result<()> {
+    use crate::identity::lifecycle::{CommitWithReconcile, commit_with_reconcile};
+    let namespace = super::descriptor_namespace()?;
     let binding = descriptor_binding(snapshot.as_ref(), descriptor.node()).await?;
     let put = descriptor_put(snapshot.as_ref(), &namespace, descriptor, binding.as_ref())
       .await?
@@ -789,7 +798,7 @@ pub(crate) mod store {
     drop(snapshot);
     // Settle uncertainty once while this writer still owns the member
     // notification. A matching row alone cannot confirm the publication.
-    match commit_with_reconcile(&permit, store, transaction.indexed(namespace)).await? {
+    match commit_with_reconcile(permit, store, transaction.indexed(namespace)).await? {
       CommitWithReconcile::Committed => Ok(()),
       CommitWithReconcile::Aborted => Err(Error::conflict("node descriptor revision")),
     }

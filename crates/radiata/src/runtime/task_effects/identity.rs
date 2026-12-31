@@ -10,26 +10,27 @@ use super::{
   EffectPlanes, OperationDeps, track_connection_task,
 };
 use crate::{
-  ConnectivityStatus, DeclareInterruptedTransactionUncommitted, Endpoint, Error, ErrorKind,
-  IdentityReplaced, IssuedMergeCredential, LeaveOutcome, ListenerId, MemberChanged, MemberView,
-  MergeView, NodeId, NodeMetadataPatch, ReplaceIdentityAndDeleteOldCoreMetadata, Result, Task,
-  TaskKind, TransactionId,
+  DeclareInterruptedTransactionUncommitted, Endpoint, Error, ErrorKind, IdentityReplaced,
+  IssuedMergeCredential, LeaveOutcome, ListenerId, MemberView, MergeView, NodeId,
+  NodeMetadataPatch, ReplaceIdentityAndDeleteOldCoreMetadata, Result, Task, TaskKind,
+  TransactionId,
   audit::{DialInitiator, dial_settled, dial_started},
   extension_registry::ExtensionRegistry,
   identity::{
     cleanup::{encode_checkpoint, issue_checked_checkpoint},
     credential::MergeCredential,
     leave::{
-      encode_leave, journal_leave, persist_leave_record_under, run_leave, sign_removal_record,
+      encode_leave, is_left_in, journal_leave, persist_leave_record_under, run_leave,
+      sign_removal_record,
     },
     merge::encode_join,
     trust::store::trusted_bindings_in,
   },
   membership::{
-    apply_metadata_patch, descriptor_namespace, encode_member, member_view,
+    apply_metadata_patch, descriptor_namespace, encode_member, observed_member,
     page::decode_stored_row,
     store as membership_store,
-    sync::{PublishedEndpoints, announce_leave},
+    sync::{PublishedEndpoints, announce_leave, member_changed},
     tombstone::leave_installed,
   },
   protocol::credential::CredentialSecret,
@@ -94,11 +95,7 @@ async fn reconcile_join(
     let secret = CredentialSecret::from_credential(&credential);
     let (session, view, readmitted) = planes.driver.merge(&mut connection, &hint, secret).await?;
     if readmitted {
-      crate::membership::sync::member_changed(
-        deps.events(),
-        &planes.member_revision,
-        view.node().clone(),
-      );
+      member_changed(deps.events(), &planes.member_revision, view.node().clone());
     }
     // Keep the merge session open so both sides can stream packets over it.
     // The view returns only after the session table registers the entry, so
@@ -338,19 +335,29 @@ async fn reconcile_patch_metadata(
   let context = Arc::clone(&planes.context);
   let local = context.identity().node().clone();
   let store = context.store();
-  let current = membership_store::read_descriptor(store, &local)
+  let permit = store.write_permit().await?;
+  let snapshot = store.snapshot().await?;
+  let current = membership_store::read_descriptor_in(snapshot.as_ref(), &local)
     .await?
     .ok_or_else(|| Error::not_ready("local descriptor"))?;
   if current.revision() != expected_revision {
     return Err(Error::conflict("node metadata revision"));
   }
   let updated = apply_metadata_patch(&current, patch)?;
-  // A result codec failure must not turn a committed patch into a failed task.
-  let view = member_view(&updated, ConnectivityStatus::Connected)?;
-  let output = encode_member(&view)?;
-  membership_store::store_descriptor(store, planes.entropy.as_ref(), &updated).await?;
-  deps.events().emit(MemberChanged::new(local));
-  planes.member_revision.bump();
+  // The owner has no self-session. Read departure and encode the result
+  // before committing so neither failure can mask a successful patch.
+  let left = is_left_in(snapshot.as_ref(), &local).await?;
+  let output = encode_member(&observed_member(&updated, false, left)?)?;
+  membership_store::store_descriptor_under(
+    &permit,
+    store,
+    planes.entropy.as_ref(),
+    snapshot,
+    &updated,
+  )
+  .await?;
+  drop(permit);
+  member_changed(deps.events(), &planes.member_revision, local);
   Ok(EffectOutcome::new(output))
 }
 
@@ -550,6 +557,89 @@ async fn stop_listener_for_leave(
     Ok(()) => Ok(()),
     Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
     Err(error) => Err(error),
+  }
+}
+
+#[cfg(test)]
+mod patch_tests {
+  use std::sync::Arc;
+
+  use super::{EffectOutcome, reconcile_patch_metadata};
+  use crate::{
+    ConnectivityStatus, Endpoint, EventOptions, EventReceive, MemberChanged, MemberStatus,
+    NodeMetadataPatch, PageSpec,
+    identity::{
+      leave::{persist_leave_record, sign_leave_record},
+      lifecycle::ensure_self_binding,
+    },
+    membership::decode_member,
+    runtime::{
+      supervisor::test_support::{reference_and_config, supervisor_over},
+      task_effects::ensure_self_descriptor,
+    },
+  };
+
+  #[tokio::test]
+  async fn patch_metadata_matches_member_reads_after_each_change() {
+    let (factory, config) = reference_and_config();
+    let (supervisor, entropy, _) = supervisor_over(factory, config).await;
+    let deps = supervisor.dependencies.operations.as_ref().unwrap();
+    let context = &deps.planes().context;
+    let local = context.identity().node();
+    ensure_self_binding(context, entropy.as_ref())
+      .await
+      .unwrap();
+    ensure_self_descriptor(deps).await.unwrap();
+    let mut changes = deps
+      .events()
+      .subscribe::<MemberChanged>(EventOptions::new());
+    let revisions = deps.planes().member_revision.subscribe();
+    let endpoint = Endpoint::parse("wss://127.0.0.1:9443").unwrap();
+    let add = NodeMetadataPatch::new()
+      .add_endpoint(endpoint.clone())
+      .unwrap();
+    let remove = NodeMetadataPatch::new().remove_endpoint(endpoint).unwrap();
+    let mut revision = 1;
+    for status in [MemberStatus::Active, MemberStatus::Left] {
+      if status == MemberStatus::Left {
+        let record = sign_leave_record(context, context.keys()).await.unwrap();
+        persist_leave_record(context.store(), entropy.as_ref(), &record)
+          .await
+          .unwrap();
+      }
+      for (patch, connectivity) in [
+        (&add, ConnectivityStatus::Reachable),
+        (&remove, ConnectivityStatus::Unknown),
+      ] {
+        let before = revisions.current();
+        let EffectOutcome::Done { output, .. } =
+          reconcile_patch_metadata(Arc::clone(deps), revision, patch.clone())
+            .await
+            .unwrap()
+        else {
+          panic!("patch must complete");
+        };
+        let updated = decode_member(output.bytes()).unwrap();
+        assert!(
+          matches!(changes.try_recv().unwrap(), EventReceive::Item(change) if change.node_id() == local)
+        );
+        assert_eq!(revisions.current(), before + 1);
+        assert_eq!(updated.status(), status);
+        assert_eq!(updated.connectivity(), connectivity);
+        revision += 1;
+        assert_eq!(updated.owner_revision(), revision);
+        assert_eq!(
+          supervisor.member(local.clone()).await.unwrap().as_ref(),
+          Some(&updated)
+        );
+        let page = supervisor
+          .page_members(PageSpec::first(8).unwrap())
+          .await
+          .unwrap();
+        assert_eq!(page.items(), &[updated]);
+      }
+    }
+    assert!(matches!(changes.try_recv().unwrap(), EventReceive::Empty));
   }
 }
 
