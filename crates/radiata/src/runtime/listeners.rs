@@ -1,22 +1,30 @@
 //! The listener plane: binding advertised endpoints, the bounded-backoff
-//! accept loop's backoff constants, and the shared teardown used by the
+//! accept and upgrade loop, and the shared teardown used by the
 //! stop-listener effect and the leave teardown. The listen effect itself
 //! lives in [`super::task_effects`] (`reconcile_listen`); both mutate the
 //! one shared listener registry.
 
 use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration};
 
-use futures_util::FutureExt;
+use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use minicbor::{Decode, Encode};
+use tokio::{
+  sync::{oneshot, watch},
+  time::{Instant, Timeout, sleep_until, timeout},
+};
 
 use super::supervisor::ListenerRegistry;
 use crate::{
-  Endpoint, Error, PageCursor, Result, TaskOutput,
+  Endpoint, Error, PageCursor, ProviderErrorContext, ProviderErrorKind, Result, TaskOutput,
   api::BoxFuture,
   identity::id::{Id, IdFamily, IdGenerator, Sealed},
   membership::sync::PublishedEndpoints,
   task::output::{decode, decode_field, encode},
-  transport::registry::TransportListener,
+  transport::{
+    connection::Connection,
+    framing::MergeHint,
+    registry::{PendingUpgrade, TransportListener},
+  },
   view::page_view,
 };
 
@@ -84,6 +92,10 @@ struct ListenerViewWire {
   endpoint: String,
 }
 
+/// Once full, leave further connections with the transport until an
+/// upgrade finishes. These futures live only in the listener task.
+const MAX_PENDING_UPGRADES: usize = 16;
+
 /// The accept-loop backoff: every consecutive failed upgrade delays the
 /// next accept by one step, capped at `ACCEPT_BACKOFF_MAX_STEPS` steps,
 /// so a persistently broken accept cannot spin hot; one success clears
@@ -98,6 +110,82 @@ pub(super) const ACCEPT_BACKOFF_MAX_STEPS: u32 = 5;
 pub(super) fn accept_backoff(failures: u32) -> Duration {
   let steps = failures.saturating_sub(1).min(ACCEPT_BACKOFF_MAX_STEPS);
   ACCEPT_BACKOFF_STEP.saturating_mul(steps)
+}
+
+async fn accept_loop(
+  listener: Arc<dyn TransportListener>, hint: impl Fn() -> Option<MergeHint> + Send + Sync,
+  upgrade_deadline: Duration, mut stop: oneshot::Receiver<()>, shutdown: watch::Receiver<()>,
+  mut handoff: impl FnMut(Connection),
+) {
+  tracing::debug!("accept loop started");
+  let mut failures = 0_u32;
+  let mut upgrades = FuturesUnordered::<Timeout<PendingUpgrade<'_>>>::new();
+  let mut resume_at = None;
+  let mut stopping = false;
+  // Keep the same raw accept across upgrade completions: a provider's
+  // accept need not be cancellation safe or support concurrent calls.
+  let mut incoming = listener.accept_pending(&hint);
+  loop {
+    let accepted = tokio::select! {
+      biased;
+      _ = &mut stop, if !stopping => {
+        stopping = true;
+        resume_at = None;
+        upgrades.clear();
+        continue;
+      }
+      Some(result) = upgrades.next(), if !upgrades.is_empty() => match result {
+        Ok(result) => result.map(Some),
+        Err(_) => {
+          tracing::debug!(deadline = ?upgrade_deadline, "transport upgrade deadline elapsed");
+          Err(Error::provider(ProviderErrorKind::Io, ProviderErrorContext::TransportAccept))
+        }
+      },
+      // Only raw accept backs off. Already accepted streams keep progressing.
+      result = async {
+        if let Some(deadline) = resume_at {
+          sleep_until(deadline).await;
+        }
+        (&mut incoming).await
+      }, if upgrades.len() < MAX_PENDING_UPGRADES => {
+        resume_at = None;
+        incoming = listener.accept_pending(&hint);
+        match result {
+          Ok(_) if stopping => Ok(None),
+          Ok(upgrade) => {
+            upgrades.push(timeout(upgrade_deadline, upgrade));
+            continue;
+          }
+          Err(error) => Err(error),
+        }
+      }
+    };
+    match accepted {
+      Ok(connection) => {
+        failures = 0;
+        if let Some(connection) = connection.filter(|_| !shutdown.has_changed().unwrap_or(true)) {
+          resume_at = None;
+          handoff(connection);
+        } else {
+          // Leave or stop may still need an accept to acknowledge close.
+          // Don't spin on a provider that always has a stream ready.
+          resume_at = Some(Instant::now() + ACCEPT_BACKOFF_STEP);
+        }
+      }
+      Err(error) => {
+        // Raw accept and upgrade failures share the original backoff.
+        failures = failures.saturating_add(1);
+        let delay = accept_backoff(failures);
+        tracing::debug!(
+          kind = ?error.kind(),
+          consecutive = failures,
+          delay_ms = delay.as_millis(),
+          "accept failed; backing off"
+        );
+        resume_at = (!delay.is_zero()).then(|| Instant::now() + delay);
+      }
+    }
+  }
 }
 
 struct BoundListener {
@@ -121,12 +209,26 @@ pub(crate) struct ListenerTask {
 
 impl ListenerTask {
   pub(super) fn spawn(
-    listener: Arc<dyn TransportListener>, accept: impl Future<Output = ()> + Send + 'static,
+    listener: Arc<dyn TransportListener>,
+    hint: impl Fn() -> Option<MergeHint> + Send + Sync + 'static, upgrade_deadline: Duration,
+    shutdown: watch::Receiver<()>, handoff: impl FnMut(Connection) + Send + 'static,
   ) -> Self {
-    let accept = tokio::spawn(accept);
+    let (stop, stopping) = oneshot::channel();
+    let accept = tokio::spawn(accept_loop(
+      Arc::clone(&listener),
+      hint,
+      upgrade_deadline,
+      stopping,
+      shutdown,
+      handoff,
+    ));
     Self {
       bound: tokio::sync::Mutex::new(Some(BoundListener {
-        close: Some(Box::pin(async move { listener.close().await })),
+        close: Some(Box::pin(async move {
+          // Even a full upgrade queue must allow accept to acknowledge close.
+          let _ = stop.send(());
+          listener.close().await
+        })),
         close_error: None,
         accept,
       })),
@@ -201,25 +303,36 @@ mod stop_listener_tests {
     collections::BTreeMap,
     sync::{
       Arc, Mutex,
-      atomic::{AtomicBool, Ordering},
+      atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
   };
 
   use tokio::sync::Notify;
 
-  use super::{ListenerTask, stop_listener};
+  use super::{ACCEPT_BACKOFF_STEP, ListenerTask, MAX_PENDING_UPGRADES, stop_listener};
   use crate::{
     Endpoint, Error, ErrorKind, ProviderErrorContext, ProviderErrorKind, Result,
     api::BoxFuture,
     runtime::{ListenerId, supervisor::ListenerRegistry},
-    transport::{connection::Connection, framing::MergeHint, registry::TransportListener},
+    session::connection_frame_rules,
+    transport::{
+      TransportAdmission,
+      connection::{CHANNEL_BINDING_LEN, Connection},
+      framing::MergeHint,
+      registry::{PendingUpgrade, TransportListener},
+    },
   };
 
   #[derive(Debug, Default)]
   struct ConfirmingListener {
     panic_on_close: bool,
     close_error: Option<ProviderErrorKind>,
+    stalled_upgrades: usize,
+    accepts: AtomicUsize,
+    full: Notify,
+    succeed_first: Notify,
+    fail_rest: Notify,
     requested: Notify,
     confirmed: Notify,
     consumed: Notify,
@@ -232,10 +345,37 @@ mod stop_listener_tests {
       Endpoint::parse("tcp://127.0.0.1:1234").unwrap()
     }
 
-    fn accept<'a>(
+    fn accept_pending<'a>(
       &'a self, _hint: &'a (dyn Fn() -> Option<MergeHint> + Send + Sync),
-    ) -> BoxFuture<'a, Result<Connection>> {
+    ) -> BoxFuture<'a, Result<PendingUpgrade<'a>>> {
       Box::pin(async move {
+        let index = self.accepts.fetch_add(1, Ordering::Relaxed);
+        if index < self.stalled_upgrades {
+          let upgrade: PendingUpgrade<'_> = Box::pin(async move {
+            if index + 1 == self.stalled_upgrades {
+              self.full.notify_one();
+            }
+            if index != 0 {
+              self.fail_rest.notified().await;
+              return Err(Error::provider(
+                ProviderErrorKind::Io,
+                ProviderErrorContext::TransportAccept,
+              ));
+            }
+            self.succeed_first.notified().await;
+            Connection::accept_raw(
+              Box::new(tokio::io::empty()),
+              Box::new(tokio::io::sink()),
+              [0; CHANNEL_BINDING_LEN],
+              connection_frame_rules()?,
+              None,
+              TransportAdmission::Addressless,
+              None,
+            )
+            .await
+          });
+          return Ok(upgrade);
+        }
         self.requested.notified().await;
         self.confirmed.notify_one();
         // A single pending accept can acknowledge close only once.
@@ -259,11 +399,111 @@ mod stop_listener_tests {
     }
   }
 
-  fn confirming_listener(provider: &Arc<ConfirmingListener>) -> ListenerTask {
-    let accept = Arc::clone(provider);
-    ListenerTask::spawn(provider.clone(), async move {
-      let _ = accept.accept(&|| None).await;
+  const UPGRADE_DEADLINE: Duration = Duration::from_secs(3);
+
+  fn stalled_listener() -> Arc<ConfirmingListener> {
+    Arc::new(ConfirmingListener {
+      stalled_upgrades: MAX_PENDING_UPGRADES,
+      ..Default::default()
     })
+  }
+
+  fn confirming_listener(provider: &Arc<ConfirmingListener>) -> ListenerTask {
+    ListenerTask::spawn(
+      provider.clone(),
+      || None,
+      UPGRADE_DEADLINE,
+      tokio::sync::watch::channel(()).1,
+      |_| panic!("no completed upgrades"),
+    )
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn full_upgrade_queue_resumes_accept_after_upgrade_deadline() {
+    let provider = stalled_listener();
+    let task = confirming_listener(&provider);
+    provider.full.notified().await;
+    provider.requested.notify_one();
+    tokio::time::sleep(UPGRADE_DEADLINE - ACCEPT_BACKOFF_STEP).await;
+    assert_eq!(
+      provider.accepts.load(Ordering::Relaxed),
+      MAX_PENDING_UPGRADES
+    );
+    tokio::time::timeout(Duration::from_secs(1), provider.confirmed.notified())
+      .await
+      .expect("expired upgrades must free capacity without stopping the listener");
+    // The resumed raw accept itself must not time out and restart.
+    tokio::time::sleep(UPGRADE_DEADLINE * 2).await;
+    assert_eq!(
+      provider.accepts.load(Ordering::Relaxed),
+      MAX_PENDING_UPGRADES + 1
+    );
+    task.release(false).await.unwrap().unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn accept_backoff_does_not_delay_an_in_flight_upgrade() {
+    let provider = stalled_listener();
+    let (_shutdown, shutdown) = tokio::sync::watch::channel(());
+    let handed_off = Arc::new(Notify::new());
+    let done = Arc::clone(&handed_off);
+    let task = ListenerTask::spawn(
+      provider.clone(),
+      || None,
+      UPGRADE_DEADLINE,
+      shutdown,
+      move |_| done.notify_one(),
+    );
+    provider.full.notified().await;
+    provider.fail_rest.notify_waiters();
+    tokio::time::sleep(ACCEPT_BACKOFF_STEP / 4).await;
+    assert_eq!(
+      provider.accepts.load(Ordering::Relaxed),
+      MAX_PENDING_UPGRADES
+    );
+    provider.succeed_first.notify_one();
+    tokio::time::timeout(ACCEPT_BACKOFF_STEP / 2, handed_off.notified())
+      .await
+      .expect("an accepted upgrade must finish during raw accept backoff");
+    task.release(false).await.unwrap().unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn accept_backoff_does_not_delay_stop() {
+    let provider = stalled_listener();
+    let task = confirming_listener(&provider);
+    provider.full.notified().await;
+    provider.fail_rest.notify_waiters();
+    tokio::time::sleep(ACCEPT_BACKOFF_STEP / 4).await;
+    provider.finish.notify_one();
+    tokio::time::timeout(ACCEPT_BACKOFF_STEP / 2, task.release(true))
+      .await
+      .expect("stop must allow accept to acknowledge close during backoff")
+      .unwrap()
+      .unwrap();
+  }
+
+  #[tokio::test]
+  async fn full_upgrade_queue_pauses_accept_but_still_acknowledges_stop() {
+    let provider = stalled_listener();
+    let task = confirming_listener(&provider);
+    tokio::time::timeout(Duration::from_secs(2), async {
+      provider.full.notified().await;
+      assert_eq!(
+        provider.accepts.load(Ordering::Relaxed),
+        MAX_PENDING_UPGRADES
+      );
+      provider.finish.notify_one();
+      task.release(true).await.unwrap().unwrap();
+    })
+    .await
+    .expect("stop must resume accept for the provider's close confirmation");
+    assert_eq!(
+      provider.accepts.load(Ordering::Relaxed),
+      MAX_PENDING_UPGRADES + 1
+    );
+    assert!(provider.completed.load(Ordering::Relaxed));
+    assert_eq!(Arc::strong_count(&provider), 1);
   }
 
   #[tokio::test]

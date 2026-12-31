@@ -139,6 +139,77 @@ async fn silent_peer() -> (Endpoint, tokio::net::TcpListener) {
   (endpoint, listener)
 }
 
+/// The first client has connected but has not started TLS yet. A second
+/// client must be able to join without the listener evicting the first.
+async fn join_while_first_upgrade_waits(address: &str) {
+  let issuer = start(5).await;
+  let member = start(6).await;
+  let listener = issuer
+    .listeners()
+    .create(Endpoint::parse(address).unwrap())
+    .await
+    .unwrap()
+    .wait()
+    .await
+    .unwrap();
+  let endpoint = listener.endpoint();
+  let (_, bound) = endpoint.as_str().split_once("://").unwrap();
+  let first = tokio::net::TcpStream::connect(bound).await.unwrap();
+  let mut byte = [0];
+  let join = async {
+    let credential = issuer
+      .credentials()
+      .rotate()
+      .await
+      .unwrap()
+      .wait()
+      .await
+      .unwrap()
+      .into_credential();
+    member
+      .join(endpoint.clone(), credential)
+      .await
+      .unwrap()
+      .wait()
+      .await
+      .unwrap();
+  };
+  tokio::select! {
+    biased;
+    result = first.peek(&mut byte) => panic!("first client must still be waiting: {result:?}"),
+    joined = tokio::time::timeout(DIAL_DEADLINE, join) => {
+      joined.expect("second client must join while the first upgrade is pending");
+    }
+  }
+
+  // Stop owns the unfinished upgrade, not the established session.
+  tokio::time::timeout(DRIVE_BOX, async {
+    issuer
+      .listeners()
+      .delete(listener.id().clone())
+      .await
+      .unwrap()
+      .wait()
+      .await
+      .unwrap();
+    assert_eq!(first.peek(&mut byte).await.unwrap(), 0);
+  })
+  .await
+  .expect("stop must close the first client without waiting for TLS");
+  member.shutdown().await.unwrap();
+  issuer.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tls_join_while_first_upgrade_waits() {
+  join_while_first_upgrade_waits("tls://127.0.0.1:0").await;
+}
+
+#[tokio::test]
+async fn wss_join_while_first_upgrade_waits() {
+  join_while_first_upgrade_waits("wss://127.0.0.1:0").await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reads_and_packets_flow_while_a_join_is_wedged_on_a_silent_peer() {
   common::init_tracing();

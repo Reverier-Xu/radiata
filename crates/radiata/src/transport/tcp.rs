@@ -23,7 +23,7 @@ use super::{
   connection::{Connection, FrameRules, plaintext_channel_binding},
   endpoint::{Endpoint, TransportScheme},
   framing::MergeHint,
-  registry::{Transport, TransportAdmission, TransportListener},
+  registry::{PendingUpgrade, Transport, TransportAdmission, TransportListener},
   tcp_io::{self, TcpListenerBase},
 };
 use crate::{ProviderErrorContext, Result, api::BoxFuture, protocol::wire::connection_frame_rules};
@@ -102,28 +102,28 @@ impl TransportListener for PlainListener {
     self.base.local_endpoint()
   }
 
-  fn accept<'a>(
+  fn accept_pending<'a>(
     &'a self, hint: &'a (dyn Fn() -> Option<MergeHint> + Send + Sync),
-  ) -> BoxFuture<'a, Result<Connection>> {
-    let rules = self.rules;
+  ) -> BoxFuture<'a, Result<PendingUpgrade<'a>>> {
     Box::pin(async move {
       let tcp = self.base.accept_tcp().await?;
-      let peer_addr = tcp.peer_addr().ok();
-      // The plaintext class serves no TLS material: the member-mode
-      // reconnects over `tcp://` rely on the handshake proofs alone.
-      let hint = hint();
-      let channel_binding = plaintext_channel_binding()?;
-      let (read, write) = tokio::io::split(tcp);
-      Connection::accept_raw(
-        Box::new(read),
-        Box::new(write),
-        channel_binding,
-        rules,
-        peer_addr,
-        self.admission,
-        hint.as_ref(),
-      )
-      .await
+      let upgrade: PendingUpgrade<'_> = Box::pin(async move {
+        let peer_addr = tcp.peer_addr().ok();
+        let hint = hint();
+        let channel_binding = plaintext_channel_binding()?;
+        let (read, write) = tokio::io::split(tcp);
+        Connection::accept_raw(
+          Box::new(read),
+          Box::new(write),
+          channel_binding,
+          self.rules,
+          peer_addr,
+          self.admission,
+          hint.as_ref(),
+        )
+        .await
+      });
+      Ok(upgrade)
     })
   }
 

@@ -437,13 +437,15 @@ impl NodeConfig {
     Ok(self)
   }
 
-  /// Sets the outbound dial deadline. Member dials first resolve the
-  /// peer's binding from local storage, then open the transport (TCP
-  /// dial, TLS handshake, and WebSocket upgrade). Allow time for both
-  /// steps. Join dials need no prior binding. The dialed peer never
-  /// observes this deadline, so per-device tuning is safe. Distinct from
-  /// the authentication deadline, which starts only after the connect
-  /// returns.
+  /// Sets the local deadline for outbound dials and inbound transport
+  /// upgrades. Member dials first resolve the peer's binding from local
+  /// storage, then open the transport. Allow time for both steps. Join
+  /// dials need no prior binding.
+  ///
+  /// Each inbound stream gets the same budget starting at acceptance,
+  /// not while waiting for a connection. Transport establishment includes
+  /// the TLS handshake, WebSocket upgrade and hint exchange as applicable.
+  /// Authentication starts afterward with its own deadline.
   pub fn with_dial_deadline(mut self, value: Duration) -> Result<Self> {
     value.zero_checked("dial deadline")?;
     self.dial_deadline = value;

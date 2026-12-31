@@ -22,7 +22,7 @@ use super::{
   connection::{Connection, FrameRules},
   endpoint::{Endpoint, TransportScheme},
   framing::MergeHint,
-  registry::{Transport, TransportAdmission, TransportListener},
+  registry::{PendingUpgrade, Transport, TransportAdmission, TransportListener},
   tcp_io::{self, TcpListenerBase},
   tls_config,
 };
@@ -105,15 +105,18 @@ impl TransportListener for WssListener {
     self.base.local_endpoint()
   }
 
-  fn accept<'a>(
+  fn accept_pending<'a>(
     &'a self, hint: &'a (dyn Fn() -> Option<MergeHint> + Send + Sync),
-  ) -> BoxFuture<'a, Result<Connection>> {
+  ) -> BoxFuture<'a, Result<PendingUpgrade<'a>>> {
     let config = Arc::clone(&self.config);
     let rules = self.rules;
     let admission = self.admission;
     Box::pin(async move {
       let tcp = self.base.accept_tcp().await?;
-      Connection::accept_tls_ws(tcp, config, rules, admission, hint).await
+      let upgrade: PendingUpgrade<'_> = Box::pin(Connection::accept_tls_ws(
+        tcp, config, rules, admission, hint,
+      ));
+      Ok(upgrade)
     })
   }
 

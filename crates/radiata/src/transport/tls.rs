@@ -20,7 +20,7 @@ use super::{
   connection::{Connection, FrameRules, accept_tls_raw, connect_tls_raw},
   endpoint::{Endpoint, TransportScheme},
   framing::MergeHint,
-  registry::{Transport, TransportAdmission, TransportListener},
+  registry::{PendingUpgrade, Transport, TransportAdmission, TransportListener},
   tcp_io::{self, TcpListenerBase},
   tls_config,
 };
@@ -105,27 +105,30 @@ impl TransportListener for TlsListener {
     self.base.local_endpoint()
   }
 
-  fn accept<'a>(
+  fn accept_pending<'a>(
     &'a self, hint: &'a (dyn Fn() -> Option<MergeHint> + Send + Sync),
-  ) -> BoxFuture<'a, Result<Connection>> {
-    let config = Arc::clone(&self.config);
-    let rules = self.rules;
+  ) -> BoxFuture<'a, Result<PendingUpgrade<'a>>> {
     Box::pin(async move {
       let tcp = self.base.accept_tcp().await?;
-      let (tls_stream, peer_addr, channel_binding) = accept_tls_raw(tcp, config).await?;
-      let (read, write) = tokio::io::split(tls_stream);
-      // The issuer can rotate while TLS negotiates. Sample for the first frame.
-      let hint = hint();
-      Connection::accept_raw(
-        Box::new(read),
-        Box::new(write),
-        channel_binding,
-        rules,
-        peer_addr,
-        self.admission,
-        hint.as_ref(),
-      )
-      .await
+      let upgrade: PendingUpgrade<'_> = Box::pin(async move {
+        let (tls_stream, peer_addr, channel_binding) =
+          accept_tls_raw(tcp, Arc::clone(&self.config)).await?;
+        let (read, write) = tokio::io::split(tls_stream);
+        // The issuer can rotate while TLS negotiates. Sample for the first
+        // frame.
+        let hint = hint();
+        Connection::accept_raw(
+          Box::new(read),
+          Box::new(write),
+          channel_binding,
+          self.rules,
+          peer_addr,
+          self.admission,
+          hint.as_ref(),
+        )
+        .await
+      });
+      Ok(upgrade)
     })
   }
 

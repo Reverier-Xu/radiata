@@ -130,31 +130,39 @@ impl AcceptedStream {
   }
 }
 
-/// A framed session stream produced by a registered [`Transport`]. The
-/// boundary is intentionally concrete: one wire format exists and the
-/// session handshake drives this type directly; a second format
-/// generalizes behind this same trait.
+/// Owns one accepted stream until channel establishment and the prelude
+/// finish. Dropping it releases the stream without starting a session.
+pub(crate) type PendingUpgrade<'a> = BoxFuture<'a, Result<Connection>>;
+
+/// A bound listener produced by a registered [`Transport`].
 pub(crate) trait TransportListener: fmt::Debug + Send + Sync + 'static {
   /// The real bound endpoint (port zero resolves to the OS-assigned
   /// port; a transport provider reports its own dialable form).
   fn local_endpoint(&self) -> Endpoint;
 
-  /// Accepts the next inbound session stream, completing the channel
-  /// establishment and prelude upgrade. `hint` is evaluated per accepted
-  /// connection, right before the join hint is published, so the served
-  /// credential generation is always the issuer's current one: a
-  /// rotation that lands while the listener waits for a connection must
-  /// never serve a stale generation to the next joiner.
-  fn accept<'a>(
+  /// Accept one stream at a time. Only the returned upgrades may run
+  /// concurrently. Each samples `hint` just before publishing it, so
+  /// rotation during either the accept or the handshake is visible.
+  fn accept_pending<'a>(
     &'a self, hint: &'a (dyn Fn() -> Option<MergeHint> + Send + Sync),
-  ) -> BoxFuture<'a, Result<Connection>>;
+  ) -> BoxFuture<'a, Result<PendingUpgrade<'a>>>;
 
-  /// Signals shutdown: a pending [`Self::accept`] returns the transport's
-  /// shutdown error promptly. The
+  /// Signals shutdown: a pending [`Self::accept_pending`] returns the
+  /// transport's shutdown error promptly. The
   /// bound address itself is released when the listener is dropped
   /// (callers own that lifetime): signal, drop, then rebind on the same
   /// port works.
   fn close<'a>(&'a self) -> BoxFuture<'a, Result<()>>;
+}
+
+#[cfg(test)]
+impl dyn TransportListener {
+  /// Drive both stages for tests that need a single connected pair.
+  pub(crate) async fn accept(
+    &self, hint: &(dyn Fn() -> Option<MergeHint> + Send + Sync),
+  ) -> Result<Connection> {
+    self.accept_pending(hint).await?.await
+  }
 }
 
 /// An open transport implementation registered under a canonical
@@ -360,30 +368,28 @@ impl TransportListener for ProviderListenerAdapter {
     self.inner.local_endpoint()
   }
 
-  fn accept<'a>(
+  fn accept_pending<'a>(
     &'a self, hint: &'a (dyn Fn() -> Option<MergeHint> + Send + Sync),
-  ) -> BoxFuture<'a, Result<Connection>> {
-    let binding = self.binding;
-    let admission = self.admission;
+  ) -> BoxFuture<'a, Result<PendingUpgrade<'a>>> {
     Box::pin(async move {
       let accepted = self.inner.accept().await?;
-      let (stream, peer_addr) = accepted.into_parts();
-      // Evaluated after the medium accept, exactly like the builtin
-      // listeners. The session handshake's identity proofs carry
-      // authentication over the medium.
-      let hint = hint();
-      let rules = connection_frame_rules()?;
-      let (read, write) = tokio::io::split(stream);
-      Connection::accept_raw(
-        Box::new(read),
-        Box::new(write),
-        binding,
-        rules,
-        peer_addr,
-        admission,
-        hint.as_ref(),
-      )
-      .await
+      let upgrade: PendingUpgrade<'_> = Box::pin(async move {
+        let (stream, peer_addr) = accepted.into_parts();
+        let hint = hint();
+        let rules = connection_frame_rules()?;
+        let (read, write) = tokio::io::split(stream);
+        Connection::accept_raw(
+          Box::new(read),
+          Box::new(write),
+          self.binding,
+          rules,
+          peer_addr,
+          self.admission,
+          hint.as_ref(),
+        )
+        .await
+      });
+      Ok(upgrade)
     })
   }
 

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use super::{
   super::{
-    listeners::{ACCEPT_BACKOFF_STEP, ListenerTask, encode_listen},
+    listeners::{ListenerTask, encode_listen},
     recovery::encode_recovery,
     task_manager::{EffectOutcome, TaskClient, TaskEffect, TaskPayload, TaskSpec},
   },
@@ -13,7 +13,10 @@ use crate::{
   extension_registry::ExtensionRegistry,
   session::stream::{DialClass, DialDirection, run_session},
   task::encode_unit,
-  transport::registry::{Transport, TransportListener},
+  transport::{
+    connection::Connection,
+    registry::{Transport, TransportListener},
+  },
 };
 
 /// Admits one new listener binding. The effect binds the advertised
@@ -58,89 +61,48 @@ async fn reconcile_listen(
   let packet = Arc::clone(&planes.packet);
   let shutdown = planes.shutdown_rx.clone();
   let connection_tasks = Arc::clone(&planes.connection_tasks);
-  let accept_listener = Arc::clone(&listener);
   let attachment = bound.clone();
-  // Keep this future inert until every fallible publication step succeeds.
-  let accept = async move {
-    tracing::debug!("accept loop started");
-    // The hint provider is evaluated per accepted connection (after the
-    // kernel accept, before the upgrade response): a credential rotation
-    // during the blocking wait is reflected in the very next join.
-    let hint_provider_driver = driver.clone();
-    let hint_provider = move || hint_provider_driver.merge_hint().ok().flatten();
-    // Consecutive failed upgrades: drives the bounded accept backoff,
-    // so a persistently failing accept sleeps longer and never spins;
-    // a success clears the count.
-    let mut accept_failures: u32 = 0;
-    loop {
-      let accepted = accept_listener.accept(&hint_provider).await;
-      let mut connection = match accepted {
-        Ok(connection) => {
-          accept_failures = 0;
-          connection
+  let hint_driver = driver.clone();
+  let hint = move || hint_driver.merge_hint().ok().flatten();
+  let handoff = move |mut connection: Connection| {
+    let driver = driver.clone();
+    let packet = packet.clone();
+    let sessions = sessions.clone();
+    let shutdown = shutdown.clone();
+    let attachment = attachment.clone();
+    let task = async move {
+      // Shutdown may have raced the handoff before this first poll.
+      if shutdown.has_changed().unwrap_or(true) {
+        return;
+      }
+      match driver.respond(&mut connection).await {
+        Ok(session) => {
+          // Keep the authenticated session open: it serves packet
+          // streams until the connection closes.
+          run_session(
+            connection,
+            session,
+            packet,
+            sessions,
+            shutdown,
+            DialDirection::Incoming,
+            attachment.clone(),
+            None,
+            // An accepted inbound session is the peer's caller dial: the
+            // node's own topology, never reclaimed by pruning.
+            DialClass::Caller,
+          )
+          .await;
         }
         Err(error) => {
-          // A failed TLS/prelude upgrade must not kill the listener;
-          // consecutive failures back off on a bounded growing delay.
-          accept_failures = accept_failures.saturating_add(1);
-          let delay = super::super::listeners::accept_backoff(accept_failures);
-          tracing::debug!(
-            kind = ?error.kind(),
-            consecutive = accept_failures,
-            delay_ms = delay.as_millis(),
-            "accept failed; backing off"
-          );
-          tokio::time::sleep(delay).await;
-          continue;
+          // A typed rejection must reach the dialer before the socket
+          // disappears: close gracefully so the failure frame drains.
+          let _ = connection.close().await;
+          tracing::warn!(kind = ?error.kind(), context = %error, "session establishment failed");
         }
-      };
-      if shutdown.has_changed().unwrap_or(true) {
-        // Leave may still need a pending accept to acknowledge close.
-        // Keep accepting without handing off sessions or spinning on a
-        // provider that always has another connection ready.
-        drop(connection);
-        tokio::time::sleep(ACCEPT_BACKOFF_STEP).await;
-        continue;
       }
-      let driver = driver.clone();
-      let packet = packet.clone();
-      let sessions = sessions.clone();
-      let shutdown = shutdown.clone();
-      let attachment = attachment.clone();
-      let task = async move {
-        // Shutdown may have raced the handoff before this first poll.
-        if shutdown.has_changed().unwrap_or(true) {
-          return;
-        }
-        match driver.respond(&mut connection).await {
-          Ok(session) => {
-            // Keep the authenticated session open: it serves packet
-            // streams until the connection closes.
-            run_session(
-              connection,
-              session,
-              packet,
-              sessions,
-              shutdown,
-              DialDirection::Incoming,
-              attachment.clone(),
-              None,
-              // An accepted inbound session is the peer's caller dial: the
-              // node's own topology, never reclaimed by pruning.
-              DialClass::Caller,
-            )
-            .await;
-          }
-          Err(error) => {
-            // A typed rejection must reach the dialer before the socket
-            // disappears: close gracefully so the failure frame drains.
-            let _ = connection.close().await;
-            tracing::warn!(kind = ?error.kind(), context = %error, "session establishment failed");
-          }
-        }
-      };
-      track_connection_task(&connection_tasks, Box::pin(task));
-    }
+    };
+    track_connection_task(&connection_tasks, Box::pin(task));
   };
   let id = ListenerId::generate(planes.entropy.as_ref())?;
   // Publish the caller's advertised endpoint, not the bound socket
@@ -184,7 +146,14 @@ async fn reconcile_listen(
       return Err(Error::conflict("listener id"));
     };
     planes.published_endpoints.add(&published)?;
-    slot.insert((published, Arc::new(ListenerTask::spawn(listener, accept))));
+    let task = ListenerTask::spawn(
+      listener,
+      hint,
+      planes.config.dial_deadline(),
+      planes.shutdown_rx.clone(),
+      handoff,
+    );
+    slot.insert((published, Arc::new(task)));
   }
   publish_listener_change(&deps).await;
   Ok(EffectOutcome::new(output))
