@@ -729,23 +729,21 @@ impl TaskTable {
   /// Pages the task views in admission ordinal order (newest last),
   /// keyset-paginated on the ordinal like every other view.
   pub(crate) fn page_views(&self, page: PageSpec) -> Result<TaskPage> {
-    // Collect the (ordinal bytes, view) pairs under the lock, then page
-    // them through the shared in-memory keyset loop; the guard drops
-    // before the page is assembled.
+    use std::ops::Bound::{Excluded, Unbounded};
     let inner = self.lock()?;
-    let views = inner
+    let cursor = page.cursor().map(PageCursor::as_bytes);
+    let start = cursor
+      .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+      .map(|bytes| TaskOrdinal::new(u64::from_be_bytes(bytes)));
+    let entries = inner
       .order
-      .iter()
+      .range((start.map_or(Unbounded, Excluded), Unbounded))
       .filter_map(|(ordinal, id)| {
-        let entry = inner.entries.get(id)?;
-        Some((
-          ordinal.as_u64().to_be_bytes().to_vec(),
-          entry.status.borrow().view(id.clone()),
-        ))
-      })
-      .collect::<Vec<_>>();
-    drop(inner);
-    let paged = page_keys(views, page.cursor().map(PageCursor::as_bytes), page.limit());
+        Some((ordinal.as_u64().to_be_bytes(), (id, inner.entries.get(id)?)))
+      });
+    let paged = page_keys(entries, cursor, page.limit(), |(id, entry)| {
+      entry.status.borrow().view(id.clone())
+    });
     finish_page(paged, TaskPage::new)
   }
 
@@ -2003,6 +2001,15 @@ mod tests {
     assert_eq!(items[0].id(), &older);
     assert_eq!(items[1].id(), &newer);
     assert!(items[0].ordinal() < items[1].ordinal());
+    let first = table.page_views(PageSpec::first(1).unwrap()).unwrap();
+    assert_eq!(first.items(), &items[..1]);
+    let cursor = first.next().unwrap().clone();
+    assert_eq!(cursor.as_bytes(), 0_u64.to_be_bytes());
+    let last = table
+      .page_views(PageSpec::after(cursor, 1).unwrap())
+      .unwrap();
+    assert_eq!(last.items(), &items[1..]);
+    assert!(last.next().is_none());
 
     for id in [&older, &newer] {
       table

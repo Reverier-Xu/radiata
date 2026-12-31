@@ -42,9 +42,8 @@ pub(crate) struct ObservabilityCounts {
 
 /// The connected-peer set of one view read: a session whose reader loop
 /// ended (`alive == false`, entry not yet removed) is not a connected
-/// peer. The exact member lookup, the member page, and the session page
-/// all read connectivity through this one filter so they cannot
-/// disagree about the same session table.
+/// peer. Member and session views sample the same `alive()` predicate;
+/// liveness may change between observations.
 fn connected_peers(sessions: &SessionTable) -> Result<BTreeSet<NodeId>> {
   Ok(
     sessions

@@ -9,8 +9,9 @@ use std::{
 };
 
 use crate::{
-  Error, NodeId, Result,
+  Error, NodeId, Result, TopologyEdgeView,
   packet::STREAM_PATH_MAX_HOPS,
+  paging::{Paged, id_range, page_keys},
   time::{now, now_millis},
 };
 
@@ -149,19 +150,40 @@ impl TopologyGraph {
     Ok(updates)
   }
 
-  pub(crate) fn edges(&self) -> Result<Vec<(NodeId, NodeId, u16, SystemTime)>> {
+  pub(crate) fn page_edges(
+    &self, cursor: Option<&[u8]>, limit: usize,
+  ) -> Result<Paged<TopologyEdgeView>> {
     let state = self.lock()?;
-    let mut edges = Vec::new();
-    for row in state
-      .rows
-      .values()
-      .filter(|row| row.received.elapsed() < EXPIRE)
-    {
-      for (to, cost) in row.links.neighbors.iter() {
-        edges.push((row.links.owner.clone(), to.clone(), *cost, row.observed));
-      }
-    }
-    Ok(edges)
+    let rows = id_range(&state.rows, cursor).filter(|(_, row)| row.received.elapsed() < EXPIRE);
+    let edges = rows.flat_map(|(from, row)| {
+      // Fixed-width IDs preserve tuple order. Seek within the cursor's
+      // origin as well as across origins; never clone the full graph.
+      let neighbors = &row.links.neighbors;
+      let start = cursor
+        .and_then(|key| key.strip_prefix(from.as_str().as_bytes()))
+        .map_or(0, |dest| {
+          neighbors.partition_point(|(to, _)| to.as_str().as_bytes() <= dest)
+        });
+      neighbors[start..].iter().map(move |(to, cost)| {
+        (
+          [from.as_str(), to.as_str()].concat(),
+          (from, to, *cost, row.observed),
+        )
+      })
+    });
+    Ok(page_keys(
+      edges,
+      cursor,
+      limit,
+      |(from, to, cost, observed)| {
+        TopologyEdgeView::new(from.clone(), to.clone(), true, cost, observed)
+      },
+    ))
+  }
+
+  #[cfg(test)]
+  pub(crate) fn edges(&self) -> Result<Vec<TopologyEdgeView>> {
+    Ok(self.page_edges(None, usize::MAX)?.items)
   }
 
   pub(crate) fn record(&self, destination: &NodeId, first: &NodeId, outcome: RouteOutcome) {
@@ -308,6 +330,23 @@ mod tests {
 
   fn node(value: usize) -> NodeId {
     NodeId::parse(&format!("node-{value:021}")).unwrap()
+  }
+
+  #[test]
+  fn learned_pages_continue_within_and_across_origins() {
+    let graph = TopologyGraph::new();
+    for owner in [2, 4] {
+      graph.report(&node(1), &node(owner), &[(node(6), 8), (node(7), 9)]);
+    }
+    let mut cursor = None;
+    for (from, to) in [(2, 6), (2, 7), (4, 6), (4, 7)] {
+      let page = graph.page_edges(cursor.as_deref(), 1).unwrap();
+      assert_eq!(page.items.len(), 1);
+      assert_eq!(page.items[0].source(), &node(from));
+      assert_eq!(page.items[0].destination(), &node(to));
+      cursor = page.next;
+      assert_eq!(cursor.is_none(), (from, to) == (4, 7));
+    }
   }
 
   fn path(values: &[usize]) -> Vec<NodeId> {

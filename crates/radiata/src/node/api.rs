@@ -16,9 +16,9 @@ use crate::{
   ReconcileContext, ReconcileDecision, ResourceMutationView, ResourceName, ResourcePage,
   ResourceVersion, ResourceView, ResourceWrite, Result, RouteHandle, RouteStatusView, Selector,
   SessionPage, SubscriptionPredicate, Task, TaskId, TaskKind, TaskOutput, TaskPage, TaskView,
-  TopologyEdgeView, TopologyPage, TrustPage,
+  TopologyPage, TrustPage,
   extension_registry::ExtensionRegistry,
-  paging::{finish_page, page_keys},
+  paging::finish_page,
   protocol::tag::BUILTIN_DOMAIN,
   routing::TopologyGraph,
   runtime::{
@@ -264,24 +264,9 @@ impl Topology {
     if self.runtime.status() != NodeStatus::Running {
       return Err(Error::shutting_down("node topology"));
     }
-    let entries = self
+    let paged = self
       .graph
-      .edges()?
-      .into_iter()
-      .map(|(source, destination, cost, observed_at)| {
-        // Fixed-width node ids preserve the graph's tuple order.
-        let key = [source.as_str(), destination.as_str()]
-          .concat()
-          .into_bytes();
-        let edge = TopologyEdgeView::new(source, destination, true, cost, observed_at);
-        (key, edge)
-      })
-      .collect();
-    let paged = page_keys(
-      entries,
-      page.cursor().map(PageCursor::as_bytes),
-      page.limit(),
-    );
+      .page_edges(page.cursor().map(PageCursor::as_bytes), page.limit())?;
     finish_page(paged, TopologyPage::new)
   }
 }

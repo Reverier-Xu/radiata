@@ -2,11 +2,9 @@
 //! source): membership pages, resource pages, candidate reads, and the
 //! public paged views share one loop and one end-of-stream rule. A page
 //! at capacity yields a continuation cursor only when at least one
-//! further raw entry provably exists, so no trailing empty page
-//! terminates the stream. Every page starts from a positioned entry
-//! point strictly past the cursor (`StoreSnapshot::scan_from` for
-//! storage scans, one `partition_point` for in-memory tables), so a
-//! page reads only O(page) entries.
+//! further entry exists. Storage scans use `StoreSnapshot::scan_from`;
+//! in-memory views seek by range and project only the requested page.
+//! Filtering may visit more raw entries than the number returned.
 //!
 //! Two independent bounds shape a page, and this module owns only the
 //! first:
@@ -21,9 +19,16 @@
 //!   receive bound ([`crate::sync_common::MAX_SYNC_BYTES`] with
 //!   [`crate::sync_common::MAX_SYNC_CHUNKS`]) bound the framing around it.
 
-use std::sync::Arc;
+use std::{
+  collections::BTreeMap,
+  ops::Bound::{Included, Unbounded},
+  sync::Arc,
+};
 
-use crate::{Error, Result};
+use crate::{
+  Error, Result,
+  identity::id::{Id, IdFamily},
+};
 
 /// The maximum item count of one page: a page above this bound fails
 /// closed. The count is the only bound this module owns; one shipped
@@ -87,8 +92,9 @@ pub(crate) async fn scan_paged<T>(
   let mut scan = snapshot.scan_from(namespace, prefix, cursor).await?;
   let mut items = Vec::new();
   while let Some(entry) = scan.next().await? {
-    let key = entry.key().as_bytes().to_vec();
-    if let Some(item) = select(&key, entry.value().as_bytes())? {
+    tokio::task::consume_budget().await;
+    let key = entry.key().as_bytes();
+    if let Some(item) = select(key, entry.value().as_bytes())? {
       items.push(item);
       if items.len() >= limit {
         // A page at capacity continues only when another raw entry
@@ -98,7 +104,7 @@ pub(crate) async fn scan_paged<T>(
         let has_more = scan.next().await?.is_some();
         return Ok(Paged {
           items,
-          next: has_more.then_some(key),
+          next: has_more.then(|| key.to_vec()),
         });
       }
     }
@@ -106,25 +112,34 @@ pub(crate) async fn scan_paged<T>(
   Ok(Paged { items, next: None })
 }
 
-/// The synchronous twin of [`scan_paged`] for in-memory ordered entry
-/// tables: identical cursor and end-of-stream rules, positioned by one
-/// `partition_point` over the sorted keys.
-pub(crate) fn page_keys<T>(
-  entries: Vec<(Vec<u8>, T)>, cursor: Option<&[u8]>, limit: usize,
-) -> Paged<T> {
-  let start = cursor.map_or(0, |cursor| {
-    entries.partition_point(|(key, _)| key.as_slice() <= cursor)
+/// Seek to the ID prefix of an opaque cursor, including the origin for
+/// compound edge keys. An arbitrary caller cursor need not be a valid ID:
+/// fall back to the ordinary byte comparison in `page_keys` in that case.
+pub(crate) fn id_range<'a, F: IdFamily, V>(
+  table: &'a BTreeMap<Id<F>, V>, cursor: Option<&[u8]>,
+) -> impl Iterator<Item = (&'a Id<F>, &'a V)> {
+  let start = cursor.and_then(|bytes| {
+    let width = table.first_key_value()?.0.as_str().len();
+    Id::<F>::parse(std::str::from_utf8(bytes.get(..width)?).ok()?).ok()
   });
+  table.range((start.map_or(Unbounded, Included), Unbounded))
+}
+
+/// The synchronous twin of `scan_paged`. Delay constructing output views
+/// until after the cursor check, and do not project the lookahead item.
+pub(crate) fn page_keys<K: AsRef<[u8]>, V, T>(
+  entries: impl IntoIterator<Item = (K, V)>, cursor: Option<&[u8]>, limit: usize,
+  mut view: impl FnMut(V) -> T,
+) -> Paged<T> {
+  let mut entries = entries
+    .into_iter()
+    .skip_while(|(key, _)| cursor.is_some_and(|after| key.as_ref() <= after));
   let mut items = Vec::new();
-  let mut entries = entries.into_iter().skip(start);
-  for (key, item) in entries.by_ref() {
-    items.push(item);
-    if items.len() >= limit {
-      let has_more = entries.next().is_some();
-      return Paged {
-        items,
-        next: has_more.then_some(key),
-      };
+  for (key, entry) in entries.by_ref() {
+    items.push(view(entry));
+    if items.len() == limit {
+      let next = entries.next().map(|_| key.as_ref().to_vec());
+      return Paged { items, next };
     }
   }
   Paged { items, next: None }
@@ -161,7 +176,11 @@ mod tests {
     },
   };
 
-  use super::{Paged, page_keys, scan_paged};
+  use super::{Paged, scan_paged};
+
+  fn page_keys<T>(entries: Vec<(Vec<u8>, T)>, cursor: Option<&[u8]>, limit: usize) -> Paged<T> {
+    super::page_keys(entries, cursor, limit, std::convert::identity)
+  }
   use crate::{
     BoxFuture, CommitOutcome, QualifiedTag, Result, StoreEntry, StoreExpectation, StoreKey,
     StoreNamespace, StoreOperation, StoreRequirements, StoreRevision, StoreTransaction, StoreValue,
