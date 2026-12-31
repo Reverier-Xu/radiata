@@ -6,7 +6,7 @@ use super::{
     recovery::encode_recovery,
     task_manager::{EffectOutcome, TaskClient, TaskEffect, TaskPayload, TaskSpec},
   },
-  OperationDeps, ensure_self_descriptor, track_connection_task,
+  OperationDeps, ensure_self_descriptor,
 };
 use crate::{
   Endpoint, Error, ListenerId, ListenerView, RecoveryView, Result, Task, TaskKind,
@@ -102,7 +102,7 @@ async fn reconcile_listen(
         }
       }
     };
-    track_connection_task(&connection_tasks, Box::pin(task));
+    connection_tasks.spawn(task);
   };
   let id = ListenerId::generate(planes.entropy.as_ref())?;
   let output = encode_listen(&ListenerView::new(id.clone(), published.clone()))?;
@@ -275,7 +275,15 @@ mod listener_lifecycle_tests {
       panic!("a poisoned registry cannot publish a listener");
     };
     assert_eq!(error.kind(), ErrorKind::Internal);
-    assert!(deps.planes().connection_tasks.lock().unwrap().is_empty());
+    assert!(
+      deps
+        .planes()
+        .connection_tasks
+        .jobs
+        .lock()
+        .unwrap()
+        .is_empty()
+    );
     assert!(
       deps
         .planes()
@@ -355,7 +363,15 @@ mod listener_lifecycle_tests {
     })
     .await
     .expect("the accepted stream must be dropped without a handshake");
-    assert!(deps.planes().connection_tasks.lock().unwrap().is_empty());
+    assert!(
+      deps
+        .planes()
+        .connection_tasks
+        .jobs
+        .lock()
+        .unwrap()
+        .is_empty()
+    );
     reconcile_stop_listener(deps, id).await.unwrap();
   }
 

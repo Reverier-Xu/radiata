@@ -234,9 +234,9 @@ pub(crate) struct RuntimeDependencies {
   /// Requests for one immediate anti-entropy round, forwarded to the
   /// sync driver (the cursor owner) by the sync-round effect.
   pub(crate) sync_round_requests: mpsc::Sender<SyncRoundReply>,
-  /// Connection tasks. Shutdown awaits them and the recovery tick
-  /// reaps finished ones. Consumers live in the packet context.
-  pub(crate) connection_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+  /// The control loop joins completed work; shutdown awaits remaining
+  /// generations. Consumers live in the packet context.
+  pub(crate) connection_tasks: Arc<super::connections::ConnectionTasks>,
   /// The node's bound listeners: the supervisor's pages and leave teardown
   /// read the same registry the task manager's listen/stop effects mutate.
   pub(crate) listeners: ListenerRegistry,
@@ -388,21 +388,20 @@ pub(crate) async fn spawn_runtime(
   // before the shutdown reply resolves and never race a restart's
   // storage reopen.
   let trigger_shutdown = operations.planes().shutdown_rx.clone();
-  let trigger_engine = runtime.spawn(super::trigger_engine::run_trigger_engine(
-    operations,
-    task_client,
-    NodeHandle::new(
-      client.internal_engine_client(),
-      dependencies.entropy.clone(),
-      dependencies.extensions.clone(),
-      dependencies.events.clone(),
-      dependencies.member_revision.subscribe(),
-    ),
-    trigger_shutdown,
-  ));
-  if let Ok(mut handles) = dependencies.connection_tasks.lock() {
-    handles.push(trigger_engine);
-  }
+  dependencies
+    .connection_tasks
+    .spawn(super::trigger_engine::run_trigger_engine(
+      operations,
+      task_client,
+      NodeHandle::new(
+        client.internal_engine_client(),
+        dependencies.entropy.clone(),
+        dependencies.extensions.clone(),
+        dependencies.events.clone(),
+        dependencies.member_revision.subscribe(),
+      ),
+      trigger_shutdown,
+    ));
 
   runtime.spawn(supervise(
     dependencies,
@@ -654,6 +653,11 @@ async fn run_control_loop(
             first_reply: None,
           };
         };
+        if matches!(message, Control::Observability { .. }) {
+          while let Some(finished) = tasks.try_join_next() {
+            reap_packet_task(Some(finished));
+          }
+        }
         if let Some(terminal) = serve_control_command(supervisor, tasks.len(), &reads, message) {
           break terminal;
         }
@@ -685,6 +689,7 @@ async fn run_control_loop(
       }
       Some(handoff) = pump_rx.recv() => pump_outbound(supervisor, tasks, handoff),
       finished = tasks.join_next(), if !tasks.is_empty() => reap_packet_task(finished),
+      () = supervisor.dependencies.connection_tasks.reap_one() => {}
       signal = lifecycle.leave.recv(), if leave_signals_open => {
         match signal {
           Some(signal) => break TerminalPhase { reason: signal.reason(), first_reply: None },
@@ -997,9 +1002,8 @@ impl TickState {
     &self.operations.planes().packet
   }
 
-  /// The tracked connection tasks the recovery tick reaps (through the
-  /// operation planes).
-  pub(super) fn connection_tasks(&self) -> &Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> {
+  /// The tracked connections shared with the supervisor.
+  pub(super) fn connection_tasks(&self) -> &Arc<super::connections::ConnectionTasks> {
     &self.operations.planes().connection_tasks
   }
 
@@ -1270,7 +1274,7 @@ mod receipt_retention_sweep_tests {
       leave_applied: crate::membership::sync::LeaveAppliedSignal::new(),
       reconcile: None,
       sync_round_requests: round_tx,
-      connection_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
+      connection_tasks: Arc::default(),
       listeners: Default::default(),
       task_manager: None,
       tasks: None,
@@ -1588,24 +1592,17 @@ mod shutdown_drain_tests {
       .planes()
       .shutdown_rx
       .clone();
-    let dial = tokio::spawn(async move {
+    supervisor.dependencies.connection_tasks.spawn(async move {
       shutdown.changed().await.unwrap();
       tokio::time::sleep(Duration::from_millis(10)).await;
-      let session = tokio::spawn(async move {
+      tracked.spawn(async move {
         tokio::time::sleep(Duration::from_millis(10)).await;
         packet.consumers.lock().unwrap().spawn(async move {
           tokio::time::sleep(Duration::from_millis(100)).await;
           settle.store(true, Ordering::Relaxed);
         });
       });
-      tracked.lock().unwrap().push(session);
     });
-    supervisor
-      .dependencies
-      .connection_tasks
-      .lock()
-      .unwrap()
-      .push(dial);
 
     let (_control_tx, control_rx) = mpsc::channel(CONTROL_CAPACITY);
     let (state_tx, _state_rx) = watch::channel(LifecycleSnapshot::starting());
@@ -1663,9 +1660,7 @@ mod shutdown_drain_tests {
     supervisor
       .dependencies
       .connection_tasks
-      .lock()
-      .unwrap()
-      .push(tokio::spawn(std::future::pending::<()>()));
+      .spawn(std::future::pending());
 
     let (_control_tx, control_rx) = mpsc::channel(CONTROL_CAPACITY);
     let (state_tx, _state_rx) = watch::channel(LifecycleSnapshot::starting());
@@ -2402,7 +2397,7 @@ pub(crate) mod test_support {
       leave_applied: crate::membership::sync::LeaveAppliedSignal::new(),
       reconcile: None,
       sync_round_requests: round_tx,
-      connection_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
+      connection_tasks: Arc::default(),
       listeners: Default::default(),
       task_manager: None,
       tasks: None,

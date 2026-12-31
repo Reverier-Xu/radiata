@@ -7,7 +7,7 @@ use super::{
     supervisor::ListenerRegistry,
     task_manager::{EffectOutcome, TaskClient, TaskEffect, TaskPayload, TaskSpec},
   },
-  EffectPlanes, OperationDeps, track_connection_task,
+  EffectPlanes, OperationDeps,
 };
 use crate::{
   DeclareInterruptedTransactionUncommitted, Endpoint, Error, ErrorKind, IdentityReplaced,
@@ -109,7 +109,7 @@ async fn reconcile_join(
       planes.shutdown_rx.clone(),
       receiver,
       DialClass::Caller,
-      |session_task| track_connection_task(&connection_tasks, session_task),
+      |session_task| connection_tasks.spawn(session_task),
     )
     .await?;
     // A joiner need not bind a listener or read its own member page.

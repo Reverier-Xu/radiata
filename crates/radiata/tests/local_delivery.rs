@@ -204,6 +204,7 @@ async fn async_send_never_returns_an_untracked_handle_when_routes_are_full() {
       )
       .unwrap()
   };
+  let active = radiata::QualifiedTag::parse(radiata::ObservabilitySnapshot::OPEN_ROUTES).unwrap();
   let (release, wait) = tokio::sync::oneshot::channel();
   let first = open()
     .send_async(futures_util::stream::once(async move {
@@ -247,15 +248,41 @@ async fn async_send_never_returns_an_untracked_handle_when_routes_are_full() {
     handle.routes().get(&first).unwrap().state(),
     &RouteState::Streaming
   );
+  assert_eq!(handle.metrics().await.unwrap().counter(&active), Some(1));
   release.send(()).unwrap();
   assert_eq!(
     wait_until_terminal(&handle, &first).await,
     RouteState::Delivered
   );
+  assert_eq!(handle.metrics().await.unwrap().counter(&active), Some(0));
+  assert_eq!(
+    handle.routes().get(&first).unwrap().state(),
+    &RouteState::Delivered
+  );
   let next = open().send_async(body(b"next")).unwrap();
   assert_eq!(
     wait_until_terminal(&handle, &next).await,
     RouteState::Delivered
+  );
+  assert_eq!(handle.metrics().await.unwrap().counter(&active), Some(0));
+  let failed = handle
+    .open_stream(
+      StreamTarget::Exact(NodeId::parse("node-000000000000000000042").unwrap()),
+      protocol(),
+      policy(),
+      StreamMetadata::new(),
+    )
+    .unwrap()
+    .send_async(body(b"unreachable"))
+    .unwrap();
+  assert_eq!(
+    wait_until_terminal(&handle, &failed).await,
+    RouteState::Failed(ErrorKind::RouteUnavailable)
+  );
+  assert_eq!(handle.metrics().await.unwrap().counter(&active), Some(0));
+  assert_eq!(
+    handle.routes().get(&failed).unwrap().state(),
+    &RouteState::Failed(ErrorKind::RouteUnavailable)
   );
   handle.shutdown().await.unwrap();
 }

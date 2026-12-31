@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::{
   ExtensionRegistry, NodeConfig, NodeHandle, Result,
@@ -101,7 +101,7 @@ impl NodeBuilder {
           leave_applied: LeaveAppliedSignal::new(),
           reconcile: None,
           sync_round_requests: round_tx,
-          connection_tasks: Arc::new(Mutex::new(Vec::new())),
+          connection_tasks: Arc::default(),
           listeners: Default::default(),
           task_manager: None,
           tasks: None,

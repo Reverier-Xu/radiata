@@ -6,9 +6,10 @@ use crate::{Error, QualifiedTag, Result, storage::pending::pending_transaction_c
 /// The bounded observability snapshot of one node: counters keyed by
 /// well-known tags covering sessions, listeners, background tasks, queue
 /// totals, open routes, pending transactions, and metadata-store availability,
-/// captured at the local host wall clock. Counters and flags only; the
+/// sampled during the request, not atomically across subsystems.
+/// The timestamp uses the local host wall clock. Counters and flags only; the
 /// snapshot carries no identity, address, path, selector, body, or
-/// credential material and never enumerates a whole population.
+/// credential material and returns no per-entry data.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct ObservabilitySnapshot {
@@ -21,13 +22,16 @@ impl ObservabilitySnapshot {
   pub const SESSIONS: &str = "radiata.woooo.tech/status/sessions";
   /// Well-known counter tag: live listeners.
   pub const LISTENERS: &str = "radiata.woooo.tech/status/listeners";
-  /// Well-known counter tag: live background tasks.
+  /// Live packet admissions and pumps, consumers, tracked connection and
+  /// publication work, sync, trigger and maintenance workers. Excludes
+  /// listener loops, the supervisor and the operation task manager.
   pub const BACKGROUND_TASKS: &str = "radiata.woooo.tech/status/background-tasks";
   /// Well-known counter tag: total queued outbound session frames.
   pub const QUEUED_SESSION_MESSAGES: &str = "radiata.woooo.tech/status/queued-session-messages";
   /// Well-known counter tag: total queued outbound session bytes.
   pub const QUEUED_SESSION_BYTES: &str = "radiata.woooo.tech/status/queued-session-bytes";
-  /// Well-known counter tag: open outbound routes.
+  /// Well-known counter tag: nonterminal outbound routes, excluding retained
+  /// history.
   pub const OPEN_ROUTES: &str = "radiata.woooo.tech/status/open-routes";
   /// Well-known counter tag: pending metadata transactions.
   pub const PENDING_TRANSACTIONS: &str = "radiata.woooo.tech/status/pending-transactions";
@@ -90,8 +94,8 @@ impl Supervisor {
   /// session/listener/task counters, queue totals, open routes,
   /// the pending-transaction count, and metadata-store
   /// availability, captured at the local host wall clock. Counters and
-  /// flags only; the snapshot never enumerates a whole population and
-  /// carries no identity, address, path, selector, body, or credential
+  /// flags only; the snapshot carries no identity, address, path,
+  /// selector, body, or credential
   /// material.
   pub(in crate::runtime) async fn observability_snapshot(
     &self, packet_tasks: usize,
@@ -112,24 +116,16 @@ impl Supervisor {
       let audit: usize = table.values().map(|entry| entry.queue_audit_delta()).sum();
       (live, messages, bytes, audit)
     };
-    let open_routes = {
-      let routes = self
-        .dependencies
-        .routes
-        .lock()
-        .map_err(|_| Error::poisoned("route records"))?;
-      routes.len()
-    };
-    let connection_tasks = self
-      .dependencies
-      .connection_tasks
-      .lock()
-      .map_err(|_| Error::poisoned("connection tasks"))?
-      .len();
+    let open_routes = crate::routing::table::open_count(&self.dependencies.routes)?;
+    let workers = self
+      .tick_workers
+      .iter()
+      .chain(&self.sync_driver)
+      .filter(|task| !task.is_finished());
     let background_tasks = packet_tasks
-      + connection_tasks
+      + self.dependencies.connection_tasks.live_count()?
       + self.packet.live_consumers.in_use()
-      + usize::from(self.sync_driver.is_some());
+      + workers.count();
     let pending_transactions = pending_transaction_count(context.store()).await?;
     let storage_available = !context.store().is_blocked()?;
     if queued_messages > 0 || audit_delta != queued_messages {
@@ -207,6 +203,62 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn background_tasks_only_count_live_connections_and_workers() {
+    let (factory, config) = reference_and_config();
+    let (mut supervisor, ..) = supervisor_over(factory, config).await;
+    let tag = QualifiedTag::parse(ObservabilitySnapshot::BACKGROUND_TASKS).unwrap();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let (done, finished) = tokio::sync::oneshot::channel();
+    supervisor.dependencies.connection_tasks.spawn(async move {
+      wait.await.unwrap();
+      done.send(()).unwrap();
+    });
+    assert_eq!(
+      supervisor
+        .observability_snapshot(0)
+        .await
+        .unwrap()
+        .counter(&tag),
+      Some(2)
+    );
+    release.send(()).unwrap();
+    finished.await.unwrap();
+    assert_eq!(
+      supervisor
+        .observability_snapshot(0)
+        .await
+        .unwrap()
+        .counter(&tag),
+      Some(1)
+    );
+    let worker = tokio::spawn(std::future::pending());
+    supervisor.tick_workers.push(worker);
+    assert_eq!(
+      supervisor
+        .observability_snapshot(0)
+        .await
+        .unwrap()
+        .counter(&tag),
+      Some(2)
+    );
+    supervisor.tick_workers[0].abort();
+    assert!(
+      (&mut supervisor.tick_workers[0])
+        .await
+        .unwrap_err()
+        .is_cancelled()
+    );
+    assert_eq!(
+      supervisor
+        .observability_snapshot(0)
+        .await
+        .unwrap()
+        .counter(&tag),
+      Some(1)
+    );
+  }
+
+  #[tokio::test]
   async fn background_tasks_count_live_consumers_but_not_unreaped_completions() {
     let (factory, config) = reference_and_config();
     let (supervisor, ..) = supervisor_over(factory, config).await;
@@ -265,7 +317,7 @@ mod tests {
     .await;
     let poisoner = Arc::clone(&supervisor.dependencies.connection_tasks);
     let _ = std::thread::spawn(move || {
-      let _guard = poisoner.lock().expect("connection tasks guard");
+      let _guard = poisoner.jobs.lock().expect("connection tasks guard");
       panic!("poison the connection tasks");
     })
     .join();

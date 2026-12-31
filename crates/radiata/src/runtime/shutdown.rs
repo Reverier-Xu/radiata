@@ -18,6 +18,17 @@ use crate::{
   session::stream::retire_all_sessions,
 };
 
+async fn drain_until(mut tasks: JoinSet<()>, deadline: tokio::time::Instant) {
+  if tokio::time::timeout_at(deadline, async {
+    while tasks.join_next().await.is_some() {}
+  })
+  .await
+  .is_err()
+  {
+    tasks.shutdown().await;
+  }
+}
+
 /// The bounded cooperative window the drained connection tasks get at
 /// shutdown before only the stragglers are aborted: the graceful
 /// signal was already broadcast, so an in-flight consumer drain (a
@@ -35,7 +46,7 @@ pub(super) const CONNECTION_TASK_SHUTDOWN_GRACE: Duration = Duration::from_secs(
 /// reason.
 pub(super) async fn finish_shutdown(
   mut control: mpsc::Receiver<Control>, mut tasks: JoinSet<()>,
-  mut dependencies: RuntimeDependencies, mut drained: Vec<tokio::task::JoinHandle<()>>,
+  mut dependencies: RuntimeDependencies, drained: Vec<tokio::task::JoinHandle<()>>,
   lifecycle: &mut LifecyclePublisher, first_reply: Option<oneshot::Sender<ShutdownOutcome>>,
   reason: ShutdownReason,
 ) {
@@ -76,31 +87,21 @@ pub(super) async fn finish_shutdown(
   // session). Join each generation before taking its children: an empty
   // registry then means no producer is left, not just a quiet instant.
   let deadline = tokio::time::Instant::now() + CONNECTION_TASK_SHUTDOWN_GRACE;
+  for handle in drained {
+    let _ = handle.await;
+  }
   loop {
-    for mut handle in drained {
-      if tokio::time::timeout_at(deadline, &mut handle)
-        .await
-        .is_err()
-      {
-        handle.abort();
-        let _ = handle.await;
-      }
-    }
-    drained = std::mem::take(
-      &mut *dependencies
-        .connection_tasks
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner),
-    );
-    if drained.is_empty() {
+    let generation = dependencies.connection_tasks.take();
+    if generation.is_empty() {
       break;
     }
+    drain_until(generation, deadline).await;
   }
   // No pump or session can start another consumer. Their admitted work
   // has the remainder of the same grace window; even on timeout, join
   // aborted consumers before crossing the storage barrier.
   if let Some(operations) = &dependencies.operations {
-    let mut consumers = std::mem::take(
+    let consumers = std::mem::take(
       &mut *operations
         .planes()
         .packet
@@ -108,14 +109,7 @@ pub(super) async fn finish_shutdown(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner),
     );
-    if tokio::time::timeout_at(deadline, async {
-      while consumers.join_next().await.is_some() {}
-    })
-    .await
-    .is_err()
-    {
-      consumers.shutdown().await;
-    }
+    drain_until(consumers, deadline).await;
   }
   // A registered route may have lost its handoff or its pump. Wait for
   // session readers too, so a late downstream failure takes precedence.

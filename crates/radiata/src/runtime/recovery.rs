@@ -18,7 +18,7 @@ use tracing::debug;
 use super::{
   dial::dial_member,
   supervisor::{Supervisor, TickState},
-  task_effects::{kick_self_descriptor_publication, track_connection_task},
+  task_effects::kick_self_descriptor_publication,
 };
 use crate::{
   DialObservation, Endpoint, Error, NodeId, Result, SessionChanged, StoreRevision, TaskOutput,
@@ -280,14 +280,6 @@ impl TickState {
   }
 
   async fn recovery_tick_inner(&self, clock: impl FnOnce() -> u64, immediate: bool) -> Result<()> {
-    // Finished connection tasks keep their JoinHandles until reaped, so a
-    // long-lived listener would otherwise grow one dead handle per ever
-    // accepted connection and inflate the observability counts. Reaping
-    // each tick keeps the vec and the counts live-work only; abort() on a
-    // finished handle is a no-op, so shutdown semantics are unchanged.
-    if let Ok(mut handles) = self.connection_tasks().lock() {
-      handles.retain(|handle| !handle.is_finished());
-    }
     let store = self.context().store();
     let local = self.context().identity().node().clone();
     let (_, known_members) =
@@ -529,7 +521,7 @@ pub(super) type DialFailureReport = fn(&NodeId, &Error);
 /// [`dial_member`] in its own task under a scoped [`DialPermit`] (the
 /// slot releases on completion, panic unwind, or cancellation), and
 /// register the JoinHandle with the tracked connection-task set the
-/// recovery tick reaps and the shutdown path drains. The planes keep
+/// supervisor reaps and the shutdown path drains. The planes keep
 /// their own selection policies and budgets: the edge class determines
 /// which plane's permit the task holds.
 ///
@@ -571,7 +563,7 @@ pub(super) fn spawn_member_dial(
   // from. Strictly observational: the dial path itself never branches
   // on it.
   let selector = state.endpoint_selector().clone();
-  track_connection_task(state.connection_tasks(), async move {
+  state.connection_tasks().spawn(async move {
     let _slot = permit;
     // Shutdown can win between tick dispatch and this task's first poll.
     if shutdown.has_changed().unwrap_or(true) {
@@ -1171,7 +1163,7 @@ mod tests {
     reference: Arc<dyn StorageFactory>, config: NodeConfig,
   ) -> (
     crate::runtime::RuntimeClient,
-    Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    Arc<crate::runtime::connections::ConnectionTasks>,
     Arc<AtomicUsize>,
   ) {
     let keys = crate::identity::testing::ScriptedKeys::full();
@@ -1196,8 +1188,7 @@ mod tests {
       tokio::sync::mpsc::channel(crate::runtime::SYNC_ROUND_CHANNEL_CAPACITY);
     let (packet_tx, packet_rx) =
       tokio::sync::mpsc::channel(crate::runtime::PACKET_CHANNEL_CAPACITY);
-    let connection_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
-      Arc::new(std::sync::Mutex::new(Vec::new()));
+    let connection_tasks = Arc::default();
     let extensions = Arc::new(extensions);
     // The same registration-channel resolution the node builder applies.
     let route_policy = extensions
@@ -1239,13 +1230,49 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn supervision_reaps_completed_connections_without_another_registration_or_tick() {
+    let (reference, config) = reference_and_config();
+    let never = "{*}-02-30T{*}:{*}:{*}Z";
+    let config = config
+      .with_recovery_schedule(never)
+      .unwrap()
+      .with_degree_schedule(never)
+      .unwrap()
+      .with_anti_entropy_schedule(never)
+      .unwrap();
+    let (client, tracked, _) = supervised_runtime(reference, config).await;
+    // The trigger engine is the only resident in this registry.
+    assert_eq!(tracked.jobs.lock().unwrap().len(), 1);
+    for _ in 0..2 {
+      let (release, wait) = tokio::sync::oneshot::channel();
+      let (done, finished) = tokio::sync::oneshot::channel();
+      tracked.spawn(async move {
+        wait.await.unwrap();
+        done.send(()).unwrap();
+      });
+      assert_eq!(tracked.jobs.lock().unwrap().len(), 2);
+      release.send(()).unwrap();
+      finished.await.unwrap();
+      tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while tracked.jobs.lock().unwrap().len() != 1 {
+          tokio::task::yield_now().await;
+        }
+      })
+      .await
+      .expect("the supervisor must join the finished task even while idle");
+    }
+    client.shutdown().await.unwrap();
+    assert!(tracked.jobs.lock().unwrap().is_empty());
+  }
+
+  #[tokio::test]
   async fn untrackable_member_dial_releases_its_slot_without_spawning() {
     let (factory, config) = reference_and_config();
     let (supervisor, ..) = supervisor_over(factory, config).await;
     let ticks = supervisor.tick_state().unwrap();
     let registry = Arc::clone(ticks.connection_tasks());
     std::thread::spawn(move || {
-      let _guard = registry.lock().unwrap();
+      let _guard = registry.jobs.lock().unwrap();
       panic!("poison the connection tasks");
     })
     .join()
@@ -1277,8 +1304,13 @@ mod tests {
     );
     assert_eq!(ticks.recovery_pending.lock().unwrap().len(), 1);
     ticks.operations.planes().shutdown.send(()).unwrap();
-    let dial = ticks.connection_tasks().lock().unwrap().pop().unwrap();
-    dial.await.unwrap();
+    ticks
+      .connection_tasks()
+      .take()
+      .join_next()
+      .await
+      .unwrap()
+      .unwrap();
     assert!(ticks.recovery_pending.lock().unwrap().is_empty());
     assert_eq!(accepted.load(Ordering::Relaxed), 0);
     holder.abort();
@@ -1348,7 +1380,7 @@ mod tests {
     // shutdown path drains: an empty set means the dial is detached.
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
       loop {
-        if !connection_tasks.lock().unwrap().is_empty() {
+        if connection_tasks.jobs.lock().unwrap().len() > 1 {
           break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -1405,20 +1437,18 @@ mod tests {
       // A manual reply waits only for dispatch. Count tracked tasks now,
       // before a second connect would even need to reach the listener.
       ticks.observe_recovery(true).await.unwrap();
-      let dial = {
-        let mut tasks = ticks.connection_tasks().lock().unwrap();
-        assert_eq!(tasks.len(), 1, "duplicate dial while TLS is stalled");
-        tasks.pop().unwrap()
-      };
+      let mut dials = ticks.connection_tasks().take();
+      assert_eq!(dials.len(), 1, "duplicate dial while TLS is stalled");
       if attempt == 1 {
         // Let the first dial finish at its deadline, then retry the same pair.
-        tokio::time::timeout(Duration::from_secs(5), dial)
+        tokio::time::timeout(Duration::from_secs(5), dials.join_next())
           .await
+          .unwrap()
           .unwrap()
           .unwrap();
       } else {
-        dial.abort();
-        assert!(dial.await.unwrap_err().is_cancelled());
+        dials.abort_all();
+        assert!(dials.join_next().await.unwrap().unwrap_err().is_cancelled());
       }
       assert_eq!(accepted.load(Ordering::Relaxed), attempt);
       assert!(ticks.recovery_pending.lock().unwrap().is_empty());
@@ -1604,7 +1634,7 @@ mod tests {
       assert_eq!(dial, Some(expected));
     }
     ticks.observe_recovery(true).await.unwrap();
-    assert_eq!(ticks.connection_tasks().lock().unwrap().len(), 2);
+    assert_eq!(ticks.connection_tasks().jobs.lock().unwrap().len(), 2);
   }
 
   /// A and C time out after 15s; B and D fail immediately so isolation
@@ -1831,10 +1861,7 @@ mod tests {
         } else {
           ticks.recovery_tick_inner(|| now, false).await.unwrap();
         }
-        let tasks = std::mem::take(&mut *ticks.connection_tasks().lock().unwrap());
-        for task in tasks {
-          task.await.unwrap();
-        }
+        ticks.connection_tasks().take().join_all().await;
         if readmitted {
           assert_eq!(connects.try_recv().unwrap().as_str(), "wss://127.0.0.1:101");
         }
@@ -1878,10 +1905,7 @@ mod tests {
         .any(|item| item.node_id() == &peer && item.status() == crate::MemberStatus::Left)
     );
     ticks.recovery_tick_inner(|| 100, false).await.unwrap();
-    let tasks = std::mem::take(&mut *ticks.connection_tasks().lock().unwrap());
-    for task in tasks {
-      task.await.unwrap();
-    }
+    ticks.connection_tasks().take().join_all().await;
     assert_eq!(connects.try_recv().unwrap().as_str(), "wss://127.0.0.1:102");
     assert!(connects.is_empty());
     assert_eq!(
@@ -1936,8 +1960,13 @@ mod tests {
     // After two WSS failures and one TCP failure, TCP opens sweep two.
     for (now, expected) in [(100, 0), (102, 2), (104, 1), (106, 2)] {
       ticks.recovery_tick_inner(|| now, false).await.unwrap();
-      let dial = ticks.connection_tasks().lock().unwrap().pop().unwrap();
-      dial.await.unwrap();
+      ticks
+        .connection_tasks()
+        .take()
+        .join_next()
+        .await
+        .unwrap()
+        .unwrap();
       assert_eq!(connects.try_recv().unwrap(), peers[expected], "tick {now}");
       assert!(connects.is_empty());
     }

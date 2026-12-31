@@ -22,7 +22,6 @@ mod session;
 mod trigger;
 
 use std::{
-  future::Future,
   sync::{
     Arc, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
@@ -60,10 +59,6 @@ use crate::{
   trigger::TriggerState,
 };
 
-/// The recovery tick reaps completed tasks. Shutdown joins live dials
-/// and the session pumps they create before draining admitted consumers.
-pub(crate) type ConnectionTasks = Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>;
-
 /// The per-incarnation effect planes: every collaborator the verb
 /// effects read. Built once by [`OperationDeps::new`]; every field is
 /// a cheap clone of state the node already owns, so the bundle adds owners
@@ -88,12 +83,8 @@ pub(crate) struct EffectPlanes {
   /// a slow bind or handshake would miss the publication fence.
   pub(crate) shutdown: watch::Sender<()>,
   pub(crate) shutdown_rx: watch::Receiver<()>,
-  /// The tracked connection tasks: kept session pumps, in-flight dials,
-  /// and the lazy local-descriptor
-  /// publication task. The recovery tick reaps finished handles;
-  /// shutdown drains them inside its bounded cooperative window and
-  /// aborts only the stragglers.
-  pub(crate) connection_tasks: ConnectionTasks,
+  /// Sessions, dials and publication work joined by the supervisor.
+  pub(crate) connection_tasks: Arc<super::connections::ConnectionTasks>,
   /// The member-set revision signal, bumped one-to-one with the member
   /// events the identity effects emit.
   pub(crate) member_revision: MemberRevisionSignal,
@@ -256,19 +247,6 @@ impl OperationDeps {
   }
 }
 
-/// Register connection work under the same lock shutdown drains. Tokio
-/// never polls inline, so a poisoned registry drops the unstarted future
-/// and no spawned handle can escape tracking.
-pub(super) fn track_connection_task(
-  tasks: &ConnectionTasks, task: impl Future<Output = ()> + Send + 'static,
-) {
-  if let Ok(mut tasks) = tasks.lock() {
-    tasks.push(tokio::spawn(task));
-  } else {
-    tracing::warn!("connection task registry poisoned; not starting task");
-  }
-}
-
 /// Lazily publishes this node's own signed descriptor (revision 1) so
 /// the public views always expose the local identity, with the published
 /// listener endpoints. Resource writes and listener binds await publication
@@ -338,48 +316,45 @@ pub(super) fn kick_self_descriptor_publication(deps: &Arc<OperationDeps>) {
     deps: Arc::clone(deps),
   };
   let mut shutdown = planes.shutdown_rx.clone();
-  track_connection_task(
-    &planes.connection_tasks,
-    Box::pin(async move {
-      let deps = &slot.deps;
-      // The first failure is the audible one; a store that keeps
-      // refusing (busy, frozen pending reconcile) retries quietly so a
-      // persistently degraded device does not spam the same warning per
-      // backoff tick. The task's completion (the descriptor landing)
-      // is itself the success signal.
-      let mut announced = false;
-      // Leave or shutdown may race session admission before the first poll.
-      while !deps.planes().network_stopped() {
-        match ensure_self_descriptor(deps).await {
-          Ok(()) => return,
-          Err(error) if !announced => {
-            announced = true;
-            tracing::warn!(
-              kind = ?error.kind(),
-              "lazy local-descriptor publication failed; the publication task retries"
-            );
-          }
-          Err(error) => {
-            tracing::debug!(
-              kind = ?error.kind(),
-              "lazy local-descriptor publication retry failed"
-            );
-          }
+  planes.connection_tasks.spawn(async move {
+    let deps = &slot.deps;
+    // The first failure is the audible one; a store that keeps
+    // refusing (busy, frozen pending reconcile) retries quietly so a
+    // persistently degraded device does not spam the same warning per
+    // backoff tick. The task's completion (the descriptor landing)
+    // is itself the success signal.
+    let mut announced = false;
+    // Leave or shutdown may race session admission before the first poll.
+    while !deps.planes().network_stopped() {
+      match ensure_self_descriptor(deps).await {
+        Ok(()) => return,
+        Err(error) if !announced => {
+          announced = true;
+          tracing::warn!(
+            kind = ?error.kind(),
+            "lazy local-descriptor publication failed; the publication task retries"
+          );
         }
-        // The retry pause is cancellable by the shutdown signal: a
-        // node tearing down must not sit out a backoff whose only
-        // purpose is politeness toward a failing store. A closed watch
-        // (sender dropped) is the same exit cue.
-        tokio::select! {
-          changed = shutdown.changed() => {
-            let _ = changed;
-            return;
-          }
-          _ = tokio::time::sleep(DESCRIPTOR_PUBLICATION_RETRY) => {}
+        Err(error) => {
+          tracing::debug!(
+            kind = ?error.kind(),
+            "lazy local-descriptor publication retry failed"
+          );
         }
       }
-    }),
-  );
+      // The retry pause is cancellable by the shutdown signal: a
+      // node tearing down must not sit out a backoff whose only
+      // purpose is politeness toward a failing store. A closed watch
+      // (sender dropped) is the same exit cue.
+      tokio::select! {
+        changed = shutdown.changed() => {
+          let _ = changed;
+          return;
+        }
+        _ = tokio::time::sleep(DESCRIPTOR_PUBLICATION_RETRY) => {}
+      }
+    }
+  });
 }
 
 /// Releases the single-flight publication slot on every exit path of
@@ -417,11 +392,11 @@ mod descriptor_publication_tests {
       // On the current-thread runtime neither kick yields to the task.
       kick_self_descriptor_publication(&deps);
       kick_self_descriptor_publication(&deps);
-      assert_eq!(tasks.lock().unwrap().len(), 1);
-      let task = tasks.lock().unwrap().pop().unwrap();
-      task.await.unwrap();
+      let mut batch = tasks.take();
+      assert_eq!(batch.len(), 1);
+      batch.join_next().await.unwrap().unwrap();
       kick_self_descriptor_publication(&deps);
-      assert!(tasks.lock().unwrap().is_empty());
+      assert!(tasks.jobs.lock().unwrap().is_empty());
     }
   }
 }
@@ -543,7 +518,7 @@ mod lazy_publication_shutdown_tests {
     factory: Arc<dyn StorageFactory>,
   ) -> (
     RuntimeClient,
-    Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    Arc<crate::runtime::connections::ConnectionTasks>,
   ) {
     let keys = ScriptedKeys::full();
     let entropy: Arc<dyn crate::api::Entropy> = Arc::new(SequenceEntropy::default());
@@ -560,7 +535,7 @@ mod lazy_publication_shutdown_tests {
     let (revision_tx, _revision_rx) = tokio::sync::watch::channel(0_u64);
     let (round_tx, round_rx) = tokio::sync::mpsc::channel(SYNC_ROUND_CHANNEL_CAPACITY);
     let (packet_tx, packet_rx) = tokio::sync::mpsc::channel(PACKET_CHANNEL_CAPACITY);
-    let connection_tasks = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let connection_tasks = Arc::default();
     let client = spawn_runtime(
       RuntimeDependencies {
         storage_factory: factory,
@@ -644,7 +619,7 @@ mod lazy_publication_shutdown_tests {
     // the shutdown path drains: an empty set means the task is detached.
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
       loop {
-        if !connection_tasks.lock().unwrap().is_empty() {
+        if connection_tasks.jobs.lock().unwrap().len() > 1 {
           break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;

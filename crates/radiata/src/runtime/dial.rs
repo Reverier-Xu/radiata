@@ -7,7 +7,7 @@ use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use tokio::sync::watch;
 
-use super::task_effects::{ConnectionTasks, track_connection_task};
+use super::connections::ConnectionTasks;
 use crate::{
   Endpoint, Error, NodeId, ProviderErrorContext, ProviderErrorKind, Result,
   audit::{DialInitiator, dial_settled, dial_started},
@@ -54,13 +54,12 @@ pub(super) async fn connect_with_deadline<T>(
 /// dial tasks. The dial deadline travels with the call so a detached
 /// recovery dial releases its in-flight slot within the bound. The kept
 /// session pump joins the node's tracked connection tasks through the
-/// same registration the join effect uses, so the recovery tick reaps
-/// it and the shutdown path owns it.
+/// same registration the join effect uses, so the supervisor joins it.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn dial_member(
   transport: Arc<dyn Transport>, driver: SessionDriver, sessions: SessionTable,
   packet: Arc<SessionPacketContext>, shutdown: watch::Receiver<()>,
-  connection_tasks: ConnectionTasks, receiver: Endpoint, peer: &NodeId, class: DialClass,
+  connection_tasks: Arc<ConnectionTasks>, receiver: Endpoint, peer: &NodeId, class: DialClass,
   dial_deadline: Duration,
 ) -> Result<NodeId> {
   let initiator = match class {
@@ -81,7 +80,6 @@ pub(super) async fn dial_member(
     // The member-mode dial returns only after the session table settles, so
     // the caller's first packet cannot race registration (including the
     // crossed-dial outcome, which keeps the live deterministic winner).
-    let tracked_tasks = Arc::clone(&connection_tasks);
     keep_outbound_session(
       connection,
       session,
@@ -90,7 +88,7 @@ pub(super) async fn dial_member(
       shutdown,
       receiver.clone(),
       class,
-      |session_task| track_connection_task(&tracked_tasks, session_task),
+      |session_task| connection_tasks.spawn(session_task),
     )
     .await?;
     Ok(authenticated)

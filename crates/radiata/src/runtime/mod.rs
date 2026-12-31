@@ -1,5 +1,6 @@
 mod anti_entropy;
 mod cadence;
+mod connections;
 mod degree;
 mod dial;
 mod lifecycle;

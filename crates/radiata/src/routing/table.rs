@@ -22,6 +22,14 @@ fn is_terminal(record: &RouteRecord) -> bool {
   matches!(record.state, RouteState::Delivered | RouteState::Failed(_))
 }
 
+/// Terminal history remains queryable but occupies no active route.
+pub(crate) fn open_count(routes: &RouteTable) -> Result<usize> {
+  let table = routes
+    .lock()
+    .map_err(|_| Error::poisoned("route records"))?;
+  Ok(table.values().filter(|record| !is_terminal(record)).count())
+}
+
 /// After the last writer exits, fail only records left without an owner.
 /// Return the transitions so observers run outside the table lock.
 pub(crate) fn shutdown_routes(routes: &RouteTable) -> Vec<RouteStatusView> {
