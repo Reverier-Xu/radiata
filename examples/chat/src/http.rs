@@ -18,7 +18,10 @@ use radiata::{
 };
 use serde_json::{Value, json};
 
-use crate::{chat::WireMessage, store::ChatStore};
+use crate::{
+  chat::WireMessage,
+  store::{ChatStore, InboxMessage},
+};
 
 /// The metadata-plane naming scheme. Three resource kinds live under one
 /// domain; the reserved `type` label separates them for selectors.
@@ -376,6 +379,7 @@ async fn send_dm(
       request.to.clone(),
       peer.as_str().to_owned(),
       Some(request.body.clone()),
+      None,
     )
     .await
     .map_err(internal)?;
@@ -406,10 +410,21 @@ async fn flush(state: State<SharedState>) -> Result<Json<Value>, (StatusCode, Js
   let mut delivered = 0_usize;
   let mut still_pending = 0_usize;
   for message in pending {
+    let msg_id = if message.kind == "read" {
+      let Some(original) = message.original_msg_id else {
+        // Legacy receipts lack the author's id. Keep them pending rather
+        // than guessing from an unrelated local outbox id.
+        still_pending += 1;
+        continue;
+      };
+      original
+    } else {
+      message.msg_id.clone()
+    };
     let peer = NodeId::parse(&message.to_node).map_err(internal)?;
     let wire = WireMessage {
       kind: message.kind.clone(),
-      msg_id: message.msg_id.clone(),
+      msg_id,
       group: message.group.clone(),
       from_user: state.user.clone(),
       to_user: Some(message.to_user.clone()),
@@ -455,34 +470,7 @@ async fn list_messages(
         .map_err(internal)?;
       let mut receipts_sent = 0_usize;
       for message in &newly_seen {
-        // The receipt targets the MESSAGE AUTHOR, resolved through the
-        // roster: on a multi-hop relay the wire-level source is the last
-        // hop node, so from_node cannot address the author.
-        let peer = resolve_user(&state, &message.from_user)
-          .await
-          .ok_or_else(|| not_found("author node unknown"))?;
-        let receipt = WireMessage {
-          kind: "read".to_owned(),
-          msg_id: message.msg_id.clone(),
-          group: message.group.clone(),
-          from_user: state.user.clone(),
-          to_user: Some(message.from_user.clone()),
-          body: None,
-          at_millis: now_millis(),
-        };
-        let receipt_id = state
-          .store
-          .record_outbox(
-            "read",
-            message.group.clone(),
-            message.from_user.clone(),
-            message.from_node.clone(),
-            None,
-          )
-          .await
-          .map_err(internal)?;
-        if send_wire(&state, &peer, &receipt).await.is_ok() {
-          state.store.mark_sent(&receipt_id).await.map_err(internal)?;
+        if send_read_receipt(&state, message).await? {
           receipts_sent += 1;
         }
       }
@@ -517,9 +505,15 @@ async fn mark_read(
       json!({"receipt_sent": false, "reason": "already seen or unknown"}),
     ));
   };
-  // Same author-targeting rule as the inbox listing: on a multi-hop
-  // route from_node is the last relay hop.
-  let peer = resolve_user(&state, &message.from_user)
+  let sent = send_read_receipt(&state, &message).await?;
+  Ok(Json(json!({"receipt_sent": sent})))
+}
+
+async fn send_read_receipt(
+  state: &SharedState, message: &InboxMessage,
+) -> Result<bool, (StatusCode, Json<Value>)> {
+  // Persist the resolved author for retries: from_node may be the last relay.
+  let peer = resolve_user(state, &message.from_user)
     .await
     .ok_or_else(|| not_found("author node unknown"))?;
   let receipt = WireMessage {
@@ -537,16 +531,17 @@ async fn mark_read(
       "read",
       message.group.clone(),
       message.from_user.clone(),
-      message.from_node.clone(),
+      peer.as_str().to_owned(),
       None,
+      Some(message.msg_id.clone()),
     )
     .await
     .map_err(internal)?;
-  let sent = send_wire(&state, &peer, &receipt).await.is_ok();
+  let sent = send_wire(state, &peer, &receipt).await.is_ok();
   if sent {
     state.store.mark_sent(&receipt_id).await.map_err(internal)?;
   }
-  Ok(Json(json!({"receipt_sent": sent})))
+  Ok(sent)
 }
 
 fn members_of(labels: &Value) -> Vec<String> {
@@ -754,6 +749,7 @@ async fn send_group_message(
         member.clone(),
         peer.as_str().to_owned(),
         Some(request.body.clone()),
+        None,
       )
       .await
       .map_err(internal)?;

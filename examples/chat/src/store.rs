@@ -28,7 +28,11 @@ pub struct InboxMessage {
 /// One message (or receipt) this node sent, with its delivery state.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OutboxMessage {
+  /// Local outbox id, also the wire id for ordinary messages.
   pub msg_id: String,
+  /// A receipt references the author's message, not its own outbox id.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub original_msg_id: Option<String>,
   /// `dm`, `group`, or `read`.
   pub kind: String,
   pub group: Option<String>,
@@ -130,13 +134,14 @@ impl ChatStore {
   /// Stores one outbound message in `pending` state; returns its id.
   pub async fn record_outbox(
     &self, kind: &str, group: Option<String>, to_user: String, to_node: String,
-    body: Option<String>,
+    body: Option<String>, original_msg_id: Option<String>,
   ) -> Result<String, String> {
     let mut data = self.inner.lock().await;
     data.counter += 1;
     let msg_id = next_id("m", "out", data.counter);
     data.outbox.push(OutboxMessage {
       msg_id: msg_id.clone(),
+      original_msg_id,
       kind: kind.to_owned(),
       group,
       to_user,
