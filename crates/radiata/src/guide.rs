@@ -1072,8 +1072,15 @@
 //! [`shutdown()`](crate::NodeHandle::shutdown).
 //!
 //! A [`Triggers`](crate::Triggers) declaration can target the same kind by
-//! schedule or on a matching local resource change. A time window is a
-//! batch of admission attempts, not a guarantee of execution. Overlap for
+//! schedule or on a resource change observed on this node. Waiting for
+//! registration, replacement or removal confirms the durable change only.
+//! After an initial load attempt, refreshes target a one-second cadence,
+//! not a one-second activation deadline. Until a refresh installs the
+//! change, the old declaration can still fire. Events are matched against
+//! the cache when processed and are not replayed on refresh.
+//!
+//! A time window is a batch of admission attempts, not a guarantee of
+//! execution. Stale windows are not replayed. Overlap for
 //! the same name is skipped, and ordinary task admission limits still
 //! apply. [`TriggerFired`](crate::TriggerFired) identifies each admitted
 //! task; use its task id to check the result.

@@ -20,7 +20,7 @@
 //! from them on every incarnation, and a window missed while the node
 //! was down is skipped, never replayed.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc};
 
 use super::task_effects::OperationDeps;
 use crate::{
@@ -60,20 +60,13 @@ pub(super) async fn run_trigger_engine(
     .subscribe::<ResourceChanged>(EventOptions::new());
   let mut in_flight = InFlight::new();
   loop {
-    let now = trigger::timestamp_now();
-    let next = deps.triggers().next_fire(now);
-    let wait = next.map(|at| trigger::wait_until(now, at));
     tokio::select! {
       _ = shutdown.changed() => break,
       // The evaluation pass changed the table: recompute the next
       // instant so the loop never sleeps on a stale one.
       _ = deps.triggers().changed() => {}
-      _ = tokio::time::sleep(wait.unwrap_or(Duration::ZERO)), if next.is_some() => {
-        let Some(scheduled_at) = next else {
-          continue;
-        };
-        let started_at = trigger::timestamp_now();
-        for fire in deps.triggers().fire_due(scheduled_at, started_at) {
+      fires = wait_for_time_batch(deps.triggers()) => {
+        for fire in fires {
           dispatch_fire(&deps, &tasks, &handle, &mut in_flight, fire).await;
         }
       }
@@ -99,6 +92,22 @@ pub(super) async fn run_trigger_engine(
         }
       }
     }
+  }
+}
+
+/// Only advance the table once the timer wins. A refresh or an event
+/// can cancel this wait without consuming a pending window.
+fn wait_for_time_batch(state: &trigger::TriggerState) -> impl Future<Output = Vec<TriggerFire>> {
+  let now = trigger::timestamp_now();
+  let timer = state
+    .next_fire(now)
+    .map(|at| (at, tokio::time::sleep(trigger::wait_until(now, at))));
+  async move {
+    let Some((scheduled_at, sleep)) = timer else {
+      return std::future::pending().await;
+    };
+    sleep.await;
+    state.fire_due(scheduled_at, trigger::timestamp_now())
   }
 }
 
@@ -201,12 +210,65 @@ async fn dispatch_fire(
 
 #[cfg(test)]
 mod tests {
-  use std::time::SystemTime;
+  use std::time::{Duration, SystemTime};
 
   use super::*;
   use crate::{
     TaskKind, TaskOrdinal, TaskPhase, identity::testing::SequenceEntropy, task::TaskReconcilePolicy,
   };
+
+  #[tokio::test]
+  async fn delayed_dispatch_skips_the_stale_batch_then_resumes_once() {
+    let store = crate::storage::MetadataStore::open(
+      &crate::identity::testing::fresh_reference().1,
+      Duration::from_secs(30),
+    )
+    .await
+    .unwrap();
+    let state = trigger::TriggerState::default();
+    let row = trigger::prepare_time_trigger(
+      "tick",
+      "{*}-{*}-{*}T{*}:{*}:{*}Z",
+      crate::QualifiedTag::parse("example.org/tasks/probe").unwrap(),
+    )
+    .unwrap();
+    trigger::put_trigger_row(&store, &SequenceEntropy::default(), &row)
+      .await
+      .unwrap();
+    trigger::evaluate_pass(&store, &state).await.unwrap();
+
+    // Arm the engine timer, then withhold polls across several actual
+    // wall-clock windows. Advancing Tokio time would not advance sched.
+    let scheduled = state.next_fire(trigger::timestamp_now()).unwrap();
+    let delayed = wait_for_time_batch(&state);
+    let resume = sched::Timestamp::from_millisecond(scheduled.as_millisecond() + 3_000).unwrap();
+    let resumed = tokio::time::timeout(Duration::from_secs(10), async {
+      loop {
+        let now = trigger::timestamp_now();
+        if now >= resume {
+          break now;
+        }
+        tokio::time::sleep(trigger::wait_until(now, resume)).await;
+      }
+    })
+    .await
+    .unwrap();
+    assert!(delayed.await.is_empty());
+    assert!(state.next_fire(resumed).unwrap() > resumed);
+
+    let batch = tokio::time::timeout(Duration::from_secs(10), async {
+      loop {
+        let fires = wait_for_time_batch(&state).await;
+        if !fires.is_empty() {
+          break fires;
+        }
+      }
+    })
+    .await
+    .unwrap();
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].trigger, "tick");
+  }
 
   #[test]
   fn name_churn_reclaims_finished_runs_but_preserves_live_overlap() {

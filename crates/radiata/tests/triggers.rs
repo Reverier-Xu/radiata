@@ -1,5 +1,5 @@
-//! The trigger surface end to end: time triggers driven by cadence
-//! patterns against the runtime's controller cadence, event triggers
+//! The trigger surface end to end: time triggers driven by `sched`
+//! independently of the evaluation cadence, event triggers
 //! matched against the live resource-change stream, the overlap policy,
 //! the additive `TriggerFired` event, and controller passes observable
 //! as bounded task records.
@@ -112,10 +112,10 @@ async fn start_on(
 const EVERY_SECOND: &str = "{*}-{*}-{*}T{*}:{*}:{*}Z";
 
 /// A time trigger fires per its `sched` schedule through the runtime's
-/// own dispatch engine (no manual pass), each fire is observable through
-/// the additive `TriggerFired` event, and a stale tick is skipped.
+/// own dispatch engine (no manual pass). The engine unit test delays
+/// dispatch; here we observe two distinct admissions and their outcomes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_time_trigger_fires_per_its_schedule_and_skips_stale_ticks() {
+async fn a_time_trigger_admits_distinct_tasks_on_successive_fires() {
   let runs = Arc::new(AtomicUsize::new(0));
   let handle = start_node(extensions_with(ProbeReconciler::counting(Arc::clone(
     &runs,
@@ -123,6 +123,8 @@ async fn a_time_trigger_fires_per_its_schedule_and_skips_stale_ticks() {
   .await;
   let mut fired = handle.watch::<TriggerFired>(EventOptions::new()).unwrap();
 
+  let second_now = || std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+  let registered_after = second_now();
   handle
     .triggers()
     .register_time("every-second", EVERY_SECOND, probe_kind())
@@ -132,34 +134,26 @@ async fn a_time_trigger_fires_per_its_schedule_and_skips_stale_ticks() {
     .await
     .expect("the durable registration lands");
 
-  // The schedule fires once per second through the sched table; wait
-  // for at least two runs, then hold for a beat and check the count
-  // tracks the elapsed wall clock.
-  let started = Instant::now();
-  while runs.load(Ordering::SeqCst) < 2 {
-    assert!(
-      started.elapsed() < Duration::from_secs(30),
-      "the time trigger never fired through the sched table"
+  let first = next(&mut fired).await;
+  let second = next(&mut fired).await;
+  assert_ne!(first.task(), second.task());
+  for event in [first, second] {
+    assert_eq!(event.trigger(), "every-second");
+    assert_eq!(event.source(), TriggerSourceKind::Time);
+    assert!(event.resource_change().is_none());
+    assert_eq!(
+      terminal(&handle, event.task()).await.phase(),
+      TaskPhase::Succeeded
     );
-    tokio::time::sleep(Duration::from_millis(100)).await;
   }
-  let elapsed = started.elapsed();
+  // Count the actual UTC boundaries since registration, not the elapsed
+  // duration rounded down (the first boundary can be milliseconds away).
   tokio::time::sleep(Duration::from_secs(1)).await;
-  let fired_count = runs.load(Ordering::SeqCst);
+  let count = runs.load(Ordering::SeqCst) as u64;
+  let windows = second_now() - registered_after;
   assert!(
-    fired_count <= elapsed.as_secs() as usize + 2,
-    "the schedule fires per window, never in a burst: {fired_count} runs in {elapsed:?}"
-  );
-
-  // The fire is observable as the additive event kind, with the time
-  // source and the trigger's registered name.
-  let event = next(&mut fired).await;
-  assert_eq!(event.trigger(), "every-second");
-  assert_eq!(event.source(), TriggerSourceKind::Time);
-  assert!(event.resource_change().is_none());
-  assert_eq!(
-    terminal(&handle, event.task()).await.phase(),
-    TaskPhase::Succeeded
+    (2..=windows).contains(&count),
+    "{count} runs across {windows} windows"
   );
 
   handle.shutdown().await.expect("shutdown");

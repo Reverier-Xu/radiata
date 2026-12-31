@@ -28,17 +28,15 @@ use crate::{
   trigger::evaluate_pass,
 };
 
-/// The trigger evaluation worker's sched cadence: every second. The pass
-/// is cheap (one bounded row scan plus the event-cache refresh), and the
-/// one-second cadence keeps trigger registration and event-trigger
-/// activation responsive while the coarser recovery tick runs the
-/// retention sweeps.
+/// Target a refresh every second, independently of the recovery cadence.
+/// Periodic passes still share controller slots with retention and wait
+/// for completion, so this is not a bound on installation latency.
 pub(super) const TRIGGER_EVALUATION_SCHEDULE: &str = "{*}-{*}-{*}T{*}:{*}:{*}Z";
 
 /// Runs the trigger evaluation worker: one `sched`-driven task that
 /// refreshes the event-trigger cache and synchronizes the time-trigger
-/// table every second. Complete the initial load here, before starting
-/// the cadence: a slow startup snapshot must never overwrite a later pass.
+/// table. Finish the initial load attempt before starting the cadence:
+/// a slow startup snapshot must never overwrite a later pass.
 pub(super) async fn run_trigger_evaluation_worker(state: Arc<TickState>) {
   let shutdown = state.shutdown.clone();
   state.load_triggers().await;

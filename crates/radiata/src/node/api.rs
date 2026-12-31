@@ -485,16 +485,21 @@ impl Tasks {
 /// is a registered caller-owned task reconciler kind, the same rule
 /// the `tasks().submit` admission enforces.
 ///
-/// Registration is an admitted task (see the returned [`Task`]): the
-/// durable row write lands through the task machinery's own store
-/// entry, so `wait()` resolves after the declaration is durable. The
-/// trigger evaluation worker rebuilds the runtime `sched` table from the
-/// rows every second: a time trigger's first fire is the next schedule
-/// window after the pass that registered it, and an event trigger is
-/// matched against the live change stream once the next pass has loaded
-/// it (bounded by the one-second evaluation cadence). A window missed
-/// while the node was down is skipped under the `sched` stale-tick
-/// policy.
+/// A successful [`Task::wait`] confirms the durable registration,
+/// replacement or removal, not a change to the running dispatcher.
+/// The evaluation worker attempts an initial load at startup, then
+/// targets one refresh per second. This is not a deadline: controller
+/// contention, slow reads or failed passes can delay installation.
+/// Until a refresh installs a snapshot reflecting the change, the old
+/// declaration can still fire, even after a successful removal.
+///
+/// The dispatcher matches each live resource change against the cache
+/// it reads when processing that change, not when the change was published.
+/// A refresh neither replays past events nor retracts fires already
+/// selected for dispatch or tasks already admitted.
+/// A new or changed time schedule starts with the next window after
+/// installation. `sched` skips stale windows rather than replaying them,
+/// including windows missed while the node was down.
 ///
 /// Time and event triggers share a limit of 256 distinct names per node.
 /// At capacity, registering a new name fails on the returned task's `wait()`
@@ -524,12 +529,9 @@ impl Triggers {
 
   /// Registers one time trigger: `pattern` is the `sched` schedule text,
   /// `target` the qualified tag of a registered caller-owned task
-  /// reconciler. Re-registering an existing name REPLACES its
-  /// declaration outright (a documented overwrite: the new pattern and
-  /// target take over at the next evaluation pass; callers never need
-  /// `remove` to change a declaration). `wait()` resolves only after the
-  /// durable write landed; a registration that keeps losing commit races
-  /// fails typed.
+  /// reconciler. Re-registering an existing name replaces its declaration
+  /// without a separate removal. `wait()` confirms persistence, not
+  /// installation (see [`Triggers`]); repeated commit conflicts fail the task.
   pub async fn register_time(
     &self, name: &str, pattern: &str, target: QualifiedTag,
   ) -> Result<Task<()>> {
@@ -549,9 +551,8 @@ impl Triggers {
   /// change stream (the same emit-side evaluation the watch
   /// subscriptions use), `target` the qualified tag of a registered
   /// caller-owned task reconciler. Re-registering an existing name
-  /// REPLACES its declaration (a documented overwrite); `wait()`
-  /// resolves only after the durable write landed, and a registration
-  /// that keeps losing commit races fails typed.
+  /// replaces its declaration. `wait()` confirms persistence, not
+  /// activation (see [`Triggers`]); repeated commit conflicts fail the task.
   pub async fn register_event(
     &self, name: &str, predicate: SubscriptionPredicate, target: QualifiedTag,
   ) -> Result<Task<()>> {
@@ -560,18 +561,152 @@ impl Triggers {
     runtime::register_trigger(self.admit_client()?, row).await
   }
 
-  /// Removes one trigger declaration by name. Idempotent: an absent
-  /// name succeeds, and so does a removal whose conditional commit
-  /// loses a race to a concurrent removal (the name is absent
-  /// afterwards, which is the contract). A name that keeps being
-  /// re-registered under the removal re-drives bounded and then fails
-  /// typed: the caller learns a live declaration still carries the
-  /// name.
+  /// Removes one trigger declaration by name. A successful `wait()`
+  /// confirms the stored deletion or absence, not that dispatch has
+  /// stopped (see [`Triggers`]). Removal is idempotent: an absent
+  /// name counts as success, including after a concurrent removal.
+  /// If repeated commit conflicts leave the name present after bounded
+  /// retries, the task fails with [`crate::ErrorKind::Conflict`].
   pub async fn remove(&self, name: &str) -> Result<Task<()>> {
     runtime::remove_trigger(self.admit_client()?, name.to_owned()).await
   }
 
   fn admit_client(&self) -> Result<&TaskClient> {
     self.runtime.task_client("node triggers")
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::time::Duration;
+
+  use tokio::sync::Notify;
+
+  use super::*;
+  use crate::{
+    BoxFuture, EventOptions, EventReceive, EventSubscription, LabelValue, NodeBuilder, NodeConfig,
+    ResourceLabels, ResourceUri, TaskChanged, TaskPhase, TaskReconciler, TriggerFired,
+  };
+
+  #[derive(Debug)]
+  struct Probe;
+
+  impl TaskReconciler for Probe {
+    fn reconcile<'a>(&'a self, _: ReconcileContext) -> BoxFuture<'a, Result<ReconcileDecision>> {
+      Box::pin(async { Ok(ReconcileDecision::Succeeded) })
+    }
+  }
+
+  async fn next_evaluation(changes: &mut EventSubscription<TaskChanged>) -> TaskId {
+    while let EventReceive::Item(change) = changes.recv().await.unwrap() {
+      if change.kind() == &TaskKind::TRIGGER_EVALUATION && change.phase() == TaskPhase::Pending {
+        return change.task().clone();
+      }
+    }
+    panic!("lost the evaluation task stream");
+  }
+
+  async fn assert_dispatch(
+    node: &NodeHandle, fires: &mut EventSubscription<TriggerFired>, expected: &str,
+  ) {
+    let name = ResourceName::parse("example.org/resources/change").unwrap();
+    let labels = ResourceLabels::new(
+      LabelValue::parse("document").unwrap(),
+      ResourceUri::parse("file:///document").unwrap(),
+    );
+    let write = node
+      .resources()
+      .put(ResourceWrite::new(name, labels))
+      .await
+      .unwrap();
+    let result = write.wait().await.unwrap();
+    // The engine iterates a cache snapshot in name order. Admission of
+    // the last name proves it finished matching both other names.
+    for name in [expected, "z-marker"] {
+      let EventReceive::Item(fire) = fires.recv().await.unwrap() else {
+        panic!("lost the trigger stream");
+      };
+      assert_eq!(fire.trigger(), name);
+      assert_eq!(
+        fire.resource_change().unwrap().version(),
+        result.accepted().version()
+      );
+      let task = node.tasks().wait(fire.task().clone()).await.unwrap();
+      assert_eq!(task.phase(), TaskPhase::Succeeded);
+    }
+  }
+
+  #[tokio::test]
+  async fn durable_registration_and_removal_do_not_wait_for_dispatch_refresh() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+      let target = QualifiedTag::parse("example.org/tasks/probe")?;
+      let mut extensions = ExtensionRegistry::new();
+      extensions.register_task_reconciler(target.clone(), Arc::new(Probe))?;
+      let node = NodeBuilder::new(crate::identity::testing::fresh_reference().1)
+        .config(NodeConfig::new().with_task_reconcile_controller_slots(1)?)
+        .extensions(extensions)
+        .start()
+        .await?;
+      let register = async |name: &str| {
+        node
+          .triggers()
+          .register_event(name, SubscriptionPredicate::new(), target.clone())
+          .await?
+          .wait()
+          .await
+      };
+      register("old").await?;
+      register("z-marker").await?;
+      let mut changes = node.watch::<TaskChanged>(EventOptions::new())?;
+      let initial = next_evaluation(&mut changes).await;
+      assert_eq!(
+        node.tasks().wait(initial).await?.phase(),
+        TaskPhase::Succeeded
+      );
+
+      // Occupy the sole controller slot, not a local writer or target slot.
+      let entered = Arc::new(Notify::new());
+      let release = Arc::new(Notify::new());
+      let effect: TaskEffect = {
+        let entered = entered.clone();
+        let release = release.clone();
+        Arc::new(move |_, _| {
+          let release = release.clone();
+          entered.notify_one();
+          Box::pin(async move {
+            release.notified().await;
+            Ok(EffectOutcome::new(crate::task::encode_unit()?))
+          })
+        })
+      };
+      let spec = TaskSpec::new(TaskKind::RECEIPT_RETENTION, TaskPayload::None);
+      node.tasks().client()?.submit(spec, effect).await?;
+      entered.notified().await;
+      register("new").await?;
+      node.triggers().remove("old").await?.wait().await?;
+
+      // Cross the advertised target interval while a real evaluation
+      // is queued. Neither the sleep nor write completion proves dispatch.
+      tokio::time::sleep(Duration::from_millis(1_100)).await;
+      let queued = loop {
+        let id = next_evaluation(&mut changes).await;
+        let view = node.tasks().get(id.clone()).await?.unwrap();
+        if view.phase() == TaskPhase::Pending {
+          break id;
+        }
+      };
+      let mut fires = node.watch::<TriggerFired>(EventOptions::new())?;
+      assert_dispatch(&node, &mut fires, "old").await;
+      release.notify_one();
+      assert_eq!(
+        node.tasks().wait(queued).await?.phase(),
+        TaskPhase::Succeeded
+      );
+      assert_dispatch(&node, &mut fires, "new").await;
+      node.shutdown().await?;
+      Ok(())
+    })
+    .await
+    .unwrap()
   }
 }
