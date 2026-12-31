@@ -116,6 +116,18 @@ impl FileKeyStore {
     self.lock(context).await
   }
 
+  /// Seal the directory path before minting. A retry (or concurrent
+  /// creator) may see an existing directory left by a failed first
+  /// attempt, so existence alone is not evidence of durability.
+  #[cfg(unix)]
+  fn seal_parents(&self, mut sync: impl FnMut(&Path) -> io::Result<()>) -> io::Result<()> {
+    let root = fs::canonicalize(&self.root)?;
+    for parent in root.ancestors().skip(1) {
+      sync(parent)?;
+    }
+    Ok(())
+  }
+
   /// A missing directory proves absence without creating it on a read.
   /// Failure to open the lock itself is never evidence about a seed.
   async fn reader_lock(&self, context: ProviderErrorContext) -> Result<Option<File>> {
@@ -391,6 +403,10 @@ impl KeyProvider for FileKeyStore {
           }
           let intent_path = self.intent_path(&handle);
           self.discard_artifact(&intent_path, context)?;
+          #[cfg(unix)]
+          self
+            .seal_parents(|parent| File::open(parent)?.sync_all())
+            .map_err(|error| io_error(&error, context))?;
           self.write_intent(&intent_path, INTENT_MINT, context)?;
           let secret = fresh_secret()?;
           // Preserve the evidence on every failure: a full seed wins even
@@ -566,6 +582,39 @@ mod tests {
       KeyCreateState::Present(created) => created,
       other => panic!("expected Present, got {other:?}"),
     }
+  }
+
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn a_new_custody_path_seals_every_parent_even_on_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(dir.path()).unwrap();
+    let keys = store(&base.join("nested/keys"));
+    let _lock = keys
+      .writer_lock(ProviderErrorContext::KeyCreate)
+      .await
+      .unwrap();
+    let mut attempted = Vec::new();
+    let error = keys
+      .seal_parents(|parent| {
+        attempted.push(parent.to_owned());
+        if parent == base {
+          return Err(std::io::Error::other("directory sync"));
+        }
+        Ok(())
+      })
+      .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::Other);
+    assert_eq!(attempted, [base.join("nested"), base.clone()]);
+    attempted.clear();
+    keys
+      .seal_parents(|parent| {
+        attempted.push(parent.to_owned());
+        Ok(())
+      })
+      .unwrap();
+    assert_eq!(attempted[0], base.join("nested"));
+    assert_eq!(attempted[1..], base.ancestors().collect::<Vec<_>>());
   }
 
   #[cfg(unix)]

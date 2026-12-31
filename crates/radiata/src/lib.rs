@@ -237,7 +237,10 @@ pub mod adapters {
   /// against the same directory during an upgrade.
   ///
   /// Platform notes: on unix, directory barriers use std's directory
-  /// open + fsync and key files carry mode 0600 from creation. On other
+  /// open + fsync and key files carry mode 0600 from creation. Minting
+  /// a key requires readable, syncable directories along the resolved
+  /// path to the filesystem root, including on retries. Keep the path
+  /// and any symlinks stable and durably provisioned. On other
   /// platforms the directory barrier degrades to a no-op (the last
   /// crash window may lose a directory entry whose removal or creation
   /// was not yet persisted, every such state resolves to the same
