@@ -340,7 +340,10 @@ impl Credentials {
 
   /// Replaces the live join credential generation: the issued
   /// replacement admits joins from now on and the former generation
-  /// admits none. Rotation does not remove existing members.
+  /// admits none. The receiver checks the generation and its expiry again
+  /// after verifying both proofs, just before authorizing the membership
+  /// commit. An earlier hello does not reserve admission. Rotation does
+  /// not cancel an already authorized commit or remove existing members.
   ///
   /// The replacement is deliberately once-only: exactly the *first*
   /// [`Task::wait`] on the returned task collects the secret, any later

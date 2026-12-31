@@ -150,7 +150,6 @@ impl MergeProposal {
   }
 
   /// The credential generation this proposal binds (subject-scoped).
-  #[cfg(any(test, fuzzing))]
   pub(crate) const fn generation(&self) -> &GenerationId {
     &self.generation
   }

@@ -333,25 +333,16 @@ impl SessionDriver {
     let (expected_peer, generation, credential) = match peek.mode {
       HandshakeMode::Merge => {
         trust_store::require_not_left(snapshot.as_ref(), &peek.node_id).await?;
-        let active = {
-          let issuer = self
-            .issuer
-            .lock()
-            .map_err(|_| Error::poisoned("join credential issuer"))?;
-          let now = now();
-          let active_generation = issuer
-            .generation_id()
-            .ok_or_else(|| Error::authentication_failed("join credential"))?;
-          if peek.generation.as_ref() != Some(&active_generation) {
-            return Err(Error::authentication_failed("join credential generation"));
-          }
-          let credential = issuer
-            .active_credential(now)
-            .map(CredentialSecret::from_credential)
-            .map_err(|_| Error::authentication_failed("join credential"))?;
-          (active_generation, credential)
-        };
-        (None, Some(active.0), Some(active.1))
+        let generation = peek
+          .generation
+          .ok_or_else(|| Error::authentication_failed("join credential"))?;
+        let issuer = self
+          .issuer
+          .lock()
+          .map_err(|_| Error::poisoned("join credential issuer"))?;
+        let credential =
+          CredentialSecret::from_credential(issuer.credential_for(&generation, now())?);
+        (None, Some(generation), Some(credential))
       }
       HandshakeMode::Member => {
         let binding = trust_store::trusted_binding_in(snapshot.as_ref(), &peek.node_id).await?;
@@ -448,6 +439,13 @@ impl SessionDriver {
       generation,
       MergeId::generate(self.entropy.as_ref())?,
     );
+    // Serialize authorization with rotation after both proofs, not at
+    // Hello. A later rotation does not cancel an authorized commit.
+    self
+      .issuer
+      .lock()
+      .map_err(|_| Error::poisoned("join credential issuer"))?
+      .credential_for(proposal.generation(), now())?;
     let grant = commit_merge(&self.context, &self.keys, self.entropy.as_ref(), &proposal).await?;
     let payload = grant.encode()?;
     let message = handshake.merge_grant_delivery(&payload)?;
@@ -760,6 +758,49 @@ mod deadline_tests {
       .await
       .unwrap();
     (client, server)
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn rotation_during_an_unfinished_join_prevents_new_membership() {
+    let budget = Duration::from_secs(2);
+    let (receiver, entropy) = responder(budget).await;
+    let (merger, _) = driver_at(budget, 1_000).await;
+    let issued = receiver
+      .issuer()
+      .lock()
+      .unwrap()
+      .rotate(entropy.as_ref(), super::now())
+      .unwrap();
+    let hint = receiver.merge_hint().unwrap().unwrap();
+    let secret = super::CredentialSecret::from_credential(issued.credential());
+    let (mut client, mut server) = raw_peer(Some("127.0.0.1:1234".parse().unwrap())).await;
+    let mut merge = std::pin::pin!(merger.merge(&mut client, &hint, secret));
+    let mut respond = std::pin::pin!(receiver.respond(&mut server));
+    // The responder draws its nonce after accepting the hello. Stop before
+    // the initiator gets to finish the exchange, without sleeps or test hooks.
+    let before = entropy.fills();
+    for _ in 0..128 {
+      assert!(futures_util::poll!(&mut merge).is_pending());
+      assert!(futures_util::poll!(&mut respond).is_pending());
+      if entropy.fills() > before {
+        break;
+      }
+      tokio::task::yield_now().await;
+    }
+    assert!(entropy.fills() > before);
+    receiver
+      .issuer()
+      .lock()
+      .unwrap()
+      .rotate(entropy.as_ref(), super::now())
+      .unwrap();
+    let (outbound, inbound) = tokio::join!(merge, respond);
+    assert!(matches!(inbound, Err(error) if error.kind() == ErrorKind::AuthenticationFailed));
+    assert!(outbound.is_err());
+    let bindings = super::trust_store::trusted_bindings(receiver.context.store())
+      .await
+      .unwrap();
+    assert!(!bindings.contains_key(merger.context.identity().node()));
   }
 
   #[tokio::test(start_paused = true)]

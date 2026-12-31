@@ -243,6 +243,21 @@ impl MergeCredentialIssuer {
       .map(|generation| generation.generation_id.clone())
   }
 
+  /// Check generation and lifetime together, both when starting proof
+  /// verification and when authorizing the completed exchange.
+  pub(crate) fn credential_for(
+    &self, expected: &GenerationId, now: SystemTime,
+  ) -> Result<&MergeCredential> {
+    if self
+      .generation
+      .as_ref()
+      .is_none_or(|active| &active.generation_id != expected)
+    {
+      return Err(Error::authentication_failed("join credential generation"));
+    }
+    self.active_credential(now)
+  }
+
   /// The live credential secret for proof derivation and verification.
   /// Expired generations fail closed; admission liveness is checked here
   /// and multi-admission needs no reservation.
@@ -442,6 +457,8 @@ mod tests {
     let first_generation = issuer.generation_id().unwrap();
 
     // The generation is live until, not including, its expiry instant.
+    assert!(issuer.credential_for(&first_generation, at(599)).is_ok());
+    assert!(issuer.credential_for(&first_generation, at(600)).is_err());
     assert!(issuer.active_credential(at(600)).is_err());
     assert_eq!(
       issuer.active_credential(at(600)).unwrap_err().kind(),
