@@ -432,8 +432,9 @@ impl NodeHandle {
   /// satisfies the any-one-route contract, and recovery never expands a
   /// connected node's topology.
   ///
-  /// Admission-time failures are the pure shape checks only (a stopped
-  /// node); the cycle itself never fails the task.
+  /// The worker observes membership and live sessions, then schedules any
+  /// eligible dials within the available slots. `wait` reports that local
+  /// observation or its error. It does not wait for a connection to succeed.
   pub async fn start_recovery(&self) -> Result<Task<RecoveryView>> {
     runtime::start_recovery(self.runtime.admit()?).await
   }

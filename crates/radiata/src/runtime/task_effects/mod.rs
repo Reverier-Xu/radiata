@@ -118,11 +118,10 @@ pub(crate) struct EffectPlanes {
   /// put and removal effects (see
   /// [`super::resources::issue_write_stamp`]).
   pub(crate) resource_write_clock: super::resources::ResourceWriteClock,
-  /// The recovery controller, shared with the supervisor's recovery
-  /// tick: the start-recovery effect forces the immediate cycle on the
-  /// one controller instance the tick observes (one truth per
-  /// incarnation).
+  /// Only the recovery worker advances the controller. Manual requests
+  /// go to that same owner rather than racing the periodic tick.
   pub(crate) recovery: Arc<Mutex<RecoveryController>>,
+  pub(super) recovery_requests: tokio::sync::mpsc::Sender<super::recovery::RecoveryReply>,
   /// Requests for one immediate anti-entropy round, forwarded to the
   /// sync driver (the cursor owner) by the sync-round effect.
   pub(crate) sync_round_requests: tokio::sync::mpsc::Sender<super::anti_entropy::SyncRoundReply>,
@@ -171,6 +170,7 @@ impl OperationDeps {
   pub(super) fn new(
     dependencies: &RuntimeDependencies, driver: SessionDriver, packet: Arc<SessionPacketContext>,
     leave_signal: tokio::sync::mpsc::Sender<super::lifecycle::LeaveSignal>,
+    recovery_requests: tokio::sync::mpsc::Sender<super::recovery::RecoveryReply>,
   ) -> Result<Self> {
     let (shutdown, shutdown_rx) = watch::channel(());
     Ok(Self {
@@ -206,6 +206,7 @@ impl OperationDeps {
           dependencies.config.recovery().initial_backoff_seconds(),
           dependencies.config.recovery().maximum_backoff_seconds(),
         )))),
+        recovery_requests,
         sync_round_requests: dependencies.sync_round_requests.clone(),
         leave_signal,
       },

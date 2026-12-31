@@ -56,9 +56,7 @@ pub(crate) enum RecoveryState {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RecoveryStep {
   pub(crate) targets: Vec<NodeId>,
-  /// The wall-clock wait the just-taken attempt scheduled (the jittered
-  /// next doubling's base), and `0` when the deadline is already due
-  /// (the caller wakes immediately).
+  /// The jittered wait for the next attempt, relative to this step.
   pub(crate) backoff_seconds: u64,
 }
 
@@ -71,11 +69,9 @@ pub(crate) struct RecoveryController {
   policy: RecoveryPolicy,
   state: RecoveryState,
   attempts: u64,
-  last_attempt_at: u64,
-  /// The jittered wait the just-taken step sampled, stable between
-  /// wakes: every due-check inside one schedule compares against the
-  /// same sampled value. `None` before the first step of a schedule.
-  scheduled_backoff: Option<u64>,
+  /// The next wall-clock deadline. No sampled wait carries over from a
+  /// previous outage; a fresh activation is due on its first observation.
+  next_attempt_at: Option<u64>,
   pending_count: usize,
   /// The rotating candidate window: each step takes at most `fan_out`
   /// candidates starting at this offset (modulo the candidate count), so
@@ -90,8 +86,7 @@ impl RecoveryController {
       policy,
       state: RecoveryState::Idle,
       attempts: 0,
-      last_attempt_at: 0,
-      scheduled_backoff: None,
+      next_attempt_at: None,
       pending_count: 0,
       cursor: 0,
     }
@@ -113,11 +108,7 @@ impl RecoveryController {
     if self.state != RecoveryState::Recovering {
       return None;
     }
-    Some(
-      self
-        .last_attempt_at
-        .saturating_add(self.backoff_seconds(now)),
-    )
+    Some(self.next_attempt_at.unwrap_or(now))
   }
 
   /// Feeds one observation of which members are reachable and which are
@@ -130,7 +121,7 @@ impl RecoveryController {
       if known_members.is_empty() {
         // No members known yet: nothing to recover toward.
         self.state = RecoveryState::Idle;
-        self.scheduled_backoff = None;
+        self.next_attempt_at = None;
         return;
       }
       // Fully isolated: every table member is a retry candidate, and the
@@ -138,7 +129,7 @@ impl RecoveryController {
       if self.state != RecoveryState::Recovering {
         self.state = RecoveryState::Recovering;
         self.attempts = 0;
-        self.scheduled_backoff = None;
+        self.next_attempt_at = None;
       }
       // Reactivation while isolated re-arms the controller without a
       // storm (single controller, bounded attempts).
@@ -150,7 +141,7 @@ impl RecoveryController {
     if self.state != RecoveryState::Connected {
       self.state = RecoveryState::Connected;
       self.attempts = 0;
-      self.scheduled_backoff = None;
+      self.next_attempt_at = None;
     }
   }
 
@@ -172,10 +163,9 @@ impl RecoveryController {
   }
 
   /// Computes the next recovery step: a bounded set of targets within the
-  /// available fan-out, plus the wall-clock wait this attempt schedules:
-  /// the next doubling's base with the sampled jitter applied
-  /// (rollback/freeze delays it, a forward jump makes it due and the
-  /// returned wait collapses to zero). The first attempt runs immediately
+  /// available fan-out. Schedule the next doubling with sampled jitter
+  /// against the time this step actually runs, even after a clock jump.
+  /// The first attempt runs immediately
   /// upon activation, so the first retry waits the doubled initial.
   ///
   /// The target window ROTATES: each step starts at the cursor's offset
@@ -199,13 +189,12 @@ impl RecoveryController {
     self.cursor = self.cursor.wrapping_add(take);
     self.attempts = self.attempts.saturating_add(1);
     let sampled = self.sample_jitter(self.base_seconds(), entropy);
-    let due_already = now >= self.last_attempt_at.saturating_add(sampled);
-    self.last_attempt_at = now;
-    self.scheduled_backoff = Some(sampled);
-    RecoveryStep {
+    let step = RecoveryStep {
       targets,
-      backoff_seconds: if due_already { 0 } else { sampled },
-    }
+      backoff_seconds: sampled,
+    };
+    self.next_attempt_at = Some(now.saturating_add(step.backoff_seconds));
+    step
   }
 
   /// The deterministic base backoff: doubles from the initial value up
@@ -244,31 +233,12 @@ impl RecoveryController {
     (base - spread).saturating_add(offset)
   }
 
-  /// The wall-clock seconds of the currently scheduled wait: the jittered
-  /// value the just-taken step sampled, or the deterministic base before
-  /// the first step of a schedule. A deadline already due under `now`
-  /// collapses to zero.
-  pub(crate) fn backoff_seconds(&self, now: u64) -> u64 {
-    let scheduled = self
-      .scheduled_backoff
-      .unwrap_or_else(|| self.base_seconds());
-    if now >= self.last_attempt_at.saturating_add(scheduled) {
-      // The deadline is already due; wake immediately.
-      return 0;
-    }
-    scheduled
-  }
-
   /// Whether the controller should run a cycle now (deadline due under the
   /// current wall time; a forward jump makes it immediately due).
   pub(crate) fn due(&self, now: u64) -> bool {
-    if self.state != RecoveryState::Recovering {
-      return false;
-    }
-    now
-      >= self
-        .last_attempt_at
-        .saturating_add(self.backoff_seconds(now))
+    self
+      .next_attempt_seconds(now)
+      .is_some_and(|deadline| deadline <= now)
   }
 
   /// Forces one immediate recovery cycle (the immediate-recovery
@@ -280,18 +250,13 @@ impl RecoveryController {
   /// The command is a fresh schedule: the attempt exponent restarts at
   /// zero and the sampled wait is replaced by zero, so the forced cycle is
   /// due on the very next due-check and the cadence that follows doubles
-  /// from the *initial* backoff. Both halves are required: `due` compares
-  /// against `last_attempt_at + backoff_seconds`, and moving
-  /// `last_attempt_at` back by one second leaves a scheduled wait of
-  /// seconds to minutes in front of the cycle, so the operator's explicit
-  /// retry would wait out the full backoff.
+  /// from the *initial* backoff.
   pub(crate) fn immediate(&mut self, now: u64) {
     if self.state != RecoveryState::Recovering {
       return;
     }
     self.attempts = 0;
-    self.last_attempt_at = now;
-    self.scheduled_backoff = Some(0);
+    self.next_attempt_at = Some(now);
   }
 }
 
@@ -364,6 +329,11 @@ mod tests {
     controller.observe(&online, &set(&[]));
     assert_eq!(controller.state(), RecoveryState::Recovering);
 
+    let first = controller
+      .step_if_due(100, &online, 0, &WordEntropy(0))
+      .unwrap();
+    assert!(!first.targets.is_empty());
+    assert!(!controller.due(100));
     // Any one route connects: recovery quiesces without a full mesh.
     controller.observe(&online, &set(&[1]));
     assert_eq!(controller.state(), RecoveryState::Connected);
@@ -373,9 +343,15 @@ mod tests {
       "the unreachable remainder stays visible"
     );
 
-    // Isolated again: the controller re-arms.
+    // A second outage in the same second starts its own schedule.
     controller.observe(&online, &set(&[]));
     assert_eq!(controller.state(), RecoveryState::Recovering);
+    assert_eq!(controller.next_attempt_seconds(100), Some(100));
+    assert!(
+      controller
+        .step_if_due(100, &online, 0, &WordEntropy(0))
+        .is_some()
+    );
 
     // An empty member table is idle, never recovering.
     controller.observe(&set(&[]), &set(&[]));
@@ -405,7 +381,8 @@ mod tests {
 
     // The next backoff doubles again (attempt 2: 1 << 2 = 4).
     let step = controller.next_step(10_000, &set(&[2]), &entropy);
-    assert_eq!(step.backoff_seconds, 0); // immediately due after the jump
+    assert_eq!(step.backoff_seconds, 4);
+    assert_eq!(controller.next_attempt_seconds(10_000), Some(10_004));
     assert!(!controller.due(10_003));
     assert!(controller.due(10_004));
   }
@@ -552,7 +529,7 @@ mod tests {
     // The first step runs immediately and schedules the doubled initial
     // (2 s << 1 = 4 s).
     let step = controller.next_step(100, &online, &entropy);
-    assert_eq!(step.backoff_seconds, 0);
+    assert_eq!(step.backoff_seconds, 4);
     assert!(!controller.due(101), "the scheduled wait is still ahead");
     assert_eq!(controller.next_attempt_seconds(101), Some(104));
 
@@ -672,14 +649,7 @@ mod tests {
           step.backoff_seconds,
           ceiling
         );
-        prop_assert!(
-          controller.backoff_seconds(now) <= ceiling,
-          "policy {:?} enforced {} s, above the ceiling {} s",
-          policy,
-          controller.backoff_seconds(now),
-          ceiling
-        );
-        prop_assert!(controller.next_attempt_seconds(now).is_some());
+        prop_assert_eq!(controller.next_attempt_seconds(now), Some(now.saturating_add(step.backoff_seconds)));
         now = now.saturating_add(step.backoff_seconds.max(1));
       }
     }

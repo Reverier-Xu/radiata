@@ -14,6 +14,7 @@
 use std::{future::Future, time::Duration};
 
 use tokio::sync::watch;
+use tokio_stream::{Stream, StreamExt as _};
 
 use crate::trigger;
 
@@ -24,14 +25,32 @@ use crate::trigger;
 /// unresolvable zone) is an error log and disables the worker: internal
 /// expressions are constants or validated config, so this is a
 /// programming/configuration failure, never a transient one.
-pub(super) async fn run<F, Fut>(expression: &str, mut shutdown: watch::Receiver<()>, mut body: F)
+pub(super) async fn run<F, Fut>(expression: &str, shutdown: watch::Receiver<()>, body: F)
 where
-  F: FnMut() -> Fut + Send + 'static,
+  F: Fn() -> Fut + Clone + Send + 'static,
   Fut: Future<Output = ()> + Send + 'static, {
+  run_with_requests(
+    expression,
+    shutdown,
+    tokio_stream::pending::<()>(),
+    move |_| body(),
+  )
+  .await;
+}
+
+/// Serve on-demand work in the same loop as scheduled runs. Only select
+/// between wakeups: a new request cannot cancel a pass in progress.
+pub(super) async fn run_with_requests<T, F, Fut>(
+  expression: &str, mut shutdown: watch::Receiver<()>, mut requests: impl Stream<Item = T> + Unpin,
+  body: F,
+) where
+  F: Fn(Option<T>) -> Fut + Clone + Send + 'static,
+  Fut: Future<Output = ()> + Send + 'static, {
+  let scheduled = body.clone();
   let mut trigger = sched::Trigger::new();
   if let Err(error) =
     trigger.register_at(trigger::timestamp_now(), expression, move |_scheduled_at| {
-      body()
+      scheduled(None)
     })
   {
     tracing::error!(
@@ -47,6 +66,7 @@ where
     let wait = next.map(|at| trigger::wait_until(now, at));
     tokio::select! {
       _ = shutdown.changed() => break,
+      Some(request) = requests.next() => body(Some(request)).await,
       _ = tokio::time::sleep(wait.unwrap_or(Duration::ZERO)), if next.is_some() => {
         let Some(scheduled_at) = next else {
           continue;

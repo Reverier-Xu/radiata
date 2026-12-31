@@ -4,7 +4,7 @@
 //! requests that run the identical round for deterministic convergence
 //! checks.
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use crate::{
   Result,
@@ -15,7 +15,6 @@ use crate::{
   reconcile::plane::ReconcilePlane,
   runtime::RuntimeClient,
   session::stream::SessionPacketContext,
-  trigger::{timestamp_now, wait_until},
 };
 
 pub(super) type SyncRoundReply = tokio::sync::oneshot::Sender<Result<()>>;
@@ -37,19 +36,12 @@ pub(super) fn spawn_sync_driver(
   context: &Arc<LocalIdentityContext>, entropy: Arc<dyn Entropy>, runtime: RuntimeClient,
   published_endpoints: Arc<PublishedEndpoints>, schedule: &str,
   shutdown: tokio::sync::watch::Receiver<()>,
-  mut round_requests: tokio::sync::mpsc::Receiver<SyncRoundReply>, events: Arc<EventHub>,
+  round_requests: tokio::sync::mpsc::Receiver<SyncRoundReply>, events: Arc<EventHub>,
   revision: MemberRevisionSignal, reconcile: Option<ReconcilePlane>,
   packet: Arc<SessionPacketContext>,
 ) -> tokio::task::JoinHandle<()> {
-  let driver_context = Arc::clone(context);
-  let driver_entropy = entropy;
-  let driver_runtime = runtime;
-  let driver_endpoints = published_endpoints;
-  let driver_events = events;
-  let driver_revision = revision;
-  let driver_reconcile = reconcile;
-  let driver_schedule = schedule.to_owned();
-  let mut driver_shutdown = shutdown;
+  let context = Arc::clone(context);
+  let schedule = schedule.to_owned();
   tokio::spawn(async move {
     // Dispatches one full round: the membership maintenance tick, then
     // the reconciliation plane's tick.
@@ -82,27 +74,18 @@ pub(super) fn spawn_sync_driver(
       first_error.map_or(Ok(()), Err)
     }
 
-    // The scheduled body: clone the shared handles per run and dispatch one
-    // round.
-    let body_context = Arc::clone(&driver_context);
-    let body_entropy = Arc::clone(&driver_entropy);
-    let body_runtime = driver_runtime.clone();
-    let body_endpoints = Arc::clone(&driver_endpoints);
-    let body_events = Arc::clone(&driver_events);
-    let body_revision = driver_revision.clone();
-    let body_reconcile = driver_reconcile.clone();
-    let body_packet = Arc::clone(&packet);
-    let body = move || {
-      let context = Arc::clone(&body_context);
-      let entropy = Arc::clone(&body_entropy);
-      let runtime = body_runtime.clone();
-      let endpoints = Arc::clone(&body_endpoints);
-      let events = Arc::clone(&body_events);
-      let revision = body_revision.clone();
-      let reconcile = body_reconcile.clone();
-      let packet = Arc::clone(&body_packet);
+    let requests = tokio_stream::wrappers::ReceiverStream::new(round_requests);
+    super::cadence::run_with_requests(&schedule, shutdown, requests, move |reply| {
+      let context = Arc::clone(&context);
+      let entropy = Arc::clone(&entropy);
+      let runtime = runtime.clone();
+      let endpoints = Arc::clone(&published_endpoints);
+      let events = Arc::clone(&events);
+      let revision = revision.clone();
+      let reconcile = reconcile.clone();
+      let packet = Arc::clone(&packet);
       async move {
-        let _ = dispatch_round(
+        let result = dispatch_round(
           &context,
           &entropy,
           &runtime,
@@ -113,58 +96,12 @@ pub(super) fn spawn_sync_driver(
           &packet,
         )
         .await;
-      }
-    };
-    let mut trigger = sched::Trigger::new();
-    if let Err(error) =
-      trigger.register_at(timestamp_now(), &driver_schedule, move |_scheduled_at| {
-        body()
-      })
-    {
-      tracing::error!(
-        %error,
-        schedule = %driver_schedule,
-        "the anti-entropy cadence registration failed"
-      );
-      return;
-    }
-    loop {
-      let now = timestamp_now();
-      let next = trigger.next(now);
-      let wait = next.map(|at| wait_until(now, at));
-      tokio::select! {
-        changed = driver_shutdown.changed() => {
-          let _ = changed;
-          break;
-        }
-        _ = tokio::time::sleep(wait.unwrap_or(Duration::ZERO)), if next.is_some() => {
-          let Some(scheduled_at) = next else {
-            continue;
-          };
-          let started_at = timestamp_now();
-          // Run the scheduled round inline: the on-demand round and the
-          // scheduled round share one serialized loop, never overlap.
-          for run in trigger.fire_due(scheduled_at, started_at) {
-            run.await;
-          }
-        }
-        // The on-demand round runs the same stages and reports their local result.
-        Some(round) = round_requests.recv() => {
-          let result = dispatch_round(
-            &driver_context,
-            &driver_entropy,
-            &driver_runtime,
-            &driver_endpoints,
-            &driver_events,
-            &driver_revision,
-            driver_reconcile.as_ref(),
-            &packet,
-          )
-          .await;
-          let _ = round.send(result);
+        if let Some(reply) = reply {
+          let _ = reply.send(result);
         }
       }
-    }
+    })
+    .await;
   })
 }
 

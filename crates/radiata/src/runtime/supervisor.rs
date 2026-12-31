@@ -344,12 +344,14 @@ pub(crate) async fn spawn_runtime(
   // supervisor: the supervisor's own fields, the verb effects, and
   // every node handle must read the same session driver (one credential
   // issuer), the same packet context, and the same shutdown signal.
+  let (recovery_requests, recovery_rounds) = mpsc::channel(1);
   let operations = operation_deps(
     &dependencies,
     packet_tx.clone(),
     offer,
     registry,
     leave_signal.clone(),
+    recovery_requests,
   )?;
   dependencies.operations = Some(Arc::clone(&operations));
   // The task manager is spawned here, beside the supervisor and before the
@@ -403,6 +405,7 @@ pub(crate) async fn spawn_runtime(
     (packet_tx, packet_rx),
     sync_rounds,
     RuntimeSignals {
+      recovery_rounds,
       control: control_rx,
       leave_signal: leave_signals,
       state: state_tx,
@@ -419,6 +422,7 @@ pub(crate) async fn spawn_runtime(
 /// The runtime's signal ends, grouped so the start-up call cannot
 /// transpose two same-typed channels.
 struct RuntimeSignals {
+  recovery_rounds: mpsc::Receiver<super::recovery::RecoveryReply>,
   control: mpsc::Receiver<Control>,
   /// The leave plane's signal (see [`LeaveSignal`] and `finish_shutdown`).
   leave_signal: mpsc::Receiver<LeaveSignal>,
@@ -446,6 +450,7 @@ async fn supervise(
   sync_rounds: mpsc::Receiver<SyncRoundReply>, signals: RuntimeSignals,
 ) {
   let RuntimeSignals {
+    recovery_rounds,
     mut control,
     leave_signal,
     state,
@@ -493,7 +498,7 @@ async fn supervise(
       return;
     }
   };
-  match spawn_tick_workers(&supervisor) {
+  match spawn_tick_workers(&supervisor, recovery_rounds) {
     Ok(workers) => supervisor.tick_workers = workers,
     Err(error) => {
       // Unreachable today: `Supervisor::new` already validated the
@@ -568,7 +573,9 @@ fn announce_running(lifecycle: &mut LifecyclePublisher, ready: oneshot::Sender<(
 /// packet admission behind a tick. Bounded accounting: exactly three
 /// tasks for the node's lifetime, aborted and awaited by the shutdown
 /// path, never one spawned task per tick.
-fn spawn_tick_workers(supervisor: &Supervisor) -> Result<Vec<tokio::task::JoinHandle<()>>> {
+fn spawn_tick_workers(
+  supervisor: &Supervisor, recovery_rounds: mpsc::Receiver<super::recovery::RecoveryReply>,
+) -> Result<Vec<tokio::task::JoinHandle<()>>> {
   let ticks = Arc::new(supervisor.tick_state()?);
   let recovery_schedule = supervisor
     .dependencies
@@ -580,7 +587,12 @@ fn spawn_tick_workers(supervisor: &Supervisor) -> Result<Vec<tokio::task::JoinHa
   let degree_ticks = Arc::clone(&ticks);
   Ok(vec![
     tokio::spawn(async move {
-      super::recovery::run_recovery_worker_with_schedule(recovery_ticks, &recovery_schedule).await;
+      super::recovery::run_recovery_worker_with_schedule(
+        recovery_ticks,
+        &recovery_schedule,
+        recovery_rounds,
+      )
+      .await;
     }),
     tokio::spawn(async move {
       super::degree::run_maintenance_worker_with_schedule(degree_ticks, &degree_schedule).await;
@@ -936,9 +948,8 @@ pub(super) struct TickState {
   /// exits cooperatively; the abort in `into_dependencies` is the
   /// backstop for a mid-tick stall.
   pub(super) shutdown: watch::Receiver<()>,
-  /// In-flight recovery dials: bounds the isolated node's dial fan-out
-  /// (the counter bounds in-flight dials, not lifetime volume).
-  pub(super) recovery_pending: Arc<AtomicUsize>,
+  /// The number of in-flight recovery targets bounds the remaining fan-out.
+  pub(super) recovery_pending: super::recovery::RecoveryDials,
   /// In-flight connection-degree maintenance dials: bounds one tick's
   /// batch so a slow mesh never doubles its own dial load every cadence
   /// (see `runtime/degree.rs`).
@@ -1066,6 +1077,7 @@ fn session_packet_context(
 pub(super) fn operation_deps(
   dependencies: &RuntimeDependencies, packet_tx: mpsc::Sender<OutboundRequest>,
   offer: FeatureOffer, features: Arc<FeatureRegistry>, leave_signal: mpsc::Sender<LeaveSignal>,
+  recovery_requests: mpsc::Sender<super::recovery::RecoveryReply>,
 ) -> Result<Arc<super::task_effects::OperationDeps>> {
   let Some(context) = dependencies.context.clone() else {
     return Err(Error::internal("runtime context"));
@@ -1092,6 +1104,7 @@ pub(super) fn operation_deps(
     driver,
     packet,
     leave_signal,
+    recovery_requests,
   )?))
 }
 
@@ -1163,7 +1176,7 @@ impl Supervisor {
       extensions: Arc::clone(&self.dependencies.extensions),
       events: Arc::clone(&self.dependencies.events),
       tasks: self.dependencies.tasks.clone(),
-      recovery_pending: Arc::new(AtomicUsize::new(0)),
+      recovery_pending: Default::default(),
       maintenance_pending: Arc::new(AtomicUsize::new(0)),
       bridge_probe_ticks: Arc::new(AtomicU32::new(super::degree::BRIDGE_PROBE_INTERVAL_TICKS)),
       probe_ledger: Mutex::new(super::degree::ProbeLedger::default()),
@@ -1282,6 +1295,7 @@ mod receipt_retention_sweep_tests {
       offer,
       registry,
       leave_signal,
+      mpsc::channel(1).0,
     )
     .expect("operation handles");
     dependencies.operations = Some(operations);
@@ -1968,6 +1982,7 @@ mod admission_loop_tests {
       (packet_tx, packet_rx),
       sync_rounds,
       RuntimeSignals {
+        recovery_rounds: mpsc::channel(1).1,
         control: control_rx,
         leave_signal: leave_signals,
         state: state_tx,
@@ -2400,6 +2415,7 @@ pub(crate) mod test_support {
       offer,
       registry,
       leave_signal,
+      mpsc::channel(1).0,
     )
     .expect("operation handles");
     dependencies.operations = Some(operations);

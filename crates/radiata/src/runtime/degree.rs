@@ -307,14 +307,7 @@ impl TickState {
   fn spawn_maintenance_dial(
     &self, peer: NodeId, receiver: crate::Endpoint, class: crate::session::stream::DialClass,
   ) {
-    spawn_member_dial(
-      self,
-      Arc::clone(&self.maintenance_pending),
-      peer,
-      receiver,
-      class,
-      report_maintenance_dial_failure,
-    );
+    spawn_member_dial(self, peer, receiver, class, report_maintenance_dial_failure);
   }
 }
 
@@ -869,11 +862,8 @@ mod tests {
       1,
       "the probe dial runs as an ordinary maintenance dial"
     );
-    assert_eq!(
-      ticks
-        .recovery_pending
-        .load(std::sync::atomic::Ordering::Relaxed),
-      0,
+    assert!(
+      ticks.recovery_pending.lock().unwrap().is_empty(),
       "the bridge edge must never be recovery-class"
     );
     assert_eq!(
@@ -977,11 +967,8 @@ mod tests {
     })
     .await
     .expect("a node above the target must still probe its unconnected member");
-    assert_eq!(
-      ticks
-        .recovery_pending
-        .load(std::sync::atomic::Ordering::Relaxed),
-      0,
+    assert!(
+      ticks.recovery_pending.lock().unwrap().is_empty(),
       "the bridge edge must never be recovery-class"
     );
     holder.abort();

@@ -6,9 +6,9 @@ use std::{sync::Arc, time::Duration};
 use futures_util::StreamExt;
 use radiata::{
   BoxFuture, Endpoint, ErrorKind, ExtensionRegistry, FeatureTag, IncomingStream, LabelValue,
-  MemberStatus, NodeBuilder, NodeHandle, NodeId, PacketConsumer, PageSpec, ProtocolDefinition,
-  ProtocolTag, ResourceLabels, ResourceName, ResourceUri, ResourceWrite, Result, StreamMetadata,
-  StreamPolicy, StreamTarget,
+  MemberStatus, NodeBuilder, NodeConfig, NodeHandle, NodeId, PacketConsumer, PageSpec,
+  ProtocolDefinition, ProtocolTag, ResourceLabels, ResourceName, ResourceUri, ResourceWrite,
+  Result, StreamMetadata, StreamPolicy, StreamTarget,
 };
 use tokio::{sync::mpsc, time::timeout};
 
@@ -35,6 +35,12 @@ impl PacketConsumer for Receiver {
 }
 
 async fn start(store: Arc<MemoryStorageFactory>) -> (NodeHandle, mpsc::Receiver<Vec<u8>>) {
+  start_with(store, NodeConfig::new()).await
+}
+
+async fn start_with(
+  store: Arc<MemoryStorageFactory>, config: NodeConfig,
+) -> (NodeHandle, mpsc::Receiver<Vec<u8>>) {
   let (tx, rx) = mpsc::channel(4);
   let mut extensions = ExtensionRegistry::new();
   extensions
@@ -47,6 +53,7 @@ async fn start(store: Arc<MemoryStorageFactory>) -> (NodeHandle, mpsc::Receiver<
     )
     .unwrap();
   let node = NodeBuilder::new(store)
+    .config(config)
     .extensions(extensions)
     .start()
     .await
@@ -88,6 +95,74 @@ async fn send(source: &NodeHandle, target: &NodeId, bytes: &[u8]) -> Result<()> 
     .await?;
   assert_eq!(ack.destination(), target);
   Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_recovery_observes_and_schedules_without_a_periodic_tick() {
+  let _gate = radiata_test_support::cluster_gate().await;
+  let store = || Arc::new(MemoryStorageFactory::new(required_capabilities()));
+  // No automatic dials by either node. The sole manual round must
+  // discover the outage and schedule the member-mode dial itself.
+  let never = "{*}-02-30T{*}:{*}:{*}Z";
+  let config = NodeConfig::new()
+    .with_recovery_schedule(never)
+    .unwrap()
+    .with_degree_schedule(never)
+    .unwrap();
+  let (entry, mut received) = start_with(store(), config.clone()).await;
+  let (leaf, _) = start_with(store(), config).await;
+  let endpoint = listen(&entry, Endpoint::parse("wss://127.0.0.1:0").unwrap()).await;
+  let links = common::links::Links::default();
+  merge_with_retry(&leaf, &entry, links.via(&endpoint).await).await;
+  let id = entry.local_node().await.unwrap().node_id().clone();
+  wait_for("known recovery endpoint", async || {
+    leaf
+      .members()
+      .get(id.clone())
+      .await
+      .unwrap()
+      .is_some_and(|m| m.endpoints().contains(&endpoint))
+  })
+  .await;
+  assert_eq!(links.cut(&endpoint).await, 1);
+  wait_for("lost transport", async || {
+    leaf
+      .sessions()
+      .list(PageSpec::first(4).unwrap())
+      .await
+      .unwrap()
+      .items()
+      .is_empty()
+  })
+  .await;
+  let view = leaf.start_recovery().await.unwrap().wait().await.unwrap();
+  assert!(!view.is_connected());
+  assert_eq!(view.unreachable_members(), 1);
+  assert!(view.next_attempt_at().is_some());
+  wait_for("member session after the single request", async || {
+    leaf
+      .sessions()
+      .list(PageSpec::first(4).unwrap())
+      .await
+      .unwrap()
+      .items()
+      .iter()
+      .any(|s| s.peer() == &id)
+  })
+  .await;
+  send(&leaf, &id, b"manual recovery").await.unwrap();
+  assert_eq!(
+    timeout(Duration::from_secs(5), received.recv())
+      .await
+      .unwrap()
+      .unwrap(),
+    b"manual recovery"
+  );
+  let view = leaf.start_recovery().await.unwrap().wait().await.unwrap();
+  assert!(view.is_connected());
+  assert_eq!(leaf.recovery().await.unwrap(), view);
+  leaf.shutdown().await.unwrap();
+  entry.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

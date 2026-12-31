@@ -6,7 +6,7 @@
 use std::{
   collections::{BTreeMap, BTreeSet},
   sync::{
-    Arc, Mutex,
+    Arc, Mutex, PoisonError,
     atomic::{AtomicUsize, Ordering},
   },
   time::{Instant, SystemTime},
@@ -142,6 +142,8 @@ impl crate::operation::private::Sealed for RecoveryChanged {}
 
 impl crate::operation::Event for RecoveryChanged {}
 
+pub(super) type RecoveryReply = tokio::sync::oneshot::Sender<Result<RecoveryView>>;
+
 /// Runs the recovery-observation worker: one long-lived task that owns
 /// the recovery cadence and, per tick, runs the recovery tick followed
 /// by the retention sweeps, the exact work the supervisor's
@@ -158,12 +160,22 @@ impl crate::operation::Event for RecoveryChanged {}
 /// stale observations behind a slow store. Bounded accounting:
 /// exactly one task for the node's lifetime, aborted
 /// and awaited by the shutdown path, never one spawned task per tick.
-pub(super) async fn run_recovery_worker_with_schedule(state: Arc<TickState>, schedule: &str) {
+pub(super) async fn run_recovery_worker_with_schedule(
+  state: Arc<TickState>, schedule: &str, requests: tokio::sync::mpsc::Receiver<RecoveryReply>,
+) {
   let shutdown = state.shutdown.clone();
-  let body_state = Arc::clone(&state);
-  super::cadence::run(schedule, shutdown, move || {
-    let state = Arc::clone(&body_state);
-    async move { recovery_pass(&state).await }
+  let requests = tokio_stream::wrappers::ReceiverStream::new(requests);
+  super::cadence::run_with_requests(schedule, shutdown, requests, move |reply| {
+    let state = Arc::clone(&state);
+    async move {
+      if let Some(reply) = reply {
+        // Manual work observes and schedules only. It must not accelerate
+        // retention or the tick-based pruning cooldown.
+        let _ = reply.send(state.observe_recovery(true).await);
+      } else {
+        recovery_pass(&state).await;
+      }
+    }
   })
   .await;
 }
@@ -175,7 +187,7 @@ pub(super) async fn run_recovery_worker_with_schedule(state: Arc<TickState>, sch
 async fn recovery_pass(state: &TickState) {
   // A failed tick (store outage, tombstone scan failure) must stay
   // visible: silent drops would starve recovery diagnostics.
-  if let Err(error) = state.recovery_tick().await {
+  if let Err(error) = state.observe_recovery(false).await {
     tracing::warn!(kind = ?error.kind(), "recovery tick failed");
   }
   state.resource_removal_sweep().await;
@@ -278,17 +290,17 @@ impl TickState {
   /// cannot add edges beyond the configured topology). Runs on the
   /// recovery worker (see [`run_recovery_worker`]), never inline in the
   /// supervisor's select loop.
-  pub(super) async fn recovery_tick(&self) -> Result<()> {
+  async fn observe_recovery(&self, immediate: bool) -> Result<RecoveryView> {
     let before = controller_view(self.recovery());
-    let result = self.recovery_tick_inner(now_seconds).await;
+    let result = self.recovery_tick_inner(now_seconds, immediate).await;
     let after = controller_view(self.recovery());
     if after != before {
-      self.events.emit(RecoveryChanged::new(after));
+      self.events.emit(RecoveryChanged::new(after.clone()));
     }
-    result
+    result.map(|()| after)
   }
 
-  async fn recovery_tick_inner(&self, clock: impl FnOnce() -> u64) -> Result<()> {
+  async fn recovery_tick_inner(&self, clock: impl FnOnce() -> u64, immediate: bool) -> Result<()> {
     // Finished connection tasks keep their JoinHandles until reaped, so a
     // long-lived listener would otherwise grow one dead handle per ever
     // accepted connection and inflate the observability counts. Reaping
@@ -315,6 +327,13 @@ impl TickState {
       .filter(|(_, entry)| entry.alive())
       .map(|(peer, _)| peer.clone())
       .collect();
+    // Only this worker admits dials. Completions can only free more slots
+    // after this snapshot, so the controller's full window fits the budget.
+    let in_flight = self
+      .recovery_pending
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .len();
     let now = clock();
     let step = {
       let mut controller = self
@@ -322,16 +341,15 @@ impl TickState {
         .lock()
         .map_err(|_| Error::poisoned("recovery controller"))?;
       controller.observe(&known, &direct);
-      // Only this worker takes slots. Completions can only free more,
-      // so execute the entire window the controller advances past.
-      controller.step_if_due(
-        now,
-        &known,
-        self.recovery_pending.load(Ordering::Relaxed),
-        self.entropy().as_ref(),
-      )
+      if immediate {
+        controller.immediate(now);
+      }
+      controller.step_if_due(now, &known, in_flight, self.entropy().as_ref())
     };
     let Some(step) = step else {
+      if immediate {
+        return Ok(());
+      }
       return self.maybe_prune_recovery_edges(&direct);
     };
     for member in step.targets {
@@ -351,9 +369,8 @@ impl TickState {
       // observation tick.
       spawn_member_dial(
         self,
-        Arc::clone(&self.recovery_pending),
-        member.clone(),
-        endpoint.clone(),
+        member,
+        endpoint,
         DialClass::Recovery,
         report_recovery_dial_failure,
       );
@@ -463,30 +480,60 @@ fn reclaimable(entry: &SessionEntry) -> bool {
   entry.dial_class() == DialClass::Recovery
 }
 
-/// One scoped in-flight dial slot: [`DialPermit::acquire`] increments
-/// the plane's pending counter and the permit's `Drop` decrements it
-/// exactly once. The permit is a live local across the dial's await, so
-/// every exit path of the dial task (successful completion, the dial's
-/// error return, a panic unwinding through a caller-supplied transport's
-/// future, or the shutdown path's abort) runs the drop and releases the
-/// slot. A stranded slot would suppress later maintenance/probe ticks or
-/// consume a recovery fan-out budget for the incarnation's remainder.
-pub(super) struct DialPermit {
-  pending: Arc<AtomicUsize>,
+/// Recovery counts distinct in-flight targets, not members: a slow
+/// endpoint must not block rotation to another address of the same peer.
+pub(super) type RecoveryDials = Arc<Mutex<BTreeSet<(NodeId, Endpoint)>>>;
+
+/// Held across the dial await, including cancellation and panic unwind.
+enum DialPermit {
+  Recovery {
+    pending: RecoveryDials,
+    target: (NodeId, Endpoint),
+  },
+  Maintenance(Arc<AtomicUsize>),
 }
 
 impl DialPermit {
-  /// Acquires one slot against the plane's pending counter.
-  pub(super) fn acquire(pending: Arc<AtomicUsize>) -> Self {
-    pending.fetch_add(1, Ordering::Relaxed);
-    Self { pending }
+  fn acquire(
+    state: &TickState, class: DialClass, peer: &NodeId, endpoint: &Endpoint,
+  ) -> Option<Self> {
+    match class {
+      DialClass::Recovery => {
+        let pending = &state.recovery_pending;
+        let target = (peer.clone(), endpoint.clone());
+        if !pending
+          .lock()
+          .unwrap_or_else(PoisonError::into_inner)
+          .insert(target.clone())
+        {
+          return None;
+        }
+        Some(Self::Recovery {
+          pending: Arc::clone(pending),
+          target,
+        })
+      }
+      DialClass::Caller | DialClass::Probe => {
+        state.maintenance_pending.fetch_add(1, Ordering::Relaxed);
+        Some(Self::Maintenance(Arc::clone(&state.maintenance_pending)))
+      }
+    }
   }
 }
 
 impl Drop for DialPermit {
   fn drop(&mut self) {
-    // Exactly one decrement per `acquire`, so the pair cannot underflow.
-    self.pending.fetch_sub(1, Ordering::Relaxed);
+    match self {
+      Self::Recovery { pending, target } => {
+        pending
+          .lock()
+          .unwrap_or_else(PoisonError::into_inner)
+          .remove(target);
+      }
+      Self::Maintenance(pending) => {
+        pending.fetch_sub(1, Ordering::Relaxed);
+      }
+    }
   }
 }
 
@@ -504,18 +551,15 @@ pub(super) type DialFailureReport = fn(&NodeId, &Error);
 /// slot releases on completion, panic unwind, or cancellation), and
 /// register the JoinHandle with the tracked connection-task set the
 /// recovery tick reaps and the shutdown path drains. The planes keep
-/// their own selection policies and budgets: the caller picks the
-/// counter the permit bounds, the edge class the session entry carries,
-/// and the failure diagnostics; the helper owns only the execution and
-/// tracking mechanics.
+/// their own selection policies and budgets: the edge class determines
+/// which plane's permit the task holds.
 ///
 /// Outcomes feed the selection policy only after the transport resolves:
 /// an endpoint whose scheme has no registered transport fails before
 /// any observation exists, so it stays "unobserved" to an
 /// outcome-weighted policy (the selector has already advanced).
 pub(super) fn spawn_member_dial(
-  state: &TickState, pending: Arc<AtomicUsize>, peer: NodeId, receiver: Endpoint, class: DialClass,
-  report: DialFailureReport,
+  state: &TickState, peer: NodeId, receiver: Endpoint, class: DialClass, report: DialFailureReport,
 ) {
   let transport = match state.extensions.resolve_transport(&receiver.selector()) {
     Ok(transport) => transport,
@@ -532,7 +576,9 @@ pub(super) fn spawn_member_dial(
       return;
     }
   };
-  let permit = DialPermit::acquire(pending);
+  let Some(permit) = DialPermit::acquire(state, class, &peer, &receiver) else {
+    return;
+  };
   let operations = Arc::clone(&state.operations);
   let driver = state.driver().clone();
   let sessions = state.sessions().clone();
@@ -674,7 +720,15 @@ mod tests {
   #[test]
   fn a_deadline_outside_the_host_clock_does_not_break_recovery_observation() {
     let mut controller = RecoveryController::new(RecoveryPolicy::new(1, u64::MAX, u64::MAX));
-    controller.observe(&BTreeSet::from([node(1)]), &BTreeSet::new());
+    let members = BTreeSet::from([node(1)]);
+    controller.observe(&members, &BTreeSet::new());
+    // Activation is immediate. Only a dispatched step has a retry deadline.
+    controller.next_step(
+      u64::MAX - 1,
+      &members,
+      &crate::identity::testing::SequenceEntropy::default(),
+    );
+    assert_eq!(controller.next_attempt_seconds(0), Some(u64::MAX));
     let view = super::recovery_view(&controller);
     assert_eq!(view.unreachable_members(), 1);
     assert_eq!(
@@ -905,6 +959,7 @@ mod tests {
     let worker = tokio::spawn(run_recovery_worker_with_schedule(
       Arc::new(ticks),
       "{*}-{*}-{*}T{*}:{*}:{*}Z",
+      tokio::sync::mpsc::channel(1).1,
     ));
 
     // The first scheduled tick reaches the gated snapshot (a watch
@@ -1165,14 +1220,13 @@ mod tests {
 
     spawn_member_dial(
       &ticks,
-      Arc::clone(&ticks.recovery_pending),
       member_id(101),
       endpoint(443),
       DialClass::Recovery,
       |_, _| panic!("untracked dial ran"),
     );
     // No yield: even an aborted spawned task would still hold its permit.
-    assert_eq!(ticks.recovery_pending.load(Ordering::Relaxed), 0);
+    assert!(ticks.recovery_pending.lock().unwrap().is_empty());
   }
 
   #[tokio::test]
@@ -1183,17 +1237,16 @@ mod tests {
     let (port, accepted, holder) = silent_peer().await;
     spawn_member_dial(
       &ticks,
-      Arc::clone(&ticks.recovery_pending),
       member_id(101),
       Endpoint::parse(&format!("wss://127.0.0.1:{port}")).unwrap(),
       DialClass::Recovery,
       |_, _| panic!("dial ran after shutdown"),
     );
-    assert_eq!(ticks.recovery_pending.load(Ordering::Relaxed), 1);
+    assert_eq!(ticks.recovery_pending.lock().unwrap().len(), 1);
     ticks.operations.planes().shutdown.send(()).unwrap();
     let dial = ticks.connection_tasks().lock().unwrap().pop().unwrap();
     dial.await.unwrap();
-    assert_eq!(ticks.recovery_pending.load(Ordering::Relaxed), 0);
+    assert!(ticks.recovery_pending.lock().unwrap().is_empty());
     assert_eq!(accepted.load(Ordering::Relaxed), 0);
     holder.abort();
   }
@@ -1296,6 +1349,50 @@ mod tests {
     holder.abort();
   }
 
+  #[tokio::test]
+  async fn manual_recovery_dials_a_silent_endpoint_only_once_until_completion() {
+    use std::time::Duration;
+
+    let (reference, config) = reference_and_config();
+    let (supervisor, ..) = supervisor_over(reference.clone(), config).await;
+    let ticks = supervisor.tick_state().unwrap();
+    let (port, accepted, holder) = silent_peer().await;
+    install_member(&supervisor, &reference, 101, &[port]).await;
+
+    for attempt in 1..=2 {
+      ticks.observe_recovery(true).await.unwrap();
+      tokio::time::timeout(Duration::from_secs(1), async {
+        while accepted.load(Ordering::Relaxed) < attempt {
+          tokio::task::yield_now().await;
+        }
+      })
+      .await
+      .expect("a free endpoint must receive the manual dial");
+
+      // A manual reply waits only for dispatch. Count tracked tasks now,
+      // before a second connect would even need to reach the listener.
+      ticks.observe_recovery(true).await.unwrap();
+      let dial = {
+        let mut tasks = ticks.connection_tasks().lock().unwrap();
+        assert_eq!(tasks.len(), 1, "duplicate dial while TLS is stalled");
+        tasks.pop().unwrap()
+      };
+      if attempt == 1 {
+        // Let the first dial finish at its deadline, then retry the same pair.
+        tokio::time::timeout(Duration::from_secs(5), dial)
+          .await
+          .unwrap()
+          .unwrap();
+      } else {
+        dial.abort();
+        assert!(dial.await.unwrap_err().is_cancelled());
+      }
+      assert_eq!(accepted.load(Ordering::Relaxed), attempt);
+      assert!(ticks.recovery_pending.lock().unwrap().is_empty());
+    }
+    holder.abort();
+  }
+
   /// The in-flight bound, through the real recovery tick: while a
   /// previous step's dial stays parked against a silent peer, the next
   /// step must hold the in-flight count AT the fan-out bound, clear of
@@ -1341,13 +1438,10 @@ mod tests {
     // parks against the silent peer: two slots taken, then one. The
     // poll also awaits the parked dial's accept, since the connection
     // lands asynchronously.
-    ticks.recovery_tick().await.unwrap();
+    ticks.observe_recovery(false).await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(60), async {
       loop {
-        if ticks
-          .recovery_pending
-          .load(std::sync::atomic::Ordering::Relaxed)
-          == 1
+        if ticks.recovery_pending.lock().unwrap().len() == 1
           && second_connections.load(std::sync::atomic::Ordering::Relaxed) >= 1
         {
           break;
@@ -1381,11 +1475,9 @@ mod tests {
     })
     .await
     .expect("the second recovery attempt must come due");
-    ticks.recovery_tick().await.unwrap();
+    ticks.observe_recovery(false).await.unwrap();
     assert_eq!(
-      ticks
-        .recovery_pending
-        .load(std::sync::atomic::Ordering::Relaxed),
+      ticks.recovery_pending.lock().unwrap().len(),
       2,
       "the step must hold in-flight dials at the fan-out bound, never 2*fan_out - 1"
     );
@@ -1462,6 +1554,26 @@ mod tests {
     (supervisor, connects)
   }
 
+  #[tokio::test(start_paused = true)]
+  async fn manual_recovery_rotates_past_an_in_flight_endpoint() {
+    let (reference, config) = reference_and_config();
+    let peers = [101, 102].map(|port| Endpoint::parse(&format!("wss://127.0.0.1:{port}")).unwrap());
+    let (supervisor, mut connects) =
+      recording_supervisor(reference.clone(), config, peers.to_vec()).await;
+    install_member(&supervisor, &reference, 101, &[101, 102]).await;
+    let ticks = supervisor.tick_state().unwrap();
+
+    for expected in peers {
+      ticks.observe_recovery(true).await.unwrap();
+      let dial = tokio::time::timeout(std::time::Duration::from_secs(1), connects.recv())
+        .await
+        .unwrap();
+      assert_eq!(dial, Some(expected));
+    }
+    ticks.observe_recovery(true).await.unwrap();
+    assert_eq!(ticks.connection_tasks().lock().unwrap().len(), 2);
+  }
+
   /// A and C time out after 15s; B and D fail immediately so isolation
   /// persists across sweeps. Count only polled transport connects, not
   /// planned targets or spawned tasks. Drive wall and dial time together.
@@ -1497,8 +1609,8 @@ mod tests {
     for last in [&peers[3..4], &peers[4..]] {
       for expected in [&peers[..2], &peers[2..3], last] {
         let now = clock();
-        ticks.recovery_tick_inner(clock).await.unwrap();
-        assert_eq!(ticks.recovery_pending.load(Ordering::Relaxed), 2);
+        ticks.recovery_tick_inner(clock, false).await.unwrap();
+        assert_eq!(ticks.recovery_pending.lock().unwrap().len(), 2);
         assert!(!ticks.recovery().lock().unwrap().due(now + 1));
         let mut actual = Vec::new();
         for _ in expected {
@@ -1515,7 +1627,7 @@ mod tests {
         if expected == &peers[2..3] {
           // Both slow dials are still active. A due tick cannot consume
           // the retry or move the cursor until one of them completes.
-          ticks.recovery_tick_inner(clock).await.unwrap();
+          ticks.recovery_tick_inner(clock, false).await.unwrap();
           assert!(ticks.recovery().lock().unwrap().due(clock()));
         }
         tokio::time::sleep(Duration::from_secs(8)).await;
@@ -1523,44 +1635,34 @@ mod tests {
     }
   }
 
-  /// The scoped permit is the dial slot's mechanism: whichever way the dial
-  /// task's future ends (completion, a panic unwinding through it, or
-  /// the shutdown path's cancellation) the drop runs and the counter
-  /// returns to its pre-acquisition value. (The completion path is the
-  /// ordinary dial tests above.)
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn dial_permit_releases_the_slot_on_panic_and_cancellation() {
-    let pending = Arc::new(AtomicUsize::new(0));
+    let (factory, config) = reference_and_config();
+    let (supervisor, ..) = supervisor_over(factory, config).await;
+    let ticks = supervisor.tick_state().unwrap();
+    let acquire = || DialPermit::acquire(&ticks, DialClass::Recovery, &node(1), &endpoint(443));
     let panicking = {
-      let permit = DialPermit::acquire(Arc::clone(&pending));
-      assert_eq!(pending.load(Ordering::Relaxed), 1, "acquire takes the slot");
+      let permit = acquire().unwrap();
+      assert!(acquire().is_none());
+      assert!(DialPermit::acquire(&ticks, DialClass::Recovery, &node(2), &endpoint(443)).is_some());
       tokio::spawn(async move {
         let _slot = permit;
         panic!("the dial future panics");
       })
     };
-    assert!(
-      panicking.await.is_err(),
-      "the dial task must actually panic"
-    );
-    assert_eq!(
-      pending.load(Ordering::Relaxed),
-      0,
-      "the panic unwind must release the slot"
-    );
+    assert!(panicking.await.unwrap_err().is_panic());
 
     let cancelled = {
-      let permit = DialPermit::acquire(Arc::clone(&pending));
+      let permit = acquire().expect("the panic unwind must release the slot");
       tokio::spawn(async move {
         let _slot = permit;
         std::future::pending::<()>().await;
       })
     };
     cancelled.abort();
-    let _ = cancelled.await;
-    assert_eq!(
-      pending.load(Ordering::Relaxed),
-      0,
+    assert!(cancelled.await.unwrap_err().is_cancelled());
+    assert!(
+      acquire().is_some(),
       "the cancellation must release the slot"
     );
   }
@@ -1694,7 +1796,7 @@ mod tests {
           ticks.bridge_probe_ticks.store(1, Ordering::Relaxed);
           ticks.maintenance_tick().await.unwrap();
         } else {
-          ticks.recovery_tick_inner(|| now).await.unwrap();
+          ticks.recovery_tick_inner(|| now, false).await.unwrap();
         }
         let tasks = std::mem::take(&mut *ticks.connection_tasks().lock().unwrap());
         for task in tasks {
@@ -1742,7 +1844,7 @@ mod tests {
         .iter()
         .any(|item| item.node_id() == &peer && item.status() == crate::MemberStatus::Left)
     );
-    ticks.recovery_tick_inner(|| 100).await.unwrap();
+    ticks.recovery_tick_inner(|| 100, false).await.unwrap();
     let tasks = std::mem::take(&mut *ticks.connection_tasks().lock().unwrap());
     for task in tasks {
       task.await.unwrap();
@@ -1800,7 +1902,7 @@ mod tests {
     // Wait for each failure to reach the selector before the next tick.
     // After two WSS failures and one TCP failure, TCP opens sweep two.
     for (now, expected) in [(100, 0), (102, 2), (104, 1), (106, 2)] {
-      ticks.recovery_tick_inner(|| now).await.unwrap();
+      ticks.recovery_tick_inner(|| now, false).await.unwrap();
       let dial = ticks.connection_tasks().lock().unwrap().pop().unwrap();
       dial.await.unwrap();
       assert_eq!(connects.try_recv().unwrap(), peers[expected], "tick {now}");
@@ -1861,7 +1963,7 @@ mod tests {
     // Partitioned: the prune reclaims the redundant recovery-dialed edge
     // and must leave the probe edge in place: it is the only route
     // across the partition.
-    ticks.recovery_tick().await.unwrap();
+    ticks.observe_recovery(false).await.unwrap();
     assert_eq!(
       supervisor.recovery_view().unreachable_members(),
       1,
@@ -1892,7 +1994,7 @@ mod tests {
       );
     }
     for _ in 0..super::RECOVERY_PRUNE_COOLDOWN_TICKS {
-      ticks.recovery_tick().await.unwrap();
+      ticks.observe_recovery(false).await.unwrap();
     }
     assert_eq!(
       supervisor.recovery_view().unreachable_members(),

@@ -9,11 +9,10 @@ use super::{
   OperationDeps, ensure_self_descriptor, track_connection_task,
 };
 use crate::{
-  Endpoint, Error, ListenerId, ListenerView, RecoveryChanged, RecoveryView, Result, Task, TaskKind,
+  Endpoint, Error, ListenerId, ListenerView, RecoveryView, Result, Task, TaskKind,
   extension_registry::ExtensionRegistry,
   session::stream::{DialClass, DialDirection, run_session},
   task::encode_unit,
-  time::now_seconds,
   transport::registry::{Transport, TransportListener},
 };
 
@@ -241,13 +240,7 @@ async fn reconcile_stop_listener(
   Ok(EffectOutcome::new(encode_unit()?))
 }
 
-/// Admits one bounded immediate recovery cycle. The effect forces the
-/// controller's immediate cycle on the shared controller instance and
-/// publishes the recovery view (with its [`crate::RecoveryChanged`]
-/// event when the observation moved).
-///
-/// Admission-time failures are the pure shape checks only (a stopped
-/// node); the cycle itself never fails the task.
+/// Request one observation and bounded dial window from the recovery worker.
 pub(crate) async fn start_recovery(tasks: &TaskClient) -> Result<Task<RecoveryView>> {
   let effect: TaskEffect =
     Arc::new(|deps, _attempt| Box::pin(async move { reconcile_start_recovery(deps).await }));
@@ -264,23 +257,18 @@ pub(crate) async fn start_recovery(tasks: &TaskClient) -> Result<Task<RecoveryVi
   ))
 }
 
-/// The start-recovery effect: force the immediate cycle on the shared
-/// controller, publish the view, and emit the change event when the
-/// observation moved.
 async fn reconcile_start_recovery(deps: Arc<OperationDeps>) -> Result<EffectOutcome> {
-  let planes = deps.planes();
-  let mut controller = planes
-    .recovery
-    .lock()
-    .map_err(|_| Error::poisoned("recovery controller"))?;
-  let before = super::super::recovery::recovery_view(&controller);
-  controller.immediate(now_seconds());
-  let after = super::super::recovery::recovery_view(&controller);
-  drop(controller);
-  if after != before {
-    deps.events().emit(RecoveryChanged::new(after.clone()));
-  }
-  Ok(EffectOutcome::new(encode_recovery(&after)?))
+  let (reply, result) = tokio::sync::oneshot::channel();
+  deps
+    .planes()
+    .recovery_requests
+    .send(reply)
+    .await
+    .map_err(|_| Error::shutting_down("recovery worker"))?;
+  let view = result
+    .await
+    .map_err(|_| Error::shutting_down("recovery worker"))??;
+  Ok(EffectOutcome::new(encode_recovery(&view)?))
 }
 
 #[cfg(test)]
