@@ -228,7 +228,8 @@ pub mod adapters {
   /// interrupted operations purely from durable evidence, failing closed
   /// (`Unknown`) on an artifact that cannot prove its key. A key file
   /// that exists but does not parse is never overwritten; delete it
-  /// (through [`KeyProvider::delete`]) to re-issue.
+  /// (through [`KeyProvider::delete`]) and use a fresh operation ID
+  /// for any replacement.
   ///
   /// Every process sharing this directory must use the same advisory
   /// locking protocol. Even readers need write access to `.custody.lock`.

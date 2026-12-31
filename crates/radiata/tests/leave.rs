@@ -35,6 +35,7 @@ struct LeaveKeys {
   reconciled_deletes: Mutex<Vec<Vec<u8>>>,
   next: Mutex<u64>,
   handle_len: Option<usize>,
+  bare_slots: bool,
   unknown_after_delete: bool,
 }
 
@@ -65,7 +66,13 @@ impl LeaveKeys {
     let index = *next;
     *next += 1;
     let signing = Self::seed_for(index + 1);
-    let mut handle = format!("leave-handle-{index}").into_bytes();
+    // Alternate between two physical slots. Only the negative control
+    // omits the generation from the provider's handle.
+    let slot = if index.is_multiple_of(2) { b'A' } else { b'B' };
+    let mut handle = vec![slot];
+    if !self.bare_slots {
+      handle.extend_from_slice((index / 2).to_string().as_bytes());
+    }
     if let Some(len) = self.handle_len {
       handle.resize(len, 0xFF);
     }
@@ -74,7 +81,9 @@ impl LeaveKeys {
       signing.public_key(),
     );
     operations.insert(operation.as_str().as_bytes().to_vec(), handle.clone());
-    self.records.lock().unwrap().insert(handle, signing);
+    let mut records = self.records.lock().unwrap();
+    assert!(records.keys().all(|live| live[0] != slot), "slot occupied");
+    records.insert(handle, signing);
     KeyCreateState::Present(created)
   }
 
@@ -196,6 +205,113 @@ impl KeyProvider for LeaveKeys {
       })
     })
   }
+}
+
+#[tokio::test]
+async fn leave_reuses_two_physical_slots_with_generation_handles_across_restarts() {
+  let storage = Arc::new(common::MemoryStorageFactory::new(
+    common::required_capabilities(),
+  ));
+  let keys = Arc::new(LeaveKeys::default());
+  let start = || NodeBuilder::new(storage.clone()).keys(keys.clone()).start();
+  let mut node = start().await.unwrap();
+  let mut deleted = Vec::new();
+  let mut former_keys = Vec::new();
+  for (old, new) in [
+    (b"A0", b"B0"),
+    (b"B0", b"A1"),
+    (b"A1", b"B1"),
+    (b"B1", b"A2"),
+  ] {
+    let former = node.local_node().await.unwrap();
+    let outcome = node
+      .leave(ReplaceIdentityAndDeleteOldCoreMetadata::new())
+      .await
+      .unwrap()
+      .wait()
+      .await
+      .unwrap();
+    assert_eq!(outcome.former_identity(), former.node_id());
+    assert_eq!(
+      node.wait_for_shutdown().await.unwrap(),
+      ShutdownReason::ActiveLeave
+    );
+    drop(node);
+
+    node = start().await.unwrap();
+    let replacement = node.local_node().await.unwrap();
+    assert_eq!(replacement.node_id(), outcome.replacement_identity());
+    assert_ne!(replacement.node_id(), former.node_id());
+    former_keys.push(former.public_key().clone());
+    assert!(!former_keys.contains(replacement.public_key()));
+    deleted.push(old.to_vec());
+    assert_eq!(*keys.deleted.lock().unwrap(), deleted);
+    let records = keys.records.lock().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+      &records[new.as_slice()].public_key(),
+      replacement.public_key()
+    );
+  }
+  node.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn leave_rejects_bare_slot_reuse_without_deleting_the_new_key_even_on_restart() {
+  let storage = Arc::new(common::MemoryStorageFactory::new(
+    common::required_capabilities(),
+  ));
+  let keys = Arc::new(LeaveKeys {
+    bare_slots: true,
+    ..LeaveKeys::default()
+  });
+  let start = || NodeBuilder::new(storage.clone()).keys(keys.clone()).start();
+  let node = start().await.unwrap();
+  let first = node.local_node().await.unwrap();
+  let outcome = node
+    .leave(ReplaceIdentityAndDeleteOldCoreMetadata::new())
+    .await
+    .unwrap()
+    .wait()
+    .await
+    .unwrap();
+  assert_eq!(
+    node.wait_for_shutdown().await.unwrap(),
+    ShutdownReason::ActiveLeave
+  );
+  drop(node);
+
+  let node = start().await.unwrap();
+  let second = node.local_node().await.unwrap();
+  assert_eq!(second.node_id(), outcome.replacement_identity());
+  let failure = node
+    .leave(ReplaceIdentityAndDeleteOldCoreMetadata::new())
+    .await
+    .unwrap()
+    .wait()
+    .await
+    .unwrap_err();
+  assert_eq!(failure.kind(), radiata::ErrorKind::Conflict);
+  assert_eq!(
+    node.wait_for_shutdown().await.unwrap(),
+    ShutdownReason::Fatal(radiata::ErrorKind::Conflict)
+  );
+  drop(node);
+
+  // The replacement exists under the tombstoned bytes of the first key.
+  // Replaying the leave cannot distinguish generations or repair custody.
+  let replacement = keys.records.lock().unwrap()[b"A".as_slice()].public_key();
+  assert_ne!(&replacement, first.public_key());
+  assert_ne!(&replacement, second.public_key());
+  let Err(error) = start().await else {
+    panic!("restart accepted a reused key handle");
+  };
+  assert_eq!(error.kind(), radiata::ErrorKind::Conflict);
+  assert_eq!(error.context(), "key handle reuse");
+  assert_eq!(*keys.deleted.lock().unwrap(), [b"A".to_vec()]);
+  let records = keys.records.lock().unwrap();
+  assert_eq!(records[b"A".as_slice()].public_key(), replacement);
+  assert_eq!(&records[b"B".as_slice()].public_key(), second.public_key());
 }
 
 fn write(name_seed: u8) -> ResourceWrite {

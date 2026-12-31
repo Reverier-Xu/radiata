@@ -219,6 +219,20 @@ async fn delete_is_three_state_and_revokes_signing() {
     KeyDeleteState::Absent
   ));
 
+  assert_eq!(
+    store.sign(&handle, b"deleted").await.unwrap_err().kind(),
+    ErrorKind::StorageCorrupt
+  );
+  assert_eq!(
+    store.public_key(&handle).await.unwrap_err().kind(),
+    ErrorKind::StorageCorrupt
+  );
+  // Deletion ends this operation's lifetime. A new operation on the
+  // same path must not make the old handle usable again.
+  let store = file_key_store(dir.path().to_path_buf());
+  let (replacement, _) = assert_present(store.create_key(&new_operation(15)).await.unwrap());
+  assert_ne!(handle, replacement);
+  store.sign(&replacement, b"replacement").await.unwrap();
   let error = store.sign(&handle, b"after delete").await.unwrap_err();
   assert_eq!(error.kind(), ErrorKind::StorageCorrupt);
   let error = store.public_key(&handle).await.unwrap_err();

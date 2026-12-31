@@ -74,13 +74,18 @@ impl KeyCapabilities {
   }
 }
 
+/// An opaque, stable identifier for one generation of a provider key.
+/// Its bytes must never identify another key, even after deletion or
+/// restart. A provider that recycles physical slots must include a durable
+/// generation in the handle (or use another unique identifier), not just
+/// the slot number.
 #[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct KeyHandle(Arc<[u8]>);
 
 impl KeyHandle {
   /// Wraps nonempty, opaque custody bytes. For node keys the handle,
   /// public key and identity coordinates must fit together in the 64 KiB
-  /// local identity record. A short, stable provider identifier is sufficient.
+  /// local identity record. The provider must ensure generation uniqueness.
   pub fn from_provider_bytes(value: Arc<[u8]>) -> Result<Self> {
     if value.is_empty() {
       return Err(Error::invalid_input("key handle"));
@@ -144,12 +149,12 @@ pub enum KeyDeleteState {
 
 /// The customer-side key custody contract.
 ///
-/// Every method takes an explicit [`KeyOperationId`] and must be
-/// idempotent with respect to it: a retried operation resolves to the
-/// same durable outcome as the first attempt, whatever crashed in
-/// between. The tri-state returns are the contract's core: a state you
-/// cannot prove (`Present`/`Absent`) is reported as `Unknown`, because
-/// the node's identity survives crashes only if custody is exact:
+/// Creation, deletion and their reconciliation take an explicit
+/// [`KeyOperationId`] and must be idempotent with respect to it:
+/// a retried operation resolves to the same durable outcome as the first
+/// attempt, whatever crashed in between. If the provider cannot prove
+/// `Present` or `Absent`, it must report `Unknown`, because the node's
+/// identity survives crashes only if custody is exact:
 ///
 /// - `create` keyed by one operation id must never mint two different secrets
 ///   across retries: the first secret that reaches durable storage wins, and
@@ -161,6 +166,19 @@ pub enum KeyDeleteState {
 /// - `delete` removes the key named by the handle; `reconcile_delete` reports
 ///   whether the removal landed. A returned secret must be destroyed, not
 ///   archived.
+///
+/// Callers must use a fresh operation ID for each key generation. Reuse
+/// an ID only to retry or reconcile the same operation, never to create
+/// again after deletion. The built-in adapters use the ID as the handle
+/// and do not keep a second history of retired IDs.
+///
+/// All handle-based operations must respect the full [`KeyHandle`]. A
+/// stale handle must never read, sign with, or delete a later occupant of
+/// the same slot. The node retains deletion intents and tombstones as
+/// guards against handle reuse. Returning a guarded handle for a replacement
+/// fails the identity swap with [`crate::ErrorKind::Conflict`]. Restarting
+/// with the same mapping repeats the conflict; it cannot repair the
+/// provider's mapping or safely discard the guard.
 ///
 /// Errors mean "this provider cannot answer right now" (io, permission,
 /// entropy): the runtime fails the operation closed and the caller
