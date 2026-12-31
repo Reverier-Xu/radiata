@@ -211,8 +211,9 @@ impl NodeConfig {
   }
 
   /// Sets the session liveness policy. A session with no authenticated
-  /// traffic or owned in-flight work for `idle_timeout` closes, and a
-  /// peer missing a keepalive result for `keepalive_timeout` closes. An
+  /// traffic or owned in-flight work for `idle_timeout` closes. Successful
+  /// frame writes count as activity, but cannot answer a keepalive probe.
+  /// A peer missing a keepalive result for `keepalive_timeout` closes. An
   /// empty `keepalive_schedule` disables keepalive; otherwise the
   /// expression is a `sched` cadence (forwarded as written) and
   /// `keepalive_timeout` must be nonzero. These deadlines are

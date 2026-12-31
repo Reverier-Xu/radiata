@@ -35,7 +35,7 @@ pub(crate) use super::queue::{BoundedReceiver, BoundedSender, PreparedFrame, Ses
 use super::{
   driver::EstablishedSession,
   inbound::{SessionGrant, read_loop},
-  liveness::liveness_observer,
+  liveness::{Activity, liveness_observer},
 };
 use crate::{
   Error, ErrorKind, NodeId, QualifiedTag, Result, TraceId,
@@ -581,9 +581,7 @@ pub(crate) async fn run_session(
     context.policy.queue_bytes,
     Some((context.local().clone(), peer.clone())),
   );
-  let last_activity = Arc::new(std::sync::atomic::AtomicU64::new(clock_seconds(
-    context.clock.as_ref(),
-  )));
+  let activity = Activity::new(clock_seconds(context.clock.as_ref()));
   let (ping_tx, ping_rx) = watch::channel(());
   let session_id = match crate::SessionId::generate(context.entropy.as_ref()) {
     Ok(id) => id,
@@ -662,7 +660,7 @@ pub(crate) async fn run_session(
       &context,
       &frames,
       &pending_acks,
-      &last_activity,
+      &activity.received,
     ) => {
       trace!("session reader ended");
     }
@@ -673,7 +671,7 @@ pub(crate) async fn run_session(
       trace!("session retired");
     }
     () = liveness_observer(
-      &last_activity,
+      &activity,
       &pending_acks,
       context.clock.clone(),
       context.policy.idle_timeout,
@@ -683,7 +681,7 @@ pub(crate) async fn run_session(
     ) => {
       debug!("session closed by the liveness policy");
     }
-    () = run_writer(writer, frames_rx, ping_rx) => {
+    () = run_writer(writer, frames_rx, ping_rx, &activity, context.clock.as_ref()) => {
       // A writer that ends (send/ping failure) must tear the session down;
       // otherwise a half-open connection would keep its table entry and
       // every outbound packet would fail forever.
@@ -836,6 +834,7 @@ fn fail_pending_waits(pending_acks: &PendingAdmissions) -> (usize, Vec<(TraceId,
 /// connection fails.
 async fn run_writer(
   mut writer: ConnectionWriter, mut frames: BoundedReceiver, mut ping: watch::Receiver<()>,
+  activity: &Activity, clock: &dyn crate::time::WallClock,
 ) {
   debug!("session writer started");
   loop {
@@ -859,6 +858,7 @@ async fn run_writer(
           warn!(kind = ?frame.kind, "session writer send failed");
           return;
         }
+        activity.sent.store(clock_seconds(clock), Ordering::Relaxed);
         trace!(kind = ?frame.kind, "session frame sent");
       }
       changed = ping.changed() => {
@@ -959,7 +959,14 @@ async fn idle_writer_answers_a_backpressured_ping_while_the_reader_handles_a_chu
   .unwrap();
   let (_frames, frames_rx) = test_queue(1, 4096);
   let (_ping, ping_rx) = watch::channel(());
-  let mut task = std::pin::pin!(run_writer(writer, frames_rx, ping_rx));
+  let activity = Activity::new(0);
+  let mut task = std::pin::pin!(run_writer(
+    writer,
+    frames_rx,
+    ping_rx,
+    &activity,
+    &crate::time::HostWallClock
+  ));
   assert!(futures_util::poll!(&mut task).is_pending());
   write_ping(&mut peer).await.unwrap();
   let inbound = chunk(1);
@@ -999,7 +1006,14 @@ async fn closed_ping_channel_stops_the_writer() {
   let (_frames, frames_rx) = test_queue(1, 4096);
   let (ping, ping_rx) = watch::channel(());
   drop(ping);
-  let mut task = Box::pin(run_writer(writer, frames_rx, ping_rx));
+  let activity = Activity::new(0);
+  let mut task = Box::pin(run_writer(
+    writer,
+    frames_rx,
+    ping_rx,
+    &activity,
+    &crate::time::HostWallClock,
+  ));
   assert!(futures_util::poll!(&mut task).is_ready());
 }
 

@@ -165,6 +165,59 @@ async fn manual_recovery_observes_and_schedules_without_a_periodic_tick() {
   entry.shutdown().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_one_way_transfer_outlives_idle_then_the_quiet_session_closes() {
+  let _gate = radiata_test_support::cluster_gate().await;
+  let store = || Arc::new(MemoryStorageFactory::new(required_capabilities()));
+  let never = "{*}-02-30T{*}:{*}:{*}Z";
+  let config = NodeConfig::new()
+    .with_session_liveness(Duration::from_secs(3), "", Duration::ZERO)
+    .unwrap()
+    .with_anti_entropy_schedule(never)
+    .unwrap()
+    .with_recovery_schedule(never)
+    .unwrap()
+    .with_degree_schedule(never)
+    .unwrap();
+  let (entry, mut received) = start_with(store(), config.clone()).await;
+  let (leaf, _) = start_with(store(), config).await;
+  let endpoint = listen(&entry, Endpoint::parse("wss://127.0.0.1:0").unwrap()).await;
+  merge_with_retry(&leaf, &entry, endpoint).await;
+  let id = entry.local_node().await.unwrap().node_id().clone();
+  let body = futures_util::stream::iter(0..24_u8).then(|value| async move {
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    Ok(Arc::<[u8]>::from([value]))
+  });
+  let send = leaf
+    .open_stream(
+      StreamTarget::Exact(id),
+      ProtocolTag::parse(PROTOCOL).unwrap(),
+      StreamPolicy::direct(4).unwrap(),
+      StreamMetadata::new(),
+    )
+    .unwrap();
+  send.send_sync(Box::pin(body)).await.unwrap();
+  assert_eq!(
+    timeout(Duration::from_secs(20), received.recv())
+      .await
+      .unwrap()
+      .unwrap(),
+    (0..24_u8).collect::<Vec<_>>()
+  );
+  wait_for("idle close after the last write", async || {
+    leaf
+      .sessions()
+      .list(PageSpec::first(4).unwrap())
+      .await
+      .unwrap()
+      .items()
+      .is_empty()
+  })
+  .await;
+  leaf.shutdown().await.unwrap();
+  entry.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn entry_restart_restores_sync_and_delivery_without_manual_repair() {
   common::init_tracing();

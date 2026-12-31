@@ -89,6 +89,22 @@ impl SessionRtt {
   }
 }
 
+/// A completed write is traffic for idleness, but only received traffic
+/// can answer an outstanding keepalive. Merely queuing a frame does neither.
+pub(super) struct Activity {
+  pub(super) received: AtomicU64,
+  pub(super) sent: AtomicU64,
+}
+
+impl Activity {
+  pub(super) fn new(now: u64) -> Self {
+    Self {
+      received: AtomicU64::new(now),
+      sent: AtomicU64::new(now),
+    }
+  }
+}
+
 /// Enforces the session liveness policy on host wall time:
 /// a session with no authenticated traffic or owned in-flight work for the
 /// idle deadline closes; a peer that leaves the earliest outstanding
@@ -97,7 +113,7 @@ impl SessionRtt {
 /// scheduled wall-clock instant. Wall-clock rollback or freeze delays
 /// both deadlines and a forward jump makes them immediately due.
 pub(super) async fn liveness_observer(
-  last_activity: &Arc<AtomicU64>, pending_acks: &PendingAdmissions, clock: Arc<dyn WallClock>,
+  activity: &Activity, pending_acks: &PendingAdmissions, clock: Arc<dyn WallClock>,
   idle_timeout: Duration, keepalive_schedule: Option<Arc<sched::BoundSchedule>>,
   keepalive_timeout: Duration, ping_tx: &watch::Sender<()>,
 ) {
@@ -127,7 +143,8 @@ pub(super) async fn liveness_observer(
   loop {
     tokio::time::sleep(tick).await;
     let now = clock_seconds(clock.as_ref());
-    let last = last_activity.load(Ordering::Relaxed);
+    let last_received = activity.received.load(Ordering::Relaxed);
+    let last = last_received.max(activity.sent.load(Ordering::Relaxed));
     // Owned in-flight work holds the session open, but the hold-off is
     // itself deadline-bounded: once the oldest waiting admission has been
     // outstanding for a full idle deadline, a silent peer stops
@@ -152,7 +169,7 @@ pub(super) async fn liveness_observer(
     }
     // A pong or any traffic at or after the probe stamp answered it: the
     // deadline fully resets, and the next ping opens a fresh probe.
-    if probe_since.is_some_and(|sent| last >= sent) {
+    if probe_since.is_some_and(|sent| last_received >= sent) {
       probe_since = None;
     }
     if probe_since.is_some_and(|sent| now.saturating_sub(sent) >= keepalive_timeout.as_secs()) {
@@ -236,10 +253,7 @@ mod rtt_tests {
 #[cfg(test)]
 mod liveness_tests {
   use std::{
-    sync::{
-      Arc,
-      atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::{Duration, UNIX_EPOCH},
   };
 
@@ -248,7 +262,7 @@ mod liveness_tests {
     task::JoinHandle,
   };
 
-  use super::liveness_observer;
+  use super::{Activity, liveness_observer};
   use crate::{session::pending::PendingAdmissions, storage::contract::helpers::ManualClock};
 
   fn no_pending() -> PendingAdmissions {
@@ -271,7 +285,7 @@ mod liveness_tests {
     tokio::spawn(async move {
       let (ping_tx, _) = watch::channel(());
       liveness_observer(
-        &Arc::new(AtomicU64::new(100)),
+        &Activity::new(100),
         &pending,
         clock,
         Duration::from_secs(10),
@@ -297,7 +311,7 @@ mod liveness_tests {
   }
 
   async fn start_keepalive_observer(
-    clock: Arc<ManualClock>, last_activity: Arc<AtomicU64>,
+    clock: Arc<ManualClock>, last_activity: Arc<Activity>,
   ) -> (JoinHandle<()>, watch::Receiver<()>) {
     let (ping_tx, ping_rx) = watch::channel(());
     let handle = tokio::spawn(async move {
@@ -367,16 +381,17 @@ mod liveness_tests {
   #[tokio::test(start_paused = true)]
   async fn keepalive_closes_a_peer_missing_the_result() {
     let clock = Arc::new(ManualClock::new(UNIX_EPOCH + Duration::from_secs(1_000)));
-    let last_activity = Arc::new(AtomicU64::new(1_000));
-    let (handle, mut ping_rx) = start_keepalive_observer(clock.clone(), last_activity).await;
+    let last_activity = Arc::new(Activity::new(1_000));
+    let (handle, mut ping_rx) =
+      start_keepalive_observer(clock.clone(), last_activity.clone()).await;
 
     // After the keepalive interval a ping fires.
     clock.set(UNIX_EPOCH + Duration::from_secs(1_005));
     tokio::time::advance(Duration::from_secs(2)).await;
     assert!(ping_rx.changed().await.is_ok());
 
-    // The peer never answers: after the keepalive timeout the observer
-    // resolves (session closes).
+    // A successful outbound write cannot answer our own probe.
+    last_activity.sent.store(1_014, Ordering::Relaxed);
     clock.set(UNIX_EPOCH + Duration::from_secs(1_015));
     tokio::time::advance(Duration::from_secs(2)).await;
     handle.await.unwrap();
@@ -389,7 +404,7 @@ mod liveness_tests {
   async fn an_answered_probe_fully_resets_the_keepalive_deadline() {
     let start = UNIX_EPOCH + Duration::from_secs(1_000);
     let clock = Arc::new(ManualClock::new(start));
-    let last_activity = Arc::new(AtomicU64::new(1_000));
+    let last_activity = Arc::new(Activity::new(1_000));
     let (handle, mut ping_rx) =
       start_keepalive_observer(clock.clone(), last_activity.clone()).await;
 
@@ -402,7 +417,9 @@ mod liveness_tests {
       if !answered && ping_rx.has_changed().unwrap_or(false) {
         let _ = ping_rx.borrow_and_update();
         answered = true;
-        last_activity.store(1_000 + second, Ordering::Relaxed);
+        last_activity
+          .received
+          .store(1_000 + second, Ordering::Relaxed);
       }
       if handle.is_finished() {
         closed_at = Some(second);
@@ -422,7 +439,7 @@ mod liveness_tests {
   async fn answering_every_probe_keeps_a_responsive_peer_alive() {
     let start = UNIX_EPOCH + Duration::from_secs(1_000);
     let clock = Arc::new(ManualClock::new(start));
-    let last_activity = Arc::new(AtomicU64::new(1_000));
+    let last_activity = Arc::new(Activity::new(1_000));
     let (handle, mut ping_rx) =
       start_keepalive_observer(clock.clone(), last_activity.clone()).await;
 
@@ -433,7 +450,9 @@ mod liveness_tests {
       tokio::time::advance(Duration::from_secs(1)).await;
       if ping_rx.has_changed().unwrap_or(false) {
         let _ = ping_rx.borrow_and_update();
-        last_activity.store(1_000 + second, Ordering::Relaxed);
+        last_activity
+          .received
+          .store(1_000 + second, Ordering::Relaxed);
       }
       assert!(!handle.is_finished(), "closed at second {second}");
     }

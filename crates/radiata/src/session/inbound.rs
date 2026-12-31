@@ -163,7 +163,7 @@ impl Drop for IncomingStreams<'_> {
 /// so cancelling this loop only closes their remaining body senders.
 pub(super) async fn read_loop(
   source: &mut impl FrameSource, grant: &SessionGrant, context: &SessionPacketContext,
-  frames: &BoundedSender, pending_acks: &PendingAdmissions, last_activity: &Arc<AtomicU64>,
+  frames: &BoundedSender, pending_acks: &PendingAdmissions, last_activity: &AtomicU64,
 ) {
   let mut incoming = IncomingStreams {
     node: context.local(),
