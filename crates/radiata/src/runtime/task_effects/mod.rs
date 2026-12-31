@@ -125,7 +125,7 @@ pub(crate) struct EffectPlanes {
   pub(crate) recovery: Arc<Mutex<RecoveryController>>,
   /// Requests for one immediate anti-entropy round, forwarded to the
   /// sync driver (the cursor owner) by the sync-round effect.
-  pub(crate) sync_round_requests: tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<()>>,
+  pub(crate) sync_round_requests: tokio::sync::mpsc::Sender<super::anti_entropy::SyncRoundReply>,
   /// The leave plane's signal to the supervisor's control loop: the
   /// leave effect reports a failure that landed after its network
   /// teardown began, so the node tears down fatally and never stays

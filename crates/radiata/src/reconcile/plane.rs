@@ -600,14 +600,14 @@ impl ReconcilePlane {
     // Only the asynchronous repairs remain unconfirmed. Keep them armed
     // until each succeeds, even if the tick is cancelled during apply.
     plan.lanes = repair.iter().map(|(lane, _)| *lane).collect();
-    self.apply_repair(runtime, &repair, &mut plan).await;
+    let result = self.apply_repair(runtime, &repair, &mut plan).await;
     for (peer, message) in outbound {
       send_message(&self.shared, runtime, &peer, message, Dispatch::Initial);
     }
     for (peer, message) in retries {
       send_message(&self.shared, runtime, &peer, message, Dispatch::Retry);
     }
-    Ok(())
+    result
   }
 
   /// The tick's gate: the quiescence probe the membership tick shares
@@ -684,7 +684,8 @@ impl ReconcilePlane {
   /// see another write.
   async fn apply_repair(
     &self, runtime: &RuntimeClient, repair: &LaneScan, plan: &mut ScanPlan<'_>,
-  ) {
+  ) -> Result<()> {
+    let mut first_error = None;
     for (lane, lane_rows) in repair {
       tracing::debug!(lane = ?lane, rows = lane_rows.len(), "reconcile derived-view repair");
       if let Err(error) = apply_rows(&self.shared, lane, lane_rows, None, Some(runtime)).await {
@@ -693,10 +694,12 @@ impl ReconcilePlane {
           kind = ?error.kind(),
           "reconcile derived-view repair aborted by a store fault; retrying next epoch pass"
         );
+        first_error.get_or_insert(error);
       } else {
         plan.lanes.remove(lane);
       }
     }
+    first_error.map_or(Ok(()), Err)
   }
 
   /// Delivers one decoded inbound message from `source`: drives the
@@ -1534,10 +1537,16 @@ mod tests {
   }
 
   async fn context_with_bindings(bindings: &[u64]) -> Arc<LocalIdentityContext> {
-    let (_reference, factory) = fresh_reference();
+    let (_, factory) = fresh_reference();
+    with_bindings(&factory, bindings).await
+  }
+
+  async fn with_bindings(
+    factory: &Arc<dyn crate::provider::StorageFactory>, bindings: &[u64],
+  ) -> Arc<LocalIdentityContext> {
     let keys = ScriptedKeys::full_at(9_100);
     let entropy = Arc::new(SequenceEntropy::default());
-    let context = Arc::new(open_context(&factory, &keys, &entropy).await.unwrap());
+    let context = Arc::new(open_context(factory, &keys, &entropy).await.unwrap());
     for value in bindings {
       adopt_binding(
         context.store(),
@@ -2872,7 +2881,10 @@ mod tests {
 
   #[tokio::test]
   async fn cancelled_repair_retries_and_success_keeps_new_scan_requests() {
-    let context = context_with_bindings(&[101, 102]).await;
+    use crate::identity::testing::{CommitFault, FaultingFactory};
+    let (reference, _) = fresh_reference();
+    let faults = FaultingFactory::new(&reference, vec![]);
+    let context = with_bindings(&faults.as_factory(), &[101, 102]).await;
     let shared = plane_shared(&context).await;
     let (peer, runtime) = live_peer(&shared);
     let plane = super::ReconcilePlane { shared };
@@ -2895,6 +2907,18 @@ mod tests {
         .unwrap();
       state.force_rescan.insert(LaneId::Tombstones);
     }
+    faults.push_commit_fault(CommitFault::PureAborted);
+    let failure = plane.tick(&runtime).await.unwrap_err();
+    assert_eq!(failure.kind(), crate::ErrorKind::Conflict);
+    assert_eq!(latest_checkpoint_millis(store).await.unwrap(), None);
+    assert!(
+      plane
+        .shared
+        .lock()
+        .unwrap()
+        .force_rescan
+        .contains(&LaneId::Tombstones)
+    );
     // Force both passes to suspend after scanning, while adoption waits
     // for the store writer. Cancel the first and finish the second.
     let permit = store.write_permit().await.unwrap();

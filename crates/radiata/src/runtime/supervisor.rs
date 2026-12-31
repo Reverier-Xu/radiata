@@ -14,7 +14,7 @@ use tokio::{
 };
 
 use super::{
-  anti_entropy::spawn_sync_driver,
+  anti_entropy::{SyncRoundReply, spawn_sync_driver},
   listeners::ListenerTask,
   packets::{PacketAdmission, PumpHandoff},
   shutdown::finish_shutdown,
@@ -228,8 +228,8 @@ pub(crate) struct RuntimeDependencies {
   /// sync driver spawns.
   pub(crate) reconcile: Option<ReconcilePlane>,
   /// Requests for one immediate anti-entropy round, forwarded to the
-  /// sync driver (the cursor owner) by the RunSyncRound command.
-  pub(crate) sync_round_requests: tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<()>>,
+  /// sync driver (the cursor owner) by the sync-round effect.
+  pub(crate) sync_round_requests: mpsc::Sender<SyncRoundReply>,
   /// Connection tasks. Shutdown awaits them and the recovery tick
   /// reaps finished ones. Consumers live in the packet context.
   pub(crate) connection_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
@@ -264,7 +264,7 @@ pub(crate) async fn spawn_runtime(
     mpsc::Sender<OutboundRequest>,
     mpsc::Receiver<OutboundRequest>,
   ),
-  sync_rounds: mpsc::Receiver<tokio::sync::oneshot::Sender<()>>,
+  sync_rounds: mpsc::Receiver<SyncRoundReply>,
 ) -> Result<RuntimeClient> {
   let runtime = Handle::try_current().map_err(|_| Error::not_ready("Tokio runtime"))?;
   // The runtime seed is drawn before anything else so the startup entropy
@@ -453,7 +453,7 @@ async fn supervise(
     mpsc::Sender<OutboundRequest>,
     mpsc::Receiver<OutboundRequest>,
   ),
-  sync_rounds: mpsc::Receiver<tokio::sync::oneshot::Sender<()>>, signals: RuntimeSignals,
+  sync_rounds: mpsc::Receiver<SyncRoundReply>, signals: RuntimeSignals,
 ) {
   let RuntimeSignals {
     mut control,
@@ -1110,7 +1110,7 @@ impl Supervisor {
   /// so the caller can still run a clean shutdown.
   pub(super) fn new(
     dependencies: RuntimeDependencies, packet_tx: mpsc::Sender<OutboundRequest>,
-    sync_rounds: mpsc::Receiver<tokio::sync::oneshot::Sender<()>>,
+    sync_rounds: mpsc::Receiver<SyncRoundReply>,
   ) -> Result<Self, Box<(Error, RuntimeDependencies)>> {
     let Some(context) = dependencies.context.clone() else {
       return Err(Box::new((Error::internal("runtime context"), dependencies)));
@@ -2326,7 +2326,7 @@ pub(crate) mod test_support {
     pub(crate) dependencies: RuntimeDependencies,
     pub(crate) packet_tx: mpsc::Sender<crate::packet::OutboundRequest>,
     pub(crate) packet_rx: mpsc::Receiver<crate::packet::OutboundRequest>,
-    pub(crate) sync_rounds: mpsc::Receiver<tokio::sync::oneshot::Sender<()>>,
+    pub(crate) sync_rounds: mpsc::Receiver<super::SyncRoundReply>,
     pub(crate) entropy: Arc<dyn crate::api::Entropy>,
     pub(crate) sessions: SessionTable,
     /// The leave plane's signal receiver: the production `supervise` loop

@@ -505,12 +505,11 @@ impl NodeHandle {
     runtime::apply_receipt_retention(self.runtime.admit()?).await
   }
 
-  /// Runs one full sync round now (the membership maintenance tick plus
-  /// the reconciliation plane's tick), exactly like a wall-clock tick,
-  /// and completes when the round finishes. Convergence checks become
-  /// deterministic: drive rounds, await each, then read the registers,
-  /// with no tick-cadence sleeps; the quiet ROOT rotation covers the
-  /// alive set across consecutive rounds.
+  /// Runs one full sync round now, just like a scheduled tick. The round
+  /// publishes link state, maintains membership and drives reconciliation,
+  /// returning the first local error after attempting all three stages.
+  /// Success does not confirm remote delivery or convergence. To check
+  /// convergence, drive successive rounds and read the registers.
   ///
   /// Internally this is the submit-and-wait of one `SyncRound` task
   /// whose effect forwards the round request to the sync driver (the

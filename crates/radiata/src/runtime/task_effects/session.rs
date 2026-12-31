@@ -144,6 +144,6 @@ async fn reconcile_sync_round(deps: Arc<OperationDeps>) -> Result<EffectOutcome>
   }
   round_rx
     .await
-    .map_err(|_| Error::shutting_down("sync round"))?;
+    .map_err(|_| Error::shutting_down("sync round"))??;
   Ok(EffectOutcome::new(encode_unit()?))
 }
