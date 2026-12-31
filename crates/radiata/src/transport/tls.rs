@@ -95,7 +95,7 @@ impl fmt::Debug for TlsListener {
   fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     formatter
       .debug_struct("TlsListener")
-      .field("bound", &self.base.local_endpoint())
+      .field("advertised", &self.base.local_endpoint())
       .finish_non_exhaustive()
   }
 }

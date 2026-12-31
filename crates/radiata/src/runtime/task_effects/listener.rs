@@ -54,14 +54,14 @@ async fn reconcile_listen(
 ) -> Result<EffectOutcome> {
   let planes = deps.planes();
   planes.context.require_unblocked()?;
-  let listener: Arc<dyn TransportListener> = Arc::from(transport.bind(endpoint.clone()).await?);
-  let bound = listener.local_endpoint();
+  let listener: Arc<dyn TransportListener> = Arc::from(transport.bind(endpoint).await?);
+  let published = listener.local_endpoint();
   let driver = planes.driver.clone();
   let sessions = planes.sessions.clone();
   let packet = Arc::clone(&planes.packet);
   let shutdown = planes.shutdown_rx.clone();
   let connection_tasks = Arc::clone(&planes.connection_tasks);
-  let attachment = bound.clone();
+  let attachment = published.clone();
   let hint_driver = driver.clone();
   let hint = move || hint_driver.merge_hint().ok().flatten();
   let handoff = move |mut connection: Connection| {
@@ -86,7 +86,7 @@ async fn reconcile_listen(
             sessions,
             shutdown,
             DialDirection::Incoming,
-            attachment.clone(),
+            attachment,
             None,
             // An accepted inbound session is the peer's caller dial: the
             // node's own topology, never reclaimed by pruning.
@@ -105,33 +105,6 @@ async fn reconcile_listen(
     track_connection_task(&connection_tasks, Box::pin(task));
   };
   let id = ListenerId::generate(planes.entropy.as_ref())?;
-  // Publish the caller's advertised endpoint, not the bound socket
-  // address: peers dial the advertised name, which re-resolves across
-  // network moves. A named endpoint binds the wildcard socket (see
-  // the TCP bind rule), whose local address (0.0.0.0) is local
-  // plumbing and undialable from other nodes. Literal-IP endpoints
-  // publish the bound form directly: the requested host is the bound
-  // host, and a wildcard port resolves to the real one. Custom
-  // transports publish the endpoint their listener reports: the
-  // medium owns its own address resolution, and the reported form is
-  // its dialable contract.
-  let published = if endpoint.host().is_some() {
-    // URL form: keep the advertised host (it re-resolves as the machine
-    // moves networks), take the bound port.
-    if endpoint.host() == bound.host() {
-      bound
-    } else {
-      endpoint.with_port(
-        bound
-          .port()
-          .ok_or_else(|| Error::internal("listener port"))?,
-      )?
-    }
-  } else {
-    // Custom form: the medium owns its own address resolution, and the
-    // reported form is its dialable contract.
-    bound
-  };
   let output = encode_listen(&ListenerView::new(id.clone(), published.clone()))?;
   {
     let mut listeners = planes

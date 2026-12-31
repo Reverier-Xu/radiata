@@ -56,8 +56,8 @@ pub(crate) async fn accept(
 }
 
 /// Binds one TCP listener at `endpoint` on `scheme`, returning the
-/// listener and the real bound endpoint (port zero resolves to the
-/// OS-assigned port, `Endpoint::from_socket_addr` carries the scheme).
+/// listener and its advertised endpoint. Resolve port zero from the
+/// socket, but never advertise a wildcard in place of a DNS name.
 ///
 /// A literal-IP endpoint binds exactly that address. A named host is
 /// the advertised attachment point, not a bind constraint: the name
@@ -79,7 +79,8 @@ pub(crate) async fn bind(
   let Some(port) = endpoint.port() else {
     return Err(Error::invalid_input("endpoint"));
   };
-  let tcp = match endpoint.host().and_then(|host| host.parse::<IpAddr>().ok()) {
+  let literal = endpoint.host().and_then(|host| host.parse::<IpAddr>().ok());
+  let tcp = match literal {
     Some(ip) => TcpListener::bind(SocketAddr::new(ip, port))
       .await
       .map_err(bind_error)?,
@@ -102,14 +103,19 @@ pub(crate) async fn bind(
   let bound = tcp
     .local_addr()
     .map_err(|_| Error::internal("listener address"))?;
-  Ok((tcp, Endpoint::from_socket_addr(bound, scheme)))
+  let advertised = if literal.is_some() {
+    Endpoint::from_socket_addr(bound, scheme)
+  } else {
+    endpoint.with_port(bound.port())?
+  };
+  Ok((tcp, advertised))
 }
 
 fn bind_error(_: io::Error) -> Error {
   Error::provider(ProviderErrorKind::Io, ProviderErrorContext::TransportBind)
 }
 
-/// The shared TCP listener base: the bound socket, the real bound
+/// The shared TCP listener base: the bound socket, the advertised
 /// endpoint, and the close signal. Every TCP-class transport listener
 /// composes it and adds only its own wire layer, so the accept/close
 /// semantics exist exactly once: a pending accept races the close signal
@@ -120,31 +126,26 @@ pub(crate) struct TcpListenerBase {
   listener: TcpListener,
   shutdown_tx: tokio::sync::watch::Sender<()>,
   shutdown: tokio::sync::watch::Receiver<()>,
-  bound: Endpoint,
+  advertised: Endpoint,
 }
 
 impl TcpListenerBase {
   /// Binds at `endpoint` on `scheme` with the shared socket policy; see
   /// [`bind`] for the wildcard and dual-stack semantics of named hosts.
   pub(crate) async fn bind(endpoint: &Endpoint, scheme: TransportScheme) -> Result<Self> {
-    let (listener, bound) = bind(endpoint, scheme).await?;
-    Ok(Self::from_listener(listener, bound))
-  }
-
-  /// Wraps an already-bound listener with the shared close signal.
-  pub(crate) fn from_listener(listener: TcpListener, bound: Endpoint) -> Self {
+    let (listener, advertised) = bind(endpoint, scheme).await?;
     let (shutdown_tx, shutdown) = tokio::sync::watch::channel(());
-    Self {
+    Ok(Self {
       listener,
       shutdown_tx,
       shutdown,
-      bound,
-    }
+      advertised,
+    })
   }
 
-  /// The real bound endpoint: port zero resolved to the OS-assigned port.
+  /// The advertised name or literal with the actual bound port.
   pub(crate) fn local_endpoint(&self) -> Endpoint {
-    self.bound.clone()
+    self.advertised.clone()
   }
 
   /// Accepts one inbound TCP stream under the shared socket policy,
@@ -169,7 +170,7 @@ impl fmt::Debug for TcpListenerBase {
   fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     formatter
       .debug_struct("TcpListenerBase")
-      .field("bound", &self.bound)
+      .field("advertised", &self.advertised)
       .finish_non_exhaustive()
   }
 }

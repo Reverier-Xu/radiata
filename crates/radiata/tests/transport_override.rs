@@ -38,9 +38,7 @@ async fn merge_over(
     .wait()
     .await
     .unwrap();
-  // The hub reports the requested address verbatim; the built-in
-  // TLS listener resolves port zero to the OS-assigned port, so the
-  // dial targets the listener's own resolved form.
+  // The only dial target the caller needs is the listener's result.
   let dial = listener.endpoint().clone();
   assert_eq!(dial.selector(), endpoint.selector());
 
@@ -79,13 +77,25 @@ async fn merge_over(
 async fn caller_registration_serves_the_builtin_scheme_over_the_caller_medium() {
   // The builtin URL form routes by canonical endpoint text, including host and
   // port.
-  let hub = Hub::new("wss", |endpoint| Ok(endpoint.as_str()));
+  let resolved = Endpoint::parse("wss://resolved-node:9443").unwrap();
+  let hub = Hub::new("wss", Some(resolved.clone()), |endpoint| {
+    Ok(endpoint.as_str())
+  });
   let receiver = hub.start_node(30_000).await;
   let joiner = hub.start_node(40_000).await;
 
   let endpoint = Endpoint::parse("wss://override-hub:443").unwrap();
   let (joiner_id, receiver_id) = merge_over(&receiver, &joiner, endpoint).await;
 
+  // The published member descriptor and the listener result must both
+  // name the actual address, not a splice of the alias and bound port.
+  let descriptor = receiver
+    .members()
+    .get(receiver_id.clone())
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(descriptor.endpoints(), std::slice::from_ref(&resolved));
   // The joiner adopted the receiver's identity view over the override.
   let receiver_local = receiver.local_node().await.unwrap();
   assert_eq!(receiver_local.node_id(), &receiver_id);

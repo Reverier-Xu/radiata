@@ -136,8 +136,7 @@ pub(crate) type PendingUpgrade<'a> = BoxFuture<'a, Result<Connection>>;
 
 /// A bound listener produced by a registered [`Transport`].
 pub(crate) trait TransportListener: fmt::Debug + Send + Sync + 'static {
-  /// The real bound endpoint (port zero resolves to the OS-assigned
-  /// port; a transport provider reports its own dialable form).
+  /// The dialable address to publish after this medium resolves the bind.
   fn local_endpoint(&self) -> Endpoint;
 
   /// Accept one stream at a time. Only the returned upgrades may run
@@ -211,9 +210,9 @@ impl<T> TransportStream for T where
 
 /// The listener half of a transport provider.
 pub trait ProviderListener: fmt::Debug + Send + Sync + 'static {
-  /// The dialable endpoint of this listener: the canonical custom form
-  /// of the transport's tag plus the medium address peers must use.
-  /// Report the real address after a wildcard-style bind resolves it.
+  /// The dialable endpoint peers must use after the bind resolves.
+  /// Radiata publishes this address unchanged, including when a provider
+  /// takes over a built-in URL scheme.
   fn local_endpoint(&self) -> Endpoint;
 
   /// Accepts the next inbound stream. A pending accept should observe
@@ -700,20 +699,26 @@ mod tests {
   #[tokio::test]
   async fn named_endpoints_bind_the_wildcard_and_stay_dialable() {
     let transport = WssTransport::new();
-    let listener = transport
-      .bind(Endpoint::parse("wss://ghost.invalid:0").unwrap())
-      .await
-      .unwrap();
-    let bound = listener.local_endpoint();
+    let requested = Endpoint::parse("wss://ghost.invalid:0").unwrap();
+    let (socket, published) =
+      crate::transport::tcp_io::bind(&requested, crate::transport::endpoint::TransportScheme::Wss)
+        .await
+        .unwrap();
+    let bound = socket.local_addr().unwrap();
     // A wildcard of either family: dual-stack [::] where IPv6 exists,
     // the IPv4 fallback where it does not. The dial below is the real
     // assertion: it fails the moment a platform binds [::] with
     // IPV6_V6ONLY left enabled and drops every IPv4 dialer.
     assert!(
-      bound.host() == Some("::") || bound.host() == Some("0.0.0.0"),
-      "the named wildcard bound an unexpected address: {:?}",
-      bound.host()
+      bound.ip().is_unspecified(),
+      "the named wildcard bound an unexpected address: {bound}"
     );
+    assert_ne!(bound.port(), 0);
+    assert_eq!(published, requested.with_port(bound.port()).unwrap());
+    drop(socket);
+    let listener = transport.bind(requested).await.unwrap();
+    let bound = listener.local_endpoint();
+    assert_eq!(bound.host(), Some("ghost.invalid"));
     assert_ne!(bound.port(), Some(0));
 
     // Dial the loopback literal of the bound port, wrapped in a timeout:

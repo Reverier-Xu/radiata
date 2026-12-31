@@ -58,7 +58,7 @@ impl Transport for TcpTransport {
       // live: the module docs own the standing guidance, and an operator
       // watching logs never sees a silent `tcp://` bind.
       tracing::warn!(
-        bound = %base.local_endpoint(),
+        advertised = %base.local_endpoint(),
         "plaintext tcp:// listener bound: the channel provides no confidentiality or integrity; the session handshake still authenticates both endpoints"
       );
       let rules = connection_frame_rules()?;
@@ -92,7 +92,7 @@ impl fmt::Debug for PlainListener {
   fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     formatter
       .debug_struct("PlainListener")
-      .field("bound", &self.base.local_endpoint())
+      .field("advertised", &self.base.local_endpoint())
       .finish_non_exhaustive()
   }
 }

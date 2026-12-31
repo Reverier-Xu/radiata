@@ -20,7 +20,7 @@ const HUB_SCHEME: &str = "hub";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transport_provider_carries_a_full_secure_merge() {
-  let hub = Hub::new(HUB_SCHEME, |endpoint| {
+  let hub = Hub::new(HUB_SCHEME, None, |endpoint| {
     endpoint
       .opaque()
       .ok_or_else(|| radiata::Error::caller("hub endpoint without opaque address"))

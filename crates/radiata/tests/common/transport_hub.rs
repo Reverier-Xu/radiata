@@ -18,14 +18,18 @@ use crate::common::{self, MemoryStorageFactory, ScriptedKeys};
 pub struct Hub {
   scheme: TransportName,
   address: fn(&Endpoint) -> Result<&str>,
+  resolved: Option<Endpoint>,
   listeners: Mutex<HashMap<String, mpsc::Sender<Box<dyn TransportStream>>>>,
 }
 
 impl Hub {
-  pub fn new(scheme: &str, address: fn(&Endpoint) -> Result<&str>) -> Arc<Self> {
+  pub fn new(
+    scheme: &str, resolved: Option<Endpoint>, address: fn(&Endpoint) -> Result<&str>,
+  ) -> Arc<Self> {
     Arc::new(Self {
       scheme: TransportName::parse(scheme).unwrap(),
       address,
+      resolved,
       listeners: Mutex::default(),
     })
   }
@@ -56,6 +60,7 @@ impl TransportProvider for HubTransport {
   fn bind(&self, endpoint: Endpoint) -> BoxFuture<'static, Result<Box<dyn ProviderListener>>> {
     let hub = Arc::clone(&self.0);
     Box::pin(async move {
+      let endpoint = hub.resolved.clone().unwrap_or(endpoint);
       let address = (hub.address)(&endpoint)?;
       let (sender, receiver) = mpsc::channel(1);
       hub
