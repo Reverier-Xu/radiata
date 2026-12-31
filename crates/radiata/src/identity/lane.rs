@@ -42,10 +42,6 @@ impl Lane for TrustLane {
     LaneId::Trust
   }
 
-  fn store_authoritative(&self) -> bool {
-    true
-  }
-
   fn scan<'a>(&self, snapshot: &'a dyn StoreSnapshot) -> BoxFuture<'a, Result<LaneRows>> {
     Box::pin(async move {
       scan_members(snapshot, &Self::NAMESPACES, |payload| {
@@ -101,7 +97,10 @@ impl Lane for TrustLane {
           return Err(error);
         }
       }
-      Ok(LaneOutcome { refused })
+      Ok(LaneOutcome {
+        refused,
+        ..LaneOutcome::default()
+      })
     })
   }
 }

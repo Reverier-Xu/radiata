@@ -482,7 +482,6 @@ mod tests {
     let changes = store.dirty_namespaces_since(after_install);
     assert_eq!(changes.epoch, after_install + 1);
     assert_eq!(changes.namespaces, [super::namespace().unwrap()].into());
-    assert!(!changes.untracked);
   }
 
   #[tokio::test]

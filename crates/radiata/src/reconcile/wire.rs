@@ -147,7 +147,7 @@ impl TombstoneKind {
   pub(crate) fn content(self, key: &[u8], value: &[u8]) -> Option<Vec<u8>> {
     let payload = RowEnvelope::open(value).ok()?;
     let decodes = match self {
-      Self::Leave => !leave::is_intent_key(key) && leave::LeaveRecord::decode(&payload).is_ok(),
+      Self::Leave => !leave::is_local_key(key) && leave::LeaveRecord::decode(&payload).is_ok(),
       Self::Checkpoint => cleanup::CleanupCheckpoint::decode(&payload).is_ok(),
     };
     decodes.then_some(payload)

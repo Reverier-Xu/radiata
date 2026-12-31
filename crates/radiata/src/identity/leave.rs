@@ -253,7 +253,7 @@ fn leave_namespace() -> Result<StoreNamespace> {
   crate::storage::families::namespace(LEAVE_NAMESPACE)
 }
 
-fn leave_key() -> StoreKey {
+pub(super) fn leave_key() -> StoreKey {
   StoreKey::new(Arc::from(INTENT_KEY.as_bytes()))
 }
 
@@ -409,8 +409,19 @@ pub(crate) enum TerminalInstall {
   Installed,
   Replaced,
   Unchanged,
-  /// The checkpoint already covers this record. Do not reintroduce it.
+  /// A checkpoint or an explicit readmission superseded this proof.
   Collected,
+}
+
+// Local-only evidence, disjoint from node ids and the exit intent. A fresh
+// grant can supersede an observed removal before this node learns the
+// issuer's checkpoint. Reject that exact proof, not another removal of
+// the same identity. The original record supplies the GC timestamp.
+const SUPERSEDED_PREFIX: &[u8] = b"superseded/";
+
+pub(super) fn superseded_key(encoded: &[u8]) -> StoreKey {
+  let digest = super::signature::body_digest(encoded);
+  StoreKey::new(Arc::from([SUPERSEDED_PREFIX, digest.as_bytes()].concat()))
 }
 
 /// The checkpoint may have advanced between delivery and writer admission.
@@ -419,12 +430,32 @@ pub(crate) async fn persist_leave_record(
   store: &MetadataStore, entropy: &dyn Entropy, record: &LeaveRecord,
 ) -> Result<TerminalInstall> {
   let permit = store.write_permit().await?;
+  persist_leave_record_under(&permit, store, entropy, record).await
+}
+
+/// Keep the same permit through synchronous session retirement. A fresh
+/// authorization must not publish sessions ahead of that retirement.
+pub(crate) async fn persist_leave_record_under(
+  permit: &WriterPermit<'_>, store: &MetadataStore, entropy: &dyn Entropy, record: &LeaveRecord,
+) -> Result<TerminalInstall> {
   let snapshot = store.snapshot().await?;
   if latest_checkpoint_millis_in(snapshot.as_ref())
     .await?
     .is_some_and(|watermark| record.timestamp_millis() <= watermark)
   {
     return Ok(TerminalInstall::Collected);
+  }
+  if record.issuer() != record.node() {
+    let encoded = record.encode()?;
+    if let Some(previous) = snapshot
+      .get(&leave_namespace()?, &superseded_key(&encoded))
+      .await?
+    {
+      if RowEnvelope::open(previous.as_bytes())? != encoded {
+        return Err(super::lifecycle::discovery_corrupt());
+      }
+      return Ok(TerminalInstall::Collected);
+    }
   }
   let subject = retained_key(snapshot.as_ref(), record.node()).await?;
   if &subject != record.public_key() {
@@ -438,7 +469,7 @@ pub(crate) async fn persist_leave_record(
   record
     .verify_with(&issuer, store.crypto())
     .map_err(|_| Error::not_trusted("leave record signature"))?;
-  install_verified_leave(&permit, store, snapshot, entropy, record).await
+  install_verified_leave(permit, store, snapshot, entropy, record).await
 }
 
 /// Merge on the same snapshot and writer permit as the caller's checks.
@@ -491,10 +522,11 @@ async fn install_verified_leave(
       value,
     }],
   )?;
-  if commit_with_reconcile(permit, store, transaction).await? == CommitWithReconcile::Aborted {
+  if commit_with_reconcile(permit, store, transaction.indexed(namespace)).await?
+    == CommitWithReconcile::Aborted
+  {
     return Err(Error::conflict("leave record"));
   }
-  store.note_local_write_in(&namespace);
   Ok(outcome)
 }
 
@@ -520,7 +552,7 @@ pub(crate) async fn left_nodes_through(
   let namespace = leave_namespace()?;
   let mut scan = snapshot.scan(&namespace, &[]).await?;
   while let Some(entry) = scan.next().await? {
-    if intent_key_skip(entry.key()) {
+    if is_local_key(entry.key().as_bytes()) {
       continue;
     }
     let key = entry.key().as_bytes();
@@ -561,7 +593,7 @@ pub(crate) async fn known_leave_records(
   while records.len() < cap
     && let Some(entry) = scan.next().await?
   {
-    if !intent_key_skip(entry.key()) {
+    if !is_local_key(entry.key().as_bytes()) {
       records.push(LeaveRecord::decode(&RowEnvelope::open(
         entry.value().as_bytes(),
       )?)?);
@@ -570,18 +602,9 @@ pub(crate) async fn known_leave_records(
   Ok(records)
 }
 
-/// The leave family's namespace carries the leave-intent singleton under
-/// [`INTENT_KEY`]; the known-records scan and the sweep engine's
-/// checkpoint pass must not decode it as a record.
-pub(crate) fn intent_key_skip(key: &StoreKey) -> bool {
-  is_intent_key(key.as_bytes())
-}
-
-/// Whether a leave-family store key is the intent singleton (not a
-/// record): the reconciliation lane's row scan skips it exactly like
-/// the known-records scan.
-pub(crate) fn is_intent_key(key: &[u8]) -> bool {
-  key == INTENT_KEY.as_bytes()
+/// Neither an exit intent nor superseded evidence is an active departure.
+pub(crate) fn is_local_key(key: &[u8]) -> bool {
+  key == INTENT_KEY.as_bytes() || key.starts_with(SUPERSEDED_PREFIX)
 }
 
 /// One journaled leave drive: the signed terminal record plus the intent
@@ -646,7 +669,7 @@ pub(super) async fn leave_in(
 /// before the exchange. A pending local exit is never reversible by joining.
 pub(crate) async fn prior_removal(
   snapshot: &dyn StoreSnapshot, identity: &LocalIdentity,
-) -> Result<Option<Digest>> {
+) -> Result<Option<(Digest, LeaveRecord)>> {
   let Some((digest, record)) = leave_in(snapshot, identity.node()).await? else {
     return Ok(None);
   };
@@ -656,7 +679,7 @@ pub(crate) async fn prior_removal(
   {
     return Err(Error::not_trusted("local leave"));
   }
-  Ok(Some(digest))
+  Ok(Some((digest, record)))
 }
 
 impl LeaveIntent {
@@ -1171,9 +1194,6 @@ mod tests {
         store.commit(prepared).await?,
         crate::CommitOutcome::Committed(_)
       ));
-      // The persisted record is new tombstone evidence: the write epoch
-      // arms the tombstone cadence for a next-tick push.
-      store.note_local_write();
     }
     Ok(())
   }

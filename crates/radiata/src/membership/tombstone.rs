@@ -14,7 +14,7 @@ use crate::{
       CHECKPOINT_KEY, CleanupCheckpoint, checkpoint_key, latest_checkpoint_millis,
       latest_checkpoint_millis_in, persist_checkpoint,
     },
-    leave::{LeaveRecord, TerminalInstall, persist_leave_record},
+    leave::{LeaveRecord, TerminalInstall, persist_leave_record, persist_leave_record_under},
   },
   node::{EventHub, MemberRevisionSignal},
   provider::StoreSnapshot,
@@ -181,13 +181,7 @@ impl Lane for TombstonesLane {
     })
   }
 
-  fn reclaimed(
-    &self, _key_present: bool, key: &[u8], content: &[u8], checkpoint: Option<i64>,
-  ) -> bool {
-    collected_row(checkpoint, key, content)
-  }
-
-  fn reads_checkpoint(&self) -> bool {
+  fn retry_failed_delivery(&self) -> bool {
     true
   }
 
@@ -209,6 +203,7 @@ impl Lane for TombstonesLane {
       let store = lane.identity.store();
       let entropy = lane.entropy.as_ref();
       let mut refused = LaneRows::new();
+      let mut deferred = LaneRows::new();
       for (key, content) in rows {
         let record = match decode_tombstone_row(key, content) {
           Some(TombstoneRow::Leave(record)) => record,
@@ -222,7 +217,8 @@ impl Lane for TombstonesLane {
             continue;
           }
         };
-        match persist_leave_record(store, entropy, &record).await {
+        let permit = store.write_permit().await?;
+        match persist_leave_record_under(&permit, store, entropy, &record).await {
           // A checkpoint can land after receive filtering, even earlier
           // in this batch. Never put a collected leave back in the engine.
           Ok(TerminalInstall::Collected) => refused.push((key.clone(), content.clone())),
@@ -250,6 +246,7 @@ impl Lane for TombstonesLane {
               refused.push((key.clone(), content.clone()));
             } else {
               tracing::debug!(node = %record.node(), "reconcile leave row awaiting binding");
+              deferred.push((key.clone(), content.clone()));
             }
           }
           Err(error) if error.kind() == ErrorKind::NotTrusted => {
@@ -259,7 +256,7 @@ impl Lane for TombstonesLane {
           Err(error) => return Err(error),
         }
       }
-      Ok(LaneOutcome { refused })
+      Ok(LaneOutcome { refused, deferred })
     })
   }
 }
@@ -331,6 +328,7 @@ mod tests {
 
   #[tokio::test]
   async fn unconfirmed_leave_sends_neither_receipt_nor_notification() {
+    check_leave_install(CommitFault::PureAborted, None, Err(ErrorKind::Conflict)).await;
     check_leave_install(
       CommitFault::UnknownNotApplied,
       None,
@@ -388,9 +386,27 @@ mod tests {
         store, &entropy, &events, &revision, &record, &leaver, &runtime,
       )
     };
+    // Index invalidation is not an acknowledgment. Uncertainty forces
+    // a rescan even if reconciliation later proves the write aborted;
+    // confirmation of a late commit forces another. Replays add none.
+    let rescans = match (fault, expected) {
+      (CommitFault::PureAborted, _) => 0,
+      (CommitFault::Pass, _) | (_, Err(_)) => 1,
+      _ => 2,
+    };
     for expected_events in [1, 0] {
       let result = deliver().await;
       assert_eq!(result.map_err(|error| error.kind()), expected, "{fault:?}");
+      let changes = store.dirty_namespaces_since(epoch);
+      assert_eq!(changes.epoch, epoch + rescans);
+      if rescans == 0 {
+        assert!(changes.namespaces.is_empty());
+      } else {
+        assert_eq!(
+          changes.namespaces,
+          [storage_namespace(TombstoneKind::Leave.namespace_tag()).unwrap()].into()
+        );
+      }
       assert_eq!(
         faults.committed_ops().len(),
         commits + 1,
@@ -410,10 +426,9 @@ mod tests {
         }
         assert!(drained_events(&mut member_events).is_empty());
         assert_eq!(*revision_rx.borrow(), 0);
-        assert_eq!(store.register_epoch(), epoch);
+        assert_eq!(store.register_epoch(), epoch + rescans);
         return;
       }
-      assert_eq!(store.register_epoch(), epoch + 1);
       let mut receipt = receipts.try_recv().expect("each delivery gets a receipt");
       assert!(matches!(receipt.target, crate::StreamTarget::Exact(peer) if peer == leaver));
       let chunk = receipt.body.as_mut().next().await.unwrap().unwrap();

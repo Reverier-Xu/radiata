@@ -935,9 +935,7 @@ fn revision(index: u8) -> StoreRevision {
 /// The namespace-granular write epochs (the reconciliation plane's
 /// incremental scan input): a namespaced note lands the namespace in
 /// the dirty set past the caller's watermark, a second query from the
-/// advanced watermark sees it clean, and an un-namespaced note degrades
-/// the query to the untracked fallback so no write can hide behind an
-/// uncovered path.
+/// advanced watermark sees it clean, and later writes remain visible.
 #[tokio::test]
 async fn namespace_write_epochs_drive_the_incremental_scan() {
   let (store, _state) = scripted(vec![], vec![]).await;
@@ -946,29 +944,26 @@ async fn namespace_write_epochs_drive_the_incremental_scan() {
   store.note_local_write_in(&descriptors);
   store.note_local_write_in(&bindings);
   let first = store.dirty_namespaces_since(0);
-  assert!(!first.untracked, "no untracked note landed");
+  assert_eq!(first.namespaces.len(), 2);
   assert!(first.namespaces.contains(&descriptors) && first.namespaces.contains(&bindings));
   // Consumed at the observed epoch: the steady state is zero dirty.
   let steady = store.dirty_namespaces_since(first.epoch);
   assert_eq!(steady.epoch, first.epoch);
-  assert!(steady.namespaces.is_empty() && !steady.untracked);
+  assert!(steady.namespaces.is_empty());
   // A write after sampling must survive acknowledgement of that sample.
   store.note_local_write_in(&descriptors);
   let second = store.dirty_namespaces_since(first.epoch);
   assert!(second.epoch > first.epoch);
-  assert!(!second.untracked);
   assert_eq!(
     second.namespaces.len(),
     1,
     "only the written family is dirty"
   );
   assert!(second.namespaces.contains(&descriptors));
-  // The untracked note degrades to the full-rescan fallback.
-  store.note_local_write();
+  store.note_local_write_in(&bindings);
   let third = store.dirty_namespaces_since(second.epoch);
   assert!(third.epoch > second.epoch);
-  assert!(third.namespaces.is_empty());
-  assert!(third.untracked, "the untracked note forces the fallback");
+  assert_eq!(third.namespaces, [bindings].into());
 }
 
 /// The writer exclusion is a plain async mutex, with no task-identity

@@ -4,7 +4,8 @@
 
 use super::{
   leave::{
-    LEAVE_NAMESPACE, LeaveRecord, discover_leave_intent_in, intent_key_skip, leave_record_key,
+    LEAVE_NAMESPACE, LeaveRecord, discover_leave_intent_in, leave_key, leave_record_key,
+    superseded_key,
   },
   records,
 };
@@ -26,8 +27,9 @@ pub(crate) const TOMBSTONE_GC_BATCH: usize = 64;
 struct CollectibleRow {
   /// Pins the entire scanned envelope, including its cleanup policy.
   digest: Digest,
-  subject: NodeId,
-  pinned_key: PublicKey,
+  key: crate::StoreKey,
+  /// A superseded proof is local history; its subject is active again.
+  retire: Option<(NodeId, PublicKey)>,
 }
 
 #[cfg(test)]
@@ -49,7 +51,9 @@ pub(crate) async fn collect_checkpoint_watermark_with_retirements(
   for row in rows {
     if collect_row(store, entropy, &namespace, &row).await? {
       // Left is keyed by node, even when a replacement descriptor survives.
-      on_retire(row.subject);
+      if let Some((subject, _)) = row.retire {
+        on_retire(subject);
+      }
       collected += 1;
     }
   }
@@ -67,10 +71,11 @@ async fn collectible_rows(
   let journal_key = discover_leave_intent_in(snapshot.as_ref())
     .await?
     .map(|(_, intent)| leave_record_key(intent.former_node()));
+  let intent = leave_key();
   let mut scan = snapshot.scan(namespace, &[]).await?;
   let mut rows = Vec::new();
   while let Some(entry) = scan.next().await? {
-    if intent_key_skip(entry.key()) || journal_key.as_ref() == Some(entry.key()) {
+    if *entry.key() == intent || journal_key.as_ref() == Some(entry.key()) {
       continue;
     }
     let envelope = RowEnvelope::decode(entry.value().as_bytes())?;
@@ -86,10 +91,17 @@ async fn collectible_rows(
     if record.timestamp_millis() > watermark {
       continue;
     }
+    let retire = if entry.key() == &leave_record_key(record.node()) {
+      Some((record.node().clone(), record.public_key().clone()))
+    } else if entry.key() == &superseded_key(envelope.payload()) {
+      None
+    } else {
+      continue;
+    };
     rows.push(CollectibleRow {
       digest: entry.value().digest().clone(),
-      subject: record.node().clone(),
-      pinned_key: record.public_key().clone(),
+      key: entry.key().clone(),
+      retire,
     });
     if rows.len() >= TOMBSTONE_GC_BATCH {
       break;
@@ -102,24 +114,24 @@ async fn collect_row(
   store: &MetadataStore, entropy: &dyn Entropy, namespace: &StoreNamespace, row: &CollectibleRow,
 ) -> Result<bool> {
   let snapshot = store.snapshot().await?;
-  if discover_leave_intent_in(snapshot.as_ref())
-    .await?
-    .is_some_and(|(_, intent)| intent.former_node() == &row.subject)
-  {
-    return Ok(false);
-  }
   let mut operations = vec![StoreOperation::Delete {
     namespace: namespace.clone(),
-    key: leave_record_key(&row.subject),
+    key: row.key.clone(),
     expected: row.digest.clone(),
   }];
-  if let Some(retire) =
-    descriptor_retirement(snapshot.as_ref(), &row.subject, &row.pinned_key).await?
-  {
-    operations.push(retire);
-  }
-  if let Some(retire) = pinned_binding_retirement(snapshot.as_ref(), row).await? {
-    operations.push(retire);
+  if let Some((subject, pinned_key)) = &row.retire {
+    if discover_leave_intent_in(snapshot.as_ref())
+      .await?
+      .is_some_and(|(_, intent)| intent.former_node() == subject)
+    {
+      return Ok(false);
+    }
+    if let Some(retire) = descriptor_retirement(snapshot.as_ref(), subject, pinned_key).await? {
+      operations.push(retire);
+    }
+    if let Some(retire) = pinned_binding_retirement(snapshot.as_ref(), subject, pinned_key).await? {
+      operations.push(retire);
+    }
   }
   let revision = snapshot.revision().clone();
   drop(snapshot);
@@ -131,18 +143,18 @@ async fn collect_row(
 /// Retire only the binding named by this leave. A replacement binding is
 /// independent of the record, and corrupt payloads remain for typed readers.
 async fn pinned_binding_retirement(
-  snapshot: &dyn StoreSnapshot, row: &CollectibleRow,
+  snapshot: &dyn StoreSnapshot, subject: &NodeId, pinned_key: &PublicKey,
 ) -> Result<Option<StoreOperation>> {
-  let (namespace, key) = records::identity_binding_key(&row.subject)?;
+  let (namespace, key) = records::identity_binding_key(subject)?;
   let Some(binding) = snapshot.get(&namespace, &key).await? else {
     return Ok(None);
   };
   let Ok(decoded) = records::IdentityBinding::decode(&RowEnvelope::open(binding.as_bytes())?)
   else {
-    tracing::debug!(subject = %row.subject, "leave collection skipped undecodable binding");
+    tracing::debug!(subject = %subject, "leave collection skipped undecodable binding");
     return Ok(None);
   };
-  if decoded.node() != &row.subject || decoded.public_key() != &row.pinned_key {
+  if decoded.node() != subject || decoded.public_key() != pinned_key {
     return Ok(None);
   }
   Ok(Some(StoreOperation::Delete {
@@ -498,7 +510,6 @@ mod tests {
         ] {
           assert!(changes.namespaces.contains(&namespace));
         }
-        assert!(!changes.untracked);
         if applied {
           assert!(matches!(outcome, ReconcileOutcome::Committed(_)));
         } else {

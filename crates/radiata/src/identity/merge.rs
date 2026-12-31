@@ -356,6 +356,11 @@ pub(crate) async fn commit_merge(
     )
     .await?;
   drop(snapshot);
+  let prepared = if binding_present {
+    prepared
+  } else {
+    prepared.indexed(binding_namespace)
+  };
 
   match commit_with_reconcile(&permit, store, prepared).await? {
     CommitWithReconcile::Committed => {
@@ -391,7 +396,7 @@ pub(crate) async fn commit_merge(
 /// adoption superseded a local copy of a previous removal.
 pub(crate) async fn adopt_merge(
   context: &LocalIdentityContext, entropy: &dyn Entropy, grant: &MergeGrant,
-  issuer_key: &PublicKey, prior_removal: Option<crate::Digest>,
+  issuer_key: &PublicKey, prior_removal: Option<(crate::Digest, super::leave::LeaveRecord)>,
 ) -> Result<bool> {
   let store = context.store();
   // Same-purpose serialization: see the note on `commit_merge`.
@@ -470,9 +475,24 @@ pub(crate) async fn adopt_merge(
   // newly authorized join supersedes exactly the old local copy in the
   // same transaction as the grant, never a concurrent departure.
   let readmitted = removal.is_some();
-  if let Some(expected) = removal {
+  if let Some((expected, record)) = removal {
+    let namespace = crate::storage::families::namespace(super::leave::LEAVE_NAMESPACE)?;
+    let encoded = record.encode()?;
+    let key = super::leave::superseded_key(&encoded);
+    caller_operations.push(StoreOperation::Put {
+      value: RowEnvelope::seal(
+        &namespace,
+        &key,
+        snapshot.revision(),
+        &LabelSet::new(),
+        Arc::from(encoded),
+      )?,
+      namespace: namespace.clone(),
+      key,
+      expected: StoreExpectation::Absent,
+    });
     caller_operations.push(StoreOperation::Delete {
-      namespace: crate::storage::families::namespace(super::leave::LEAVE_NAMESPACE)?,
+      namespace,
       key: super::leave::leave_record_key(identity.node()),
       expected,
     });
@@ -516,15 +536,24 @@ pub(crate) async fn adopt_merge(
     )
     .await?;
   drop(snapshot);
+  let prepared = if binding_present {
+    prepared
+  } else {
+    prepared.indexed(binding_namespace)
+  };
+  let prepared = if readmitted {
+    prepared.indexed(crate::storage::families::namespace(
+      super::leave::LEAVE_NAMESPACE,
+    )?)
+  } else {
+    prepared
+  };
 
   if commit_with_reconcile(&permit, store, prepared).await? == CommitWithReconcile::Aborted
     && (readmitted
       || merge_adoption_state(context, grant, issuer_key).await? == MergeAdoptionState::Absent)
   {
     return Err(Error::conflict("adoption commit"));
-  }
-  if readmitted {
-    store.note_local_write_tag(super::leave::LEAVE_NAMESPACE);
   }
   cleanup_pending_exact(
     &permit,

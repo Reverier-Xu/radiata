@@ -19,7 +19,9 @@ use crate::{
   identity::{
     cleanup::{encode_checkpoint, issue_checkpoint},
     credential::MergeCredential,
-    leave::{encode_leave, journal_leave, persist_leave_record, run_leave, sign_removal_record},
+    leave::{
+      encode_leave, journal_leave, persist_leave_record_under, run_leave, sign_removal_record,
+    },
     merge::encode_join,
   },
   membership::{
@@ -145,7 +147,9 @@ async fn reconcile_remove(deps: Arc<OperationDeps>, subject: NodeId) -> Result<E
   planes.context.require_unblocked()?;
   let context = &planes.context;
   let record = sign_removal_record(context, context.keys(), &subject).await?;
-  let install = persist_leave_record(context.store(), planes.entropy.as_ref(), &record).await?;
+  let permit = context.store().write_permit().await?;
+  let install =
+    persist_leave_record_under(&permit, context.store(), planes.entropy.as_ref(), &record).await?;
   if install == crate::identity::leave::TerminalInstall::Collected {
     return Err(Error::not_ready(
       "remove timestamp at or before cleanup checkpoint",

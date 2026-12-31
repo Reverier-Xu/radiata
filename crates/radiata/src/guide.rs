@@ -957,6 +957,9 @@
 //! is not fresh authorization. A new grant supersedes the joining node's
 //! local copy of its removal, not an active local leave intent or a removal
 //! that arrived during the join. Ordinary reconnects cannot do this.
+//! Until the checkpoint catches up, the joining node keeps that exact
+//! superseded proof locally so delayed copies cannot undo the new grant.
+//! A different, valid removal still takes effect.
 //! Advancing the watermark too early risks stale replicas restoring old
 //! descriptors or bindings.
 //!

@@ -32,10 +32,13 @@ use crate::{
 /// One lane's canonical rows: `(key, content)` pairs in scan order.
 pub(crate) type LaneRows = Vec<(Vec<u8>, Vec<u8>)>;
 
-/// Rows to exclude from engine admission, including deterministic
-/// refusals and writes not confirmed by a store-authoritative lane.
+/// Refused rows never enter the engine. A deferred row may suppress a
+/// redundant transfer from its source while waiting for a dependency;
+/// only this explicit deferral authorizes a local retry.
+#[derive(Default)]
 pub(crate) struct LaneOutcome {
   pub(crate) refused: LaneRows,
+  pub(crate) deferred: LaneRows,
 }
 
 /// The node's live context and configuration for a lane operation.
@@ -64,27 +67,9 @@ pub(crate) trait Lane: Debug + Send + Sync + 'static {
   /// is skipped at the scan boundary: it never primes a peer either.
   fn scan<'a>(&self, snapshot: &'a dyn StoreSnapshot) -> BoxFuture<'a, Result<LaneRows>>;
 
-  /// A store-authoritative lane never defers writes to its engines.
-  /// Failed deliveries must retry over the wire; missing local rows are
-  /// pruned, never written back through derived-view repair.
-  fn store_authoritative(&self) -> bool {
-    false
-  }
-
-  /// Whether an engine row is no longer eligible for local repair.
-  /// The prune and repair passes both read this policy. Other lanes can
-  /// reclaim specific rows, e.g. by a tombstone checkpoint.
-  fn reclaimed(
-    &self, key_present: bool, _key: &[u8], _content: &[u8], _checkpoint: Option<i64>,
-  ) -> bool {
-    !key_present && self.store_authoritative()
-  }
-
-  /// Whether the lane's reclaim predicate judges rows against the
-  /// collected-tombstone watermark: the plane reads the watermark once
-  /// per pass for the prune and the repair set, and only when a planned
-  /// lane needs it (the scan side self-serves from its own snapshot).
-  fn reads_checkpoint(&self) -> bool {
+  /// Most failed batches require a fresh delivery: a later local write
+  /// or GC may have made the original rows obsolete.
+  fn retry_failed_delivery(&self) -> bool {
     false
   }
 
@@ -309,10 +294,10 @@ mod tests {
     assert_eq!(LaneId::Tombstones.namespaces(), expected.as_slice());
   }
 
-  /// The local resource register is authoritative, the tombstones lane
-  /// reads the checkpoint, and the two other lanes never reclaim a row.
+  /// A deletion unseen by this store can still be legitimate inbound
+  /// evidence. Never recover it from an engine after local eviction.
   #[test]
-  fn each_lane_reports_its_owning_modules_reclaim_predicate() {
+  fn only_terminal_evidence_retries_a_failed_delivery_locally() {
     let now = SystemTime::now();
     let retention = crate::resource::retention::RESOURCE_REMOVAL_RETENTION;
     let name = crate::ResourceName::parse("radiata.woooo.tech/resources/lane").unwrap();
@@ -331,43 +316,11 @@ mod tests {
       !crate::resource::retention::reclaimed(false, &fresh, now, retention),
       "a fresh inbound deletion may be unseen"
     );
-    let fresh = fresh.encode().unwrap();
-    assert!(
-      LaneId::Resources
-        .policy()
-        .reclaimed(false, b"key", &fresh, None),
-      "the same deletion in a local engine may have been evicted by capacity"
-    );
-    assert!(
-      !LaneId::Resources
-        .policy()
-        .reclaimed(true, b"key", &fresh, None)
-    );
-
-    // A collected leave row: the checkpoint watermark sits past the
-    // record's stamp.
-    let stamp = 1_000_i64;
-    let mut key = vec![1_u8];
-    key.extend_from_slice(b"node-000000000000000000007");
-    let content = vec![0_u8];
-    assert_eq!(
-      LaneId::Tombstones
-        .policy()
-        .reclaimed(false, &key, &content, Some(stamp)),
-      crate::membership::tombstone::collected_row(Some(stamp), &key, &content)
-    );
-    // An undecodable row is never collected evidence.
-    assert!(
-      !LaneId::Tombstones
-        .policy()
-        .reclaimed(false, &key, &content, Some(stamp))
-    );
-
-    // A checkpoint can collect the descriptor and binding with their
-    // terminal record, without leaving a marker in either namespace.
-    for lane in [LaneId::Trust, LaneId::Descriptors] {
-      assert!(lane.policy().reclaimed(false, b"key", &fresh, None));
-      assert!(!lane.policy().reclaimed(true, b"key", &fresh, None));
+    for lane in LaneId::all() {
+      assert_eq!(
+        lane.policy().retry_failed_delivery(),
+        lane == LaneId::Tombstones
+      );
     }
   }
 }

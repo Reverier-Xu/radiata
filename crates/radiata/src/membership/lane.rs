@@ -85,12 +85,6 @@ impl Lane for DescriptorsLane {
     LaneId::Descriptors
   }
 
-  // Checkpoint collection can retire the descriptor with its terminal
-  // record. Never recreate it from a peer's cached fingerprint rows.
-  fn store_authoritative(&self) -> bool {
-    true
-  }
-
   fn scan<'a>(&self, snapshot: &'a dyn StoreSnapshot) -> BoxFuture<'a, Result<LaneRows>> {
     Box::pin(async move {
       scan_members(snapshot, &Self::NAMESPACES, |payload| {
@@ -139,7 +133,10 @@ impl Lane for DescriptorsLane {
           sync::member_changed(lane.events, lane.revision, descriptor.node().clone());
         }
       }
-      Ok(LaneOutcome { refused })
+      Ok(LaneOutcome {
+        refused,
+        ..LaneOutcome::default()
+      })
     })
   }
 

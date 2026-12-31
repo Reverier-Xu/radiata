@@ -58,12 +58,6 @@ impl Lane for ResourcesLane {
     })
   }
 
-  fn store_authoritative(&self) -> bool {
-    // A successful page commit decides every key. Even a live row can
-    // be obsolete if a newer removal won and was then swept between scans.
-    true
-  }
-
   fn apply<'a>(
     &self, lane: &'a LaneContext<'a>, rows: &'a LaneRows, _source: Option<&'a NodeId>,
     _runtime: Option<&'a RuntimeClient>, _sessions: &'a SessionTable,
@@ -105,7 +99,10 @@ impl Lane for ResourcesLane {
           ));
         }
       }
-      Ok(LaneOutcome { refused })
+      Ok(LaneOutcome {
+        refused,
+        ..LaneOutcome::default()
+      })
     })
   }
 

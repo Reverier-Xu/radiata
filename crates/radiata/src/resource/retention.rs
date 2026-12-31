@@ -557,7 +557,6 @@ mod tests {
       .unwrap();
     assert_eq!(removed, 1, "the removal swept");
     let changes = store.dirty_namespaces_since(epoch);
-    assert!(!changes.untracked, "the note is namespaced");
     let namespace = crate::resource::store::namespace().unwrap();
     assert!(
       changes.namespaces.contains(&namespace),

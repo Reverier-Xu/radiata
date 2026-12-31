@@ -105,14 +105,12 @@ enum CommitPhase {
 struct RegisterEpochs {
   current: u64,
   namespaces: BTreeMap<crate::StoreNamespace, u64>,
-  untracked: u64,
 }
 
 /// One incremental scan's watermark and the changes it covers.
 pub(crate) struct NamespaceChanges {
   pub(crate) epoch: u64,
   pub(crate) namespaces: BTreeSet<crate::StoreNamespace>,
-  pub(crate) untracked: bool,
 }
 
 #[derive(Debug)]
@@ -283,16 +281,7 @@ impl MetadataStore {
       .unwrap_or_else(PoisonError::into_inner)
   }
 
-  /// A write with no namespace forces the reconciliation plane to
-  /// rescan every lane.
-  pub(crate) fn note_local_write(&self) {
-    let mut epochs = self.register_epochs();
-    epochs.current += 1;
-    epochs.untracked = epochs.current;
-  }
-
-  /// The namespaced variant of [`Self::note_local_write`]: the note
-  /// names the store namespace the write landed in, so the
+  /// Record the store namespace the write landed in, so the
   /// reconciliation plane can rescan exactly the lane whose key space
   /// changed.
   pub(crate) fn note_local_write_in(&self, namespace: &crate::StoreNamespace) {
@@ -314,20 +303,6 @@ impl MetadataStore {
         .filter(|(_, epoch)| **epoch > since)
         .map(|(namespace, _)| namespace.clone())
         .collect(),
-      untracked: epochs.untracked > since,
-    }
-  }
-
-  /// The tag-level variant of [`Self::note_local_write_in`]: resolves
-  /// one family tag (the `storage::families` constants) and notes the
-  /// write in its namespace. The tags are validated constants, so the
-  /// resolution cannot fail in practice; the unreachable error path
-  /// falls back to the untracked full-rescan note so the write signal
-  /// is never dropped.
-  pub(crate) fn note_local_write_tag(&self, tag: &'static str) {
-    match crate::storage::families::namespace(tag) {
-      Ok(namespace) => self.note_local_write_in(&namespace),
-      Err(_) => self.note_local_write(),
     }
   }
 
