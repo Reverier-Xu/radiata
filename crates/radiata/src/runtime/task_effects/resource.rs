@@ -390,7 +390,7 @@ mod tests {
 
     // Drain this name's ordered lane before asserting absence of extra calls.
     let (done, drained) = tokio::sync::oneshot::channel();
-    lanes.schedule(
+    lanes.scheduler().schedule(
       name.as_str(),
       "barrier",
       Box::pin(async move {

@@ -44,8 +44,8 @@ use crate::{
   identity::credential::encode_credential,
   node::EventHub,
   task::{
-    Coalescing, ObservationLanes, RetryClass, SlotClass, TaskError, TaskObserver,
-    TaskReconcilePolicy, TaskTable, TaskTransition, notify_action_hooks,
+    Coalescing, ObservationLanes, ObservationScheduler, RetryClass, SlotClass, TaskError,
+    TaskObserver, TaskReconcilePolicy, TaskTable, TaskTransition, notify_action_hooks,
   },
   time::WallClock,
 };
@@ -456,10 +456,8 @@ struct ManagerShared {
   /// observations still run in transition order while running wholly
   /// off the execution slots and the attempt body. A wedged hook parks
   /// its lane, further observations on that lane drop with a warn once
-  /// its inbox fills, and the runners are aborted when this shared
-  /// state drops: wedged observer code never accumulates unbounded
-  /// and never outlives the incarnation.
-  observations: ObservationLanes,
+  /// its inbox fills. The manager owns and joins the runners separately.
+  observations: ObservationScheduler,
 }
 
 impl ManagerShared {
@@ -611,6 +609,7 @@ pub(crate) fn spawn_task_manager(deps: TaskManagerDeps) -> (TaskClient, TaskMana
     planes.config.task_reconcile_extension_slots(),
     planes.config.task_reconcile_controller_slots(),
   );
+  let observations = ObservationLanes::new();
   let shared = Arc::new(ManagerShared {
     table,
     entropy: deps.entropy,
@@ -618,7 +617,7 @@ pub(crate) fn spawn_task_manager(deps: TaskManagerDeps) -> (TaskClient, TaskMana
     operations: Arc::clone(&deps.operations),
     leave_signal: deps.leave_signal,
     slots,
-    observations: ObservationLanes::new(),
+    observations: observations.scheduler(),
   });
   // The bounded observation lanes' scheduling half joins the operation
   // deps here, before any effect can run, so the resource-write
@@ -628,16 +627,20 @@ pub(crate) fn spawn_task_manager(deps: TaskManagerDeps) -> (TaskClient, TaskMana
   // operation deps' lifetime.
   shared
     .operations
-    .install_observation_lanes(shared.observations.scheduler());
+    .install_observation_lanes(observations.scheduler());
   let (reports_tx, reports_rx) = mpsc::unbounded_channel();
-  let task = tokio::spawn(run_manager(
+  let manager = run_manager(
     shared,
     submissions,
     reports_tx,
     reports_rx,
     cancel.clone(),
     cancel_rx,
-  ));
+  );
+  let task = tokio::spawn(async move {
+    manager.await;
+    observations.shutdown().await;
+  });
   (
     TaskClient { submit, observer },
     TaskManagerHandle { cancel, task },
@@ -1481,13 +1484,13 @@ mod tests {
   /// wedged observation's state is released.
   #[derive(Debug)]
   struct GuardedWedgingHook {
-    started: Arc<AtomicBool>,
+    started: tokio::sync::Notify,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
     alive: Arc<AtomicBool>,
   }
 
   impl ActionHook for GuardedWedgingHook {
     fn on_transition<'a>(&'a self, _transition: &'a TaskTransition) -> BoxFuture<'a, Result<()>> {
-      let started = Arc::clone(&self.started);
       let alive = Arc::clone(&self.alive);
       Box::pin(async move {
         struct Held(Arc<AtomicBool>);
@@ -1496,8 +1499,18 @@ mod tests {
             self.0.store(false, Ordering::SeqCst);
           }
         }
-        started.store(true, Ordering::SeqCst);
         let _held = Held(alive);
+        // Cancellation cannot interrupt an in-progress poll. Keep this
+        // one running across shutdown until the test releases it.
+        self.started.notify_one();
+        tokio::task::block_in_place(|| {
+          self
+            .release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+        });
         let () = std::future::pending().await;
         Ok(())
       })
@@ -1505,21 +1518,22 @@ mod tests {
   }
 
   /// The shutdown contract: the bounded observation lanes are the
-  /// manager's own state, so the shutdown drain drops them, which aborts
-  /// the parked runner and with it the wedged observation of a hook that
-  /// never settles.
-  #[tokio::test]
+  /// manager's own state. Its drain must cancel and join the runner
+  /// even if an observation never settles.
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn a_wedged_action_hook_is_cancelled_at_shutdown() {
-    let started = Arc::new(AtomicBool::new(false));
+    let (release, receiver) = std::sync::mpsc::channel();
     let alive = Arc::new(AtomicBool::new(true));
+    let hook = Arc::new(GuardedWedgingHook {
+      started: tokio::sync::Notify::new(),
+      release: Mutex::new(receiver),
+      alive: Arc::clone(&alive),
+    });
     let mut extensions = ExtensionRegistry::new();
     extensions
       .register_action_hook(
         QualifiedTag::parse("example.com/hooks/wedged-guard").expect("tag"),
-        Arc::new(GuardedWedgingHook {
-          started: Arc::clone(&started),
-          alive: Arc::clone(&alive),
-        }),
+        hook.clone(),
       )
       .expect("registration");
     let (client, manager) = spawn_task_manager(deps_with(extensions).await);
@@ -1536,29 +1550,28 @@ mod tests {
       .expect("the wedged hook never delays the task");
     // The wedged observation must actually be running (parking a
     // lane's runner) before the shutdown is worth anything.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !started.load(Ordering::SeqCst) {
-      assert!(
-        std::time::Instant::now() < deadline,
-        "the wedged observation never started"
-      );
-      tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(5), hook.started.notified())
+      .await
+      .unwrap();
     manager.begin_shutdown();
-    tokio::time::timeout(Duration::from_secs(5), manager.drain())
+    let mut drain = std::pin::pin!(manager.drain());
+    assert!(
+      tokio::time::timeout(Duration::from_millis(100), &mut drain)
+        .await
+        .is_err()
+    );
+    assert!(alive.load(Ordering::SeqCst));
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), drain)
       .await
       .expect("the drain must complete despite the wedged observer");
     // The drain resolves and, with it, the wedged observation is
     // cancelled: its held state is dropped, so it cannot outlive the
     // incarnation.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while alive.load(Ordering::SeqCst) {
-      assert!(
-        std::time::Instant::now() < deadline,
-        "the wedged observation outlived the incarnation"
-      );
-      tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    assert!(
+      !alive.load(Ordering::SeqCst),
+      "the wedged observation outlived the incarnation"
+    );
   }
 
   /// An action hook that is slow exactly on the `Running` transition

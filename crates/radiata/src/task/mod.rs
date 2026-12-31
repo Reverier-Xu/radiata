@@ -1170,8 +1170,9 @@ pub trait ResourceHook: Debug + Send + Sync + 'static {
 /// run in canonical tag order on bounded lanes shared with other tasks
 /// and resource observers. Accepted observations for one task run in
 /// transition order. A slow hook can delay other observations on its
-/// lane; a full lane drops new observations with a warning, and shutdown
-/// can cancel pending work. The task manager never waits for observers.
+/// lane; a full lane drops new observations with a warning. Task results
+/// never wait for observers. Shutdown cancels pending observations and
+/// waits for the runners to exit, so hooks must yield promptly.
 /// Unlike [`ResourceHook::validate`] and [`ResourceHook::mutate`], these
 /// hooks cannot reject an operation: errors and panics are diagnostics
 /// and never change the task result.
@@ -1292,7 +1293,7 @@ struct Observation {
 /// chains.
 pub(crate) struct ObservationLanes {
   scheduler: ObservationScheduler,
-  runners: Vec<tokio::task::JoinHandle<()>>,
+  runners: tokio::task::JoinSet<()>,
 }
 
 impl ObservationLanes {
@@ -1300,10 +1301,10 @@ impl ObservationLanes {
   /// runner handle, so its drop is the shutdown cancellation point.
   pub(crate) fn new() -> Self {
     let mut inboxes = Vec::with_capacity(TASK_OBSERVATION_LANES);
-    let mut runners = Vec::with_capacity(TASK_OBSERVATION_LANES);
+    let mut runners = tokio::task::JoinSet::new();
     for _ in 0..TASK_OBSERVATION_LANES {
       let (inbox, mut received) = mpsc::channel::<Observation>(TASK_OBSERVATION_INBOX);
-      let runner = tokio::spawn(async move {
+      runners.spawn(async move {
         while let Some(observation) = received.recv().await {
           // Panics are the scheduled work's own to contain
           // (`notify_action_hooks` and `notify_resource_observers`
@@ -1323,7 +1324,6 @@ impl ObservationLanes {
         }
       });
       inboxes.push(inbox);
-      runners.push(runner);
     }
     Self {
       scheduler: ObservationScheduler {
@@ -1339,23 +1339,10 @@ impl ObservationLanes {
     self.scheduler.clone()
   }
 
-  /// Schedules one observation on its subject's pinned lane (see
-  /// [`ObservationScheduler::schedule`]).
-  pub(crate) fn schedule(
-    &self, pin: &str, label: &'static str, observation: BoxFuture<'static, ()>,
-  ) {
-    self.scheduler.schedule(pin, label, observation);
-  }
-}
-
-impl Drop for ObservationLanes {
-  /// The shutdown cancellation: abort every runner, so an observation
-  /// wedged mid-hook is dropped and wedged observer code never outlives
-  /// the incarnation that scheduled it.
-  fn drop(&mut self) {
-    for runner in &self.runners {
-      runner.abort();
-    }
+  /// Cancel all observations and wait for their futures to be dropped.
+  /// JoinSet also aborts the runners if the manager itself is cancelled.
+  pub(crate) async fn shutdown(mut self) {
+    self.runners.shutdown().await;
   }
 }
 
@@ -1741,7 +1728,7 @@ mod tests {
         self.0.store(false, Ordering::SeqCst);
       }
     }
-    lanes.schedule(
+    lanes.scheduler.schedule(
       parker.as_str(),
       "wedging observation",
       Box::pin(async move {
@@ -1764,7 +1751,7 @@ mod tests {
     let queued_ran = Arc::new(AtomicUsize::new(0));
     for _ in 0..TASK_OBSERVATION_INBOX {
       let ran = Arc::clone(&queued_ran);
-      lanes.schedule(
+      lanes.scheduler.schedule(
         queued.as_str(),
         "queued observation",
         Box::pin(async move {
@@ -1777,7 +1764,7 @@ mod tests {
     // dropped with a warn.
     let overflow_ran = Arc::new(AtomicBool::new(false));
     let overflow = Arc::clone(&overflow_ran);
-    lanes.schedule(
+    lanes.scheduler.schedule(
       queued.as_str(),
       "overflow observation",
       Box::pin(async move {
