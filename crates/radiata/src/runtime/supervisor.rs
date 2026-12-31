@@ -565,14 +565,8 @@ fn announce_running(lifecycle: &mut LifecyclePublisher, ready: oneshot::Sender<(
   ready.send(()).is_ok()
 }
 
-/// Spawns the periodic planes OFF the select loop:
-/// one long-lived recovery-observation worker (recovery tick plus the
-/// three retention sweeps), one degree-maintenance worker, and one
-/// trigger-evaluation worker, each owning its own `sched` cadence, so
-/// slow storage or a slow policy never parks control-plane reads and
-/// packet admission behind a tick. Bounded accounting: exactly three
-/// tasks for the node's lifetime, aborted and awaited by the shutdown
-/// path, never one spawned task per tick.
+/// One long-lived worker per periodic plane, never a task per tick.
+/// A stalled sweep cannot park the supervisor or the recovery worker.
 fn spawn_tick_workers(
   supervisor: &Supervisor, recovery_rounds: mpsc::Receiver<super::recovery::RecoveryReply>,
 ) -> Result<Vec<tokio::task::JoinHandle<()>>> {
@@ -597,6 +591,7 @@ fn spawn_tick_workers(
     tokio::spawn(async move {
       super::degree::run_maintenance_worker_with_schedule(degree_ticks, &degree_schedule).await;
     }),
+    tokio::spawn(super::retention::run_retention_worker(ticks.clone())),
     tokio::spawn(super::retention::run_trigger_evaluation_worker(ticks)),
   ])
 }
@@ -915,18 +910,11 @@ pub(super) struct Supervisor {
   // storage handle is released promptly (a restarted node reopening the
   // same factory must not race a lingering driver).
   pub(super) sync_driver: Option<tokio::task::JoinHandle<()>>,
-  // The two periodic-plane workers (recovery observation with the
-  // retention sweeps, degree maintenance): spawned once by `supervise`,
-  // aborted and awaited by `into_dependencies`, a fixed two-handle
-  // population, never one task per tick.
+  // Spawned once, aborted in `into_dependencies`, joined by shutdown.
   pub(super) tick_workers: Vec<tokio::task::JoinHandle<()>>,
 }
 
-/// The periodic planes' shared state: everything the recovery-observation
-/// worker (`recovery_tick` plus the three retention sweeps) and the
-/// degree-maintenance worker need to run OFF the supervisor's select loop,
-/// because slow storage or a slow policy resolution must
-/// never park control-plane reads and packet admission behind a tick.
+/// State shared by periodic workers outside the supervisor's select loop.
 /// Built once per incarnation by [`Supervisor::tick_state`] from the one
 /// Arc-held operation-deps handle plus the tick-local counters, so the
 /// workers observe the one truth per collaborator: no second
@@ -1369,7 +1357,7 @@ mod receipt_retention_sweep_tests {
       .unwrap()
   }
 
-  /// The recovery tick's receipt-retention sweep is the automatic driver
+  /// The periodic receipt-retention sweep is the automatic driver
   /// for the `receipt_retention` knob: once a receipt's deadline elapses,
   /// the sweep alone forgets it, and the explicit command keeps working
   /// as the idempotent on-demand pass.

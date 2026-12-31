@@ -10,7 +10,7 @@ use crate::{
 };
 
 /// Admits one on-demand receipt-retention pass. The effect runs the
-/// same idempotent pass the recovery tick runs on its sweep cadence.
+/// same idempotent pass the retention worker runs on the recovery schedule.
 ///
 /// Admission-time failures are the pure shape checks only (a stopped
 /// node); the frozen-store refusal is effect-time and surfaces on the

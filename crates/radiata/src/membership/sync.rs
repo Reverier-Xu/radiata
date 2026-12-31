@@ -463,7 +463,7 @@ async fn ensure_local_descriptor(
 /// descriptors, trust, resources, tombstones); this tick is only the local
 /// store maintenance whose writes then drive the plane's epoch-rescan
 /// triggers. The identity-tombstone GC is not membership work: it rides
-/// the recovery worker's retention sweeps (`runtime/retention.rs`), gated
+/// the periodic retention worker (`runtime/retention.rs`), gated
 /// on the cleanup checkpoint.
 ///
 /// Keep startup quiescent for fault-injecting providers. Listener binds

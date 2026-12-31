@@ -175,7 +175,8 @@ impl NodeConfig {
   /// Sets the recovery-observation cadence as a `sched` expression. The
   /// expression is forwarded to `sched` as written; the canonical form
   /// is stored. The recovery plane's dials and backoff ride this
-  /// observation cadence.
+  /// observation cadence. Periodic retention also uses this schedule,
+  /// but runs independently; manual recovery does not trigger cleanup.
   pub fn with_recovery_schedule(mut self, expression: &str) -> Result<Self> {
     self.recovery_schedule = canonical_schedule(expression, "recovery schedule")?;
     Ok(self)

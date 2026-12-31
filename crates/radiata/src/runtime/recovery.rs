@@ -1,6 +1,6 @@
 //! The recovery plane: the known-online healing policy over the
 //! authenticated session set and the recovery-observation worker that
-//! drives the bounded recovery tick and the retention sweeps off the
+//! drives the bounded recovery tick off the
 //! supervisor's select loop.
 
 use std::{
@@ -144,17 +144,13 @@ impl crate::operation::Event for RecoveryChanged {}
 
 pub(super) type RecoveryReply = tokio::sync::oneshot::Sender<Result<RecoveryView>>;
 
-/// Runs the recovery-observation worker: one long-lived task that owns
-/// the recovery cadence and, per tick, runs the recovery tick followed
-/// by the retention sweeps, the exact work the supervisor's
-/// select loop would otherwise await inline, so slow
-/// storage never parks control-plane reads and packet admission
-/// behind a tick.
+/// Both periodic and manual observations use this worker; neither waits
+/// for the independently scheduled retention sweeps.
 ///
 /// The cadence is a `sched` expression (`{0,10,20,30,40,50}` seconds);
 /// the driver skips a stale tick and a tick whose previous body is
 /// still in flight, never queueing either. A tick is an observation of
-/// current state (session table, member table, retention deadlines), not
+/// current state (session table, member table), not
 /// an event to process, so a skipped tick loses nothing the next one
 /// would not recompute: queueing or merging would only stack
 /// stale observations behind a slow store. Bounded accounting:
@@ -172,27 +168,12 @@ pub(super) async fn run_recovery_worker_with_schedule(
         // Manual work observes and schedules only. It must not accelerate
         // retention or the tick-based pruning cooldown.
         let _ = reply.send(state.observe_recovery(true).await);
-      } else {
-        recovery_pass(&state).await;
+      } else if let Err(error) = state.observe_recovery(false).await {
+        tracing::warn!(kind = ?error.kind(), "recovery tick failed");
       }
     }
   })
   .await;
-}
-
-/// One recovery pass: the recovery tick plus the retention sweeps. The
-/// trigger evaluation pass runs on its own one-second cadence (see
-/// `retention::run_trigger_evaluation_worker`), so the coarser recovery
-/// cadence never delays trigger registration or the event cache.
-async fn recovery_pass(state: &TickState) {
-  // A failed tick (store outage, tombstone scan failure) must stay
-  // visible: silent drops would starve recovery diagnostics.
-  if let Err(error) = state.observe_recovery(false).await {
-    tracing::warn!(kind = ?error.kind(), "recovery tick failed");
-  }
-  state.resource_removal_sweep().await;
-  state.receipt_retention_sweep().await;
-  state.collected_tombstone_sweep().await;
 }
 
 /// Recovery-tick cooldown between pruning two recovery-dialed redundant
@@ -202,9 +183,7 @@ async fn recovery_pass(state: &TickState) {
 const RECOVERY_PRUNE_COOLDOWN_TICKS: u32 = 4;
 
 impl Supervisor {
-  /// The public recovery observation: whether every known online member
-  /// has an authenticated path, how many members remain unreachable, and
-  /// the next scheduled attempt.
+  /// The last observation, not an active reachability probe.
   pub(super) fn recovery_view(&self) -> RecoveryView {
     controller_view(&self.recovery)
   }
@@ -649,8 +628,8 @@ pub(super) type ExclusionCache = Arc<Mutex<Option<(StoreRevision, Departed)>>>;
 type Departed = Arc<BTreeSet<NodeId>>;
 
 /// The public recovery observation over one controller snapshot:
-/// whether every known online member has an authenticated path, how
-/// many members remain unreachable, and the next scheduled attempt.
+/// whether an authenticated path exists, the diagnostic count of
+/// candidates without direct sessions, and the next scheduled attempt.
 /// Shared by the supervisor's read and the start-recovery effect, so
 /// both report the one controller truth.
 pub(super) fn recovery_view(controller: &RecoveryController) -> RecoveryView {
@@ -693,9 +672,7 @@ mod tests {
 
   use tokio::sync::watch;
 
-  use super::{
-    DialClass, DialPermit, recovery_pass, run_recovery_worker_with_schedule, spawn_member_dial,
-  };
+  use super::{DialClass, DialPermit, run_recovery_worker_with_schedule, spawn_member_dial};
   use crate::{
     BoxFuture, Endpoint, NodeConfig,
     membership::recovery::{RecoveryController, RecoveryPolicy},
@@ -983,12 +960,68 @@ mod tests {
     worker.abort();
   }
 
-  /// The identity-tombstone GC rides the recovery worker's retention
+  #[tokio::test]
+  async fn recovery_does_not_queue_behind_a_stalled_retention_pass() {
+    use crate::{
+      TaskKind,
+      runtime::task_manager::{TaskPayload, TaskSpec},
+    };
+    let config = NodeConfig::new()
+      .with_task_reconcile_controller_slots(1)
+      .unwrap()
+      .with_recovery_schedule("{*}-{*}-{*}T{*}:{*}:{*}Z")
+      .unwrap();
+    let (client, ..) =
+      supervised_runtime(crate::identity::testing::fresh_reference().1, config).await;
+    let tasks = client.admit().unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let ready = started.clone();
+    tasks
+      .submit(
+        TaskSpec::new(TaskKind::TOMBSTONE_COLLECTION, TaskPayload::None),
+        Arc::new(move |_, _| {
+          let ready = ready.clone();
+          Box::pin(async move {
+            ready.notify_one();
+            std::future::pending().await
+          })
+        }),
+      )
+      .await
+      .unwrap();
+    let guard = std::time::Duration::from_secs(5);
+    tokio::time::timeout(guard, async {
+      started.notified().await;
+      while !tasks
+        .observer
+        .table
+        .has_non_terminal(&TaskKind::RESOURCE_REMOVAL_RETENTION)
+      {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+      }
+    })
+    .await
+    .expect("retention must be queued behind the occupied controller slot");
+    let task = crate::runtime::start_recovery(tasks).await.unwrap();
+    tokio::time::timeout(guard, task.wait())
+      .await
+      .expect("retention stalled manual recovery")
+      .unwrap();
+    assert!(
+      tasks
+        .observer
+        .table
+        .has_non_terminal(&TaskKind::RESOURCE_REMOVAL_RETENTION)
+    );
+    client.shutdown().await.unwrap();
+  }
+
+  /// The identity-tombstone GC rides the periodic retention
   /// sweeps, gated on the cleanup checkpoint: with no checkpoint the pass
   /// is a no-op (the collected tombstone stays), and once a checkpoint
   /// makes the tombstone eligible the pass collects it.
   #[tokio::test]
-  async fn recovery_worker_collects_identity_tombstones_only_under_a_checkpoint() {
+  async fn retention_worker_collects_identity_tombstones_only_under_a_checkpoint() {
     use crate::identity::{
       cleanup::issue_checkpoint, leave::is_left, testing::fresh_reference,
       trust::store::adopt_binding,
@@ -1013,13 +1046,13 @@ mod tests {
       "without a checkpoint the sweep must not collect"
     );
 
-    // A checkpoint makes the tombstone eligible: the recovery pass
+    // A checkpoint makes the tombstone eligible: the retention pass
     // collects it.
     issue_checkpoint(context, entropy.as_ref()).await.unwrap();
-    recovery_pass(&ticks).await;
+    ticks.retention_pass().await;
     assert!(
       !is_left(store, &subject).await.unwrap(),
-      "the recovery pass must collect an eligible tombstone"
+      "the retention pass must collect an eligible tombstone"
     );
   }
 

@@ -440,9 +440,11 @@ impl NodeHandle {
     runtime::start_recovery(self.runtime.admit()?).await
   }
 
-  /// The recovery plane's current observation: whether every known
-  /// online member has an authenticated path, how many members remain
-  /// unreachable, and when the next dial round is scheduled. The pull
+  /// The recovery plane's latest observation: whether this node has
+  /// a cluster connection, how many dial candidates lack a direct
+  /// session, and when the next round is due. One
+  /// authenticated neighbor suffices; this is not a reachability probe
+  /// for every member. The pull
   /// complement of the transient [`crate::RecoveryChanged`] event.
   pub async fn recovery(&self) -> Result<RecoveryView> {
     self
@@ -476,8 +478,8 @@ impl NodeHandle {
   /// through the cleanup state machine, and every other receipt is left
   /// exactly as it is. The pass is idempotent and latency bounded; issue
   /// it again while [`crate::ReceiptRetentionReport::remaining`] reports
-  /// true. The recovery tick runs the same pass automatically on its
-  /// sweep cadence; this forces one idempotent pass on demand (tests,
+  /// true. The retention worker runs the same pass on the recovery
+  /// schedule; this forces one idempotent pass on demand (tests,
   /// operations, a bounded drain of a large backlog). Receipts whose last
   /// owner reference has committed away arrive at the anchor through the
   /// retention-candidate path (the final-removal transaction records the

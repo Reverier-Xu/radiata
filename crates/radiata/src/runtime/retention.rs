@@ -86,7 +86,24 @@ fn log_controller_error(kind: &TaskKind, message: &'static str, error: &Error) {
   }
 }
 
+/// Reuse the configured recovery frequency, not its execution queue.
+/// A sweep waiting for a controller slot must not park recovery dials.
+pub(super) async fn run_retention_worker(state: Arc<TickState>) {
+  let schedule = state.config().recovery_schedule().to_owned();
+  super::cadence::run(&schedule, state.shutdown.clone(), move || {
+    let state = state.clone();
+    async move { state.retention_pass().await }
+  })
+  .await;
+}
+
 impl TickState {
+  pub(super) async fn retention_pass(&self) {
+    self.resource_removal_sweep().await;
+    self.receipt_retention_sweep().await;
+    self.collected_tombstone_sweep().await;
+  }
+
   /// One host-wall-clock retention pass over the resource removal
   /// evidence: expired and excess removal records leave
   /// by exact conditional deletes that never dereference a resource URI
