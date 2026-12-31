@@ -293,11 +293,12 @@ impl NodeHandle {
   /// (recovery, connection-degree maintenance) also absorb on their own
   /// cadence. A contradicted binding or rejected handshake proof yields
   /// [`crate::ErrorKind::AuthenticationFailed`]; a peer marked as left
-  /// yields [`crate::ErrorKind::NotTrusted`]. Neither retries. An exhausted
-  /// deadline is the exception: a slow handshake ends in the retryable
-  /// [`crate::ErrorKind::NotReady`], an elapsed dial deadline in
-  /// [`crate::ErrorKind::Io`]: transient outcomes the dial retry
-  /// schedule absorbs, never a permanent identity rejection.
+  /// yields [`crate::ErrorKind::NotTrusted`]. Neither retries. A local
+  /// authentication deadline expires with retryable
+  /// [`crate::ErrorKind::NotReady`], a dial deadline with
+  /// [`crate::ErrorKind::Io`]. A clean close during authentication carries no
+  /// reason: the initiator cannot distinguish remote timeout from rejection and
+  /// reports `AuthenticationFailed`.
   ///
   /// Returns the admitted [`Task`], whose `wait` resolves with the
   /// authenticated peer. Admission-time failures are the pure shape

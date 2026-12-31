@@ -690,6 +690,33 @@ async fn websocket_split_answers_pings_without_a_raw_writer_wake() {
   .expect("tungstenite answers pings without running the writer");
 }
 
+#[tokio::test]
+async fn a_missing_hint_is_not_a_malformed_hint() {
+  use crate::transport::framing;
+
+  let connect = |bytes: Vec<u8>| {
+    Connection::connect_raw(
+      Box::new(std::io::Cursor::new(bytes)),
+      Box::new(tokio::io::sink()),
+      [0; CHANNEL_BINDING_LEN],
+      rules(),
+    )
+  };
+  let mut empty_hint = Vec::new();
+  framing::write_hint(&mut empty_hint, None).await.unwrap();
+  assert!(connect(empty_hint).await.unwrap().merge_hint().is_none());
+  let mut pong = Vec::new();
+  framing::write_pong(&mut pong).await.unwrap();
+  assert_eq!(
+    connect(pong).await.err().unwrap().kind(),
+    crate::ErrorKind::InvalidInput
+  );
+  assert_eq!(
+    connect(Vec::new()).await.err().unwrap().kind(),
+    crate::ErrorKind::Io
+  );
+}
+
 async fn raw_pair(capacity: usize) -> (Connection, Connection) {
   use tokio::io::{duplex, split};
 

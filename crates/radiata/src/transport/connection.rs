@@ -250,7 +250,13 @@ impl Connection {
     let merge_hint =
       match framing::read_frame(&mut *read, PingResponse::Direct(&mut write), rules).await? {
         Some(framing::RawFrame::Hint(hint)) => hint,
-        _ => return Err(Error::invalid_input("transport hint")),
+        Some(_) => return Err(Error::invalid_input("transport hint")),
+        None => {
+          return Err(Error::provider(
+            ProviderErrorKind::Io,
+            ProviderErrorContext::TransportConnect,
+          ));
+        }
       };
     Ok(Self {
       io: TransportIo::Raw { read, write },
