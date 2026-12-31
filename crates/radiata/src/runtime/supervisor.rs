@@ -267,8 +267,13 @@ pub(crate) async fn spawn_runtime(
   sync_rounds: mpsc::Receiver<SyncRoundReply>,
 ) -> Result<RuntimeClient> {
   let runtime = Handle::try_current().map_err(|_| Error::not_ready("Tokio runtime"))?;
-  // The runtime seed is drawn before anything else so the startup entropy
-  // budget stays exactly the sequence the lifecycle test pins.
+  // Core protocol registration below installs consumers, not features.
+  // Validate required features before drawing entropy or opening identity
+  // storage, then reuse the same registry and offer for every handshake.
+  let definitions = dependencies.extensions.feature_definitions();
+  let registry = Arc::new(FeatureRegistry::build(definitions)?);
+  let offer = node_offer(&registry, dependencies.config.required_features())?;
+  // The runtime seed remains the first startup entropy draw.
   let mut runtime_seed = [0; 32];
   dependencies.entropy.fill(&mut runtime_seed)?;
   dependencies.runtime_seed = Some(runtime_seed);
@@ -288,9 +293,7 @@ pub(crate) async fn spawn_runtime(
   .await?;
   initialize_membership(&context, dependencies.entropy.as_ref()).await?;
   dependencies.context = Some(Arc::new(context));
-  // The core membership sync protocol is registered before the runtime is
-  // marked ready: a caller that registered the same tag fails `start`
-  // with a typed conflict.
+  // Both core protocol consumers need the initialized identity context.
   let sync_definition = sync_protocol_definition()?;
   let runtime_context = Arc::clone(
     dependencies
@@ -327,19 +330,6 @@ pub(crate) async fn spawn_runtime(
     .extensions
     .register_core_protocol(ReconcilePlane::protocol_definition()?, reconcile_consumer)?;
   dependencies.reconcile = Some(reconcile_plane);
-  // The negotiation registry and the node offer are built before the
-  // runtime is marked ready (the core protocols above joined the feature
-  // set): a provisioning failure (a caller-required feature outside the
-  // registry) is a typed start() error, never a running node that
-  // silently stopped. The registry holds exactly the definitions installed
-  // by `ExtensionRegistry::register_default` plus every caller
-  // registration; there is no hidden builtin fallback.
-  let definitions = dependencies.extensions.feature_definitions();
-  // The merged registry is shared with the session driver (Arc): the same
-  // set that built the node offer drives every handshake selection, so
-  // caller-registered features survive into the negotiated intersection.
-  let registry = Arc::new(FeatureRegistry::build(definitions)?);
-  let offer = node_offer(&registry, dependencies.config.required_features())?;
   let routes = dependencies.routes.clone();
   let (control_tx, control_rx) = mpsc::channel(CONTROL_CAPACITY);
   let (state_tx, state_rx) = watch::channel(LifecycleSnapshot::starting());

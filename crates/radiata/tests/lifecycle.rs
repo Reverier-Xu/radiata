@@ -321,9 +321,8 @@ async fn lazy_local_descriptor_install_fires_the_member_changed_pair() {
 }
 
 /// A caller-required feature outside the negotiation registry fails
-/// `start()` with a typed error: the offer is built before the runtime is
-/// marked ready, so a node can never come up as a handle that silently
-/// stopped with a misleading shutdown reason.
+/// `start()` with a typed error before drawing entropy, opening storage,
+/// or provisioning keys.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lifecycle_start_fails_typed_when_a_required_feature_is_unregistered() {
   let providers = Providers::new();
@@ -338,4 +337,8 @@ async fn lifecycle_start_fails_typed_when_a_required_feature_is_unregistered() {
     Ok(_) => panic!("start must fail with a typed provisioning error"),
   };
   assert_eq!(error.kind(), ErrorKind::InvalidInput);
+  assert_eq!(providers.factory.open_calls(), 0);
+  assert_eq!(providers.factory.commit_calls(), 0);
+  assert_eq!(providers.keys.take_calls(), vec![]);
+  assert_eq!(providers.entropy.fills(), &[] as &[usize]);
 }
