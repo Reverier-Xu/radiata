@@ -141,6 +141,11 @@
 //! receiver-evidenced exchanges hop by hop, so a wider topology only
 //! shortens paths; it is never a convergence requirement.
 //!
+//! Joining establishes membership. A lost session does not undo it:
+//! the runtime maintains connections, and callers need not establish a
+//! direct session before addressing a member. Use [`NodeHandle::leave`](crate::NodeHandle::leave)
+//! to leave the cluster, not to simulate a temporary network outage.
+//!
 //! A member can publish no endpoints and still participate via outbound
 //! sessions. It counts towards the degree target but is not a dial candidate.
 //! Members marked [`Left`](crate::MemberStatus::Left) do not count towards
@@ -622,6 +627,14 @@
 //! open. A timeout or interruption can mean the destination already
 //! admitted the stream. If your application sends again, use an
 //! idempotent operation or reconcile the result first.
+//!
+//! Dial, authentication and hop admission deadlines bound those stages,
+//! not the total duration of the body. Radiata bounds queued messages and
+//! bytes per session and propagates downstream backpressure. Streams on
+//! the same session share capacity; there is no per-stream bandwidth
+//! guarantee. Network congestion control belongs to the transport (TCP
+//! for all built-in transports). Route acknowledgements signal admission,
+//! not a byte window or a request to retransmit data.
 //!
 //! ## Returning a stream
 //!
