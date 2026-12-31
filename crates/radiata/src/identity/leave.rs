@@ -713,13 +713,31 @@ const WIPE_RETRIES: usize = 8;
 async fn wipe_family(
   permit: &WriterPermit<'_>, store: &MetadataStore, entropy: &dyn Entropy, namespace_tag: &str,
 ) -> Result<()> {
+  use crate::resource::feed;
+
   let namespace = crate::storage::families::namespace(namespace_tag)?;
+  // Feed entries sort before the head. Remove the head in the first batch
+  // so a surviving watch never sees a gap below an advertised version.
+  // The leave permit excludes appends until the remaining entries are gone.
+  let feed_head = (namespace_tag == feed::RESOURCE_CHANGE_FEED_NAMESPACE).then(feed::head_key);
   let mut retries = 0_usize;
   loop {
     let snapshot = store.snapshot().await?;
-    let mut scan = snapshot.scan(&namespace, &[]).await?;
     let mut operations = Vec::new();
+    if let Some(key) = &feed_head
+      && let Some(value) = snapshot.get(&namespace, key).await?
+    {
+      operations.push(StoreOperation::Delete {
+        namespace: namespace.clone(),
+        key: key.clone(),
+        expected: value.digest().clone(),
+      });
+    }
+    let mut scan = snapshot.scan(&namespace, &[]).await?;
     while let Some(entry) = scan.next().await? {
+      if Some(entry.key()) == feed_head.as_ref() {
+        continue;
+      }
       operations.push(StoreOperation::Delete {
         namespace: namespace.clone(),
         key: entry.key().clone(),

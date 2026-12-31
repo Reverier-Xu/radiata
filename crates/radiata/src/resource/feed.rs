@@ -99,7 +99,7 @@ fn entry_key(version: u64) -> StoreKey {
   StoreKey::new(Arc::from(key))
 }
 
-fn head_key() -> StoreKey {
+pub(crate) fn head_key() -> StoreKey {
   StoreKey::new(Arc::from(HEAD_KEY.as_bytes()))
 }
 
@@ -337,6 +337,16 @@ impl ResourceWatchOptions {
 
   /// Replays every entry with a version greater than `version` before
   /// following live commits.
+  ///
+  /// Resume only within the same uninterrupted local store history, node
+  /// identity and filter. After a leave, store replacement, rollback or
+  /// filter change, discard the watch and checkpoint and establish a new
+  /// baseline. The same node identity alone cannot rule out a rollback.
+  ///
+  /// A version is just a number. [`ResourceFeedError::Reset`] only detects
+  /// a head behind the scan position. If a new history has already reached
+  /// `version`, the watch waits or skips earlier changes in that history.
+  /// A wipe does not retract changes already buffered by a live watch.
   pub fn from(mut self, version: u64) -> Self {
     self.from = Some(version);
     self
@@ -905,6 +915,104 @@ mod tests {
         ));
         assert_eq!(watch.scan_cursor, missing - 1);
       }
+    }
+  }
+
+  #[tokio::test]
+  async fn leave_resets_the_feed_in_the_first_wipe_batch_and_resumes_on_reopen() {
+    use crate::identity::{
+      leave::{journal_leave, run_leave},
+      testing::{
+        CommitFault, FaultingFactory, ScriptedKeys, SequenceEntropy, fresh_reference, open_context,
+      },
+    };
+
+    for count in [64, 65, 129] {
+      let (reference, factory) = fresh_reference();
+      let faulting = FaultingFactory::new(&reference, vec![]);
+      let keys = ScriptedKeys::full();
+      let entropy = Arc::new(SequenceEntropy::default());
+      let context = open_context(&faulting.as_factory(), &keys, &entropy)
+        .await
+        .unwrap();
+      let store = context.store_handle();
+      for timestamp in 1..=count {
+        assert!(matches!(
+          install(&store, &record(&name(1), timestamp, false)).await,
+          ResourceCommitOutcome::Installed
+        ));
+      }
+      assert_eq!(
+        read_head(store.snapshot().await.unwrap().as_ref())
+          .await
+          .unwrap(),
+        count as u64
+      );
+      let mut lagging = subscribe(&store, Some(1)).await;
+      let mut beginning = subscribe(&store, Some(0)).await;
+      let mut buffered = subscribe(&store, Some(0)).await;
+      assert_eq!(next(&mut buffered).await.unwrap().version(), 1);
+      let provider = keys.as_provider();
+      let leave = journal_leave(&context, &provider, entropy.as_ref())
+        .await
+        .unwrap();
+      // Pass the identity swap and the single register row wipe. Stop after
+      // the first feed batch lands, before the next batch can start.
+      faulting.push_commit_fault(CommitFault::Pass);
+      faulting.push_commit_fault(CommitFault::Pass);
+      faulting.push_commit_fault(CommitFault::HangApplied);
+      {
+        let mut drive = std::pin::pin!(run_leave(
+          &store,
+          &provider,
+          entropy.as_ref(),
+          &leave.stored,
+          &leave.intent
+        ));
+        assert!(futures_util::poll!(&mut drive).is_pending());
+        match next(&mut lagging).await {
+          Err(ResourceFeedError::Reset { head: 0 }) => {}
+          other => panic!("expected reset between wipe batches, got {other:?}"),
+        }
+        let snapshot = store.snapshot().await.unwrap();
+        let namespace = namespace().unwrap();
+        let mut remaining = snapshot.scan(&namespace, &[]).await.unwrap();
+        for version in 64..=count as u64 {
+          assert_eq!(
+            remaining.next().await.unwrap().unwrap().key(),
+            &entry_key(version)
+          );
+        }
+        assert!(remaining.next().await.unwrap().is_none());
+        assert!(!beginning.fill().await.unwrap());
+        assert!(beginning.buffered.is_empty());
+        assert_eq!(next(&mut buffered).await.unwrap().version(), 2);
+      }
+      let late = record(&name(1), count + 1, false);
+      assert_eq!(
+        commit_expected_record(&store, &SystemEntropy, &late, None)
+          .await
+          .unwrap_err()
+          .kind(),
+        crate::ErrorKind::ShuttingDown
+      );
+      drop((lagging, beginning, buffered, store, context));
+
+      let reopened = open_context(&factory, &keys, &entropy).await.unwrap();
+      assert_eq!(reopened.identity().node(), leave.intent.replacement_node());
+      let store = reopened.store_handle();
+      {
+        let snapshot = store.snapshot().await.unwrap();
+        let namespace = namespace().unwrap();
+        let mut remaining = snapshot.scan(&namespace, &[]).await.unwrap();
+        assert!(remaining.next().await.unwrap().is_none());
+      }
+      // A bare old version cannot distinguish the replacement's history.
+      install(&store, &late).await;
+      let mut stale = subscribe(&store, Some(1)).await;
+      assert!(!stale.fill().await.unwrap());
+      install(&store, &record(&name(1), count + 2, false)).await;
+      assert_eq!(next(&mut stale).await.unwrap().version(), 2);
     }
   }
 
