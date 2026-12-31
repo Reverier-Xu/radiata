@@ -286,6 +286,19 @@ impl RuntimeClient {
     self.state.borrow().status()
   }
 
+  /// Keep the Running check and sender registration on the same side of
+  /// the transition to ShuttingDown. Only register here: publishing can
+  /// wake user code and must not hold the lifecycle read lock.
+  pub(crate) fn admit_events<T>(
+    &self, context: &'static str, register: impl FnOnce() -> Result<T>,
+  ) -> Result<T> {
+    let state = self.state.borrow();
+    if state.status() != NodeStatus::Running {
+      return Err(Error::shutting_down(context));
+    }
+    register()
+  }
+
   pub(crate) async fn shutdown(&self) -> Result<ShutdownOutcome> {
     if let Some(reason) = self.state.borrow().reason() {
       return Ok(ShutdownOutcome::new(reason));

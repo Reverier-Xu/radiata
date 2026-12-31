@@ -143,16 +143,19 @@ pub(crate) type ListenerRegistry = Arc<Mutex<BTreeMap<ListenerId, ListenerEntry>
 pub(super) struct LifecyclePublisher {
   state: watch::Sender<LifecycleSnapshot>,
   leave: mpsc::Receiver<LeaveSignal>,
+  events: Arc<EventHub>,
   terminal: bool,
 }
 
 impl LifecyclePublisher {
   pub(super) fn new(
     state: watch::Sender<LifecycleSnapshot>, leave: mpsc::Receiver<LeaveSignal>,
+    events: Arc<EventHub>,
   ) -> Self {
     Self {
       state,
       leave,
+      events,
       terminal: false,
     }
   }
@@ -181,6 +184,7 @@ impl Drop for LifecyclePublisher {
   fn drop(&mut self) {
     if !self.terminal {
       self.state.send_replace(LifecycleSnapshot::failed());
+      self.events.release_senders();
     }
   }
 }
@@ -458,7 +462,7 @@ async fn supervise(
   } = signals;
   let (packet_tx, mut packet_rx) = packets;
   let mut tasks = JoinSet::<()>::new();
-  let mut lifecycle = LifecyclePublisher::new(state, leave_signal);
+  let mut lifecycle = LifecyclePublisher::new(state, leave_signal, dependencies.events.clone());
   if !announce_running(&mut lifecycle, ready) {
     close_packet_queue(&mut packet_rx).await;
     finish_shutdown(
@@ -1605,7 +1609,11 @@ mod shutdown_drain_tests {
 
     let (_control_tx, control_rx) = mpsc::channel(CONTROL_CAPACITY);
     let (state_tx, _state_rx) = watch::channel(LifecycleSnapshot::starting());
-    let mut lifecycle = LifecyclePublisher::new(state_tx, mpsc::channel(1).1);
+    let mut lifecycle = LifecyclePublisher::new(
+      state_tx,
+      mpsc::channel(1).1,
+      supervisor.dependencies.events.clone(),
+    );
     let started = tokio::time::Instant::now();
     let (dependencies, drained) = supervisor.into_dependencies();
     finish_shutdown(
@@ -1661,7 +1669,11 @@ mod shutdown_drain_tests {
 
     let (_control_tx, control_rx) = mpsc::channel(CONTROL_CAPACITY);
     let (state_tx, _state_rx) = watch::channel(LifecycleSnapshot::starting());
-    let mut lifecycle = LifecyclePublisher::new(state_tx, mpsc::channel(1).1);
+    let mut lifecycle = LifecyclePublisher::new(
+      state_tx,
+      mpsc::channel(1).1,
+      supervisor.dependencies.events.clone(),
+    );
     let (dependencies, drained) = supervisor.into_dependencies();
     let started = tokio::time::Instant::now();
     finish_shutdown(
@@ -1711,7 +1723,11 @@ mod shutdown_drain_tests {
 
     let (_control_tx, control_rx) = mpsc::channel(CONTROL_CAPACITY);
     let (state_tx, _state_rx) = watch::channel(LifecycleSnapshot::starting());
-    let mut lifecycle = LifecyclePublisher::new(state_tx, mpsc::channel(1).1);
+    let mut lifecycle = LifecyclePublisher::new(
+      state_tx,
+      mpsc::channel(1).1,
+      supervisor.dependencies.events.clone(),
+    );
     let (dependencies, drained) = supervisor.into_dependencies();
     let mut finish = std::pin::pin!(finish_shutdown(
       control_rx,

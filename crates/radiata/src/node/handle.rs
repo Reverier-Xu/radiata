@@ -519,18 +519,19 @@ impl NodeHandle {
 
   /// Subscribes to node events. Subscriptions are bounded and
   /// transient: a lagging subscriber observes `EventReceive::Lagged`
-  /// and must re-read through the paged accessors.
+  /// and must re-read through the paged accessors. Shutdown closes the
+  /// channel after the final events; buffered items remain readable even
+  /// while a handle to the stopped node is retained.
   ///
   /// An [`EventOptions::predicate`] is accepted only on a
   /// [`ResourceChanged`] subscription (it is the only event type with a
   /// resource identity and label space to filter on); any other event
   /// type fails closed here.
   pub fn watch<E: Event>(&self, options: EventOptions) -> Result<EventSubscription<E>> {
-    if self.runtime.status() != NodeStatus::Running {
-      return Err(Error::shutting_down("node events"));
-    }
-    validate_typed_watch_options::<E>(&options)?;
-    Ok(self.events.subscribe::<E>(options))
+    self.runtime.admit_events("node events", || {
+      validate_typed_watch_options::<E>(&options)?;
+      Ok(self.events.subscribe::<E>(options))
+    })
   }
 
   /// Publishes one caller event on the node's tag-keyed channel: every
@@ -550,11 +551,11 @@ impl NodeHandle {
   /// a caller-owned [`EventTag`] domain and a reserved-domain tag is
   /// refused here. The only other failure is a node that is not running.
   pub fn publish(&self, tag: EventTag, payload: Arc<[u8]>) -> Result<()> {
-    if self.runtime.status() != NodeStatus::Running {
-      return Err(Error::shutting_down("tag-keyed event channel"));
-    }
-    require_caller_domain(tag.domain(), "tag-keyed event channel")?;
-    self.events.publish(&tag, payload);
+    let publish = self.runtime.admit_events("tag-keyed event channel", || {
+      require_caller_domain(tag.domain(), "tag-keyed event channel")?;
+      Ok(self.events.prepare_publication(tag, payload))
+    })?;
+    publish();
     Ok(())
   }
 
@@ -571,16 +572,13 @@ impl NodeHandle {
   pub fn subscribe(
     &self, tag: EventTag, options: EventOptions,
   ) -> Result<EventSubscription<TaggedEvent>> {
-    if self.runtime.status() != NodeStatus::Running {
-      return Err(Error::shutting_down("tag-keyed event channel"));
-    }
-    if validate_tagged_watch_options(&options).is_err() {
+    self.runtime.admit_events("tag-keyed event channel", || {
       // A tagged payload is opaque bytes: there is no label space for a
       // subscription predicate to evaluate, so it fails closed.
-      return Err(Error::invalid_input("event subscription predicate"));
-    }
-    require_caller_domain(tag.domain(), "tag-keyed event channel")?;
-    Ok(self.events.subscribe_tagged(tag, options))
+      validate_tagged_watch_options(&options)?;
+      require_caller_domain(tag.domain(), "tag-keyed event channel")?;
+      Ok(self.events.subscribe_tagged(tag, options))
+    })
   }
 
   /// Opens a watch over the durable resource change feed: `None` starts at

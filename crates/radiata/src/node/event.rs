@@ -270,11 +270,35 @@ impl Drop for TaggedRegistration {
 pub(crate) struct EventHub {
   subscribers: Mutex<HashMap<TypeId, Vec<Box<dyn Any + Send + Sync>>>>,
   tagged: Arc<TaggedSubscribers>,
+  // Each active delivery holds a receiver while it can still own senders.
+  deliveries: tokio::sync::watch::Sender<()>,
 }
 
 impl EventHub {
   pub(crate) fn new() -> Self {
     Self::default()
+  }
+
+  /// After registration has stopped and the runtime has finished emitting,
+  /// release the senders independently of any remaining owners of the hub.
+  /// Dropping the last sender wakes user code just like `deliver` does.
+  pub(crate) async fn close(&self) {
+    self.release_senders();
+    self.deliveries.closed().await;
+  }
+
+  // Runtime loss cannot await deliveries, but must still close the registry.
+  pub(crate) fn release_senders(&self) {
+    fn release<T>(sender: T) {
+      if catch_unwind(AssertUnwindSafe(|| drop(sender))).is_err() {
+        tracing::warn!("event subscriber panicked on close");
+      }
+    }
+
+    let typed = mem::take(&mut *Self::lock(&self.subscribers));
+    let tagged = mem::take(&mut *Self::lock(&self.tagged));
+    typed.into_values().flatten().for_each(release);
+    tagged.into_values().flatten().for_each(release);
   }
 
   /// Locks a subscriber map, recovering from a poisoned lock: the maps
@@ -315,6 +339,7 @@ impl EventHub {
     let Some(entries) = subscribers.get_mut(&TypeId::of::<E>()) else {
       return;
     };
+    let _delivery = self.deliveries.subscribe();
     let recipients = Self::recipients::<E>(entries);
     drop(subscribers);
     Self::deliver(recipients, event);
@@ -364,11 +389,18 @@ impl EventHub {
   /// [`EventTag`] as the key and the payload as opaque bytes. A publish
   /// with no live subscriber is dropped; a subscriber whose channel is
   /// full lags, so the publisher never blocks.
-  pub(crate) fn publish(&self, tag: &EventTag, payload: Arc<[u8]>) {
-    let Some(recipients) = Self::lock(&self.tagged).get(tag).cloned() else {
-      return;
-    };
-    Self::deliver(recipients, TaggedEvent::new(tag.clone(), payload));
+  pub(crate) fn prepare_publication(
+    &self, tag: EventTag, payload: Arc<[u8]>,
+  ) -> impl FnOnce() + use<> {
+    let delivery = self.deliveries.subscribe();
+    let recipients = Self::lock(&self.tagged)
+      .get(&tag)
+      .cloned()
+      .unwrap_or_default();
+    move || {
+      Self::deliver(recipients, TaggedEvent::new(tag, payload));
+      drop(delivery);
+    }
   }
 
   /// Subscribes to one tag's channel with an independent bounded channel
@@ -602,6 +634,89 @@ mod tests {
     }
   }
 
+  #[tokio::test]
+  async fn closing_the_hub_waits_for_an_accepted_tagged_publication() {
+    struct Pause(
+      tokio::sync::Notify,
+      std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    );
+    impl futures_util::task::ArcWake for Pause {
+      fn wake_by_ref(wake: &Arc<Self>) {
+        wake.0.notify_one();
+        let _ = wake.1.lock().unwrap().recv();
+      }
+    }
+    let hub = Arc::new(EventHub::new());
+    let tag = EventTag::parse("example.com/events/in-flight").unwrap();
+    let mut first = hub.subscribe_tagged(tag.clone(), EventOptions::new());
+    let mut second = hub.subscribe_tagged(tag.clone(), EventOptions::new());
+    let (release, gate) = std::sync::mpsc::channel();
+    let pause = Arc::new(Pause(
+      tokio::sync::Notify::new(),
+      std::sync::Mutex::new(gate),
+    ));
+    let waker = futures_util::task::waker(pause.clone());
+    let mut parked = std::pin::pin!(first.recv());
+    assert!(
+      parked
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(&waker))
+        .is_pending()
+    );
+    let publish = hub.prepare_publication(tag, Arc::from([1]));
+    // Stop between admission and the first send, then again while a
+    // synchronous subscriber wake is holding up delivery to the second.
+    let mut closing = std::pin::pin!(hub.close());
+    assert!(futures_util::poll!(&mut closing).is_pending());
+    let thread = std::thread::spawn(publish);
+    pause.0.notified().await;
+    let observed = futures_util::poll!(&mut closing);
+    release.send(()).unwrap();
+    thread.join().unwrap();
+    assert!(
+      observed.is_pending(),
+      "shutdown overtook an admitted publication"
+    );
+    closing.await;
+    assert!(matches!(second.try_recv().unwrap(), EventReceive::Item(_)));
+    assert!(matches!(second.try_recv().unwrap(), EventReceive::Closed));
+  }
+
+  #[tokio::test]
+  async fn closing_the_hub_wakes_parked_subscribers_even_if_one_waker_panics() {
+    struct PanickingWaker;
+    impl futures_util::task::ArcWake for PanickingWaker {
+      fn wake_by_ref(_: &Arc<Self>) {
+        panic!("subscriber wake failed");
+      }
+    }
+
+    let hub = EventHub::new();
+    let mut typed = hub.subscribe::<TestEvent>(EventOptions::new());
+    let tag = EventTag::parse("example.com/events/close").unwrap();
+    let mut tagged = hub.subscribe_tagged(tag, EventOptions::new());
+    let panic_waker = futures_util::task::waker(Arc::new(PanickingWaker));
+    let recorder = Arc::new(RecordingWaker(AtomicBool::new(false)));
+    let waker = futures_util::task::waker(Arc::clone(&recorder));
+    let mut first = std::pin::pin!(typed.recv());
+    let mut second = std::pin::pin!(tagged.recv());
+    assert!(
+      first
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(&panic_waker))
+        .is_pending()
+    );
+    assert!(
+      second
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(&waker))
+        .is_pending()
+    );
+
+    hub.close().await;
+    assert!(recorder.0.load(Ordering::SeqCst));
+  }
+
   /// `try_recv` must leave the waker a pending stream poll registered in
   /// place: polling the parked future with its own waker would replace it
   /// and the stream's owner would never be woken again.
@@ -677,7 +792,7 @@ mod tests {
       assert_eq!(subscribers.len(), 1);
       assert_eq!(subscribers[&live].len(), 1);
     }
-    hub.publish(&live, Arc::from([1_u8]));
+    hub.prepare_publication(live.clone(), Arc::from([1_u8]))();
     assert!(matches!(
       subscription.try_recv().unwrap(),
       EventReceive::Item(_)
@@ -697,7 +812,7 @@ mod tests {
     assert!(EventHub::lock(&hub.tagged).is_empty());
     // The pruned map re-subscribes cleanly.
     let mut resubscribed = hub.subscribe_tagged(alpha.clone(), EventOptions::new());
-    hub.publish(&alpha, Arc::from([2_u8]));
+    hub.prepare_publication(alpha.clone(), Arc::from([2_u8]))();
     assert!(matches!(
       resubscribed.recv().await.unwrap(),
       EventReceive::Item(_)

@@ -6,7 +6,8 @@ use std::{
 };
 
 use radiata::{
-  ErrorKind, NodeBuilder, NodeHandle, NodeStatus, ShutdownReason,
+  ErrorKind, EventOptions, EventReceive, EventTag, NodeBuilder, NodeHandle, NodeStatus,
+  ReplaceIdentityAndDeleteOldCoreMetadata, ResourceChanged, ShutdownReason, TaskChanged,
   extension::{KeyProvider, StorageFactory},
 };
 
@@ -64,6 +65,113 @@ impl Providers {
   async fn start(&self) -> NodeHandle {
     self.builder().start().await.unwrap()
   }
+}
+
+#[tokio::test]
+async fn observe_stopped_node_event_streams_before_dropping_its_handle() {
+  let node = Providers::new().start().await;
+  let mut typed = node.watch::<ResourceChanged>(EventOptions::new()).unwrap();
+  let tag = EventTag::parse("example.org/events/test").unwrap();
+  let mut tagged = node
+    .subscribe(tag.clone(), EventOptions::new().capacity(1).unwrap())
+    .unwrap();
+  node.publish(tag.clone(), Arc::from([0])).unwrap();
+  node
+    .publish(tag.clone(), Arc::from(b"buffered".as_slice()))
+    .unwrap();
+  node.shutdown().await.unwrap();
+  assert_eq!(node.status(), NodeStatus::Stopped);
+  assert!(matches!(
+    tagged.try_recv().unwrap(),
+    EventReceive::Lagged { missed: 1 }
+  ));
+  assert!(
+    matches!(tagged.try_recv().unwrap(), EventReceive::Item(event) if event.payload().as_ref() == b"buffered")
+  );
+  assert!(matches!(typed.try_recv().unwrap(), EventReceive::Closed));
+  assert!(matches!(tagged.try_recv().unwrap(), EventReceive::Closed));
+  assert!(matches!(typed.recv().await.unwrap(), EventReceive::Closed));
+  assert!(matches!(tagged.recv().await.unwrap(), EventReceive::Closed));
+  assert!(matches!(
+    node.watch::<ResourceChanged>(EventOptions::new()),
+    Err(error) if error.kind() == ErrorKind::ShuttingDown
+  ));
+  assert!(matches!(
+    node.subscribe(tag.clone(), EventOptions::new()),
+    Err(error) if error.kind() == ErrorKind::ShuttingDown
+  ));
+  assert_eq!(
+    node.publish(tag, Arc::from([1])).unwrap_err().kind(),
+    ErrorKind::ShuttingDown
+  );
+}
+
+#[tokio::test]
+async fn leave_closes_both_streams_after_terminal_task_events_on_success_and_failure() {
+  use futures_util::{FutureExt, StreamExt};
+
+  let tag = EventTag::parse("example.org/events/test").unwrap();
+  let peer = Providers::new().start().await;
+  let mut live = peer.subscribe(tag.clone(), EventOptions::new()).unwrap();
+  for fatal in [false, true] {
+    let providers = Providers::new();
+    let node = if fatal {
+      // ScriptedKeys refuses deletion after network teardown.
+      providers.start().await
+    } else {
+      NodeBuilder::new(providers.factory).start().await.unwrap()
+    };
+    let mut tasks = node.watch::<TaskChanged>(EventOptions::new()).unwrap();
+    let mut tagged = node.subscribe(tag.clone(), EventOptions::new()).unwrap();
+    assert!(tagged.next().now_or_never().is_none());
+    let leave = node
+      .leave(ReplaceIdentityAndDeleteOldCoreMetadata::new())
+      .await
+      .unwrap();
+    let reason = tokio::time::timeout(Duration::from_secs(5), node.wait_for_shutdown())
+      .await
+      .unwrap()
+      .unwrap();
+    assert_eq!(node.status(), NodeStatus::Stopped);
+    let mut terminal = Vec::new();
+    loop {
+      match tasks.next().now_or_never() {
+        Some(Some(EventReceive::Item(change))) => {
+          if change.task() == leave.id() && change.phase().is_terminal() {
+            terminal.push(change.phase());
+          }
+        }
+        Some(Some(EventReceive::Closed)) => break,
+        _ => panic!("task stream must drain without lag and report closure"),
+      }
+    }
+    assert_eq!(
+      terminal,
+      [if fatal {
+        radiata::TaskPhase::Failed
+      } else {
+        radiata::TaskPhase::Succeeded
+      }]
+    );
+    assert!(matches!(tasks.next().now_or_never(), Some(None)));
+    assert!(matches!(
+      tagged.next().now_or_never(),
+      Some(Some(EventReceive::Closed))
+    ));
+    assert!(matches!(tagged.next().now_or_never(), Some(None)));
+    if fatal {
+      assert_eq!(
+        reason,
+        ShutdownReason::Fatal(leave.wait().await.unwrap_err().kind())
+      );
+    } else {
+      leave.wait().await.unwrap();
+      assert_eq!(reason, ShutdownReason::ActiveLeave);
+    }
+    peer.publish(tag.clone(), Arc::from([1])).unwrap();
+    assert!(matches!(live.try_recv().unwrap(), EventReceive::Item(_)));
+  }
+  peer.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -186,6 +294,15 @@ fn lifecycle_runtime_loss_publishes_failed_terminal_state() {
     .unwrap();
   let providers = Providers::new();
   let handle = runtime.block_on(providers.start());
+  let mut typed = handle
+    .watch::<ResourceChanged>(EventOptions::new())
+    .unwrap();
+  let mut tagged = handle
+    .subscribe(
+      EventTag::parse("example.org/events/loss").unwrap(),
+      EventOptions::new(),
+    )
+    .unwrap();
   let calls = providers.keys.take_calls();
   assert!(
     matches!(
@@ -201,7 +318,9 @@ fn lifecycle_runtime_loss_publishes_failed_terminal_state() {
     .build()
     .unwrap();
   observer.block_on(async {
-    assert_eq!(handle.status(), NodeStatus::Failed,);
+    assert_eq!(handle.status(), NodeStatus::Failed);
+    assert!(matches!(typed.try_recv().unwrap(), EventReceive::Closed));
+    assert!(matches!(tagged.try_recv().unwrap(), EventReceive::Closed));
     assert_eq!(
       handle.wait_for_shutdown().await.unwrap(),
       ShutdownReason::Fatal(ErrorKind::Internal),

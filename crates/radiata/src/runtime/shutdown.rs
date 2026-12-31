@@ -149,6 +149,9 @@ pub(super) async fn finish_shutdown(
       "storage execution completion barrier failed at shutdown"
     );
   }
+  // The terminal route events are already buffered. Release both sets of
+  // senders before `stop` wakes observers, even if handles retain the hub.
+  dependencies.events.close().await;
   drop(control);
   drop(dependencies);
 

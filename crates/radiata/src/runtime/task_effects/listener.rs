@@ -397,12 +397,13 @@ mod listener_lifecycle_tests {
     assert!(listeners.lock().unwrap().contains_key(&id));
     let (_tx, control) = tokio::sync::mpsc::channel(1);
     let (state, _rx) = tokio::sync::watch::channel(LifecycleSnapshot::starting());
+    let events = dependencies.events.clone();
     finish_shutdown(
       control,
       tokio::task::JoinSet::new(),
       dependencies,
       Vec::new(),
-      &mut LifecyclePublisher::new(state, tokio::sync::mpsc::channel(1).1),
+      &mut LifecyclePublisher::new(state, tokio::sync::mpsc::channel(1).1, events),
       None,
       ShutdownReason::Explicit,
     )
