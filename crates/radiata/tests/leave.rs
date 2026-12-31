@@ -708,13 +708,11 @@ async fn recovery_quiesces_after_a_member_departs() {
   b.shutdown().await.unwrap();
 }
 
-/// A disconnected session is not a departure: the peer keeps its
-/// binding and descriptor, so once a later session carries it back into
-/// the known-online set, its next drop is ordinary unreachability and
-/// the recovery controller heals it (dials the published endpoint)
-/// without operator action. Ending a membership is the leave flow.
+/// Losing a transport is not a leave. The same identities can reconnect
+/// without a credential, and once the peer publishes an endpoint a second
+/// outage is healed automatically, with no stale session or retry pending.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn recovery_heals_a_disconnected_peer_whose_session_returns_and_drops() {
+async fn recovery_heals_a_peer_after_repeated_transport_loss() {
   let a_storage = Arc::new(common::MemoryStorageFactory::new(
     common::required_capabilities(),
   ));
@@ -722,11 +720,22 @@ async fn recovery_heals_a_disconnected_peer_whose_session_returns_and_drops() {
     common::required_capabilities(),
   ));
   let a = NodeBuilder::new(a_storage)
+    .config(
+      radiata::NodeConfig::new()
+        .with_recovery_schedule("{*}-{*}-{*}T{*}:{*}:{*}Z")
+        .unwrap(),
+    )
     .keys(Arc::new(LeaveKeys::with_base(600)) as Arc<dyn KeyProvider>)
     .start()
     .await
     .unwrap();
+  // February 30 never ticks: b cannot race a's recovery with its own dial.
   let b = NodeBuilder::new(b_storage)
+    .config(
+      radiata::NodeConfig::new()
+        .with_recovery_schedule("{*}-02-30T{*}:{*}:{*}Z")
+        .unwrap(),
+    )
     .keys(Arc::new(LeaveKeys::with_base(700)) as Arc<dyn KeyProvider>)
     .start()
     .await
@@ -741,67 +750,112 @@ async fn recovery_heals_a_disconnected_peer_whose_session_returns_and_drops() {
     .unwrap()
     .endpoint()
     .clone();
-  // b listens too: its descriptor must publish an endpoint for the
-  // recovery plane to dial after the later drop.
-  b.listeners()
-    .create(Endpoint::parse("wss://127.0.0.1:0").unwrap())
-    .await
-    .unwrap();
-  common::merge_with_retry(&b, &a, a_endpoint.clone()).await;
+  let links = common::links::Links::default();
+  let via_a = links.via(&a_endpoint).await;
+  common::merge_with_retry(&b, &a, via_a.clone()).await;
   let a_id = a.local_node().await.unwrap().node_id().clone();
   let b_id = b.local_node().await.unwrap().node_id().clone();
-  // Let anti-entropy publish b's descriptor (with its endpoint) on a,
-  // and one recovery tick observe the connected pair.
-  tokio::time::sleep(Duration::from_secs(5)).await;
+  common::wait_member_status(&a, &b_id, MemberStatus::Active).await;
+  common::wait_member_status(&b, &a_id, MemberStatus::Active).await;
 
-  // a disconnects b: the session is torn down and b leaves a's recovery
-  // history.
-  a.disconnect(b_id.clone())
+  // With no listener on b yet, a cannot dial it during the first outage.
+  assert!(links.cut(&a_endpoint).await > 0);
+  for (node, peer) in [(&a, &b_id), (&b, &a_id)] {
+    tokio::time::timeout(Duration::from_secs(30), async {
+      while !node
+        .sessions()
+        .list(PageSpec::first(8).unwrap())
+        .await
+        .unwrap()
+        .items()
+        .is_empty()
+      {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+      }
+    })
     .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
-  // b dials back on its own: a accepts the inbound member session, and
-  // b is known-online again through it.
-  b.connect(a_endpoint, a_id.clone())
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
-  // Let a recovery tick observe the alive session.
-  tokio::time::sleep(Duration::from_secs(5)).await;
-  // b drops the session from its side: b is now an unreachable known
-  // member with a published endpoint: the recovery plane must count it
-  // pending and dial it back.
-  b.disconnect(a_id.clone())
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
+    .expect("the failed transport left a live session");
+    assert!(has_binding(node, peer).await);
+    assert_eq!(member_status(node, peer).await, Some(MemberStatus::Active));
+  }
 
-  // First the drop must surface as unreachability (a genuinely counts
-  // the member again), then recovery must heal the session without
-  // operator action: unreachable returns to zero and stays there.
-  let healed = tokio::time::timeout(Duration::from_secs(60), async {
-    let mut observed_unreachable = false;
+  b.connect(via_a, a_id.clone())
+    .await
+    .unwrap()
+    .wait()
+    .await
+    .unwrap();
+  let listener = b
+    .listeners()
+    .create(Endpoint::parse("wss://127.0.0.1:0").unwrap())
+    .await
+    .unwrap()
+    .wait()
+    .await
+    .unwrap();
+  tokio::time::timeout(Duration::from_secs(30), async {
     loop {
-      let view = a.recovery().await.unwrap();
-      if view.unreachable_members() > 0 {
-        observed_unreachable = true;
-      } else if observed_unreachable {
+      if a
+        .members()
+        .get(b_id.clone())
+        .await
+        .unwrap()
+        .is_some_and(|view| view.endpoints().contains(listener.endpoint()))
+        && a.recovery().await.unwrap().is_connected()
+      {
         break;
       }
-      tokio::time::sleep(Duration::from_millis(500)).await;
+      tokio::time::sleep(Duration::from_millis(50)).await;
     }
   })
-  .await;
-  assert!(
-    healed.is_ok(),
-    "the disconnected peer's session was not healed back by recovery"
-  );
+  .await
+  .expect("the reconnected peer never published its listener");
+  let before = a
+    .sessions()
+    .list(PageSpec::first(8).unwrap())
+    .await
+    .unwrap();
+  assert_eq!(before.items().len(), 1);
+  assert_eq!(before.items()[0].peer(), &b_id);
+
+  // Capture even a one-tick outage, then verify the settled pull view.
+  let mut changes = a
+    .watch::<radiata::RecoveryChanged>(EventOptions::new())
+    .unwrap();
+  assert_eq!(links.cut(&a_endpoint).await, 1);
+  tokio::time::timeout(Duration::from_secs(60), async {
+    loop {
+      let EventReceive::Item(change) = changes.recv().await.unwrap() else {
+        panic!("lost the recovery transition");
+      };
+      if change.recovery().unreachable_members() == 1 {
+        assert!(!change.recovery().is_connected());
+        break;
+      }
+    }
+    loop {
+      let view = a.recovery().await.unwrap();
+      if view.is_connected() {
+        assert_eq!(view.unreachable_members(), 0);
+        assert_eq!(view.next_attempt_at(), None);
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+  })
+  .await
+  .expect("recovery never observed and healed the second outage");
+  let after = a
+    .sessions()
+    .list(PageSpec::first(8).unwrap())
+    .await
+    .unwrap();
+  assert_eq!(after.items().len(), 1);
+  assert_ne!(after.items()[0].id(), before.items()[0].id());
+  assert_eq!(after.items()[0].peer(), &b_id);
+  assert_eq!(after.items()[0].endpoint(), listener.endpoint());
+  assert_eq!(a.local_node().await.unwrap().node_id(), &a_id);
+  assert_eq!(b.local_node().await.unwrap().node_id(), &b_id);
 
   a.shutdown().await.unwrap();
   b.shutdown().await.unwrap();

@@ -501,7 +501,7 @@ async fn narrow_initiator_interops_with_full_responder() {
 
   // Replacement: the credential-free member reconnect re-establishes the
   // session with the identical selection.
-  let first_selection = {
+  let first_session = {
     let page = issuer
       .handle
       .sessions()
@@ -513,12 +513,12 @@ async fn narrow_initiator_interops_with_full_responder() {
       .iter()
       .find(|s| s.peer() == &member_id)
       .unwrap()
-      .selected_features()
-      .to_vec()
+      .clone()
   };
+  let links = common::links::Links::default();
   member
     .handle
-    .connect(issuer.endpoint().clone(), issuer.id().clone())
+    .connect(links.via(issuer.endpoint()).await, issuer.id().clone())
     .await
     .unwrap()
     .wait()
@@ -534,7 +534,9 @@ async fn narrow_initiator_interops_with_full_responder() {
     {
       Ok(page) => match page.items().iter().find(|s| s.peer() == &member_id) {
         Some(session) => {
-          session.selected_features() == first_selection.as_slice() && session.generation() >= 1
+          session.id() != first_session.id()
+            && session.selected_features() == first_session.selected_features()
+            && session.generation() >= 1
         }
         None => false,
       },
@@ -553,31 +555,21 @@ async fn narrow_initiator_interops_with_full_responder() {
   // Retirement: the pair-scoped selection disappears with the session and
   // never authorizes dispatch without a session (no node-wide claim).
   let collected_before_retirement = member.collector.packets.lock().unwrap().len();
-  member
-    .handle
-    .disconnect(issuer.id().clone())
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
+  assert_eq!(links.cut(issuer.endpoint()).await, 1);
   let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
   loop {
-    let retired = match issuer
-      .handle
-      .sessions()
-      .list(PageSpec::first(8).unwrap())
+    if common::links::session_to(&issuer.handle, &member_id)
       .await
+      .is_none()
+      && common::links::session_to(&member.handle, issuer.id())
+        .await
+        .is_none()
     {
-      Ok(page) => page.items().iter().all(|s| s.peer() != &member_id),
-      Err(_) => false,
-    };
-    if retired {
       break;
     }
     assert!(
       std::time::Instant::now() < deadline,
-      "the retired session never disappeared from the issuer"
+      "both endpoints must retire the severed session"
     );
     tokio::time::sleep(POLL).await;
   }

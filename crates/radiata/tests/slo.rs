@@ -57,9 +57,9 @@
 //! catalog equals the hub's.
 //!
 //! **Bound**: [`RECONNECT_CATCHUP_BOUND`] = `DIAL_DEADLINE +
-//! AUTHENTICATION_DEADLINE + CONVERGENCE_BOUND` (48.2 s at this harness's
+//! AUTHENTICATION_DEADLINE + CONVERGENCE_BOUND` (77 s at this harness's
 //! settings), and the convergence stage alone is asserted against
-//! [`CONVERGENCE_BOUND`] (8.2 s).
+//! [`CONVERGENCE_BOUND`] (37 s).
 //!
 //! **Why the bound is defensible**: the reconnect pays exactly three
 //! documented stages. The outbound dial is bounded by `DIAL_DEADLINE` and
@@ -92,7 +92,7 @@ use radiata::{
 
 mod common;
 
-use common::{MemoryStorageFactory, ScriptedKeys};
+use common::{MemoryStorageFactory, ScriptedKeys, links::Links};
 
 /// The anti-entropy cadence every node in this harness runs: every
 /// second. The shipped default; the SLO bounds scale with the tick.
@@ -124,15 +124,6 @@ const CATALOG_SIZE: u32 = 256;
 /// The resources the hub writes while the member is disconnected: a
 /// bounded change set whose catch-up the stratum measures.
 const RECONNECT_CHANGE_COUNT: u32 = 32;
-
-/// The disturbance attempts before the stratum gives up. An isolated
-/// member's recovery plane redials on its own cadence, so a recovery dial
-/// can land inside the change phase and re-establish the session the
-/// stratum is trying to hold open. Each attempt uses a fresh change-set
-/// seed range, so a retried change set is still a change the member
-/// missed; a successful recovery dial also pushes the next one a full
-/// backoff away, which is what makes the retry reliable.
-const DISTURBANCE_ATTEMPTS: u32 = 3;
 
 /// The convergence stage's bound, shared by both strata: one quiet
 /// detection cadence (the loss-recovery backstop that heals any drift no
@@ -204,7 +195,16 @@ async fn start_node(seed: u64) -> Node {
     .await
     .unwrap();
   let id = handle.local_node().await.unwrap().node_id().clone();
-  let endpoint = handle
+  let endpoint = listen(&handle).await;
+  Node {
+    handle,
+    endpoint,
+    id,
+  }
+}
+
+async fn listen(handle: &NodeHandle) -> Endpoint {
+  handle
     .listeners()
     .create(Endpoint::parse("wss://127.0.0.1:0").unwrap())
     .await
@@ -213,12 +213,7 @@ async fn start_node(seed: u64) -> Node {
     .await
     .unwrap()
     .endpoint()
-    .clone();
-  Node {
-    handle,
-    endpoint,
-    id,
-  }
+    .clone()
 }
 
 /// Builds the harness's three-node star: one hub and two members merged
@@ -445,7 +440,21 @@ async fn removal_propagates_to_every_remaining_member_within_the_detection_caden
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reconnected_member_catches_up_within_the_detection_cadence() {
   init_tracing();
-  let (hub, member_a, member_b) = cluster().await;
+  // Leave only the hub accepting joins, so even a degree-maintenance
+  // tick during setup cannot introduce a bypass between A and B.
+  let hub = start_node(0).await;
+  let member_a = start_node(1).await;
+  let member_b = start_node(2).await;
+  common::links::stop_listening(&member_a.handle).await;
+  common::links::stop_listening(&member_b.handle).await;
+  let links = Links::default();
+  common::merge_with_retry(&member_a.handle, &hub.handle, hub.endpoint.clone()).await;
+  common::merge_with_retry(
+    &member_b.handle,
+    &hub.handle,
+    links.via(&hub.endpoint).await,
+  )
+  .await;
 
   // Untimed setup: the base catalog converges on every node.
   write_catalog(&hub.handle, 0, CATALOG_SIZE).await;
@@ -457,57 +466,44 @@ async fn reconnected_member_catches_up_within_the_detection_cadence() {
     await_catalog_within(&node.handle, &base, SETUP_TIMEOUT, what).await;
   }
 
-  // The disturbance: the member leaves the hub's session table, the hub
-  // writes the change set, and the harness confirms the member was still
-  // away when the reconnect starts. A recovery dial that re-establishes
-  // the session inside the change phase would make the catch-up vacuous,
-  // so the phase is re-run with a fresh change set instead.
-  let mut expected = base.clone();
-  let mut change_seed = CATALOG_SIZE;
-  let mut disturbed = false;
-  for _ in 0..DISTURBANCE_ATTEMPTS {
-    hub
-      .handle
-      .disconnect(member_b.id.clone())
-      .await
-      .unwrap()
-      .wait()
-      .await
-      .unwrap();
-    member_b
-      .handle
-      .disconnect(hub.id.clone())
-      .await
-      .unwrap()
-      .wait()
-      .await
-      .unwrap();
-    await_no_session(&hub.handle, &member_b.id).await;
-
-    write_catalog(&hub.handle, change_seed, RECONNECT_CHANGE_COUNT).await;
-    expected.extend((change_seed..change_seed + RECONNECT_CHANGE_COUNT).map(resource_name));
-    if !has_session(&hub.handle, &member_b.id).await {
-      disturbed = true;
-      break;
-    }
-    tracing::info!(
-      change_seed,
-      "the member's own recovery dial re-established its session inside the change phase; \
-       re-running the disturbance with a fresh change set"
-    );
-    change_seed += RECONNECT_CHANGE_COUNT;
+  // Withdraw the last ingress, then break B's still-live join stream.
+  common::links::stop_listening(&hub.handle).await;
+  for member in [&member_a, &member_b] {
+    assert!(has_session(&hub.handle, &member.id).await);
+    assert!(has_session(&member.handle, &hub.id).await);
   }
-  assert!(
-    disturbed,
-    "the member's recovery plane re-established its session inside every change phase, so the \
-     reconnect catch-up cannot be measured"
+  assert!(links.cut(&hub.endpoint).await > 0);
+  await_no_session(&hub.handle, &member_b.id).await;
+  await_no_session(&member_b.handle, &hub.id).await;
+
+  write_catalog(&hub.handle, CATALOG_SIZE, RECONNECT_CHANGE_COUNT).await;
+  let expected = (0..CATALOG_SIZE + RECONNECT_CHANGE_COUNT)
+    .map(resource_name)
+    .collect();
+  await_catalog_within(
+    &member_a.handle,
+    &expected,
+    SETUP_TIMEOUT,
+    "surviving member change set",
+  )
+  .await;
+  for peer in [&hub, &member_a] {
+    assert!(!has_session(&peer.handle, &member_b.id).await);
+    assert!(!has_session(&member_b.handle, &peer.id).await);
+  }
+  assert_eq!(
+    catalog(&member_b.handle).await,
+    base,
+    "B must miss every change"
   );
 
-  // The measured reconnect and catch-up.
+  // Binding B's new ingress is untimed setup. Only B knows its new
+  // endpoint; as before, the measurement starts at the hub's dial.
+  let reconnect_endpoint = listen(&member_b.handle).await;
   let started = Instant::now();
   hub
     .handle
-    .connect(member_b.endpoint.clone(), member_b.id.clone())
+    .connect(reconnect_endpoint, member_b.id.clone())
     .await
     .unwrap()
     .wait()
@@ -522,6 +518,8 @@ async fn reconnected_member_catches_up_within_the_detection_cadence() {
   )
   .await;
   let observed = started.elapsed();
+  assert!(has_session(&hub.handle, &member_b.id).await);
+  assert!(has_session(&member_b.handle, &hub.id).await);
 
   // The hub's own catalog is the reference the member converged on.
   assert_eq!(

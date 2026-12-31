@@ -332,17 +332,9 @@ async fn credential_secrets_never_enter_the_emitted_log_stream() {
     )
     .await;
 
-  // A session close churns the driver before the scan.
-  member
-    .handle
-    .disconnect(issuer.id.clone().unwrap())
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
-  issuer.handle.shutdown().await.unwrap();
+  // Include session teardown and both nodes' shutdown logs in the scan.
   member.handle.shutdown().await.unwrap();
+  issuer.handle.shutdown().await.unwrap();
 
   let captured = String::from_utf8_lossy(&capture.buffer.lock().unwrap()).to_string();
   assert!(!captured.is_empty(), "the workflow emitted no log events");

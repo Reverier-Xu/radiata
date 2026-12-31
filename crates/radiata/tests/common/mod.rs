@@ -9,6 +9,8 @@
 //! records every call for exact-order assertions.
 #![allow(dead_code)]
 
+pub mod links;
+
 use std::{
   collections::{BTreeMap, HashMap, VecDeque},
   sync::{
@@ -43,15 +45,8 @@ pub const KEY_CREATION_INTENT_NAMESPACE: &str =
 pub const PENDING_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/pending-transaction";
 pub const CHECKPOINT_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/cleanup-checkpoint";
 
-/// One merge with bounded retries against one stable credential: the
-/// accept loop precomputes its merge hint, so rotating on every retry
-/// would invalidate the in-flight accept's hint forever (rotate once,
-/// retry with the same secret). Merge-sensitive operations
-/// transiently refuse while concurrent metadata commits hold the store.
-///
-/// The retry ladder covers both halves of the join: the
-/// admission (a stopping node refuses admission typed) and the effect
-/// (the dial and merge handshake, observed through the task's `wait`).
+/// Issue one stable credential. Only a transiently busy store may
+/// require resubmission beyond the join task's own retry policy.
 pub async fn merge_with_retry(
   node: &radiata::NodeHandle, issuer: &radiata::NodeHandle, endpoint: radiata::Endpoint,
 ) {
@@ -71,27 +66,26 @@ pub async fn merge_with_retry(
 pub async fn merge_with_secret_retry(
   node: &radiata::NodeHandle, endpoint: radiata::Endpoint, secret: &str,
 ) {
-  let deadline = std::time::Instant::now() + Duration::from_secs(60);
-  let mut attempts = 0_u32;
-  loop {
-    attempts += 1;
-    let credential = radiata::MergeCredential::parse(secret).unwrap();
-    let joined = match node.join(endpoint.clone(), credential).await {
-      Ok(task) => task.wait().await,
-      Err(error) => Err(error),
-    };
-    match joined {
-      Ok(_) => return,
-      Err(error) => {
-        assert!(
-          deadline.elapsed() < Duration::from_secs(60),
-          "merge never succeeded: {error:?}"
-        );
-        let backoff = Duration::from_millis(100 * (1_u64 << attempts.min(4)));
-        tokio::time::sleep(backoff).await;
+  tokio::time::timeout(Duration::from_secs(60), async {
+    let mut backoff = Duration::from_millis(200);
+    loop {
+      let credential = radiata::MergeCredential::parse(secret).unwrap();
+      let joined = match node.join(endpoint.clone(), credential).await {
+        Ok(task) => task.wait().await,
+        Err(error) => Err(error),
+      };
+      match joined {
+        Ok(_) => return,
+        Err(error) if error.kind() == radiata::ErrorKind::NotReady => {
+          tokio::time::sleep(backoff).await;
+          backoff = (backoff * 2).min(Duration::from_millis(1600));
+        }
+        Err(error) => panic!("merge failed: {error:?}"),
       }
     }
-  }
+  })
+  .await
+  .expect("merge did not finish within 60 seconds");
 }
 
 /// Wait for a descriptor and its Leave annotation through ordinary sync.

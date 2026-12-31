@@ -46,11 +46,10 @@
 //! edge is dialed (lower node dials higher, the chain's edges are all
 //! outbound from the low end), every non-shape edge is closed from both
 //! endpoints, and the exact undirected edge set must hold stably before and
-//! after each phase. `with_connection_degree(1)` keeps degree maintenance
-//! from re-meshing the sparse shapes (the derived target for eight members
-//! is four); the five-minute bridge-probe cadence bounds how long a healthy
-//! node leaves unconnected members alone, so each run stays far inside that
-//! window and verifies the edge set after every phase.
+//! after each phase. The degree target is one and the degree schedule
+//! has no future ticks, so bridge probes cannot bypass the cables. The
+//! partition cells also withdraw all listeners before severing the chain
+//! so neither component can dial around the cut.
 
 use std::{
   collections::{BTreeMap, BTreeSet},
@@ -67,7 +66,7 @@ use radiata::{
 
 mod common;
 
-use common::{MemoryStorageFactory, ScriptedKeys, required_capabilities};
+use common::{MemoryStorageFactory, ScriptedKeys, links::Links, required_capabilities};
 
 /// Cluster size: one anchor plus seven members.
 const NODES: usize = 8;
@@ -422,6 +421,7 @@ fn one_chunk_body() -> impl futures_core::Stream<Item = Result<Arc<[u8]>>> + Sen
 // Cluster harness
 
 struct Node {
+  links: Links,
   handle: NodeHandle,
   endpoint: Endpoint,
   id: Option<NodeId>,
@@ -485,6 +485,10 @@ async fn start_node(seed: u64, shared: &Arc<Shared>) -> Node {
     .unwrap();
   let config = NodeConfig::new()
     .with_connection_degree(1)
+    // A bridge probe would dial the advertised address directly,
+    // bypassing the cables. Keep that worker quiet during shaping.
+    .with_degree_schedule("{2000}-{1}-{1}T{0}:{0}:{0}Z")
+    .unwrap()
     .with_route_policy(policy_tag);
   let handle = NodeBuilder::new(factory)
     .keys(keys)
@@ -494,6 +498,7 @@ async fn start_node(seed: u64, shared: &Arc<Shared>) -> Node {
     .await
     .unwrap();
   Node {
+    links: Links::default(),
     handle,
     endpoint: Endpoint::parse("wss://127.0.0.1:0").unwrap(),
     id: None,
@@ -561,7 +566,8 @@ async fn build_cluster(shared: &Arc<Shared>) -> Vec<Node> {
   for seed in 1..NODES as u64 {
     let mut member = start_node(seed, shared).await;
     listen(&mut member).await;
-    join_with_retry(&mut member, &nodes[0], anchor_endpoint.clone()).await;
+    let endpoint = member.links.via(&anchor_endpoint).await;
+    join_with_retry(&mut member, &nodes[0], endpoint).await;
     member.id = Some(local_id(&member).await);
     nodes.push(member);
   }
@@ -653,7 +659,7 @@ async fn live_edges(nodes: &[Node]) -> BTreeSet<(usize, usize)> {
 /// family's edges are therefore all outbound from the low end), retrying
 /// transient handshake failures.
 async fn dial_edge(nodes: &[Node], low: usize, high: usize) {
-  let endpoint = nodes[high].endpoint.clone();
+  let endpoint = nodes[low].links.via(&nodes[high].endpoint).await;
   let peer = nodes[high].id().clone();
   let deadline = Instant::now() + Duration::from_secs(30);
   let mut attempts = 0_u32;
@@ -679,21 +685,40 @@ async fn dial_edge(nodes: &[Node], low: usize, high: usize) {
   }
 }
 
-/// Closes one edge from both endpoints (both must retire the session for
-/// the edge to disappear).
+/// Join streams run toward the anchor, shape dials toward the higher
+/// index. Cut the actual stream and wait for both session tables.
 async fn close_edge(nodes: &[Node], left: usize, right: usize) {
+  let dropped = nodes[left].links.cut(&nodes[right].endpoint).await
+    + nodes[right].links.cut(&nodes[left].endpoint).await;
+  assert!(dropped > 0, "no live cable for {left}-{right}");
+  let deadline = Instant::now() + Duration::from_secs(5);
   for (from, to) in [(left, right), (right, left)] {
-    if let Ok(task) = nodes[from].handle.disconnect(nodes[to].id().clone()).await {
-      let _ = task.wait().await;
+    loop {
+      let sessions = nodes[from]
+        .handle
+        .sessions()
+        .list(PageSpec::first(64).unwrap())
+        .await
+        .unwrap();
+      if sessions
+        .items()
+        .iter()
+        .all(|row| row.peer() != nodes[to].id())
+      {
+        break;
+      }
+      assert!(
+        Instant::now() < deadline,
+        "session {from}->{to} survived the cut"
+      );
+      tokio::time::sleep(Duration::from_millis(20)).await;
     }
   }
 }
 
 /// Enforces the exact undirected edge set: dials missing shape edges,
 /// closes everything else, and repeats until the exact set has held
-/// stably across `window`. Bridge probes (one dial per healthy node per
-/// five minutes) can land a stray edge; the convergent loop closes it
-/// again and restarts the stability window.
+/// stably across `window`.
 async fn enforce_topology(
   nodes: &[Node], target: &BTreeSet<(usize, usize)>, window: Duration, timeout: Duration,
 ) {
@@ -1462,7 +1487,7 @@ async fn run_measurement(profile: Profile) {
     },
   );
   let shared = Arc::new(Shared::default());
-  let nodes = build_cluster(&shared).await;
+  let mut nodes = build_cluster(&shared).await;
   wait_trust(&nodes, Duration::from_secs(180)).await;
   let mut invariants = Invariants::default();
 
@@ -1478,7 +1503,7 @@ async fn run_measurement(profile: Profile) {
     );
   }
 
-  run_failure_cells(&nodes, &shared, profile, &mut invariants).await;
+  run_failure_cells(&mut nodes, &shared, profile, &mut invariants).await;
 
   tracing::info!("=== summary ===");
   tracing::info!(
@@ -1494,9 +1519,17 @@ async fn run_measurement(profile: Profile) {
 
 /// The partition, budget-exhaustion, and convenience-reply failure cells.
 async fn run_failure_cells(
-  nodes: &[Node], shared: &Arc<Shared>, profile: Profile, invariants: &mut Invariants,
+  nodes: &mut [Node], shared: &Arc<Shared>, profile: Profile, invariants: &mut Invariants,
 ) {
   tracing::info!("=== shape partition8 (anchor pair + six-node line) ===");
+  // The last measurement was the intact chain. Withdraw every dial
+  // target before cutting 1-2, without retiring any existing session.
+  let chain = undirected_set(&[(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7)]);
+  for node in nodes.iter() {
+    common::links::stop_listening(&node.handle).await;
+  }
+  assert_eq!(live_edges(nodes).await, chain);
+  close_edge(nodes, 1, 2).await;
   let target = undirected_set(&[(0, 1), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7)]);
   enforce_topology(
     nodes,
@@ -1505,6 +1538,25 @@ async fn run_failure_cells(
     Duration::from_secs(120),
   )
   .await;
+
+  // Check actual delivery on each side before testing rejection across
+  // the split. A dead cluster would also reject the cross-side sends.
+  for (origin, destination) in [(0, 1), (2, 7)] {
+    let attempt = send_one(
+      nodes,
+      shared,
+      Lane::Default,
+      origin,
+      destination,
+      OPEN_BUDGET,
+    )
+    .await;
+    assert!(
+      attempt.delivered,
+      "intra-component send {origin}->{destination} failed: {:?}",
+      attempt.kind
+    );
+  }
 
   // P1: origin in the isolated pair, destination in the other component.
   // The origin's only forwarder has no loop-free candidate: the typed
@@ -1568,6 +1620,10 @@ async fn run_failure_cells(
         attempt.kind
       ),
     );
+    invariants.check(
+      shared.arrival_of(&attempt.trace).is_none(),
+      "no body from the line may surface in the isolated pair".to_owned(),
+    );
   }
   p2.report();
 
@@ -1590,51 +1646,41 @@ async fn run_failure_cells(
   }
   report_retries("partition8", 2, 0, OPEN_BUDGET, &retries);
 
-  // P4: isolated origin. The recovery plane re-dials an offline node on
-  // its own cadence (seconds), so the send follows the disconnect
-  // immediately; a raced round retries the cell.
-  for round in 0..3 {
-    close_edge(nodes, 0, 1).await;
-    let isolated_deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-      let page = nodes[0]
-        .handle
-        .topology()
-        .list(PageSpec::first(64).unwrap())
-        .await
-        .unwrap();
-      let connected = page
+  assert_eq!(live_edges(nodes).await, target);
+  // P4: no listener can accept a recovery dial. Exercise the isolated
+  // origin exactly once, after observing the cut at both ends.
+  close_edge(nodes, 0, 1).await;
+  for node in &nodes[..2] {
+    let page = node
+      .handle
+      .topology()
+      .list(PageSpec::first(64).unwrap())
+      .await
+      .unwrap();
+    assert!(
+      !page
         .items()
         .iter()
-        .any(|edge| edge.source() == nodes[0].id() && edge.connected());
-      if !connected {
-        break;
-      }
-      assert!(
-        Instant::now() < isolated_deadline,
-        "node 0 never reached zero live sessions"
-      );
-      tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let attempt = send_one(nodes, shared, Lane::Default, 0, 7, OPEN_BUDGET).await;
-    if !attempt.delivered && attempt.kind == Some(ErrorKind::RouteUnavailable) {
-      tracing::info!(
-        "  isolated-origin 0->7: RouteUnavailable after {:.1?} (round {})",
-        attempt.ack,
-        round
-      );
-      break;
-    }
-    assert!(
-      round < 2,
-      "isolated-origin cell raced the recovery plane three times: {:?}",
-      attempt.kind
+        .any(|edge| edge.source() == node.id() && edge.connected())
     );
   }
+  let attempt = send_one(nodes, shared, Lane::Default, 0, 7, OPEN_BUDGET).await;
+  assert!(!attempt.delivered);
+  assert_eq!(attempt.kind, Some(ErrorKind::RouteUnavailable));
+  assert!(shared.arrival_of(&attempt.trace).is_none());
+  assert_eq!(
+    live_edges(nodes).await,
+    undirected_set(&[(2, 3), (3, 4), (4, 5), (5, 6), (6, 7)])
+  );
+  tracing::info!(
+    "  isolated-origin 0->7: RouteUnavailable after {:.1?}",
+    attempt.ack
+  );
 
   // ---- budget exhaustion and convenience replies on the chain ----
   tracing::info!("=== shape chain8 (re-enforced for exhaustion and reply cells) ===");
-  let chain = undirected_set(&[(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7)]);
+  listen(&mut nodes[1]).await;
+  listen(&mut nodes[2]).await;
   enforce_topology(
     nodes,
     &chain,
@@ -1723,6 +1769,7 @@ async fn run_failure_cells(
       "the direct-only derived reply must fail on a multi-hop route".to_owned(),
     );
   }
+  assert_eq!(live_edges(nodes).await, chain);
 }
 
 /// The measurement's tracing init: `RUST_LOG` is honored; the default

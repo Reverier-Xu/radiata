@@ -47,7 +47,10 @@ use radiata::{
 };
 mod common;
 
-use common::MemoryStorageFactory;
+use common::{
+  MemoryStorageFactory,
+  links::{Links, session_to},
+};
 
 /// Cluster size: one center, twelve star spokes, three bus lines of
 /// seventeen. 1 + 12 + 3 * 17 = 64.
@@ -654,6 +657,77 @@ async fn connect_member_with_retry(
   }
 }
 
+/// Prefer the designed edge. After hub restart it may be gone; only a
+/// neighbor already connected at both ends can substitute for it.
+async fn cut_edge(slots: &[Slot], from: usize, preferred: usize, scheme: usize) -> usize {
+  'candidate: for offset in 0..NODES {
+    let to = (preferred + offset) % NODES;
+    if to == from {
+      continue;
+    }
+    // The smaller identity wins a crossed dial. Replace the existing
+    // session through a dedicated cable without adding a new neighbor.
+    let (node, peer) = if slots[from].id() < slots[to].id() {
+      (&slots[from], &slots[to])
+    } else {
+      (&slots[to], &slots[from])
+    };
+    let sessions = || async {
+      tokio::join!(
+        session_to(node.handle(), peer.id()),
+        session_to(peer.handle(), node.id())
+      )
+    };
+    let (Some(original_out), Some(original_in)) = sessions().await else {
+      continue;
+    };
+    let links = Links::default();
+    let target = peer.endpoint(scheme);
+    let cable = links.via(target).await;
+    let authenticated = node
+      .handle()
+      .connect(cable.clone(), peer.id().clone())
+      .await
+      .expect("kick redial")
+      .wait()
+      .await
+      .expect("kick authentication");
+    assert_eq!(&authenticated, peer.id());
+
+    // Connect settles local publication, not necessarily the remote one.
+    // A competing direct winner cannot turn into our cable by waiting.
+    let (outbound, inbound) = loop {
+      let (outbound, inbound) = sessions().await;
+      let Some(outbound) = outbound.filter(|view| view.endpoint() == &cable) else {
+        continue 'candidate;
+      };
+      assert_ne!(outbound.id(), original_out.id());
+      if let Some(inbound) = inbound
+        && inbound.id() != original_in.id()
+      {
+        if inbound.endpoint() != target {
+          continue 'candidate;
+        }
+        break (outbound, inbound);
+      }
+      tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(links.cut(target).await, 1, "{from}<->{to}");
+    // A fast heal can publish a replacement before we observe EOF.
+    loop {
+      let (local, remote) = sessions().await;
+      if local.is_none_or(|view| view.id() != outbound.id())
+        && remote.is_none_or(|view| view.id() != inbound.id())
+      {
+        tracing::info!(from, preferred, to, "cut existing mesh edge");
+        return to;
+      }
+      tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+  }
+  panic!("no controllable live edge from {from}");
+}
+
 /// Every member view one node currently holds, paged through cursors.
 async fn member_views(slot: &Slot) -> Vec<radiata::MemberView> {
   let mut views = Vec::new();
@@ -1019,9 +1093,10 @@ async fn sixty_four_node_mixed_transport_chaos() {
   let mut used_schemes: Vec<usize> = edge_scheme.iter().filter_map(|scheme| *scheme).collect();
   used_schemes.sort_unstable();
   used_schemes.dedup();
-  assert!(
-    used_schemes.len() >= 2,
-    "the seeded assembly only used one transport scheme"
+  assert_eq!(
+    used_schemes.len(),
+    SCHEMES.len(),
+    "assembly must use every transport"
   );
 
   wait_converged(&slots, NODES, "assembly").await;
@@ -1100,25 +1175,17 @@ async fn sixty_four_node_mixed_transport_chaos() {
   // different-member return, each through a different protocol than
   // the departed edge used.
 
-  // (1) Kicks: disconnect a designed edge. A tail whose only edge dies
-  // heals through the recovery plane (crossing protocols, because heal
-  // dials target the first published endpoint of whichever member wins
-  // the race); a cut with surviving edges must not disturb membership.
-  let kicks: [(usize, usize); 6] = [(1, 0), (30, 0), (40, 39), (60, 59), (5, 0), (20, 19)];
-  for (step, (from, to)) in kicks.into_iter().enumerate() {
-    let what = format!("kick {step} ({from}->{to})");
-    // Absence after a concurrent prune is benign; a real failure
-    // surfaces through the convergence check below. The teardown task is
-    // awaited before the convergence check reads the session set.
-    if let Ok(task) = bounded(
-      slots[from].handle().disconnect(ids[to].clone()),
-      "disconnect peer",
-    )
-    .await
-    {
-      let _ = bounded(task.wait(), "disconnect peer wait").await;
-    }
+  // (1) Kicks: cut six live edges. The loopback cables carry only the
+  // built-in transports; use TLS to replace a Unix join for the cut.
+  let kicks = [(1, 0), (30, 0), (40, 39), (60, 59), (5, 0), (20, 19)];
+  for (step, (from, preferred)) in kicks.into_iter().enumerate() {
+    let scheme = edge_scheme[from].expect("designed edge");
+    let scheme = if SCHEMES[scheme] == "unix" { 0 } else { scheme };
+    let what = format!("kick {step} from {from}");
+    let to = bounded(cut_edge(&slots, from, preferred, scheme), &what).await;
     wait_converged(&slots, NODES, &what).await;
+    wait_degree_healthy(&slots, &[from, to], &what).await;
+    relay_packet(&slots[from], &slots[to], &what).await;
   }
 
   // (2) Extra cross-protocol links: ConnectMember dials an explicit

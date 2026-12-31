@@ -19,7 +19,7 @@ use radiata::{Endpoint, NodeBuilder, NodeConfig, NodeHandle, PageSpec};
 
 mod common;
 
-use common::{MemoryStorageFactory, ScriptedKeys};
+use common::{MemoryStorageFactory, ScriptedKeys, links::Links};
 // The shared multi-cluster gate: the lanes
 // serialize so each cluster owns the machine while it runs: in this
 // process through the gate's async mutex and across test-file
@@ -53,6 +53,7 @@ fn init_tracing() {
 }
 
 struct Node {
+  links: Links,
   handle: NodeHandle,
   endpoint: Endpoint,
   id: radiata::NodeId,
@@ -159,6 +160,7 @@ async fn start_node_with_keys(
   let handle = builder.start().await.unwrap();
   let _ = seed;
   Node {
+    links: Links::default(),
     handle,
     // Port zero resolves to the OS-assigned port when listening.
     endpoint: Endpoint::parse("wss://127.0.0.1:0").unwrap(),
@@ -317,42 +319,27 @@ async fn wait_descriptors(nodes: &[Node], expected: usize, revision: u64, timeou
 /// Closes the redundant merge-star session between each member and the
 /// issuer when they are not CQ4 neighbors, so each pair ends with exactly
 /// the one CQ4 session (the dial replaces the merge session for
-/// CQ4-neighbor pairs through the crossed-dial rule). Convergent: after
-/// the closes, the
-/// recovery controller may perceive an intentional disconnect as an edge
-/// loss in a narrow window and re-dial it, so the harness re-checks and
-/// re-closes until no redundant star edge remains (bounded iterations).
+/// CQ4-neighbor pairs through the crossed-dial rule). Cut only the
+/// member's join cable; wait for the issuer to observe the loss.
 async fn close_star_sessions(nodes: &[Node], issuer: usize) {
   let neighbors = cq4_neighbors(issuer as u8);
   for _round in 0..40 {
     // Find the redundant edges remaining on the issuer's public view.
     let page = topology_edges(&nodes[issuer]).await;
-    let mut remaining = Vec::new();
-    for edge in page {
-      if edge.connected() && edge.source() == &nodes[issuer].id {
-        let redundant = nodes.iter().enumerate().any(|(index, node)| {
-          index != issuer && node.id == *edge.destination() && !neighbors.contains(&(index as u8))
-        });
-        if redundant {
-          remaining.push(edge.destination().clone());
-        }
-      }
-    }
-    if remaining.is_empty() {
-      return;
-    }
-    for peer in remaining {
-      // Disconnect the issuer side first: removing the peer from the
-      // issuer's recovery history before the connection close propagates
-      // prevents the recovery controller from re-dialing it.
-      if let Ok(task) = nodes[issuer].handle.disconnect(peer.clone()).await {
-        let _ = task.wait().await;
-      }
-      if let Some(member) = nodes.iter().find(|node| node.id == peer)
-        && let Ok(task) = member.handle.disconnect(nodes[issuer].id.clone()).await
+    let mut remaining = false;
+    for (index, member) in nodes.iter().enumerate() {
+      if index != issuer
+        && !neighbors.contains(&(index as u8))
+        && page.iter().any(|edge| {
+          edge.connected() && edge.source() == &nodes[issuer].id && edge.destination() == &member.id
+        })
       {
-        let _ = task.wait().await;
+        remaining = true;
+        member.links.cut(&nodes[issuer].endpoint).await;
       }
+    }
+    if !remaining {
+      return;
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
   }
@@ -402,10 +389,8 @@ async fn wait_settled(
       let extra: Vec<_> = set.difference(expected).collect();
       tracing::warn!(?missing, ?extra, "settled topology mismatch");
       if set.len() > expected.len() {
-        // A redundant star edge reappeared (an in-flight recovery dial
-        // landing after its disconnect): re-close the issuer's redundant
-        // stars and keep settling. The exclusion keeps the recovery from
-        // re-spawning new dials, so this terminates.
+        // Recheck the join cables; direct recovery edges are not
+        // controlled by the harness and must settle on their own.
         close_star_sessions(nodes, 0).await;
       }
       // A transport blip under load leaves a real edge loss whose
@@ -476,7 +461,7 @@ async fn build_cluster_configured(count: usize, config: NodeConfig) -> Vec<Node>
     member.endpoint = listen(&member).await;
     let issued = rotate_with_retry(&nodes[0]).await;
     let secret = issued.credential().expose_secret().to_owned();
-    merge_with_retry(&member, issuer_endpoint.clone(), &secret).await;
+    merge_with_retry(&member, member.links.via(&issuer_endpoint).await, &secret).await;
     member.id = node_id(&member).await;
     nodes.push(member);
   }
@@ -889,7 +874,7 @@ async fn membership_sync_sixteen_node_reciprocal_trust_and_exact_topology() {
 
   // Nodes 0..14 merge first; before node 15 merges, the induced graph must
   // already be the 28-edge CQ4-minus-node-15.
-  let mut nodes = build_cluster(15).await;
+  let mut nodes = build_cluster_configured(15, test_config(0)).await;
 
   // Reciprocal trust converges over the authenticated sessions: every
   // member's trust page exposes all fifteen bindings.
@@ -921,7 +906,7 @@ async fn membership_sync_sixteen_node_reciprocal_trust_and_exact_topology() {
   node15.endpoint = listen(&node15).await;
   let issued = rotate_with_retry(&nodes[0]).await;
   let secret = issued.credential().expose_secret().to_owned();
-  merge_with_retry(&node15, nodes[0].endpoint.clone(), &secret).await;
+  merge_with_retry(&node15, node15.links.via(&nodes[0].endpoint).await, &secret).await;
   node15.id = node_id(&node15).await;
   let node15_handle = node15.handle.clone();
   wait_until(
@@ -1174,15 +1159,9 @@ async fn membership_sync_failure_matrix_partition_healing() {
   init_tracing();
   let _cluster_gate = cluster_gate().await;
 
-  // The failure-matrix cluster pins two knobs. The sparse-topology
-  // degree target (the documented "one link is enough" shape): the
-  // derived target for four nodes is k(4) = 3, and the degree-maintenance
-  // plane would re-bridge a held two-component split within one 30 s
-  // deficit tick: the pinned target keeps both sides at-target so the
-  // partition below stays down until the harness restores the link.
-  // The bridge probe's first dial sits one ~5-minute bracket out (the
-  // timing boundary is spelled out below). Topology shaping stays
-  // caller-shaped: every CQ4 edge is dialed explicitly.
+  // Keep degree maintenance at target during setup. The partition
+  // itself is enforced by withdrawing all listeners before the cut,
+  // not by assuming the next bridge probe is far enough away.
   //
   // The network task-slot budget: a join or connect dial can hold its
   // slot for a whole dial deadline (30 s), and this lane's own probe
@@ -1193,16 +1172,6 @@ async fn membership_sync_failure_matrix_partition_healing() {
   // budget that can never queue: at most four caller dials per node
   // exist in this cluster (its join plus two edge dials plus one probe
   // dial), so eight network slots absorb any residue.
-  //
-  // Known timing boundary: the healthy-node bridge probe fires one dial
-  // per 300 s bracket (degree.rs pins the interval) and this lane's
-  // nodes satisfy its trigger condition, counting from cluster build.
-  // The lane's bounded waits sum to roughly 200 s plus dial pacing, so
-  // a typical run finishes well inside the bracket; a heavily
-  // loaded runner that stretches the lane past five minutes can see one
-  // legitimate probe re-bridge the held partition, failing the frozen
-  // topology assertions loudly (never silently passing). If that ever
-  // flakes, the fix is a config knob for the probe interval.
   let config = NodeConfig::new()
     .with_connection_degree(1)
     .with_recovery_schedule("{*}-{*}-{*}T{*}:{*}:{*}Z")
@@ -1214,11 +1183,11 @@ async fn membership_sync_failure_matrix_partition_healing() {
   // The induced CQ4 graph on {0,1,2,3} is the 4-cycle (0,1),(0,2),(1,3),
   // (2,3); dial those exact edges through the public facade and close the
   // redundant (0,3) merge star.
-  for (left, right) in [(0_u8, 1_u8), (0, 2), (1, 3), (2, 3)] {
+  for (left, right) in [(0_usize, 1_usize), (0, 2), (1, 3), (2, 3)] {
     connect_with_retry(
-      &nodes[left as usize],
-      nodes[right as usize].endpoint.clone(),
-      nodes[right as usize].id.clone(),
+      &nodes[left],
+      nodes[left].links.via(&nodes[right].endpoint).await,
+      nodes[right].id.clone(),
     )
     .await;
   }
@@ -1354,28 +1323,35 @@ async fn membership_sync_failure_matrix_partition_healing() {
   assert_session_census(&nodes).await;
 
   // === A true two-component partition =================================
-  // The cycle splits into components {0,1} and {2,3} by cutting BOTH
-  // cross edges ((0,2) and (1,3)) in both directions. One direction's
-  // disconnect alone leaves the far side's session to die on its
-  // liveness deadline; cutting both directions severs the components
-  // deterministically.
+  // Block new dials in both directions, including direct dials to
+  // descriptor endpoints. Withdrawal publishes revision 2 but leaves
+  // all four established sessions intact.
+  for node in &nodes {
+    common::links::stop_listening(&node.handle).await;
+  }
+  wait_descriptors(&nodes, 4, 2, Duration::from_secs(30)).await;
+  for node in &nodes {
+    assert!(
+      member_page(node)
+        .await
+        .iter()
+        .all(|view| view.endpoints().is_empty())
+    );
+  }
+  assert_eq!(
+    collected_topology(&nodes)
+      .await
+      .into_iter()
+      .collect::<BTreeSet<_>>(),
+    expected_4
+  );
+
+  // The crossed-dial rule may have retained either the join stream
+  // or the explicit edge dial. Drop both directions of each bridge.
   for (left, right) in [(0_usize, 2_usize), (1, 3)] {
-    nodes[left]
-      .handle
-      .disconnect(nodes[right].id.clone())
-      .await
-      .unwrap()
-      .wait()
-      .await
-      .unwrap();
-    nodes[right]
-      .handle
-      .disconnect(nodes[left].id.clone())
-      .await
-      .unwrap()
-      .wait()
-      .await
-      .unwrap();
+    let dropped = nodes[left].links.cut(&nodes[right].endpoint).await
+      + nodes[right].links.cut(&nodes[left].endpoint).await;
+    assert!(dropped > 0, "no live cable for {left}-{right}");
   }
   // The split settles to exactly the two intra-component edges: a real
   // component split.
@@ -1384,7 +1360,12 @@ async fn membership_sync_failure_matrix_partition_healing() {
   loop {
     let edges: std::collections::BTreeSet<(u8, u8)> =
       collected_topology(&nodes).await.into_iter().collect();
-    if edges == expected_split {
+    if edges == expected_split
+      && session_rows_surface(&nodes[0]).await == [nodes[1].id.clone()]
+      && session_rows_surface(&nodes[1]).await == [nodes[0].id.clone()]
+      && session_rows_surface(&nodes[2]).await == [nodes[3].id.clone()]
+      && session_rows_surface(&nodes[3]).await == [nodes[2].id.clone()]
+    {
       break;
     }
     assert!(
@@ -1419,12 +1400,12 @@ async fn membership_sync_failure_matrix_partition_healing() {
   let revision_0 = bump_descriptor_label(&nodes[0], &partition_label, &side_a).await;
   let revision_2 = bump_descriptor_label(&nodes[2], &partition_label, &side_b).await;
   assert_eq!(
-    revision_0, 2,
-    "node 0's offline write bumps revision 1 to exactly 2"
+    revision_0, 3,
+    "node 0's offline write bumps revision 2 to exactly 3"
   );
   assert_eq!(
-    revision_2, 2,
-    "node 2's offline write bumps revision 1 to exactly 2"
+    revision_2, 3,
+    "node 2's offline write bumps revision 2 to exactly 3"
   );
 
   // Each side's write reaches its own component peer (every node ran
@@ -1454,30 +1435,17 @@ async fn membership_sync_failure_matrix_partition_healing() {
   // Isolation: the far side's views stay frozen at the pre-split
   // revision with no offline label, and the topology is still exactly
   // the two components; no edge and no write crossed the split.
-  let frozen_0 = member_view_of(&nodes[3], &nodes[0].id)
-    .await
-    .expect("node 3 holds node 0's descriptor from the pre-split baseline");
-  assert_eq!(
-    frozen_0.owner_revision(),
-    revision_0 - 1,
-    "node 0's offline write crossed the partition to node 3"
-  );
-  assert!(
-    frozen_0.labels().get(&partition_label).is_none(),
-    "node 0's offline label crossed the partition to node 3"
-  );
-  let frozen_2 = member_view_of(&nodes[1], &nodes[2].id)
-    .await
-    .expect("node 1 holds node 2's descriptor from the pre-split baseline");
-  assert_eq!(
-    frozen_2.owner_revision(),
-    revision_2 - 1,
-    "node 2's offline write crossed the partition to node 1"
-  );
-  assert!(
-    frozen_2.labels().get(&partition_label).is_none(),
-    "node 2's offline label crossed the partition to node 1"
-  );
+  for (observer, writer) in [(2, 0), (3, 0), (0, 2), (1, 2)] {
+    let frozen = member_view_of(&nodes[observer], &nodes[writer].id)
+      .await
+      .expect("the pre-split descriptor is still present");
+    assert_eq!(
+      frozen.owner_revision(),
+      2,
+      "write crossed {writer} -> {observer}"
+    );
+    assert!(frozen.labels().get(&partition_label).is_none());
+  }
   let edges: std::collections::BTreeSet<(u8, u8)> =
     collected_topology(&nodes).await.into_iter().collect();
   assert_eq!(
@@ -1492,7 +1460,9 @@ async fn membership_sync_failure_matrix_partition_healing() {
   // then reconciles both sides with no further operator action: every
   // node observes BOTH components' offline writes with identical
   // labels and descriptor digests: the two sides' member views agree.
-  connect_with_retry(&nodes[0], nodes[2].endpoint.clone(), nodes[2].id.clone()).await;
+  // Bridge the non-writers so neither offline revision is superseded.
+  let bridge = listen(&nodes[3]).await;
+  connect_with_retry(&nodes[1], bridge, nodes[3].id.clone()).await;
   let deadline = std::time::Instant::now() + Duration::from_secs(45);
   loop {
     // One deterministic anti-entropy round per node; the reconciliation
@@ -1549,14 +1519,14 @@ async fn membership_sync_failure_matrix_partition_healing() {
     tokio::time::sleep(Duration::from_millis(50)).await;
   }
 
-  // The healed topology is ONE component again: the restored (0,2)
+  // The healed topology is ONE component again: the restored (1,3)
   // bridge plus the two intra-component edges: the exact three-edge
-  // path 1-0-2-3. The cut (1,3) edge stays down per the any-one-route
+  // path 0-1-3-2. The cut (0,2) edge stays down per the any-one-route
   // contract: no dial plane re-dials a connected node's lost edge at
   // the pinned degree target, and the data plane's routed relay covers
   // pairs whose direct session is gone.
   let expected_healed: std::collections::BTreeSet<(u8, u8)> =
-    [(0, 1), (2, 3), (0, 2)].into_iter().collect();
+    [(0, 1), (2, 3), (1, 3)].into_iter().collect();
   let deadline = std::time::Instant::now() + Duration::from_secs(15);
   loop {
     let edges: std::collections::BTreeSet<(u8, u8)> =

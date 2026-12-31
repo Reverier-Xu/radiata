@@ -21,6 +21,8 @@ use tracing_subscriber::{EnvFilter, Layer, layer::Context, prelude::*, reload};
 
 mod common;
 
+use common::links::Links;
+
 #[derive(Default)]
 struct Fields(BTreeMap<String, String>);
 
@@ -164,8 +166,10 @@ async fn route_events_follow_each_real_slice_without_exposing_data_below_trace()
     .wait()
     .await
     .unwrap();
-  for member in [&source, &destination] {
-    common::merge_with_retry(member, &relay, listener.endpoint().clone()).await;
+  let source_links = Links::default();
+  let destination_links = Links::default();
+  for (member, links) in [(&source, &source_links), (&destination, &destination_links)] {
+    common::merge_with_retry(member, &relay, links.via(listener.endpoint()).await).await;
   }
   let a = source.local_node().await.unwrap().node_id().clone();
   let b = relay.local_node().await.unwrap().node_id().clone();
@@ -365,8 +369,8 @@ async fn route_events_follow_each_real_slice_without_exposing_data_below_trace()
     assert!(acks.iter().all(|row| row["status"] == "Admitted"
       && row["admitted_at_millis"] == acks[0]["admitted_at_millis"]));
   }
-  // Retire the destination's own session while the producer is still open.
-  // Its read loop is cancelled by select!, not handed a clean End or EOF.
+  // Cut the destination's link while the producer is still open, so the
+  // destination loses the session without receiving a stream End.
   let prefix = b"confirmed prefix\0\xff";
   let route = source
     .open_stream(
@@ -399,14 +403,8 @@ async fn route_events_follow_each_real_slice_without_exposing_data_below_trace()
     }
   })
   .await
-  .expect("destination queued the prefix before the disconnect");
-  destination
-    .disconnect(b.clone())
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
+  .expect("destination queued the prefix before the cut");
+  assert!(destination_links.cut(listener.endpoint()).await > 0);
   let result = tokio::time::timeout(Duration::from_secs(10), received.recv())
     .await
     .unwrap()

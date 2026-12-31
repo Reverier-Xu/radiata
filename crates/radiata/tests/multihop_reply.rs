@@ -24,7 +24,7 @@ use radiata::{
 
 mod common;
 
-use common::{MemoryStorageFactory, ScriptedKeys, required_capabilities};
+use common::{MemoryStorageFactory, ScriptedKeys, links::Links, required_capabilities};
 
 const PROTOCOL_TAG: &str = "example.org/protocols/test-reply";
 const FEATURE_TAG: &str = "radiata.woooo.tech/features/session-core";
@@ -144,6 +144,7 @@ impl PacketConsumer for Collector {
 
 struct Node {
   handle: NodeHandle,
+  links: Links,
   endpoint: Option<Endpoint>,
   id: Option<NodeId>,
   collector: Arc<Collector>,
@@ -178,7 +179,7 @@ impl Node {
   /// parallel test load a dial can race listener readiness, and one
   /// closed handshake is a retryable transport event.
   async fn connect_to(&self, peer: &Node) {
-    let endpoint = peer.endpoint().clone();
+    let endpoint = self.links.via(peer.endpoint()).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
       let connected = match self
@@ -208,10 +209,8 @@ impl Node {
 /// degree target derived, and the derived target for four members is
 /// `k(4) = 3`, the full mesh. The chain this suite builds cuts A-C and
 /// A-D, so any degree-maintenance tick inside the settle window re-dials
-/// both (the plane dials every unconnected member: an intentional
-/// disconnect is not an exclusion) and puts the mesh back. The degree
-/// cadence is quieted exactly like the other exact-topology suites, so
-/// the assertion is not a wall-clock lottery against the `{0,30}` tick.
+/// both and puts the mesh back. Quiet the degree cadence so the
+/// assertion is not a wall-clock lottery against the `{0,30}` tick.
 fn test_config() -> NodeConfig {
   NodeConfig::new()
     .with_degree_schedule("{*}-{*}-{*}T{0}:{0}:{0}Z")
@@ -242,6 +241,7 @@ async fn start_node(seed: u64, collector: Arc<Collector>) -> Node {
     .unwrap();
   Node {
     handle,
+    links: Links::default(),
     endpoint: None,
     id: None,
     collector,
@@ -281,7 +281,7 @@ async fn boot_four() -> Vec<Node> {
   nodes[0].listen().await;
 
   for index in 1..nodes.len() {
-    let endpoint = nodes[0].endpoint().clone();
+    let endpoint = nodes[index].links.via(nodes[0].endpoint()).await;
     common::merge_with_retry(&nodes[index].handle, &nodes[0].handle, endpoint).await;
     let identity = nodes[index]
       .handle
@@ -332,22 +332,12 @@ async fn boot_four() -> Vec<Node> {
 /// Cuts every non-adjacent session and wires B-C and C-D, so A reaches D
 /// (and D reaches A) only through the two relays. Waits until the live
 /// topology settles to exactly {A-B, B-C, C-D} and stays stable before
-/// any packet moves. An intentional disconnect is never re-healed by
-/// recovery.
+/// any packet moves.
 async fn settle_chain(nodes: &[Node]) {
   nodes[1].connect_to(&nodes[2]).await;
   nodes[2].connect_to(&nodes[3]).await;
-  for (from, to) in [(0_usize, 2_usize), (0, 3)] {
-    for (a, b) in [(from, to), (to, from)] {
-      nodes[a]
-        .handle
-        .disconnect(nodes[b].id().clone())
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap();
-    }
+  for member in &nodes[2..] {
+    assert!(member.links.cut(nodes[0].endpoint()).await > 0);
   }
 
   let expected: BTreeSet<(String, String)> = [(0usize, 1usize), (1, 2), (2, 3)]

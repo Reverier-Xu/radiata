@@ -21,7 +21,7 @@ use radiata::{
 
 mod common;
 
-use common::{MemoryStorageFactory, ScriptedKeys, required_capabilities};
+use common::{MemoryStorageFactory, ScriptedKeys, links::Links, required_capabilities};
 
 const POLICY_TAG: &str = "example.org/policies/linear";
 const STREAM_POLICY_TAG: &str = "example.org/route-policies/linear-stream";
@@ -153,6 +153,7 @@ fn vec_body(
 
 struct Node {
   handle: NodeHandle,
+  links: Links,
   endpoint: Option<radiata::Endpoint>,
   id: Option<radiata::NodeId>,
   collector: Arc<Collector>,
@@ -241,6 +242,7 @@ async fn start_node(
     .unwrap();
   Node {
     handle,
+    links: Links::default(),
     endpoint: None,
     id: None,
     collector,
@@ -269,7 +271,7 @@ impl Node {
   /// parallel test load a dial can race listener readiness, and one closed
   /// handshake is a retryable transport event.
   async fn connect_to(&self, peer: &Node) {
-    let endpoint = peer.endpoint().clone();
+    let endpoint = self.links.via(peer.endpoint()).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
       let connected = match self
@@ -398,6 +400,7 @@ async fn boot_star(
       .await
       .unwrap();
     let secret = issued.credential().expose_secret().to_owned();
+    let endpoint = nodes[member_index].links.via(nodes[0].endpoint()).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(90);
     let mut attempts = 0_u32;
     loop {
@@ -405,7 +408,7 @@ async fn boot_star(
       let result = match nodes[member_index]
         .handle
         .join(
-          nodes[0].endpoint().clone(),
+          endpoint.clone(),
           radiata::MergeCredential::parse(&secret).unwrap(),
         )
         .await
@@ -469,11 +472,9 @@ async fn boot_star(
   (nodes, table)
 }
 
-/// Wires the caller-session chain B-C and C-D and cuts the A-D leg from
-/// both endpoints (an intentional disconnect is never re-healed by
-/// recovery), so D is reachable only through the chain. Waits until the
-/// live undirected topology settles to exactly {A-B, A-C, B-C, C-D} and
-/// stays stable before any packet moves.
+/// Wires B-C and C-D and cuts the A-D join session so D is reachable
+/// only through C. Waits until the live undirected topology settles to
+/// exactly {A-B, A-C, B-C, C-D} and stays stable before any packet moves.
 async fn settle_linear_chain(nodes: &[Node]) {
   nodes[1].connect_to(&nodes[2]).await;
   nodes[2].connect_to(&nodes[3]).await;
@@ -482,16 +483,9 @@ async fn settle_linear_chain(nodes: &[Node]) {
 }
 
 async fn cut_pair(a: &Node, b: &Node) {
-  for (node, peer) in [(a, b), (b, a)] {
-    node
-      .handle
-      .disconnect(peer.id().clone())
-      .await
-      .unwrap()
-      .wait()
-      .await
-      .unwrap();
-  }
+  // Join sessions and caller sessions can run opposite to the packet flow.
+  let cut = a.links.cut(b.endpoint()).await + b.links.cut(a.endpoint()).await;
+  assert!(cut > 0, "no live link between {} and {}", a.id(), b.id());
 }
 
 async fn settle_edges(nodes: &[Node], edges: &[(usize, usize)]) {
@@ -949,39 +943,32 @@ async fn routed_packets_cross_three_hops_and_interrupt_explicitly() {
   wait_until_streaming(&nodes[0].handle, &route_handle).await;
 
   // Break the last leg while the body is still gated.
-  nodes[2]
-    .handle
-    .disconnect(nodes[3].id().clone())
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
-  // The disconnect reply retires the session entry; the session task
-  // and the forwarding hops it owns tear down asynchronously. Wait for
-  // the far end to observe the connection closing before releasing the
-  // body, or a fast runner can flush the whole stream through the dying
-  // session and the interruption under test never happens.
+  cut_pair(&nodes[2], &nodes[3]).await;
+  // Dropping the sockets does not synchronously retire the sessions.
+  // Wait for both ends to observe the loss before releasing the body.
   let leg_deadline = std::time::Instant::now() + Duration::from_secs(15);
-  loop {
-    let sessions = nodes[3]
-      .handle
-      .sessions()
-      .list(radiata::PageSpec::first(64).unwrap())
-      .await
-      .unwrap();
-    if sessions
-      .items()
-      .iter()
-      .all(|session| session.peer() != nodes[2].id())
-    {
-      break;
+  for (node, peer) in [(&nodes[2], &nodes[3]), (&nodes[3], &nodes[2])] {
+    loop {
+      let sessions = node
+        .handle
+        .sessions()
+        .list(radiata::PageSpec::first(64).unwrap())
+        .await
+        .unwrap();
+      if sessions
+        .items()
+        .iter()
+        .all(|session| session.peer() != peer.id())
+      {
+        break;
+      }
+      assert!(
+        std::time::Instant::now() < leg_deadline,
+        "{} never observed the last leg's teardown",
+        node.id()
+      );
+      tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert!(
-      std::time::Instant::now() < leg_deadline,
-      "the far end never observed the last leg's teardown"
-    );
-    tokio::time::sleep(Duration::from_millis(5)).await;
   }
 
   // The gated body observes the release only now; whatever happens next,
@@ -1235,30 +1222,15 @@ async fn assert_parked_body_interrupted(upstream: usize, downstream: usize) {
   let route_handle = packet.send_async(body).unwrap();
 
   // Streaming is published before polling the body. Wait for the actual
-  // first poll too so the disconnect has to wake an already parked pump.
+  // first poll too so the cut has to wake an already parked pump.
   wait_until_streaming(&nodes[0].handle, &route_handle).await;
   tokio::time::timeout(Duration::from_secs(15), parked)
     .await
     .expect("the pump never polled its body")
     .unwrap();
 
-  // Break the selected leg from both sides while the origin stays parked.
-  nodes[upstream]
-    .handle
-    .disconnect(nodes[downstream].id().clone())
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
-  nodes[downstream]
-    .handle
-    .disconnect(nodes[upstream].id().clone())
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
+  // Break the selected leg while the origin stays parked.
+  cut_pair(&nodes[upstream], &nodes[downstream]).await;
 
   // D's consumer observes the typed interruption: the consumer-side
   // semantics of the same death.

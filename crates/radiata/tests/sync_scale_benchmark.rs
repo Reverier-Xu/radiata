@@ -5,14 +5,13 @@
 //!
 //! Measures convergence time of the resource sync plane at
 //! 512-4096 resources x 8-16 members on loopback, the failure
-//! shape of a flapping peer (session churn resolving ack verdicts as
-//! undelivered), and the watermark acceptance sample: exactly one
+//! shape of a flapping peer (session churn during convergence), and
+//! the watermark acceptance sample: exactly one
 //! write into a converged mid-size catalog must converge within one
 //! detection cadence window plus one reconciliation round, with no full
-//! catalog re-send cycle on every
-//! quiet window. The matrix quantifies whether the per-page admission
-//! ack wait (2s bound) changes convergence or steady-state behavior at
-//! scale.
+//! catalog re-send cycle on every quiet window. The two-second flap
+//! interval is a fault injection cadence, not the five-second per-page
+//! admission budget. The measurement is survivor convergence time.
 //!
 //! Run: cargo test --release --test sync_scale_benchmark -- --ignored
 //! --nocapture
@@ -24,12 +23,15 @@ use std::{
 
 use radiata::{
   Endpoint, NodeBuilder, NodeConfig, NodeHandle, NodeId, PageSpec, RecoveryConfig, ResourceLabels,
-  ResourceName, ResourceUri, ResourceWrite,
+  ResourceName, ResourceUri, ResourceWrite, SessionId,
 };
 
 mod common;
 
-use common::ScriptedKeys;
+use common::{
+  ScriptedKeys,
+  links::{Links, session_to},
+};
 
 /// Installs the debug subscriber once (benchmarks observe the sync
 /// plane's internal cadence through tracing output).
@@ -57,13 +59,14 @@ struct Node {
   _dir: tempfile::TempDir,
 }
 
-async fn start(seed: u64) -> Node {
-  // The shipped defaults, unpinned: the benchmark samples the
-  // deployment shape, not an experiment.
-  let config = NodeConfig::new().with_recovery_policy(
+fn benchmark_config() -> NodeConfig {
+  NodeConfig::new().with_recovery_policy(
     RecoveryConfig::new(64, Duration::from_secs(2), Duration::from_secs(60)).unwrap(),
-  );
-  start_with(seed, config).await
+  )
+}
+
+async fn start(seed: u64) -> Node {
+  start_with(seed, benchmark_config()).await
 }
 
 /// A scale-lane node over an explicit config (the 128-node lanes tune
@@ -120,10 +123,33 @@ async fn resource_count(handle: &NodeHandle) -> usize {
   count
 }
 
-/// Polls until every member sees `expected` resources; returns the
-/// convergence time from the call instant.
-async fn convergence_time(handles: &[NodeHandle], expected: usize) -> Duration {
-  let started = Instant::now();
+/// Keep submitting without waiting on each commit. Subscribe to the
+/// results concurrently: put only admits work, and terminal task history
+/// may evict early results before the last submission. Both matrix and
+/// flapping samples start the clock after all commits are confirmed.
+async fn write_catalog(hub: &NodeHandle, resources: u32) -> Instant {
+  use futures_util::StreamExt as _;
+
+  // Match the local task backlog; a larger burst can fail admission.
+  const IN_FLIGHT: usize = 64;
+  futures_util::stream::iter(0..resources)
+    .then(|seed| async move {
+      let (name, labels) = resource(seed);
+      hub
+        .resources()
+        .put(ResourceWrite::new(name, labels))
+        .await
+        .unwrap()
+    })
+    .for_each_concurrent(IN_FLIGHT, |task| async move {
+      assert!(task.wait().await.unwrap().is_current_winner());
+    })
+    .await;
+  Instant::now()
+}
+
+/// Polls until every member sees `expected` resources.
+async fn convergence_time(handles: &[NodeHandle], expected: usize, started: Instant) -> Duration {
   let deadline = started + CELL_TIMEOUT;
   for handle in handles {
     loop {
@@ -141,9 +167,7 @@ async fn convergence_time(handles: &[NodeHandle], expected: usize) -> Duration {
   started.elapsed()
 }
 
-/// One matrix cell: a star of `peers` members, `resources` writes from
-/// the hub, convergence measured on every leaf.
-async fn convergence_cell(peers: usize, resources: u32) {
+async fn start_star(peers: usize) -> Vec<Node> {
   let mut nodes = vec![start(0).await];
   let secret = nodes[0]
     .handle
@@ -159,24 +183,19 @@ async fn convergence_cell(peers: usize, resources: u32) {
     .to_owned();
   for index in 1..peers as u64 {
     let member = start(index).await;
-    merge_with_retry(&mut nodes[0], &member, &secret).await;
+    common::merge_with_secret_retry(&member.handle, nodes[0].endpoint.clone(), &secret).await;
     nodes.push(member);
   }
+  nodes
+}
 
-  // The writes are the timed setup; convergence timing starts after the
-  // last commit so the sample measures the sync plane, not the writes.
-  for seed in 0..resources {
-    let (name, labels) = resource(seed);
-    nodes[0]
-      .handle
-      .resources()
-      .put(ResourceWrite::new(name, labels))
-      .await
-      .unwrap();
-  }
-
+/// One matrix cell: a star of `peers` members, `resources` writes from
+/// the hub, convergence measured on every leaf.
+async fn convergence_cell(peers: usize, resources: u32) {
+  let nodes = start_star(peers).await;
   let leaves: Vec<NodeHandle> = nodes[1..].iter().map(|node| node.handle.clone()).collect();
-  let elapsed = convergence_time(&leaves, resources as usize).await;
+  let started = write_catalog(&nodes[0].handle, resources).await;
+  let elapsed = convergence_time(&leaves, resources as usize, started).await;
 
   // Steady-state observations after convergence: queued bytes and
   // pending transactions must be drained on every node.
@@ -197,33 +216,6 @@ async fn convergence_cell(peers: usize, resources: u32) {
   }
 }
 
-/// Joins one member to the hub with bounded retries: a merge racing a
-/// loaded store's metadata-commit state machine can be refused with the
-/// typed transient `NotReady` (the operator re-issues the join); the
-/// sample must measure convergence, not join luck.
-async fn merge_with_retry(hub: &mut Node, member: &Node, secret: &str) {
-  let deadline = Instant::now() + Duration::from_secs(60);
-  let mut attempts = 0_u32;
-  loop {
-    attempts += 1;
-    let credential = radiata::MergeCredential::parse(secret).unwrap();
-    let joined = match member.handle.join(hub.endpoint.clone(), credential).await {
-      Ok(task) => task.wait().await,
-      Err(error) => Err(error),
-    };
-    match joined {
-      Ok(_) => return,
-      Err(_) if Instant::now() < deadline => {
-        tokio::time::sleep(Duration::from_millis(
-          200u64.saturating_mul(u64::from(attempts.min(5))),
-        ))
-        .await;
-      }
-      Err(error) => panic!("the merge never succeeded: {error:?}"),
-    }
-  }
-}
-
 /// One watermark acceptance cell: a full `resources` catalog converges
 /// first (untimed), then exactly one new record is written mid-catalog
 /// (its key sorts at the midpoint, so the detection pass must walk past
@@ -232,37 +224,11 @@ async fn merge_with_retry(hub: &mut Node, member: &Node, secret: &str) {
 /// sample is one detection cadence window plus the amortized scan walk
 /// and one page round.
 async fn mid_catalog_single_write_cell(peers: usize, resources: u32) {
-  let mut nodes = vec![start(0).await];
-  let secret = nodes[0]
-    .handle
-    .credentials()
-    .rotate()
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap()
-    .into_credential()
-    .expose_secret()
-    .to_owned();
-  for index in 1..peers as u64 {
-    let member = start(index).await;
-    merge_with_retry(&mut nodes[0], &member, &secret).await;
-    nodes.push(member);
-  }
-
+  let nodes = start_star(peers).await;
   // Untimed setup: converge the full catalog first.
-  for seed in 0..resources {
-    let (name, labels) = resource(seed);
-    nodes[0]
-      .handle
-      .resources()
-      .put(ResourceWrite::new(name, labels))
-      .await
-      .unwrap();
-  }
+  write_catalog(&nodes[0].handle, resources).await;
   let leaves: Vec<NodeHandle> = nodes[1..].iter().map(|node| node.handle.clone()).collect();
-  convergence_time(&leaves, resources as usize).await;
+  convergence_time(&leaves, resources as usize, Instant::now()).await;
 
   // The measured write: one new record at the catalog's key midpoint.
   let mid = resources / 2;
@@ -281,7 +247,7 @@ async fn mid_catalog_single_write_cell(peers: usize, resources: u32) {
     ))
     .await
     .unwrap();
-  convergence_time(&leaves, resources as usize + 1).await;
+  convergence_time(&leaves, resources as usize + 1, Instant::now()).await;
   let elapsed = started.elapsed();
 
   // Steady-state observations after the single-write round: queued
@@ -333,16 +299,43 @@ async fn sync_watermark_single_write_converges_within_one_cadence_window() {
   mid_catalog_single_write_cell(8, 4096).await;
 }
 
-/// A flapping peer (session torn down every two seconds mid-convergence)
-/// resolves its ack verdicts as undelivered at the 2s bound; the round
-/// must not serialize behind it: the surviving members converge within
-/// the same order as the clean cell.
+async fn wait_for_link(
+  hub: &Node, leaf: &Node, via: Option<&Endpoint>,
+) -> Option<(SessionId, SessionId)> {
+  tokio::time::timeout(Duration::from_secs(30), async {
+    loop {
+      let inbound = session_to(&hub.handle, &leaf.id).await;
+      let outbound = session_to(&leaf.handle, &hub.id).await;
+      match (inbound, outbound, via) {
+        (None, None, None) => return None,
+        (Some(inbound), Some(outbound), Some(endpoint)) => {
+          assert_eq!(inbound.endpoint(), &hub.endpoint);
+          assert_eq!(outbound.endpoint(), endpoint);
+          return Some((inbound.id().clone(), outbound.id().clone()));
+        }
+        _ => {}
+      }
+      tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+  })
+  .await
+  .expect("both ends must observe the link transition")
+}
+
+/// Cut one peer during survivor convergence and repeat at two-second
+/// intervals. This measures convergence under session churn, not whether
+/// any particular page acknowledgement was in flight when the cable broke.
 #[ignore = "explicit benchmark: cargo test --release --test sync_scale_benchmark -- --ignored --nocapture"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 16)]
 async fn sync_ack_flapping_peer_does_not_stall_the_round() {
+  init_tracing();
   let peers = 8;
   let resources = 512_u32;
-  let mut nodes = vec![start(0).await];
+  // Automatic degree dials and the isolated leaf's recovery dials would
+  // use published endpoints instead of the controlled WSS path.
+  const AFTER_CELL: &str = "{2099}-{1}-{1}T{0}:{0}:{0}Z";
+  let config = benchmark_config().with_degree_schedule(AFTER_CELL).unwrap();
+  let mut nodes = vec![start_with(0, config.clone()).await];
   let secret = nodes[0]
     .handle
     .credentials()
@@ -355,49 +348,82 @@ async fn sync_ack_flapping_peer_does_not_stall_the_round() {
     .into_credential()
     .expose_secret()
     .to_owned();
-  for index in 1..peers as u64 {
-    let member = start(index).await;
-    let credential = radiata::MergeCredential::parse(&secret).unwrap();
-    member
-      .handle
-      .join(nodes[0].endpoint.clone(), credential)
-      .await
-      .unwrap();
+  let links = Links::default();
+  let via = links.via(&nodes[0].endpoint).await;
+  for index in 1..peers {
+    let (config, endpoint) = if index == peers - 1 {
+      (
+        config.clone().with_recovery_schedule(AFTER_CELL).unwrap(),
+        via.clone(),
+      )
+    } else {
+      (config.clone(), nodes[0].endpoint.clone())
+    };
+    let member = start_with(index, config).await;
+    common::merge_with_secret_retry(&member.handle, endpoint, &secret).await;
     nodes.push(member);
   }
-  for seed in 0..resources {
-    let (name, labels) = resource(seed);
-    nodes[0]
-      .handle
-      .resources()
-      .put(ResourceWrite::new(name, labels))
-      .await
-      .unwrap();
-  }
-
-  // Flap the last leaf's session to the hub every two seconds while the
-  // survivors converge: every flap resolves in-flight admissions as
-  // undelivered and the next tick re-delivers from scratch.
-  let flap_id = nodes[0].id.clone();
-  let flap = nodes[nodes.len() - 1].handle.clone();
-  let flapper = tokio::spawn(async move {
-    for _ in 0..8 {
-      tokio::time::sleep(Duration::from_secs(2)).await;
-      let _ = flap.disconnect(flap_id.clone()).await;
-      let _ = flap.start_recovery().await;
-    }
-  });
-
+  let hub = &nodes[0];
+  let leaf = nodes.last().unwrap();
   let survivors: Vec<NodeHandle> = nodes[1..nodes.len() - 1]
     .iter()
     .map(|node| node.handle.clone())
     .collect();
-  let elapsed = convergence_time(&survivors, resources as usize).await;
+
+  let mut before = wait_for_link(hub, leaf, Some(&via)).await.unwrap();
+  let done = tokio::sync::Notify::new();
+  let started = write_catalog(&hub.handle, resources).await;
+  let workload = async {
+    let elapsed = convergence_time(&survivors, resources as usize, started).await;
+    done.notify_one();
+    elapsed
+  };
+  let flapper = async {
+    let mut cuts = Vec::new();
+    for _ in 0..8 {
+      assert!(links.cut(&hub.endpoint).await > 0, "no live stream to cut");
+      let cut = started.elapsed();
+      wait_for_link(hub, leaf, None).await;
+      // The catalog only grows. A short survivor *after* the cut proves
+      // overlap even if convergence polling has not noticed completion yet.
+      let mut pending = false;
+      for survivor in &survivors {
+        let seen = resource_count(survivor).await;
+        if seen < resources as usize {
+          tracing::info!(?cut, seen, resources, "cut before survivor convergence");
+          cuts.push(cut);
+          pending = true;
+          break;
+        }
+      }
+      let task = leaf
+        .handle
+        .connect(via.clone(), hub.id.clone())
+        .await
+        .unwrap();
+      assert_eq!(task.wait().await.unwrap(), hub.id);
+      let after = wait_for_link(hub, leaf, Some(&via)).await.unwrap();
+      assert_ne!(before.0, after.0);
+      assert_ne!(before.1, after.1);
+      before = after;
+      if !pending {
+        break;
+      }
+      tokio::select! {
+        _ = done.notified() => break,
+        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+      }
+    }
+    cuts
+  };
+  let (elapsed, cuts) = tokio::join!(workload, flapper);
+  let flaps = cuts.iter().filter(|&&cut| cut < elapsed).count();
+  assert!(flaps > 0, "no timed cut before survivor convergence");
   tracing::info!(
+    flaps,
     "cell peers={peers} resources={resources} flapping-leaf converge={:.1}s",
     elapsed.as_secs_f64(),
   );
-  flapper.abort();
   for node in nodes {
     node.handle.shutdown().await.unwrap();
   }

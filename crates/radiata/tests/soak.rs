@@ -23,7 +23,10 @@ use radiata::{
 
 mod common;
 
-use common::{MemoryStorageFactory, ScriptedKeys};
+use common::{
+  MemoryStorageFactory, ScriptedKeys,
+  links::{Links, session_to},
+};
 
 /// Captures the node's log stream for the soak diagnostics.
 #[derive(Clone, Default)]
@@ -59,6 +62,7 @@ const BASELINE_TIMEOUT: Duration = Duration::from_secs(120);
 struct Node {
   handle: NodeHandle,
   endpoint: Option<Endpoint>,
+  links: Links,
   id: Option<NodeId>,
   collector: Arc<Collector>,
 }
@@ -94,6 +98,17 @@ fn soak_body(chunk: Arc<[u8]>) -> impl futures_core::Stream<Item = Result<Arc<[u
   futures_util::stream::once(async move { Ok(chunk) })
 }
 
+/// Keep the normal degree and recovery ticks (including task reaping and
+/// retention), but never dial a published listener around the test cables.
+#[derive(Debug)]
+struct ExplicitDialsOnly;
+
+impl radiata::EndpointSelectionPolicy for ExplicitDialsOnly {
+  fn rank_candidates(&self, _: &NodeId, _: &[Endpoint]) -> Vec<usize> {
+    Vec::new()
+  }
+}
+
 async fn start_node(seed: u64) -> Node {
   let keys: Arc<dyn KeyProvider> = Arc::new(ScriptedKeys::full_at(4_300_000 + seed * 1_000));
   let factory: Arc<dyn radiata::extension::StorageFactory> =
@@ -109,7 +124,12 @@ async fn start_node(seed: u64) -> Node {
       Arc::clone(&collector) as Arc<dyn radiata::PacketConsumer>,
     )
     .unwrap();
+  let policy = QualifiedTag::parse("example.org/endpoint-policies/explicit-dials-only").unwrap();
+  extensions
+    .register_endpoint_policy(policy.clone(), Arc::new(ExplicitDialsOnly))
+    .unwrap();
   let config = NodeConfig::new()
+    .with_endpoint_policy(policy)
     .with_anti_entropy_schedule("{*}-{*}-{*}T{*}:{*}:{*}Z")
     .unwrap();
   let handle = NodeBuilder::new(factory)
@@ -122,6 +142,7 @@ async fn start_node(seed: u64) -> Node {
   Node {
     handle,
     endpoint: None,
+    links: Links::default(),
     id: None,
     collector,
   }
@@ -330,9 +351,12 @@ async fn soak_churn_then_baseline_return() {
   issuer.id = Some(issuer.handle.local_node().await.unwrap().node_id().clone());
   issuer.listen().await;
   for member in &mut members {
-    common::merge_with_retry(&member.handle, &issuer.handle, issuer.endpoint().clone()).await;
+    let endpoint = member.links.via(issuer.endpoint()).await;
+    common::merge_with_retry(&member.handle, &issuer.handle, endpoint).await;
     member.id = Some(member.handle.local_node().await.unwrap().node_id().clone());
     member.listen().await;
+    // Include the reverse cable's listener in both file-descriptor samples.
+    issuer.links.via(member.endpoint()).await;
   }
   wait_sessions(&[&issuer], 3).await;
   let initial_sessions = issuer.sessions().await;
@@ -415,30 +439,51 @@ async fn soak_churn_then_baseline_return() {
     // member (disable with RADIATA_SOAK_NO_CHURN for isolation);
     // every sixty-four ticks, rotate the admission credential.
     if churn && tick.is_multiple_of(16) {
-      let churned = &members[(tick as usize / 16) % members.len()];
-      // Disconnect is idempotent. Count only observed live -> down -> live
-      // transitions.
-      let connected = issuer.sessions().await.contains_key(churned.id());
-      issuer
-        .handle
-        .disconnect(churned.id().clone())
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap();
-      let disconnected = !issuer.sessions().await.contains_key(churned.id());
-      issuer
-        .handle
-        .connect(churned.endpoint().clone(), churned.id().clone())
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap();
-      if connected && disconnected && issuer.sessions().await.contains_key(churned.id()) {
-        stats.reconnects += 1;
-      }
+      let round = tick as usize / 16;
+      let churned = &members[round % members.len()];
+      let before = session_to(&issuer.handle, churned.id()).await.unwrap();
+      let reverse = session_to(&churned.handle, issuer.id()).await.unwrap();
+      let endpoint = issuer.links.via(churned.endpoint()).await;
+      // Members dial the initial join; the issuer dials every repair.
+      let dropped = if round < members.len() {
+        assert_eq!(
+          reverse.endpoint(),
+          &churned.links.via(issuer.endpoint()).await
+        );
+        churned.links.cut(issuer.endpoint()).await
+      } else {
+        assert_eq!(before.endpoint(), &endpoint);
+        issuer.links.cut(churned.endpoint()).await
+      };
+      assert!(dropped > 0, "no live stream to cut");
+      tokio::time::timeout(BASELINE_TIMEOUT, async {
+        while session_to(&issuer.handle, churned.id()).await.is_some()
+          || session_to(&churned.handle, issuer.id()).await.is_some()
+        {
+          tokio::time::sleep(WORKLOAD_TICK).await;
+        }
+        let task = issuer
+          .handle
+          .connect(endpoint.clone(), churned.id().clone())
+          .await
+          .unwrap();
+        assert_eq!(&task.wait().await.unwrap(), churned.id());
+        loop {
+          if let Some(after) = session_to(&issuer.handle, churned.id()).await
+            && let Some(inbound) = session_to(&churned.handle, issuer.id()).await
+          {
+            assert_eq!(after.endpoint(), &endpoint);
+            assert_eq!(inbound.endpoint(), churned.endpoint());
+            assert_ne!(after.id(), before.id());
+            assert_ne!(inbound.id(), reverse.id());
+            break;
+          }
+          tokio::time::sleep(WORKLOAD_TICK).await;
+        }
+      })
+      .await
+      .expect("cut session never disappeared or recovered");
+      stats.reconnects += 1;
     }
     if tick.is_multiple_of(64) {
       issuer
@@ -476,7 +521,10 @@ async fn soak_churn_then_baseline_return() {
       loop {
         let reconnected = match issuer
           .handle
-          .connect(member.endpoint().clone(), member.id().clone())
+          .connect(
+            issuer.links.via(member.endpoint()).await,
+            member.id().clone(),
+          )
           .await
         {
           Ok(task) => task.wait().await,
