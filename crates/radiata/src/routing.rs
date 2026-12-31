@@ -762,16 +762,29 @@ impl RouteContext {
     if !self.begin_forwarding(local, peer)? {
       return Ok(RouteProgress::Arrive);
     }
-    let planned = self.path().is_empty().then(|| plan(&self)).transpose()?;
+    let planned = if self.path().is_empty() {
+      let path = plan(&self)?;
+      validate_planned_path(&path, self.remaining_hops())?;
+      Some(path)
+    } else {
+      None
+    };
     let (next_hop, context) = self.forward(local, planned)?;
     Ok(RouteProgress::Continue { next_hop, context })
   }
 
-  /// After `begin_forwarding` charges this relay, validate any newly
-  /// planned path and advance the holder.
+  /// After `begin_forwarding` charges this relay, join the checked plan
+  /// to the route so far and advance the holder.
   fn forward(mut self, local: &NodeId, planned: Option<Vec<NodeId>>) -> Result<(NodeId, Self)> {
     if let Some(path) = planned {
-      validate_planned_path(&path, self.hop.remaining_hops)?;
+      // `plan_of` or `receive` checked the plan in isolation. Filtering
+      // live candidates protects only its first hop, not a policy suffix.
+      if path
+        .iter()
+        .any(|hop| hop == self.source() || hop == self.current() || self.visited().contains(hop))
+      {
+        return Err(Error::invalid_input("route path"));
+      }
       self.hop.path = path;
     }
     if self.remaining_hops() == 0 && self.path().first() != Some(&self.destination) {
@@ -1546,6 +1559,55 @@ mod tests {
           assert_eq!(context.path(), tail.as_slice());
         }
         crate::routing::RouteProgress::Arrive => panic!("mid-route arrival"),
+      }
+    }
+  }
+
+  #[tokio::test]
+  async fn relay_policy_cannot_append_a_return_to_an_earlier_holder() {
+    #[derive(Debug)]
+    struct Detour(NodeId);
+
+    impl super::RouteNextHop for Detour {
+      fn plan<'a>(
+        &'a self, _: super::NextHopView<'a>,
+      ) -> crate::BoxFuture<'a, Result<Option<Vec<NodeId>>>> {
+        Box::pin(async { Ok(Some(vec![node(5), self.0.clone(), node(9)])) })
+      }
+    }
+
+    // 1 -> 2 -> 3 arrives at 4. Only 5 is a live candidate, but the
+    // policy can still name an earlier holder after that first hop.
+    let mut context = super::RouteContext::from_frame(
+      TraceId::generate(&crate::api::SystemEntropy).unwrap(),
+      node(1),
+      node(9),
+      Some(super::HopState {
+        current: node(3),
+        visited: vec![node(1), node(2)],
+        remaining_hops: 3,
+        path: Vec::new(),
+      }),
+    );
+    assert!(context.begin_forwarding(&node(4), &node(3)).unwrap());
+    for detour in [1, 2, 3, 6] {
+      let plan = super::plan_of(
+        &Detour(node(detour)),
+        context.trace_id(),
+        context.destination(),
+        &node(4),
+        &[node(5)],
+        context.remaining_hops(),
+      )
+      .await
+      .unwrap();
+      let result = context.clone().forward(&node(4), plan);
+      if detour == 6 {
+        let (next, advanced) = result.unwrap();
+        assert_eq!(next, node(5));
+        assert_eq!(advanced.path(), [node(6), node(9)]);
+      } else {
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidInput);
       }
     }
   }
