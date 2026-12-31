@@ -27,7 +27,11 @@ impl SessionFrame {
   }
 
   fn queued_bytes(&self) -> usize {
-    FRAME_OVERHEAD.saturating_add(self.body.len())
+    Self::encoded_bytes(self.body.len())
+  }
+
+  pub(super) fn encoded_bytes(body_len: usize) -> usize {
+    FRAME_OVERHEAD.saturating_add(body_len)
   }
 }
 
@@ -124,8 +128,8 @@ impl PreparedFrame<'_> {
 }
 
 /// A bounded outbound frame sender. `send` atomically checks message count
-/// and summed encoded bytes against the caller-selected limits and returns
-/// a typed overload error at either boundary without partial enqueue.
+/// and summed encoded bytes against the caller-selected limits, distinguishing
+/// oversized frames from temporary saturation without partial enqueue.
 #[derive(Clone)]
 pub(crate) struct BoundedSender {
   inner: mpsc::Sender<SessionFrame>,
@@ -267,15 +271,20 @@ impl BoundedSender {
       .enqueue()
   }
 
-  /// Reserve both queue budgets and the channel slot before exposing a
-  /// frame. A forwarding hop can now publish its ACK owner and enqueue
-  /// synchronously; dropping the unsent frame returns every reservation.
-  pub(crate) async fn prepare_send(&self, frame: SessionFrame) -> Result<PreparedFrame<'_>> {
+  fn check_frame_size(&self, frame: &SessionFrame) -> Result<()> {
     let bytes = frame.queued_bytes();
     if bytes > self.max_bytes {
       warn!(kind = ?frame.kind, bytes, "oversized frame exceeds session queue byte bound");
       return Err(Error::frame_too_large("session queue"));
     }
+    Ok(())
+  }
+
+  /// Reserve both queue budgets and the channel slot before exposing a
+  /// frame. A forwarding hop can now publish its ACK owner and enqueue
+  /// synchronously; dropping the unsent frame returns every reservation.
+  pub(crate) async fn prepare_send(&self, frame: SessionFrame) -> Result<PreparedFrame<'_>> {
+    self.check_frame_size(&frame)?;
     while !self.inner.is_closed() {
       // A Notified created before the check observes notify_waiters even
       // if the release races with our first poll after failed admission.
@@ -297,6 +306,7 @@ impl BoundedSender {
 
   /// Reject saturation immediately; only await enqueue after admission.
   pub(crate) async fn send(&self, frame: SessionFrame) -> Result<()> {
+    self.check_frame_size(&frame)?;
     let Some(reserved) = self.reserve(&frame)? else {
       return Err(Error::overloaded("session queue"));
     };
@@ -494,12 +504,16 @@ mod queue_tests {
     let _ = receiver.recv().await.unwrap();
     sender.send(frame(5)).await.unwrap();
 
-    // Byte bound: a single oversized frame is rejected outright.
+    // A full byte budget is temporary only if the frame fits by itself.
     let (byte_sender, mut byte_receiver) = queue(16, FRAME_OVERHEAD + 32);
-    let error = byte_sender.send(frame(64)).await.unwrap_err();
+    byte_sender.send(frame(32)).await.unwrap();
+    let error = byte_sender.send(frame(1)).await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Overloaded);
-    // Nothing was enqueued by the rejected frame (a recv would hang).
+    let error = byte_sender.send(frame(33)).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::FrameTooLarge);
+    assert_eq!(byte_receiver.recv().await.unwrap().body.len(), 32);
     assert!(byte_receiver.recv().now_or_never().is_none());
+    assert_eq!(byte_sender.audit_delta(), 0);
   }
 
   /// The permanent rejection is distinguishable from retryable

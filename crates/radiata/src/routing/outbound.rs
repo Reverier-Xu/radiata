@@ -1145,6 +1145,43 @@ mod learned_topology_tests {
   }
 
   #[tokio::test(start_paused = true)]
+  async fn oversized_open_fails_before_enqueue_without_retrying_or_leaking_a_waiter() {
+    use crate::session::stream::{test_entry, test_queue};
+
+    let (mut entry, _) = test_entry(&crate::api::SystemEntropy);
+    let (sender, _receiver) = test_queue(1, 64);
+    entry.frames = sender;
+    let id = trace(71);
+    let routes = RouteTable::default();
+    crate::routing::insert_route(&routes, 8, RouteRecord::new(id.clone(), node(9))).unwrap();
+    let (notify, result) = oneshot::channel();
+    let mut req = request(id.clone(), &node(9));
+    req.ack_notify = notify;
+    run_outbound(
+      DeliveryLeg::Session(entry.clone()),
+      node(1),
+      req,
+      Some(PumpTracking {
+        routes: routes.clone(),
+        events: Arc::default(),
+      }),
+      Some(PlannedRoute {
+        path: Vec::new(),
+        graph: Arc::new(crate::routing::TopologyGraph::new()),
+        fallback: Some(Default::default()),
+      }),
+    )
+    .await;
+    assert_eq!(result.await.unwrap().err(), Some(ErrorKind::FrameTooLarge));
+    assert_eq!(
+      routes.lock().unwrap()[&id].state,
+      RouteState::Failed(ErrorKind::FrameTooLarge)
+    );
+    assert_eq!(entry.frames.audit_delta(), 0);
+    assert!(entry.pending_acks.reserve_relay(&id).is_ok());
+  }
+
+  #[tokio::test(start_paused = true)]
   async fn a_dead_direct_queue_can_reroute_before_enqueue_without_charging_the_graph() {
     use futures_util::FutureExt as _;
 
