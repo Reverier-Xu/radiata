@@ -84,6 +84,8 @@
 ///
 /// - `node`: encode `field.as_str().to_owned()`, decode `NodeId::parse`.
 /// - `text(T)`: encode `field.as_str().to_owned()`, decode `T::parse`.
+/// - `optional_text(T)`: as `text(T)` for an optional field. A trailing `None`
+///   is omitted by minicbor, preserving shorter legacy arrays.
 /// - `str`: encode `field.clone()`, decode passthrough.
 /// - `public_key(ctx)`: encode the algorithm-tagged public key bytes, decode a
 ///   tagged `PublicKey` (the algorithm identifier is embedded in the byte
@@ -103,6 +105,9 @@ macro_rules! canonical_record {
     };
     (@enc text ($parse:ty) $source:expr) => {
         $source.as_str().to_owned()
+    };
+    (@enc optional_text ($parse:ty) $source:expr) => {
+        $source.as_ref().map(|value| value.as_str().to_owned())
     };
     (@enc str ($($args:tt)*) $source:expr) => {
         $source.clone()
@@ -133,6 +138,9 @@ macro_rules! canonical_record {
     };
     (@dec text ($parse:ty) $w:ident . $f:ident) => {
         <$parse>::parse(&$w.$f)?
+    };
+    (@dec optional_text ($parse:ty) $w:ident . $f:ident) => {
+        $w.$f.as_deref().map(<$parse>::parse).transpose()?
     };
     (@dec str ($($args:tt)*) $w:ident . $f:ident) => {
         $w.$f
@@ -272,7 +280,7 @@ macro_rules! canonical_record {
             limits $limits:expr,
             decode [$($decode:tt)*]
             $(construct $ctor:ident,)?
-            fields { $( $(#[$fattr:meta])* $typed:ident = $fname:ident : $wty:ident
+            fields { $( $(#[$fattr:meta])* $typed:ident = $fname:ident : $wty:ty
                         => $kind:ident $kargs:tt )* }
             $(signed_body wire $bwire:ident fn $bfn:ident { $($bfields:tt)* })?
         }

@@ -733,8 +733,12 @@
 //! The node's own custody follows the same crash contract as everything
 //! else in the runtime: creates and deletions are conditional commits
 //! whose durable evidence answers `reconcile_*` exactly, so an
-//! interrupted bootstrap or leave resumes from storage, never from a
-//! guess.
+//! interrupted bootstrap or leave resumes from storage. A new creation
+//! intent records the requested signature algorithm before contacting the
+//! provider. To resume an older intent without this field, restore the
+//! original creation default; a returned key cannot prove what was requested.
+//! Each [`KeyHandle`](crate::KeyHandle) identifies one generation, not a
+//! reusable physical slot.
 //!
 //! ## Injecting a different custody provider
 //!

@@ -11,9 +11,11 @@
 //! 3. discover the exact local-identity singleton and at most one key-creation
 //!    intent, failing closed on multiples, malformed values, or a local record
 //!    coexisting with an intent;
-//! 4. require support for the persisted algorithm on reopen, or the configured
-//!    algorithm for creation, and load an existing identity only when the
-//!    provider returns the persisted public key;
+//! 4. require support for the persisted identity or intent algorithm, or the
+//!    configured algorithm for a new operation or a legacy intent without one
+//!    (restore the original configuration to recover such intents), and load an
+//!    existing identity only when the provider returns the persisted public
+//!    key;
 //! 5. otherwise commit a `KeyCreationIntent` (journaling its own receipt
 //!    coordinates) before asking the provider to create the key, so a crash or
 //!    unknown outcome always resumes through `reconcile_create` with the same
@@ -242,22 +244,21 @@ pub(crate) async fn open_local_identity_with_crypto(
   let snapshot = store.snapshot().await?;
   let local = discover_local_identity(snapshot.as_ref()).await?;
   let intent = discover_key_creation_intent(snapshot.as_ref()).await?;
-  let algorithm = if let Some((_, identity)) = &local {
-    // The configured creation default need not match the stored key.
-    // Reject a missing verifier before resuming or accepting an exit.
-    let algorithm = identity.public_key().algorithm();
-    store.crypto().signature_scheme(algorithm)?;
-    algorithm
-  } else {
-    &signature_algorithm
+  // An operation's algorithm is fixed before the first provider call. Only
+  // legacy intents lack that evidence; never infer it from a returned key.
+  let algorithm = match (&local, &intent) {
+    (Some((_, identity)), _) => identity.public_key().algorithm().clone(),
+    (None, Some((_, intent))) => intent.algorithm().cloned().unwrap_or(signature_algorithm),
+    (None, None) => signature_algorithm,
   };
-  require_key_capabilities(&capabilities, algorithm)?;
+  store.crypto().signature_scheme(&algorithm)?;
+  require_key_capabilities(&capabilities, &algorithm)?;
   let context = match (local, intent) {
     (Some(_), Some(_)) => Err(discovery_corrupt()),
     (Some((_, identity)), None) => load_existing_identity(store, &keys, identity).await,
-    (None, None) => create_identity(store, &keys, entropy, snapshot, signature_algorithm).await,
+    (None, None) => create_identity(store, &keys, entropy, snapshot, algorithm).await,
     (None, Some((stored, intent))) => {
-      resume_identity_creation(store, &keys, entropy, stored, intent, signature_algorithm).await
+      resume_identity_creation(store, &keys, entropy, stored, intent, algorithm).await
     }
   }?;
   // A pending leave-intent resumes and completes before the node serves:
@@ -420,6 +421,7 @@ async fn create_identity(
     LOCAL_IDENTITY_PURPOSE.to_owned(),
     transaction,
     snapshot.revision().clone(),
+    signature_algorithm.clone(),
   )?;
   let (namespace, key) = key_creation_intent_key(intent.operation())?;
   let value = RowEnvelope::seal(
@@ -832,6 +834,27 @@ mod tests {
     open_local_identity(&factory, Some(&keys), entropy.as_ref(), RETENTION).await
   }
 
+  fn first_create() -> KeyCall {
+    KeyCall::Create(operation(2), SignatureAlgorithmId::ml_dsa_65())
+  }
+
+  async fn reopen_with_changed_default(
+    factory: &Arc<dyn StorageFactory>, keys: &Arc<ScriptedKeys>, entropy: &SequenceEntropy,
+  ) -> Result<LocalIdentityContext> {
+    let (scheme, _) = crate::crypto::test_schemes();
+    let crypto = CryptoRegistry::builtin();
+    crypto.register_signature_scheme(scheme.clone())?;
+    open_local_identity_with_crypto(
+      factory,
+      Some(&keys.as_provider()),
+      entropy,
+      RETENTION,
+      crypto,
+      scheme.id().clone(),
+    )
+    .await
+  }
+
   fn stored_local(reference: &Arc<ReferenceFactory>) -> Option<LocalIdentity> {
     let (namespace, key) = local_identity_key().unwrap();
     reference
@@ -968,7 +991,7 @@ mod tests {
     assert_eq!(
       keys.take_calls(),
       vec![
-        KeyCall::Create(operation(2)),
+        first_create(),
         KeyCall::PublicKey(created.handle().expose_provider_handle().to_vec()),
       ]
     );
@@ -1064,27 +1087,38 @@ mod tests {
   #[tokio::test]
   async fn wrong_algorithm_is_rejected_on_both_create_and_recovery() {
     let (reference, factory) = fresh_reference();
-    let requested = SignatureAlgorithmId::parse("testing.example/crypto/test").unwrap();
+    let (scheme, _) = crate::crypto::test_schemes();
+    let requested = scheme.id().clone();
+    let crypto = CryptoRegistry::builtin();
+    crypto.register_signature_scheme(scheme).unwrap();
     // This provider advertises the requested algorithm but consistently
     // returns its built-in ML-DSA key, including for public_key(handle).
     let keys = Arc::new(ScriptedKeys::with_capabilities(
       KeyCapabilities::new()
         .signature_algorithm(requested.clone())
+        .signature_algorithm(SignatureAlgorithmId::ml_dsa_65())
         .reconciliation(true)
         .deletion(true),
     ));
     let entropy = SequenceEntropy::default();
-    for expected in [
-      KeyCall::Create(operation(2)),
-      KeyCall::ReconcileCreate(operation(2)),
+    for (expected, default) in [
+      (
+        KeyCall::Create(operation(2), requested.clone()),
+        requested.clone(),
+      ),
+      (KeyCall::ReconcileCreate(operation(2)), requested),
+      (
+        KeyCall::ReconcileCreate(operation(2)),
+        SignatureAlgorithmId::ml_dsa_65(),
+      ),
     ] {
       let error = open_local_identity_with_crypto(
         &factory,
         Some(&keys.as_provider()),
         &entropy,
         RETENTION,
-        CryptoRegistry::builtin(),
-        requested.clone(),
+        crypto.clone(),
+        default,
       )
       .await
       .unwrap_err();
@@ -1092,6 +1126,28 @@ mod tests {
       assert_eq!(keys.take_calls().first(), Some(&expected));
       assert!(stored_local(&reference).is_none());
       assert_eq!(stored_intents(&reference).len(), 1);
+    }
+
+    // Neither a missing verifier nor a provider supporting only the new
+    // default may proceed as far as reconciliation of this operation.
+    let default_only = ScriptedKeys::full();
+    for (crypto, provider, expected) in [
+      (CryptoRegistry::builtin(), &keys, ErrorKind::Unsupported),
+      (crypto, &default_only, ErrorKind::UnsupportedCapability),
+    ] {
+      let error = open_local_identity_with_crypto(
+        &factory,
+        Some(&provider.as_provider()),
+        &entropy,
+        RETENTION,
+        crypto,
+        SignatureAlgorithmId::ml_dsa_65(),
+      )
+      .await
+      .unwrap_err();
+      assert_eq!(error.kind(), expected);
+      assert!(provider.take_calls().is_empty());
+      assert_eq!(commit_calls(&reference), 1);
     }
   }
 
@@ -1109,18 +1165,24 @@ mod tests {
     assert_eq!(error.kind(), ErrorKind::CommitUnknown);
     assert_eq!(error.context(), "key create");
     let first_calls = keys.take_calls();
-    assert_eq!(first_calls, vec![KeyCall::Create(operation(2))]);
+    assert_eq!(first_calls, vec![first_create()]);
 
     let intents = stored_intents(&reference);
     assert_eq!(intents.len(), 1);
     assert_eq!(intents[0].operation(), &operation(2));
     assert_eq!(intents[0].intended_node(), &node(1));
+    assert_eq!(
+      intents[0].algorithm(),
+      Some(&SignatureAlgorithmId::ml_dsa_65())
+    );
     assert!(stored_local(&reference).is_none());
     assert!(!pending_present(&reference));
     assert_eq!(commit_calls(&reference), 1);
     assert_eq!(receipt_ids(&reference), vec![transaction(3)]);
 
-    let context = open_with(factory, keys.clone(), entropy).await.unwrap();
+    let context = reopen_with_changed_default(&factory, &keys, &entropy)
+      .await
+      .unwrap();
     let identity = context.identity().clone();
     let created = keys.lookup_operation(&operation(2)).unwrap();
     assert_eq!(identity.node(), &node(1));
@@ -1136,7 +1198,7 @@ mod tests {
     let creates = first_calls
       .iter()
       .chain(keys.all_calls().iter())
-      .filter(|call| matches!(call, KeyCall::Create(_)))
+      .filter(|call| matches!(call, KeyCall::Create(..)))
       .count();
     assert_eq!(creates, 1);
     assert_final_state(&reference, &identity);
@@ -1146,6 +1208,100 @@ mod tests {
       vec![transaction(4), transaction(5)]
     );
     assert_never_signed_or_deleted(&keys);
+  }
+
+  #[tokio::test]
+  async fn legacy_creation_intent_uses_configured_algorithm_and_original_receipt() {
+    // Commit the old seven-field layout independently of the current encoder.
+    let (reference, factory) = fresh_reference();
+    let store = MetadataStore::open(&factory, RETENTION).await.unwrap();
+    let snapshot = store.snapshot().await.unwrap();
+    let (namespace, key) = key_creation_intent_key(&operation(2)).unwrap();
+    let bytes = crate::protocol::encode_canonical(
+      &(
+        records::KEY_CREATION_INTENT_SCHEMA,
+        1_u64,
+        operation(2).as_str(),
+        node(1).as_str(),
+        LOCAL_IDENTITY_PURPOSE,
+        transaction(3).as_str(),
+        minicbor::bytes::ByteVec::from(snapshot.revision().as_bytes().to_vec()),
+      ),
+      records::INTENT_LIMITS,
+    )
+    .unwrap();
+    let legacy = KeyCreationIntent::decode(&bytes).unwrap();
+    assert!(legacy.algorithm().is_none());
+    assert_eq!(legacy.encode().unwrap(), bytes);
+    let value = RowEnvelope::seal(
+      &namespace,
+      &key,
+      snapshot.revision(),
+      &LabelSet::new(),
+      Arc::from(bytes),
+    )
+    .unwrap();
+    let token = ReceiptReferenceToken::for_record(&namespace, &key);
+    let prepared = store
+      .prepare_transaction_with_receipt_changes(
+        snapshot.as_ref(),
+        transaction(3),
+        vec![StoreOperation::Put {
+          namespace,
+          key,
+          expected: StoreExpectation::Absent,
+          value,
+        }],
+        vec![ReceiptReferenceChange::AddSelf(vec![token])],
+      )
+      .await
+      .unwrap();
+    drop(snapshot);
+    assert!(matches!(
+      store.commit(prepared).await.unwrap(),
+      CommitOutcome::Committed(_)
+    ));
+    drop(store);
+
+    let (scheme, _) = crate::crypto::test_schemes();
+    let keys = Arc::new(ScriptedKeys::with_capabilities(
+      KeyCapabilities::new()
+        .signature_algorithm(SignatureAlgorithmId::ml_dsa_65())
+        .signature_algorithm(scheme.id().clone())
+        .reconciliation(true)
+        .deletion(true),
+    ));
+    let entropy = Arc::new(SequenceEntropy::starting_at(3));
+    // Absent: use the configured algorithm. An ambiguous create leaves the
+    // legacy intent (including its receipt identity) untouched.
+    keys.push_create_script(CreateScript::ApplyReportUnknown);
+    let error = open_with(factory.clone(), keys.clone(), entropy.clone())
+      .await
+      .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::CommitUnknown);
+    assert_eq!(
+      keys.take_calls(),
+      vec![KeyCall::ReconcileCreate(operation(2)), first_create()]
+    );
+    // Present is not evidence of what was requested. Restore the original
+    // configuration rather than trusting the algorithm returned by custody.
+    let error = reopen_with_changed_default(&factory, &keys, &entropy)
+      .await
+      .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Internal);
+    assert_eq!(
+      keys.take_calls(),
+      vec![KeyCall::ReconcileCreate(operation(2))]
+    );
+    assert_eq!(stored_intents(&reference), vec![legacy]);
+    assert_eq!(commit_calls(&reference), 1);
+    let context = open_with(factory, keys, entropy).await.unwrap();
+    assert_eq!(context.identity().operation(), &operation(2));
+    assert_final_state(&reference, context.identity());
+    assert_eq!(
+      receipt_ids(&reference),
+      vec![transaction(4), transaction(5)]
+    );
   }
 
   #[tokio::test]
@@ -1189,7 +1345,7 @@ mod tests {
     assert_eq!(
       keys.take_calls(),
       vec![
-        KeyCall::Create(operation(2)),
+        first_create(),
         KeyCall::PublicKey(created.handle().expose_provider_handle().to_vec()),
       ]
     );
@@ -1235,7 +1391,7 @@ mod tests {
     assert_eq!(
       keys.take_calls(),
       vec![
-        KeyCall::Create(operation(2)),
+        first_create(),
         KeyCall::PublicKey(created.handle().expose_provider_handle().to_vec()),
       ]
     );
@@ -1289,7 +1445,7 @@ mod tests {
     assert_eq!(
       keys.take_calls(),
       vec![
-        KeyCall::Create(operation(2)),
+        first_create(),
         KeyCall::PublicKey(created.handle().expose_provider_handle().to_vec()),
       ]
     );
@@ -1409,7 +1565,7 @@ mod tests {
     assert_eq!(commit_calls(&reference), 1);
 
     keys.set_reconcile_unknowns(1);
-    let error = open_with(factory.clone(), keys.clone(), entropy.clone())
+    let error = reopen_with_changed_default(&factory, &keys, &entropy)
       .await
       .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::CommitUnknown);
@@ -1422,7 +1578,9 @@ mod tests {
     assert!(stored_local(&reference).is_none());
     assert_eq!(commit_calls(&reference), 1);
 
-    let context = open_with(factory, keys.clone(), entropy).await.unwrap();
+    let context = reopen_with_changed_default(&factory, &keys, &entropy)
+      .await
+      .unwrap();
     let identity = context.identity().clone();
     let created = keys.lookup_operation(&operation(2)).unwrap();
     assert_eq!(identity.node(), &node(1));
@@ -1432,7 +1590,7 @@ mod tests {
       keys.take_calls(),
       vec![
         KeyCall::ReconcileCreate(operation(2)),
-        KeyCall::Create(operation(2)),
+        first_create(),
         KeyCall::PublicKey(created.handle().expose_provider_handle().to_vec()),
       ]
     );
@@ -1464,7 +1622,7 @@ mod tests {
     assert_eq!(
       keys.take_calls(),
       vec![
-        KeyCall::Create(operation(2)),
+        first_create(),
         KeyCall::PublicKey(
           keys
             .lookup_operation(&operation(2))
@@ -1571,6 +1729,7 @@ mod tests {
           purpose.to_owned(),
           transaction(3),
           StoreRevision::new(Arc::from([1])).unwrap(),
+          SignatureAlgorithmId::ml_dsa_65(),
         )
         .unwrap()
         .encode()

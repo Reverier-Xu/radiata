@@ -77,7 +77,7 @@ impl Entropy for SequenceEntropy {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum KeyCall {
-  Create(KeyOperationId),
+  Create(KeyOperationId, SignatureAlgorithmId),
   ReconcileCreate(KeyOperationId),
   PublicKey(Vec<u8>),
   Sign(Vec<u8>),
@@ -354,9 +354,11 @@ impl KeyProvider for ScriptedKeys {
   }
 
   fn create<'a>(
-    &'a self, operation: &'a KeyOperationId, _algorithm: SignatureAlgorithmId,
+    &'a self, operation: &'a KeyOperationId, algorithm: SignatureAlgorithmId,
   ) -> BoxFuture<'a, Result<KeyCreateState>> {
-    self.inner.push_call(KeyCall::Create(operation.clone()));
+    self
+      .inner
+      .push_call(KeyCall::Create(operation.clone(), algorithm));
     let script = self
       .inner
       .create_script

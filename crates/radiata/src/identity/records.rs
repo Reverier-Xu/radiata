@@ -10,8 +10,8 @@ use super::{
 };
 use crate::{
   CryptoRegistry, Error, KeyHandle, KeyOperationId, NodeId, PublicKey, Result, Signature,
-  StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreRevision, StoreValue,
-  TransactionId, hex,
+  SignatureAlgorithmId, StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreRevision,
+  StoreValue, TransactionId, hex,
   protocol::{CborLimits, MAX_BODY_BYTES, signature::body_digest},
   storage::{
     families,
@@ -357,13 +357,14 @@ canonical_record! {
     version u64 RECORD_VERSION,
     limits INTENT_LIMITS,
     decode [canonical "identity record canonical form", schema_err "identity record schema", version_err "identity record version"]
-    construct new,
+    construct from_fields,
     fields {
       #[n(2)] operation = operation: String => text(KeyOperationId)
       #[n(3)] intended_node = intended_node: String => node()
       #[n(4)] purpose = purpose: String => str()
       #[n(5)] transaction = transaction: String => text(TransactionId)
       #[n(6)] base_revision = base_revision: ByteVec => revision()
+      #[n(7)] algorithm = algorithm: Option<String> => optional_text(SignatureAlgorithmId)
     }
   }
 }
@@ -375,12 +376,27 @@ pub(crate) struct KeyCreationIntent {
   purpose: String,
   transaction: TransactionId,
   base_revision: StoreRevision,
+  algorithm: Option<SignatureAlgorithmId>,
 }
 
 impl KeyCreationIntent {
   pub(crate) fn new(
     operation: KeyOperationId, intended_node: NodeId, purpose: String, transaction: TransactionId,
-    base_revision: StoreRevision,
+    base_revision: StoreRevision, algorithm: SignatureAlgorithmId,
+  ) -> Result<Self> {
+    Self::from_fields(
+      operation,
+      intended_node,
+      purpose,
+      transaction,
+      base_revision,
+      Some(algorithm),
+    )
+  }
+
+  fn from_fields(
+    operation: KeyOperationId, intended_node: NodeId, purpose: String, transaction: TransactionId,
+    base_revision: StoreRevision, algorithm: Option<SignatureAlgorithmId>,
   ) -> Result<Self> {
     validate_purpose(&purpose, "key creation intent purpose")?;
     Ok(Self {
@@ -389,7 +405,12 @@ impl KeyCreationIntent {
       purpose,
       transaction,
       base_revision,
+      algorithm,
     })
+  }
+
+  pub(crate) fn algorithm(&self) -> Option<&SignatureAlgorithmId> {
+    self.algorithm.as_ref()
   }
 
   pub(crate) fn operation(&self) -> &KeyOperationId {
@@ -862,6 +883,7 @@ mod tests {
       PURPOSE.to_owned(),
       transaction(),
       base_revision(),
+      SignatureAlgorithmId::ml_dsa_65(),
     )
     .unwrap()
   }
@@ -1375,6 +1397,26 @@ mod tests {
   }
 
   #[test]
+  fn key_creation_intent_rejects_invalid_or_null_algorithm_as_non_legacy() {
+    let mut bytes = key_creation_intent().encode().unwrap();
+    let algorithm = SignatureAlgorithmId::ml_dsa_65();
+    replace_text(
+      &mut bytes,
+      algorithm.as_str(),
+      &"!".repeat(algorithm.as_str().len()),
+    );
+    assert!(KeyCreationIntent::decode(&bytes).is_err());
+
+    let mut legacy = key_creation_intent();
+    legacy.algorithm = None;
+    let mut explicit_null = legacy.encode().unwrap();
+    assert_eq!(explicit_null[0], 0x87);
+    explicit_null[0] = 0x88;
+    explicit_null.push(0xF6);
+    assert!(KeyCreationIntent::decode(&explicit_null).is_err());
+  }
+
+  #[test]
   fn identity_records_key_creation_intent_purpose_is_bounded_printable_ascii() {
     let valid = || {
       KeyCreationIntent::new(
@@ -1383,6 +1425,7 @@ mod tests {
         PURPOSE.to_owned(),
         transaction(),
         base_revision(),
+        SignatureAlgorithmId::ml_dsa_65(),
       )
     };
     assert!(valid().is_ok());
@@ -1393,6 +1436,7 @@ mod tests {
         purpose,
         transaction(),
         base_revision(),
+        SignatureAlgorithmId::ml_dsa_65(),
       )
     };
     assert!(with_purpose(String::new()).is_err());
@@ -1469,6 +1513,7 @@ mod tests {
         PURPOSE.to_owned(),
         transaction(),
         base_revision(),
+        SignatureAlgorithmId::ml_dsa_65(),
       )
       .unwrap(),
       KeyCreationIntent::new(
@@ -1477,6 +1522,7 @@ mod tests {
         PURPOSE.to_owned(),
         transaction(),
         base_revision(),
+        SignatureAlgorithmId::ml_dsa_65(),
       )
       .unwrap(),
       KeyCreationIntent::new(
@@ -1485,6 +1531,7 @@ mod tests {
         "cluster-identity".to_owned(),
         transaction(),
         base_revision(),
+        SignatureAlgorithmId::ml_dsa_65(),
       )
       .unwrap(),
       KeyCreationIntent::new(
@@ -1493,6 +1540,7 @@ mod tests {
         PURPOSE.to_owned(),
         TransactionId::parse("txn-700000000000000000000").unwrap(),
         base_revision(),
+        SignatureAlgorithmId::ml_dsa_65(),
       )
       .unwrap(),
       KeyCreationIntent::new(
@@ -1501,6 +1549,16 @@ mod tests {
         PURPOSE.to_owned(),
         transaction(),
         StoreRevision::new(Arc::from([0x08])).unwrap(),
+        SignatureAlgorithmId::ml_dsa_65(),
+      )
+      .unwrap(),
+      KeyCreationIntent::new(
+        operation(),
+        node(SUBJECT_NODE),
+        PURPOSE.to_owned(),
+        transaction(),
+        base_revision(),
+        SignatureAlgorithmId::parse("testing.example/crypto/test").unwrap(),
       )
       .unwrap(),
     ] {
