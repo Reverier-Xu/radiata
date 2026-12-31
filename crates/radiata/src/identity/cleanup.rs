@@ -14,8 +14,8 @@ use super::{
   canonical::canonical_record, lifecycle::LocalIdentityContext, records::FLAT_RECORD_LIMITS,
 };
 use crate::{
-  CommitOutcome, Error, ErrorKind, LabelSet, NodeId, Result, StoreExpectation, StoreKey,
-  StoreNamespace, StoreOperation, TaskOutput, TransactionId,
+  CommitOutcome, Error, LabelSet, NodeId, Result, StoreExpectation, StoreKey, StoreNamespace,
+  StoreOperation, TaskOutput, TransactionId,
   api::Entropy,
   provider::{StoreSnapshot, commit_verdict},
   storage::{
@@ -132,26 +132,19 @@ pub(crate) async fn persist_checkpoint(
     }],
   )?;
   drop(snapshot);
-  let result = match store.commit(transaction).await {
-    Ok(CommitOutcome::Conflict | CommitOutcome::Aborted) => {
+  match store.commit(transaction.indexed(namespace.clone())).await? {
+    CommitOutcome::Conflict | CommitOutcome::Aborted => {
       match latest_checkpoint_millis(store).await? {
-        Some(stored) if stored >= requested => Ok(stored),
+        Some(stored) if stored >= requested => {
+          // A different writer advanced the watermark, not this transaction.
+          store.note_local_write_in(&namespace);
+          Ok(stored)
+        }
         _ => Err(Error::conflict("cleanup checkpoint")),
       }
     }
-    Ok(outcome) => commit_verdict(outcome, "cleanup checkpoint").map(|_| requested),
-    Err(error) => Err(error),
-  };
-  // An indeterminate commit may have advanced the epoch. Invalidate
-  // cached projections without guessing success or replaying the write.
-  if result.is_ok()
-    || result
-      .as_ref()
-      .is_err_and(|error| error.kind() == ErrorKind::CommitUnknown)
-  {
-    store.note_local_write_in(&namespace);
+    outcome => commit_verdict(outcome, "cleanup checkpoint").map(|_| requested),
   }
-  result
 }
 
 /// Reads the watermark from the same snapshot as the leave records it gates.
@@ -221,7 +214,12 @@ mod tests {
         _ => {
           assert_eq!(result.unwrap_err().kind(), crate::ErrorKind::CommitUnknown);
           assert!(store.is_blocked().unwrap());
+          let scanned = store.register_epoch();
           store.reconcile().await.unwrap();
+          assert_eq!(
+            store.register_epoch() > scanned,
+            fault != CommitFault::UnknownNotApplied
+          );
         }
       }
       let applied = !matches!(

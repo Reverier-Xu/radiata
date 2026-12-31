@@ -3000,6 +3000,140 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn a_reconciled_unknown_resource_write_reaches_an_already_synced_peer() {
+    use crate::{
+      ReconcileOutcome, StreamTarget,
+      identity::testing::{CommitFault, FaultingFactory},
+      resource::store::ResourceCommitOutcome,
+    };
+
+    let (reference, _) = fresh_reference();
+    let faults = FaultingFactory::new(&reference, vec![]);
+    let (_, peer_factory) = fresh_reference();
+    let open = async |factory, offset| {
+      let keys = ScriptedKeys::full_at(offset);
+      let entropy = Arc::new(SequenceEntropy::starting_at(u128::from(offset)));
+      Arc::new(open_context(&factory, &keys, &entropy).await.unwrap())
+    };
+    let local = open(faults.as_factory(), 100).await;
+    let remote = open(peer_factory, 200).await;
+    let us = local.identity().node();
+    let peer = remote.identity().node();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let connect = async |context: &Arc<LocalIdentityContext>, other: &NodeId| {
+      let shared = plane_shared(context).await;
+      for id in [local.identity(), remote.identity()] {
+        adopt_binding(
+          context.store(),
+          shared.entropy.as_ref(),
+          id.node(),
+          id.public_key(),
+        )
+        .await
+        .unwrap();
+      }
+      let entry = test_entry(shared.entropy.as_ref()).0;
+      shared.sessions.lock().unwrap().insert(other.clone(), entry);
+      let runtime = RuntimeClient::routing_only(
+        tx.clone(),
+        RouteTable::default(),
+        crate::NodeConfig::new().route_capacity(),
+      );
+      (super::ReconcilePlane { shared }, runtime)
+    };
+    let (sender, runtime) = connect(&local, peer).await;
+    let (receiver, peer_runtime) = connect(&remote, us).await;
+    let lane = LaneId::Resources;
+    let name = ResourceName::parse("example.org/resources/reconciled").unwrap();
+    let mut sync = async |expected: &ResourceRecord| {
+      sender.tick(&runtime).await.unwrap();
+      receiver.tick(&peer_runtime).await.unwrap();
+      let assert_row = |shared, other| {
+        let rows = engine_rows(shared, other, lane);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, name.as_str().as_bytes());
+        assert_eq!(&ResourceRecord::decode(&rows[0].1).unwrap(), expected);
+        assert_eq!(rows[0].1, expected.encode().unwrap());
+      };
+      assert_row(&sender.shared, peer);
+      // Only forward frames emitted by the two planes, including the initial
+      // ROOT exchange.
+      let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+      while read_record(remote.store(), &name).await.unwrap().as_ref() != Some(expected)
+        || sender.shared.lock().unwrap().lane_in_round(lane, None)
+        || receiver.shared.lock().unwrap().lane_in_round(lane, None)
+      {
+        let mut request = tokio::time::timeout_at(deadline, rx.recv())
+          .await
+          .unwrap()
+          .unwrap();
+        let (plane, client, source, target) = match &request.target {
+          StreamTarget::Exact(id) if id == peer => (&receiver, &peer_runtime, us, peer),
+          StreamTarget::Exact(id) if id == us => (&sender, &runtime, peer, us),
+          _ => panic!("unexpected reconcile target"),
+        };
+        let bytes = drain_body(request.body.as_mut(), "reconcile body")
+          .await
+          .unwrap();
+        let payload = decode_plain_sync_envelope(
+          &bytes,
+          super::RECONCILE_SCHEMA,
+          "reconcile frame canonical form",
+          "reconcile frame schema",
+        )
+        .unwrap();
+        let message = wire::decode(payload.as_ref()).unwrap();
+        let _ = request.ack_notify.send(Ok(RoutedAck {
+          by: target.clone(),
+          admitted_at: SystemTime::now(),
+        }));
+        plane.deliver(client, source, message).await.unwrap();
+      }
+      receiver.tick(&peer_runtime).await.unwrap();
+      assert_row(&receiver.shared, us);
+    };
+
+    let record = |uri, stamp| {
+      ResourceRecord::new(
+        name.clone(),
+        LabelValue::parse("document").unwrap(),
+        ResourceUri::parse(uri).unwrap(),
+        LabelSet::new(),
+        stamp,
+        us.clone(),
+        0,
+        false,
+      )
+      .unwrap()
+    };
+    let old = record("file:///old", 1_000);
+    let new = record("file:///new", 2_000);
+    let put = async |record: &ResourceRecord| {
+      commit_expected_record(local.store(), sender.shared.entropy.as_ref(), record, None)
+        .await
+        .unwrap()
+    };
+    assert!(matches!(put(&old).await, ResourceCommitOutcome::Installed));
+    sync(&old).await;
+    let commits = faults.committed_ops().len();
+    faults.push_commit_fault(CommitFault::UnknownApplied);
+    assert!(matches!(
+      put(&new).await,
+      ResourceCommitOutcome::Indeterminate
+    ));
+    assert!(matches!(
+      local.store().reconcile().await.unwrap(),
+      ReconcileOutcome::Committed(_)
+    ));
+    assert_eq!(
+      read_record(local.store(), &name).await.unwrap().as_ref(),
+      Some(&new)
+    );
+    sync(&new).await;
+    assert_eq!(faults.committed_ops().len(), commits + 1);
+  }
+
+  #[tokio::test]
   async fn failed_resource_apply_leaves_rows_missing_for_the_next_root_exchange() {
     let context = context_with_bindings(&[101, 102]).await;
     let mut shared = plane_shared(&context).await;

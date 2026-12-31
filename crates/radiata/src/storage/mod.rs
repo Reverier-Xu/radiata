@@ -12,7 +12,7 @@ use self::receipt::{
 use crate::time::HostWallClock;
 use crate::{
   CommitOutcome, CommitReceipt, CryptoRegistry, Digest, Error, ErrorKind, ProviderErrorContext,
-  ProviderErrorKind, ReconcileOutcome, Result, StoreValue,
+  ProviderErrorKind, ReconcileOutcome, Result, StoreNamespace, StoreValue,
   identity::id::{Id, IdFamily, IdGenerator, Sealed},
   provider::{Storage, StorageFactory, StoreSnapshot},
   time::WallClock,
@@ -60,6 +60,8 @@ struct PendingCommit {
   transaction: TransactionId,
   digest: Digest,
   journal_proven: bool,
+  // Supplied by the register owner, not inferred from bookkeeping rows.
+  registers: Vec<StoreNamespace>,
 }
 
 impl PendingCommit {
@@ -68,6 +70,13 @@ impl PendingCommit {
       transaction: identity.transaction().clone(),
       digest: identity.operation_digest().clone(),
       journal_proven: true,
+      registers: Vec::new(),
+    }
+  }
+
+  fn invalidate(&self, store: &MetadataStore) {
+    for namespace in &self.registers {
+      store.note_local_write_in(namespace);
     }
   }
 }
@@ -161,11 +170,7 @@ impl Drop for ProviderCall<'_> {
     if !self.active {
       return;
     }
-    if let Ok(mut state) = self.store.state.lock()
-      && let CommitState::Occupied { phase, .. } = &mut *state
-    {
-      *phase = CommitPhase::InDoubt;
-    }
+    let _ = self.store.mark_in_doubt();
     self.store.ready_notify.notify_waiters();
     tracing::warn!(
       transaction = %self.transaction,
@@ -238,6 +243,7 @@ impl MetadataStore {
           transaction,
           digest,
           journal_proven: false,
+          registers: Vec::new(),
         },
         phase: CommitPhase::InDoubt,
       },
@@ -410,14 +416,20 @@ impl MetadataStore {
     }
   }
 
-  pub(crate) async fn commit(&self, transaction: PreparedTransaction) -> Result<CommitOutcome> {
+  /// Invalidate the specified indexes if a write lands or could have landed.
+  /// Invalidation only requests a rescan; it never asserts an installation.
+  pub(crate) async fn commit(&self, prepared: PreparedTransaction) -> Result<CommitOutcome> {
     // Queue for the single slot up to the bound. Only entry is retried,
     // never the commit itself.
-    let transaction = transaction.0;
+    let PreparedTransaction {
+      transaction,
+      registers,
+    } = prepared;
     let pending = PendingCommit {
       transaction: transaction.id().clone(),
       digest: transaction.operation_digest().clone(),
       journal_proven: false,
+      registers,
     };
     let mut settled_warned = false;
     let call = self
@@ -430,6 +442,7 @@ impl MetadataStore {
     match result {
       Ok(CommitOutcome::Committed(receipt)) => {
         self.validate_receipt(&pending, &receipt, ProviderErrorContext::StorageCommit)?;
+        pending.invalidate(self);
         self.finish_ready(call)?;
         Ok(CommitOutcome::Committed(receipt))
       }
@@ -488,31 +501,19 @@ impl MetadataStore {
   /// for the next pass. An indeterminate delete may already be visible,
   /// so rescan its namespaces without reporting a confirmed deletion.
   pub(crate) async fn commit_sweep_deletes(
-    &self, transaction: PreparedTransaction,
+    &self, mut prepared: PreparedTransaction,
   ) -> Result<bool> {
-    let mut namespaces = Vec::new();
-    for operation in transaction.0.operations() {
+    for operation in prepared.transaction.operations() {
       if let crate::StoreOperation::Delete { namespace, .. } = operation
-        && !namespaces.contains(namespace)
+        && !prepared.registers.contains(namespace)
       {
-        namespaces.push(namespace.clone());
+        prepared.registers.push(namespace.clone());
       }
     }
-    let verdict = match self.commit(transaction).await {
-      Ok(CommitOutcome::Conflict | CommitOutcome::Aborted) => return Ok(false),
-      Ok(outcome) => crate::provider::commit_verdict(outcome, "metadata sweep"),
-      Err(error) => Err(error),
-    };
-    if verdict.is_ok()
-      || verdict
-        .as_ref()
-        .is_err_and(|error| error.kind() == ErrorKind::CommitUnknown)
-    {
-      for namespace in namespaces {
-        self.note_local_write_in(&namespace);
-      }
+    match self.commit(prepared).await? {
+      CommitOutcome::Conflict | CommitOutcome::Aborted => Ok(false),
+      outcome => crate::provider::commit_verdict(outcome, "metadata sweep").map(|_| true),
     }
-    verdict.map(|_| true)
   }
 
   pub(crate) async fn reconcile(&self) -> Result<ReconcileOutcome> {
@@ -542,6 +543,9 @@ impl MetadataStore {
     match outcome {
       Ok(ReconcileOutcome::Committed(receipt)) => {
         self.validate_receipt(&pending, &receipt, ProviderErrorContext::StorageReconcile)?;
+        // The scan after cancellation or an unknown outcome could have
+        // preceded a detached provider write. Refresh on confirmation too.
+        pending.invalidate(self);
         self.finish_ready(call)?;
         Ok(ReconcileOutcome::Committed(receipt))
       }
@@ -664,13 +668,20 @@ impl MetadataStore {
     Ok(())
   }
 
-  fn finish_frozen(&self, call: ProviderCall<'_>) -> Result<()> {
+  fn mark_in_doubt(&self) -> Result<()> {
     let mut state = self.lock_state()?;
-    let CommitState::Occupied { phase, .. } = &mut *state else {
+    let CommitState::Occupied { phase, pending } = &mut *state else {
       return Err(Error::internal("metadata storage commit state"));
     };
+    if *phase == CommitPhase::Committing {
+      pending.invalidate(self);
+    }
     *phase = CommitPhase::InDoubt;
-    drop(state);
+    Ok(())
+  }
+
+  fn finish_frozen(&self, call: ProviderCall<'_>) -> Result<()> {
+    self.mark_in_doubt()?;
     call.complete();
     self.ready_notify.notify_waiters();
     Ok(())
@@ -980,13 +991,14 @@ impl MetadataStore {
   ) -> Result<()> {
     let delete_id = delete.id().clone();
     let delete_digest = delete.operation_digest().clone();
-    match self.provider.commit(delete.0).await {
+    match self.provider.commit(delete.transaction).await {
       Ok(CommitOutcome::Committed(receipt)) => {
         self.validate_receipt(
           &PendingCommit {
             transaction: delete_id,
             digest: delete_digest,
             journal_proven: false,
+            registers: Vec::new(),
           },
           &receipt,
           ProviderErrorContext::StorageCommit,

@@ -646,7 +646,7 @@ pub(crate) mod tombstone;
 pub(crate) mod store {
   use std::{collections::HashMap, sync::Arc};
 
-  use super::{NODE_DESCRIPTOR_NAMESPACE, NodeDescriptor, page};
+  use super::{NodeDescriptor, page};
   use crate::{
     CommitOutcome, Endpoint, Error, LabelSet, NodeId, PublicKey, Result, StoreExpectation,
     StoreKey, StoreNamespace, StoreOperation, StoreValue, TransactionId,
@@ -773,7 +773,8 @@ pub(crate) mod store {
   pub(crate) async fn store_descriptor(
     store: &MetadataStore, entropy: &dyn Entropy, descriptor: &NodeDescriptor,
   ) -> Result<()> {
-    let _permit = store.write_permit().await?;
+    use crate::identity::lifecycle::{CommitWithReconcile, commit_with_reconcile};
+    let permit = store.write_permit().await?;
     let namespace = super::descriptor_namespace()?;
     let snapshot = store.snapshot().await?;
     let binding = descriptor_binding(snapshot.as_ref(), descriptor.node()).await?;
@@ -785,15 +786,13 @@ pub(crate) mod store {
       snapshot.revision().clone(),
       vec![put],
     )?;
-    // A discarded commit outcome would silently drop the descriptor: a
-    // Conflict (the register moved under the CAS) or an Aborted commit
-    // (definitively not applied) must surface so the anti-entropy page
-    // applies on a later tick.
-    commit_verdict(store.commit(transaction).await?, "node descriptor revision")?;
-    // The committed descriptor belongs in some peer's diff: the write
-    // epoch turns it into a next-tick push.
-    store.note_local_write_tag(NODE_DESCRIPTOR_NAMESPACE);
-    Ok(())
+    drop(snapshot);
+    // Settle uncertainty once while this writer still owns the member
+    // notification. A matching row alone cannot confirm the publication.
+    match commit_with_reconcile(&permit, store, transaction.indexed(namespace)).await? {
+      CommitWithReconcile::Committed => Ok(()),
+      CommitWithReconcile::Aborted => Err(Error::conflict("node descriptor revision")),
+    }
   }
 
   /// An unrelated key has no comparable revision once the owner is known.
@@ -882,6 +881,10 @@ pub(crate) mod store {
     )
     .with_labels(labels);
     if let Err(error) = store_descriptor(store, entropy, &descriptor).await {
+      // A matching snapshot is not a receipt for an uncertain write.
+      if error.kind() != crate::ErrorKind::Conflict {
+        return Err(error);
+      }
       // A concurrent caller may have installed the same descriptor between
       // the read and the commit (every public operation ensures the local
       // descriptor first). The ensure is idempotent: the conflict is
@@ -902,11 +905,8 @@ pub(crate) mod store {
       }
       // A conflict proves *this* write did not land, even when the winner
       // installed byte-identical content. Only that winner owns the event
-      // and revision bump. For an uncertain outcome retain the exact-record
-      // check before attributing the install to this call.
-      if error.kind() == crate::ErrorKind::Conflict || current != descriptor {
-        return Ok(false);
-      }
+      // and revision bump.
+      return Ok(false);
     }
     Ok(true)
   }
@@ -987,14 +987,9 @@ pub(crate) mod store {
         snapshot.revision().clone(),
         operations,
       )?;
-      let outcome = store.commit(transaction).await?;
+      let outcome = store.commit(transaction.indexed(namespace.clone())).await?;
       match outcome {
-        CommitOutcome::Committed(_) => {
-          // The committed descriptors belong in some peer's diff: the
-          // write epoch turns them into a next-tick push.
-          store.note_local_write_tag(NODE_DESCRIPTOR_NAMESPACE);
-          return Ok((applied, skipped));
-        }
+        CommitOutcome::Committed(_) => return Ok((applied, skipped)),
         // A conflict landed nothing: one re-decide from a fresh snapshot
         // is safe, a second one surfaces to the cadence.
         CommitOutcome::Conflict | CommitOutcome::Aborted if attempt == 0 => {
@@ -1054,18 +1049,17 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-  use std::{
-    collections::VecDeque,
-    sync::{Arc, Mutex},
-  };
+  use std::sync::Arc;
 
   use super::{NodeDescriptor, store, testing};
   use crate::{
-    BoxFuture, CommitOutcome, Endpoint, ErrorKind, NodeId, ReconcileOutcome, StoreCapabilities,
-    StoreRequirements, StoreTransaction,
+    Endpoint, ErrorKind, NodeId,
     api::SystemEntropy,
-    identity::trust::store::adopt_binding,
-    provider::{Storage, StorageFactory, StoreSnapshot},
+    identity::{
+      testing::{CommitFault, FaultingFactory, fresh_reference},
+      trust::store::adopt_binding,
+    },
+    provider::StorageFactory,
   };
 
   fn node(value: u8) -> NodeId {
@@ -1094,67 +1088,6 @@ mod tests {
     Arc::new(crate::storage::contract::ReferenceFactory::new(
       crate::storage::contract::required_capabilities(),
     ))
-  }
-
-  /// Test-only storage wrapper that aborts the first scripted commit:
-  /// the reference factory is otherwise always-committed, so this is the
-  /// only way to drive an `Aborted` outcome into the descriptor store.
-  #[derive(Debug)]
-  struct AbortingOnceFactory {
-    reference: Arc<dyn StorageFactory>,
-  }
-
-  #[derive(Debug)]
-  struct AbortingOnceStorage {
-    reference: Box<dyn Storage>,
-    pending: Mutex<VecDeque<()>>,
-  }
-
-  impl StorageFactory for AbortingOnceFactory {
-    fn open<'a>(
-      &'a self, requirements: StoreRequirements,
-    ) -> BoxFuture<'a, crate::Result<Box<dyn Storage>>> {
-      Box::pin(async move {
-        let reference = self.reference.open(requirements).await?;
-        Ok(Box::new(AbortingOnceStorage {
-          reference,
-          pending: Mutex::new(VecDeque::from([()])),
-        }) as Box<dyn Storage>)
-      })
-    }
-  }
-
-  impl Storage for AbortingOnceStorage {
-    fn capabilities(&self) -> StoreCapabilities {
-      self.reference.capabilities()
-    }
-
-    fn snapshot<'a>(&'a self) -> BoxFuture<'a, crate::Result<Box<dyn StoreSnapshot>>> {
-      self.reference.snapshot()
-    }
-
-    fn commit<'a>(
-      &'a self, transaction: StoreTransaction,
-    ) -> BoxFuture<'a, crate::Result<CommitOutcome>> {
-      let abort = self.pending.lock().unwrap().pop_front().is_some();
-      Box::pin(async move {
-        if abort {
-          Ok(CommitOutcome::Aborted)
-        } else {
-          self.reference.commit(transaction).await
-        }
-      })
-    }
-
-    fn reconcile<'a>(
-      &'a self, transaction: &'a crate::TransactionId, digest: &'a crate::Digest,
-    ) -> BoxFuture<'a, crate::Result<ReconcileOutcome>> {
-      self.reference.reconcile(transaction, digest)
-    }
-
-    fn flush<'a>(&'a self) -> BoxFuture<'a, crate::Result<()>> {
-      self.reference.flush()
-    }
   }
 
   /// The shared page-order contest: per node the strictly greater
@@ -1568,17 +1501,75 @@ mod tests {
     );
   }
 
+  #[tokio::test]
+  async fn an_uncertain_binding_install_invalidates_the_trust_index() {
+    let (reference, _) = fresh_reference();
+    let factory = FaultingFactory::new(&reference, vec![CommitFault::UnknownApplied]);
+    let store = testing::open_store(&factory.as_factory()).await.unwrap();
+    let error = adopt_binding(&store, &SystemEntropy, &node(1), &key(1))
+      .await
+      .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::CommitUnknown);
+    let (namespace, _) = crate::identity::records::identity_binding_key(&node(1)).unwrap();
+    assert_eq!(
+      store.dirty_namespaces_since(0).namespaces,
+      [namespace].into()
+    );
+  }
+
+  #[tokio::test]
+  async fn unknown_descriptor_writes_invalidate_the_directory_without_claiming_publication() {
+    for batch in [false, true] {
+      for fault in [
+        CommitFault::UnknownApplied,
+        CommitFault::ErrorUnknownApplied,
+      ] {
+        let (reference, _) = fresh_reference();
+        let factory = FaultingFactory::new(&reference, vec![]);
+        let store = testing::open_store(&factory.as_factory()).await.unwrap();
+        let row = descriptor(1, 1, vec!["one.example"]);
+        factory.push_commit_fault(fault);
+        if !batch {
+          factory.push_reconcile_fault(crate::ReconcileOutcome::Unknown);
+        }
+        let result = if batch {
+          store::apply_descriptor_batch(&store, &SystemEntropy, std::slice::from_ref(&row))
+            .await
+            .map(|_| ())
+        } else {
+          store::ensure_local_descriptor(
+            &store,
+            &SystemEntropy,
+            &node(1),
+            &key(1),
+            Some(row.endpoints()),
+          )
+          .await
+          .map(|_| ())
+        };
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::CommitUnknown);
+        assert!(store.is_blocked().unwrap());
+        assert_eq!(
+          store::read_descriptor(&store, &node(1)).await.unwrap(),
+          Some(row)
+        );
+        assert_eq!(
+          store.dirty_namespaces_since(0).namespaces,
+          [super::descriptor_namespace().unwrap()].into()
+        );
+        assert_eq!(factory.committed_ops().len(), 1);
+      }
+    }
+  }
+
   /// An aborted commit is definitively not applied: the descriptor store
   /// fails closed (the anti-entropy page then applies on a later tick
   /// through the normal error path).
   #[tokio::test]
   async fn descriptor_store_fails_closed_on_aborted_commit() {
-    let factory: Arc<dyn StorageFactory> = Arc::new(AbortingOnceFactory {
-      reference: factory(),
-    });
-    let store = crate::storage::MetadataStore::open(&factory, std::time::Duration::from_secs(10))
-      .await
-      .unwrap();
+    let (reference, _) = fresh_reference();
+    let factory = FaultingFactory::new(&reference, vec![CommitFault::PureAborted]);
+    let store = testing::open_store(&factory.as_factory()).await.unwrap();
     let error = store::store_descriptor(
       &store,
       &crate::api::SystemEntropy,
@@ -1587,6 +1578,7 @@ mod tests {
     .await
     .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Conflict);
+    assert_eq!(store.register_epoch(), 0);
     // The aborted write never landed.
     assert!(
       store::read_descriptor(&store, &node(1))

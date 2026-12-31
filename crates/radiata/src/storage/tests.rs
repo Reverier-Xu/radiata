@@ -628,6 +628,7 @@ async fn journal_recovery_unfreeze_skips_a_slot_that_moved_on() {
     transaction: transaction_id(1),
     digest: Digest::from_bytes([1; 32]),
     journal_proven: true,
+    registers: Vec::new(),
   };
   {
     let mut state = store.lock_state().unwrap();
@@ -643,6 +644,7 @@ async fn journal_recovery_unfreeze_skips_a_slot_that_moved_on() {
     transaction: transaction_id(2),
     digest: Digest::from_bytes([2; 32]),
     journal_proven: false,
+    registers: Vec::new(),
   };
   {
     let mut state = store.lock_state().unwrap();
@@ -828,6 +830,7 @@ async fn settled_freeze_commit_entry_warns_once_and_surfaces_not_ready() {
     transaction: transaction_id(9),
     digest: Digest::from_bytes([9; 32]),
     journal_proven: false,
+    registers: Vec::new(),
   };
   {
     let mut slot = store.lock_state().unwrap();

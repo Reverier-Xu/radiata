@@ -395,7 +395,15 @@ impl PublishedEndpoints {
     revision: &MemberRevisionSignal,
   ) -> Result<()> {
     let _publishing = self.publishing.lock().await;
-    let endpoints = self.snapshot()?;
+    let endpoints = {
+      let state = self.state()?;
+      // A retry must not consume a pending publication just because an
+      // unresolved commit's bytes have become visible to readers.
+      if !state.ensured {
+        context.require_unblocked()?;
+      }
+      state.candidates.clone()
+    };
     ensure_local_descriptor(
       context,
       entropy,
@@ -833,6 +841,60 @@ mod tests {
     assert!(withdrawn.endpoints().is_empty());
     assert_eq!(withdrawn.revision(), 3);
     assert_eq!(*rx.borrow(), 3);
+  }
+
+  #[tokio::test]
+  async fn publication_waits_for_the_receipt_before_signalling_a_change() {
+    use crate::identity::testing::{
+      CommitFault, FaultingFactory, ScriptedKeys, SequenceEntropy, fresh_reference, open_context,
+    };
+    for unresolved in [false, true] {
+      let (reference, _) = fresh_reference();
+      let faults = FaultingFactory::new(&reference, vec![]);
+      let entropy = Arc::new(SequenceEntropy::default());
+      let context = Arc::new(
+        open_context(&faults.as_factory(), &ScriptedKeys::full(), &entropy)
+          .await
+          .unwrap(),
+      );
+      let entropy: Arc<dyn Entropy> = entropy;
+      let events = Arc::new(EventHub::new());
+      let mut changes = events.subscribe::<crate::MemberChanged>(crate::EventOptions::new());
+      let (tx, rx) = tokio::sync::watch::channel(0_u64);
+      let revision = MemberRevisionSignal::new(tx);
+      let endpoints = super::PublishedEndpoints::default();
+      let before = faults.committed_ops().len();
+      faults.push_commit_fault(CommitFault::UnknownApplied);
+      if unresolved {
+        faults.push_reconcile_fault(crate::ReconcileOutcome::Unknown);
+      }
+      let publish = || endpoints.publish(&context, &entropy, &events, &revision);
+      let outcome = publish().await;
+      if unresolved {
+        assert_eq!(outcome.unwrap_err().kind(), crate::ErrorKind::CommitUnknown);
+        assert!(context.store().is_blocked().unwrap());
+        assert!(endpoints.needs_publication());
+        assert_eq!(
+          publish().await.unwrap_err().kind(),
+          crate::ErrorKind::NotReady
+        );
+        assert!(endpoints.needs_publication());
+        assert_eq!(*rx.borrow(), 0);
+      } else {
+        outcome.unwrap();
+        publish().await.unwrap();
+        assert_eq!(*rx.borrow(), 1);
+        assert!(matches!(
+          changes.try_recv().unwrap(),
+          crate::EventReceive::Item(_)
+        ));
+      }
+      assert_eq!(faults.committed_ops().len(), before + 1);
+      assert!(matches!(
+        changes.try_recv().unwrap(),
+        crate::EventReceive::Empty
+      ));
+    }
   }
 
   /// Join and the first resource write can both observe a missing self

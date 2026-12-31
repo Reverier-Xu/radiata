@@ -208,7 +208,7 @@ async fn storage_contract_prepared_transactions_are_atomic_idempotent_and_perman
     ReconcileOutcome::Aborted
   ));
   assert!(matches!(
-    raw.commit(prepared.0.clone()).await.unwrap(),
+    raw.commit(prepared.transaction.clone()).await.unwrap(),
     CommitOutcome::Conflict
   ));
   assert_eq!(

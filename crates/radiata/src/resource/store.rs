@@ -284,7 +284,7 @@ pub(crate) async fn commit_page_batch<'a>(
       snapshot.revision().clone(),
       operations,
     )?;
-    let outcome = store.commit(transaction).await?;
+    let outcome = store.commit(transaction.indexed(namespace.clone())).await?;
     match outcome {
       crate::CommitOutcome::Committed(_) => {}
       // A conflict landed nothing: one re-decide from a fresh snapshot
@@ -300,16 +300,9 @@ pub(crate) async fn commit_page_batch<'a>(
         crate::provider::commit_verdict(outcome, "resource page")?;
       }
     }
-    note_install(store);
+    store.notify_metadata_change();
     return Ok(installed);
   }
-}
-
-/// A committed put, removal, or nonempty peer page changes both the
-/// register namespace scanned by sync and the feed read by watchers.
-fn note_install(store: &MetadataStore) {
-  store.note_local_write_tag(RESOURCE_RECORD_NAMESPACE);
-  store.notify_metadata_change();
 }
 
 /// The shared conditional-put tail of both register commits: one
@@ -321,7 +314,7 @@ async fn commit_put(
   namespace: StoreNamespace, key: StoreKey, record: &ResourceRecord, conflict: &'static str,
 ) -> Result<ResourceCommitOutcome> {
   let expected = crate::provider::snapshot_expectation(snapshot, &namespace, &key).await?;
-  let mut operations = vec![record_put(namespace, key, expected, record)?];
+  let mut operations = vec![record_put(namespace.clone(), key, expected, record)?];
   // The feed entry and its counter bump join the record put in the same
   // transaction, built from the same snapshot: the record cannot commit
   // without its entry, and the entry cannot commit without the record.
@@ -331,9 +324,9 @@ async fn commit_put(
     snapshot.revision().clone(),
     operations,
   )?;
-  match store.commit(transaction).await? {
+  match store.commit(transaction.indexed(namespace)).await? {
     crate::CommitOutcome::Committed(_) => {
-      note_install(store);
+      store.notify_metadata_change();
       Ok(ResourceCommitOutcome::Installed)
     }
     // A raced writer moved the register between snapshot and commit: the
@@ -450,7 +443,7 @@ mod tests {
     (factory, store)
   }
 
-  /// The register-install epoch advances only on installs: the sync
+  /// With definite outcomes only installs advance the epoch: the sync
   /// driver reads it once per tick and turns an advance into next-tick
   /// pushes, so a losing (superseded) write must leave it alone.
   #[tokio::test]
@@ -626,6 +619,65 @@ mod tests {
     }
     let stored = read_record(&store, &name()).await.unwrap().unwrap();
     assert_eq!(stored.digest(), healed.digest());
+  }
+
+  #[tokio::test]
+  async fn uncertain_register_writes_rescan_before_and_after_authoritative_resolution() {
+    use crate::identity::testing::{CommitFault, FaultingFactory, fresh_reference};
+
+    for fault in [
+      CommitFault::UnknownApplied,
+      CommitFault::ErrorUnknownApplied,
+      CommitFault::HangApplied,
+    ] {
+      let (reference, _) = fresh_reference();
+      let factory = FaultingFactory::new(&reference, vec![]);
+      let store = MetadataStore::open(&factory.as_factory(), Duration::from_secs(10))
+        .await
+        .unwrap();
+      let live = put(2_000, "file:///live");
+      factory.push_commit_fault(fault);
+      match fault {
+        CommitFault::HangApplied => {
+          let mut attempt =
+            std::pin::pin!(commit_expected_record(&store, &SystemEntropy, &live, None));
+          assert!(futures_util::poll!(&mut attempt).is_pending());
+        }
+        CommitFault::UnknownApplied => assert!(matches!(
+          commit_expected_record(&store, &SystemEntropy, &live, None)
+            .await
+            .unwrap(),
+          ResourceCommitOutcome::Indeterminate
+        )),
+        _ => assert_eq!(
+          super::commit_page_batch(
+            &store,
+            &SystemEntropy,
+            std::iter::once(&live),
+            Duration::MAX
+          )
+          .await
+          .unwrap_err()
+          .kind(),
+          crate::ErrorKind::CommitUnknown
+        ),
+      }
+      assert!(store.is_blocked().unwrap());
+      let early = store.dirty_namespaces_since(0);
+      assert_eq!(early.namespaces, [super::namespace().unwrap()].into());
+      // An early rescan might precede the provider's final write, notably
+      // when a detached commit keeps running after its caller is dropped.
+      assert!(matches!(
+        store.reconcile().await.unwrap(),
+        crate::ReconcileOutcome::Committed(_)
+      ));
+      assert_eq!(
+        store.dirty_namespaces_since(early.epoch).namespaces,
+        early.namespaces
+      );
+      assert_eq!(read_record(&store, &name()).await.unwrap(), Some(live));
+      assert_eq!(factory.committed_ops().len(), 1);
+    }
   }
 
   /// A batched page commit never retries an indeterminate outcome: the

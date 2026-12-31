@@ -316,11 +316,10 @@ pub(crate) mod store {
     // definitively did not land, and Unknown leaves durability
     // indeterminate; the reconcile trust lane treats a surfaced conflict
     // as skippable and everything else as evidence failure.
-    crate::provider::commit_verdict(store.commit(transaction).await?, "trust binding adoption")?;
-    // The adopted binding changes what every plane sends (descriptors
-    // of the bound node become healable, the grant set grew): the write
-    // epoch arms the walks for a next-tick push.
-    store.note_local_write_tag(crate::identity::records::IDENTITY_BINDING_NAMESPACE);
+    crate::provider::commit_verdict(
+      store.commit(transaction.indexed(namespace)).await?,
+      "trust binding adoption",
+    )?;
     Ok(())
   }
 }

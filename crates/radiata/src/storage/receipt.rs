@@ -190,20 +190,30 @@ const WALL_TIME_WIDTH: usize = 13;
 const NANOS_PER_SECOND: u32 = 1_000_000_000;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct PreparedTransaction(pub(super) StoreTransaction);
+pub(crate) struct PreparedTransaction {
+  pub(super) transaction: StoreTransaction,
+  pub(super) registers: Vec<StoreNamespace>,
+}
 
 impl PreparedTransaction {
+  /// Attach volatile index invalidation to this exact submission, not to
+  /// the provider's durable operations or receipt digest.
+  pub(crate) fn indexed(mut self, namespace: StoreNamespace) -> Self {
+    self.registers.push(namespace);
+    self
+  }
+
   pub(super) fn id(&self) -> &TransactionId {
-    self.0.id()
+    self.transaction.id()
   }
 
   pub(super) fn operation_digest(&self) -> &Digest {
-    self.0.operation_digest()
+    self.transaction.operation_digest()
   }
 
   #[cfg(test)]
   pub(super) fn operations(&self) -> &[StoreOperation] {
-    self.0.operations()
+    self.transaction.operations()
   }
 }
 
@@ -1066,7 +1076,10 @@ pub(super) fn prepare_internal_transaction(
     expected: StoreExpectation::Absent,
     value: marker_value(ACTIVE_MARKER_VALUE),
   });
-  StoreTransaction::new(id, base_revision, operations).map(PreparedTransaction)
+  Ok(PreparedTransaction {
+    transaction: StoreTransaction::new(id, base_revision, operations)?,
+    registers: Vec::new(),
+  })
 }
 
 /// Maps one direct reference commit onto its classified outcome.
