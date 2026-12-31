@@ -17,12 +17,13 @@ use crate::{
   audit::{DialInitiator, dial_settled, dial_started},
   extension_registry::ExtensionRegistry,
   identity::{
-    cleanup::{encode_checkpoint, issue_checkpoint},
+    cleanup::{encode_checkpoint, issue_checked_checkpoint},
     credential::MergeCredential,
     leave::{
       encode_leave, journal_leave, persist_leave_record_under, run_leave, sign_removal_record,
     },
     merge::encode_join,
+    trust::store::trusted_bindings_in,
   },
   membership::{
     apply_metadata_patch, descriptor_namespace, encode_member, member_view,
@@ -196,31 +197,25 @@ pub(crate) async fn issue_cleanup_checkpoint(tasks: &TaskClient) -> Result<Task<
 async fn reconcile_issue_cleanup_checkpoint(deps: Arc<OperationDeps>) -> Result<EffectOutcome> {
   let planes = deps.planes();
   planes.context.require_unblocked()?;
-  require_members_connected(planes).await?;
-  let watermark = issue_checkpoint(&planes.context, planes.entropy.as_ref()).await?;
+  let snapshot = planes.context.store().snapshot().await?;
+  require_members_connected(planes, snapshot.as_ref()).await?;
+  let watermark =
+    issue_checked_checkpoint(&planes.context, planes.entropy.as_ref(), snapshot).await?;
   Ok(EffectOutcome::new(encode_checkpoint(watermark)?))
 }
 
 /// Every active member other than self must have a live authenticated
 /// session. An unreachable member could miss leave records collected under
 /// the new epoch. Departed members never block collection.
-async fn require_members_connected(planes: &EffectPlanes) -> Result<()> {
-  // Snapshot the live-session peers under the lock, then release it
-  // before any await so the effect future stays `Send`.
-  let live: BTreeSet<NodeId> = planes
-    .sessions
-    .lock()
-    .map_err(|_| Error::poisoned("session table"))?
-    .iter()
-    .filter(|(_, entry)| entry.alive())
-    .map(|(peer, _)| peer.clone())
-    .collect();
-  let store = planes.context.store();
-  let snapshot = store.snapshot().await?;
-  let departed = departed_exclusions(&planes.exclusion_cache, snapshot.as_ref()).await?;
+async fn require_members_connected(
+  planes: &EffectPlanes, snapshot: &dyn crate::provider::StoreSnapshot,
+) -> Result<()> {
+  // Joining commits a binding before publishing a descriptor. Replication
+  // may deliver the two in either order. Check both on one revision.
+  let departed = departed_exclusions(&planes.exclusion_cache, snapshot).await?;
+  let mut known: BTreeSet<_> = trusted_bindings_in(snapshot).await?.into_keys().collect();
   let namespace = descriptor_namespace()?;
   let mut scan = snapshot.scan_from(&namespace, &[], None).await?;
-  let mut unreachable = 0_usize;
   while let Some(entry) = scan.next().await? {
     let descriptor = match decode_stored_row(entry.value().as_bytes()) {
       Ok(descriptor) => descriptor,
@@ -233,14 +228,15 @@ async fn require_members_connected(planes: &EffectPlanes) -> Result<()> {
         continue;
       }
     };
-    let node = descriptor.node();
-    if node == planes.context.identity().node() || departed.contains(node) {
-      continue;
-    }
-    if !live.contains(node) {
-      unreachable += 1;
-    }
+    known.insert(descriptor.node().clone());
   }
+  known.remove(planes.context.identity().node());
+  // A retained binding for a departed member is verification evidence
+  // only. A live session is a point-in-time observation, not a GC ack.
+  for peer in crate::sync_common::alive_peers(&planes.sessions)? {
+    known.remove(&peer);
+  }
+  let unreachable = known.difference(&departed).count();
   if unreachable > 0 {
     tracing::debug!(
       unreachable,
@@ -573,6 +569,91 @@ mod checkpoint_tests {
     },
     storage::{RowEnvelope, RowVersion},
   };
+
+  #[tokio::test]
+  async fn checkpoint_includes_a_joined_member_before_its_first_descriptor() {
+    use crate::{
+      identity::{
+        credential::GenerationId,
+        lifecycle::ensure_self_binding,
+        merge::{MergeId, MergeProposal, commit_merge},
+        trust::store::{retained_key, trusted_binding},
+      },
+      runtime::supervisor::test_support::insert_live_session,
+      session::stream::DialClass,
+    };
+    let (factory, config) = reference_and_config();
+    let fixture = runtime_fixture_over(factory, config, |_| {}).await;
+    let deps = fixture.dependencies.operations.unwrap();
+    let planes = deps.planes();
+    let context = &planes.context;
+    let store = context.store();
+    let entropy = planes.entropy.as_ref();
+    ensure_self_binding(context, entropy).await.unwrap();
+    let checked = store.snapshot().await.unwrap();
+    super::require_members_connected(planes, checked.as_ref())
+      .await
+      .unwrap();
+    let peer = member_id(42);
+    let proposal = MergeProposal::new(
+      peer.clone(),
+      member_key(42),
+      GenerationId::generate(entropy).unwrap(),
+      MergeId::generate(entropy).unwrap(),
+    );
+    commit_merge(context, context.keys(), entropy, &proposal)
+      .await
+      .unwrap();
+    assert_eq!(trusted_binding(store, &peer).await.unwrap(), member_key(42));
+    assert!(
+      crate::membership::store::read_descriptor(store, &peer)
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert!(!planes.sessions.lock().unwrap().contains_key(&peer));
+    assert_eq!(
+      super::issue_checked_checkpoint(context, entropy, checked)
+        .await
+        .unwrap_err()
+        .kind(),
+      ErrorKind::Conflict
+    );
+    let issue = || super::reconcile_issue_cleanup_checkpoint(Arc::clone(&deps));
+    let result = issue().await;
+    assert_eq!(latest_checkpoint_millis(store).await.unwrap(), None);
+    assert!(matches!(result, Err(error) if error.kind() == ErrorKind::NotReady));
+
+    insert_live_session(&planes.sessions, peer.clone(), entropy, DialClass::Caller);
+    super::require_members_connected(planes, store.snapshot().await.unwrap().as_ref())
+      .await
+      .unwrap();
+    use crate::identity::cleanup::{CleanupCheckpoint, persist_checkpoint};
+    let watermark = persist_checkpoint(store, entropy, &CleanupCheckpoint::new(1, peer.clone()))
+      .await
+      .unwrap();
+    planes.sessions.lock().unwrap().clear();
+    assert!(matches!(issue().await, Err(error) if error.kind() == ErrorKind::NotReady));
+    assert_eq!(
+      latest_checkpoint_millis(store).await.unwrap(),
+      Some(watermark)
+    );
+    // A retained key is no longer an active member once Leave is installed.
+    super::reconcile_remove(Arc::clone(&deps), peer.clone())
+      .await
+      .unwrap();
+    assert_eq!(
+      retained_key(store.snapshot().await.unwrap().as_ref(), &peer)
+        .await
+        .unwrap(),
+      member_key(42)
+    );
+    assert_eq!(
+      trusted_binding(store, &peer).await.unwrap_err().kind(),
+      ErrorKind::NotTrusted
+    );
+    issue().await.unwrap();
+  }
 
   #[tokio::test]
   async fn offline_member_with_v1_descriptor_blocks_checkpoint_without_writing_an_epoch() {

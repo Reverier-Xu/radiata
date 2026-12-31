@@ -89,24 +89,38 @@ fn checkpoint_namespace() -> Result<StoreNamespace> {
   families::namespace(CHECKPOINT_NAMESPACE)
 }
 
-/// Issues a checkpoint at the current wall clock, returning the stored
-/// watermark if it is higher. Completion requires only the local commit.
+#[cfg(test)]
 pub(crate) async fn issue_checkpoint(
   context: &LocalIdentityContext, entropy: &dyn Entropy,
 ) -> Result<i64> {
+  issue_checked_checkpoint(context, entropy, context.store().snapshot().await?).await
+}
+
+/// Bind issuance to the revision checked by the runtime. A concurrent
+/// join must conflict, not advance a watermark over an unchecked member.
+pub(crate) async fn issue_checked_checkpoint(
+  context: &LocalIdentityContext, entropy: &dyn Entropy, checked: Box<dyn StoreSnapshot>,
+) -> Result<i64> {
   let checkpoint = CleanupCheckpoint::new(now_millis(), context.identity().node().clone());
-  persist_checkpoint(context.store(), entropy, &checkpoint).await
+  let permit = context.store().write_permit().await?;
+  persist_under(&permit, context.store(), entropy, &checkpoint, checked).await
 }
 
 /// Local and received checkpoints advance the same max-wins watermark.
 pub(crate) async fn persist_checkpoint(
   store: &MetadataStore, entropy: &dyn Entropy, checkpoint: &CleanupCheckpoint,
 ) -> Result<i64> {
-  let _permit = store.write_permit().await?;
+  let permit = store.write_permit().await?;
+  persist_under(&permit, store, entropy, checkpoint, store.snapshot().await?).await
+}
+
+async fn persist_under(
+  _permit: &crate::storage::WriterPermit<'_>, store: &MetadataStore, entropy: &dyn Entropy,
+  checkpoint: &CleanupCheckpoint, snapshot: Box<dyn StoreSnapshot>,
+) -> Result<i64> {
   let requested = checkpoint.watermark_millis;
   let namespace = checkpoint_namespace()?;
   let key = checkpoint_key();
-  let snapshot = store.snapshot().await?;
   let existing = snapshot.get(&namespace, &key).await?;
   if let Some(value) = &existing {
     let stored = CleanupCheckpoint::decode(&RowEnvelope::open(value.as_bytes())?)?;

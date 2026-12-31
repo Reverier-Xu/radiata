@@ -374,7 +374,8 @@ impl NodeHandle {
   /// all completed departures, including those signed by a departing member.
   /// As a connectivity check, the issue is refused with
   /// [`crate::ErrorKind::NotReady`] while any other known active member
-  /// lacks a live authenticated session. [`Task::wait`] returns the
+  /// lacks a live authenticated session, including a newly admitted
+  /// member whose descriptor has not arrived. [`Task::wait`] returns the
   /// persisted watermark, not confirmation of collection.
   ///
   /// Each peer automatically collects leave records stamped at or below
