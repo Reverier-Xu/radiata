@@ -12,14 +12,12 @@
 //! key, so upper-layer objects and caller data are untouched.
 
 use std::{
-  cmp::Ordering,
   collections::BinaryHeap,
-  sync::Arc,
   time::{Duration, SystemTime},
 };
 
 use crate::{
-  Digest, Result, StoreKey, StoreOperation, TransactionId,
+  Result, StoreOperation, TransactionId,
   storage::{MetadataStore, deterministic_transaction_value, receipt::RETENTION_SWEEP_BOUND},
   time::WallClock,
 };
@@ -74,68 +72,60 @@ pub(crate) fn reclaimed(
   !key_present && record.removed() && removal_retention_elapsed(record, now, retention)
 }
 
-/// One fresh removal seen during the scan, ordered by timestamp so a
-/// heap bounded by the cap can track the oldest candidates without
-/// materializing the removal population.
-struct RemovalCandidate {
-  stamped: SystemTime,
-  key: StoreKey,
-  digest: Digest,
-}
-
-impl PartialEq for RemovalCandidate {
-  fn eq(&self, other: &Self) -> bool {
-    self.stamped == other.stamped
-  }
-}
-impl Eq for RemovalCandidate {}
-impl PartialOrd for RemovalCandidate {
-  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-    Some(self.cmp(other))
-  }
-}
-impl Ord for RemovalCandidate {
-  // Max-heap by timestamp: popping evicts the *newest* candidate, so a
-  // heap bounded at `cap` always retains the `cap` oldest fresh removals.
-  fn cmp(&self, other: &Self) -> Ordering {
-    self.stamped.cmp(&other.stamped)
-  }
-}
-
-/// Runs one bounded retention pass over the resource namespace:
-/// `removed()` records expire at their retention deadline and the removal
-/// population stays within the cap, oldest-first. Every removal leaves by
-/// one conditional delete against the exact stored digest; a record whose
-/// expectation does not match is left untouched (a conflicting stale
-/// expectation is never mutated away).
+/// Delete at most one batch of expired removals and excess fresh removals,
+/// oldest first. A zero cap disables population eviction, not expiration.
+/// Returns the number of confirmed deletions.
 ///
-/// The pass is bounded by construction: the scan streams records and a
-/// max-heap bounded by `cap` tracks the oldest fresh removals so the cap
-/// applies during the scan. The expired removals and the cap overflow
-/// leave together in one
-/// conditional multi-delete transaction built on the scan's revision, so
-/// a single pass lands every due deletion; any conflict leaves the whole
-/// batch untouched for the next bounded pass. The cap itself applies only
-/// when `cap > 0`: with `cap == 0` the candidate heap stays empty and the
-/// population bound never evicts.
-///
-/// Live records are never evicted. Returns the number of confirmed deletions.
+/// Keys are not time ordered, so the count and global oldest candidates
+/// require a full snapshot scan. The usual no-work pass takes no writer
+/// permit. If writes overtook a nonempty batch, reselect once under the
+/// permit so continuous local writes cannot starve reclamation.
 pub(crate) async fn sweep_removed(
   store: &MetadataStore, clock: &dyn WallClock, retention: Duration, cap: usize,
 ) -> Result<usize> {
-  let _permit = store.write_permit().await?;
-  let namespace = super::store::namespace()?;
   let now = clock.now();
   let snapshot = store.snapshot().await?;
+  let mut deletes = removal_batch(snapshot.as_ref(), now, retention, cap).await?;
+  if deletes.is_empty() {
+    return Ok(0);
+  }
+  let scanned = snapshot.revision().clone();
+  drop(snapshot);
+  let _permit = store.write_permit().await?;
+  let snapshot = store.snapshot().await?;
+  if snapshot.revision() != &scanned {
+    drop(deletes);
+    deletes = removal_batch(snapshot.as_ref(), now, retention, cap).await?;
+    if deletes.is_empty() {
+      return Ok(0);
+    }
+  }
+  // One revision, one conditional transaction. Never retry an unknown commit.
+  let transaction = TransactionId::from_value(deterministic_transaction_value(
+    REMOVAL_SWEEP_DOMAIN,
+    &[snapshot.revision().as_bytes()],
+  )?)?;
+  let removed = deletes.len();
+  let transaction = store.prepare_transaction(transaction, snapshot.revision().clone(), deletes)?;
+  drop(snapshot);
+  Ok(if store.commit_sweep_deletes(transaction).await? {
+    removed
+  } else {
+    0
+  })
+}
+
+async fn removal_batch(
+  snapshot: &dyn crate::provider::StoreSnapshot, now: SystemTime, retention: Duration, cap: usize,
+) -> Result<Vec<StoreOperation>> {
+  let namespace = super::store::namespace()?;
   let mut scan = snapshot.scan(&namespace, &[]).await?;
-  // The due deletes collect during the scan and leave in one batch; the
-  // batch is capped at the receipt sweep's bound so one host call stays
-  // latency-bounded, and the next pass drains the rest (deleted records
-  // drop out of the scan, so the passes make progress).
-  let mut due: Vec<StoreOperation> = Vec::new();
-  let mut fresh_total = 0_usize;
-  let mut oldest: BinaryHeap<RemovalCandidate> = BinaryHeap::new();
+  let mut expired = 0_usize;
+  let mut fresh = 0_usize;
+  let mut oldest = BinaryHeap::new();
   while let Some(entry) = scan.next().await? {
+    // A provider's scan may always be ready, even for a large namespace.
+    tokio::task::consume_budget().await;
     let record = match super::store::decode_stored_row(entry.value().as_bytes()) {
       Ok(record) => record,
       // A stored row that does not decode must not fail the sweep:
@@ -156,79 +146,46 @@ pub(crate) async fn sweep_removed(
       // Live metadata is never evicted by retention.
       continue;
     }
-    let key = StoreKey::new(Arc::from(entry.key().as_bytes().to_vec()));
-    let digest = entry.value().digest().clone();
-    let expired = removal_retention_elapsed(&record, now, retention);
-    if expired {
-      // The per-pass delete batch is bounded (the receipt sweep's twin
-      // bound); the overflow stays due for the next pass.
-      if due.len() < RETENTION_SWEEP_BOUND {
-        due.push(StoreOperation::Delete {
-          namespace: namespace.clone(),
-          key,
-          expected: digest,
-        });
-      }
+    if removal_retention_elapsed(&record, now, retention) {
+      expired = expired.saturating_add(1);
+    } else if cap == 0 {
       continue;
+    } else {
+      fresh = fresh.saturating_add(1);
     }
-    fresh_total = fresh_total.saturating_add(1);
-    oldest.push(RemovalCandidate {
-      stamped: record.timestamp(),
-      key,
-      digest,
-    });
-    if oldest.len() > cap {
-      // Pop the newest candidate: the heap always holds the `cap` oldest.
-      oldest.pop();
-    }
-  }
-  drop(scan);
-
-  // Enforce the cap oldest-first: the overflow is the oldest
-  // `fresh_total - cap` fresh removals, capped at one heap per pass.
-  let overflow = fresh_total
-    .saturating_sub(cap)
-    .min(oldest.len())
-    .min(RETENTION_SWEEP_BOUND.saturating_sub(due.len()));
-  if overflow > 0 {
-    let mut candidates = oldest.into_vec();
-    candidates.sort_by_key(|candidate| candidate.stamped);
-    due.extend(
-      candidates
-        .into_iter()
-        .take(overflow)
-        .map(|candidate| StoreOperation::Delete {
-          namespace: namespace.clone(),
-          key: candidate.key,
-          expected: candidate.digest,
-        }),
+    // With one clock reading and window, all expired records precede all
+    // fresh ones. One max-heap suffices; the key breaks timestamp ties.
+    let candidate = (
+      record.timestamp(),
+      entry.key().clone(),
+      entry.value().digest().clone(),
     );
+    if oldest.len() < RETENTION_SWEEP_BOUND {
+      oldest.push(candidate);
+    } else if let Some(mut newest) = oldest.peek_mut()
+      && candidate < *newest
+    {
+      *newest = candidate;
+    }
   }
-  if due.is_empty() {
-    return Ok(0);
+  let due = expired.saturating_add(fresh.saturating_sub(cap));
+  if due == 0 {
+    return Ok(Vec::new());
   }
-
-  // One conditional multi-delete transaction on the scan's revision: the
-  // whole pass is old-or-new at every crash boundary, and every delete
-  // carries the exact digest it was scanned with. Landing the deletes in
-  // one commit keeps the pass from stranding its second-and-later
-  // deletions behind a revision the pass itself advanced. The
-  // transaction id is derived deterministically from that revision (the
-  // receipt sweep's derivation contract): a retried pass on the same
-  // revision replays the same id as an idempotent no-op, and no other
-  // transaction can collide with it.
-  let transaction = TransactionId::from_value(deterministic_transaction_value(
-    REMOVAL_SWEEP_DOMAIN,
-    &[snapshot.revision().as_bytes()],
-  )?)?;
-  let removed = due.len();
-  let transaction = store.prepare_transaction(transaction, snapshot.revision().clone(), due)?;
-  Ok(if store.commit_sweep_deletes(transaction).await? {
-    removed
-  } else {
-    0
-  })
+  Ok(
+    oldest
+      .into_sorted_vec()
+      .into_iter()
+      .take(due)
+      .map(|(_, key, expected)| StoreOperation::Delete {
+        namespace: namespace.clone(),
+        key,
+        expected,
+      })
+      .collect(),
+  )
 }
+
 #[cfg(test)]
 mod tests {
   use std::{
@@ -391,9 +348,7 @@ mod tests {
     );
   }
 
-  /// One pass lands every expired removal, not only the first: two aged
-  /// removal records leave together in the same sweep through the single
-  /// conditional multi-delete transaction.
+  /// Two aged removals that fit in one batch leave in one transaction.
   #[tokio::test]
   async fn one_pass_expires_multiple_aged_removals() {
     let (_factory, store, clock) = open_store().await;
@@ -420,6 +375,152 @@ mod tests {
         .unwrap()
         .is_none()
     );
+  }
+
+  #[tokio::test]
+  async fn small_cap_does_not_throttle_sustained_removal_sweeps() {
+    let (_factory, store, clock) = open_store().await;
+    let mut backlog = Vec::new();
+    for round in 0..5 {
+      // Four fresh removals per pass exceed the cap but fit in one batch.
+      for seed in round * 4..round * 4 + 4 {
+        install(
+          &store,
+          &record(&name(seed), 9_999_000 + i64::from(seed), true, "u://gone"),
+        )
+        .await;
+      }
+      sweep_removed(&store, clock.as_ref(), Duration::from_secs(1_000), 2)
+        .await
+        .unwrap();
+      let mut remaining = Vec::new();
+      for seed in 0..round * 4 + 4 {
+        if crate::resource::store::read_record(&store, &name(seed))
+          .await
+          .unwrap()
+          .is_some()
+        {
+          remaining.push(seed);
+        }
+      }
+      assert!(remaining.ends_with(&[round * 4 + 2, round * 4 + 3]));
+      backlog.push(remaining.len() - 2);
+    }
+    assert_eq!(backlog, [0; 5]);
+  }
+
+  #[tokio::test]
+  async fn expired_removals_leave_oldest_first_within_one_batch_budget() {
+    use super::RETENTION_SWEEP_BOUND;
+
+    let (_factory, store, clock) = open_store().await;
+    // The newest expired removal scans first. It must wait for the next pass.
+    let rows: Vec<_> = (0..=RETENTION_SWEEP_BOUND)
+      .map(|index| {
+        let key =
+          ResourceName::parse(&format!("radiata.woooo.tech/resources/expired-{index}")).unwrap();
+        record(&key, 9_000_000 - index as i64, true, "u://expired")
+      })
+      .collect();
+    for page in rows.chunks(crate::paging::PAGE_MAX_ITEMS) {
+      crate::resource::store::commit_page_batch(&store, &SystemEntropy, page.iter(), Duration::MAX)
+        .await
+        .unwrap();
+    }
+    for seed in 1..=2 {
+      install(
+        &store,
+        &record(&name(seed), 9_999_000 + i64::from(seed), true, "u://fresh"),
+      )
+      .await;
+    }
+    let sweep = || sweep_removed(&store, clock.as_ref(), Duration::from_secs(1_000), 1);
+    assert_eq!(sweep().await.unwrap(), RETENTION_SWEEP_BOUND);
+    assert!(
+      crate::resource::store::read_record(&store, rows[0].name())
+        .await
+        .unwrap()
+        .is_some()
+    );
+    assert_eq!(sweep().await.unwrap(), 2);
+    assert!(
+      crate::resource::store::read_record(&store, &name(2))
+        .await
+        .unwrap()
+        .is_some()
+    );
+  }
+
+  #[tokio::test]
+  async fn uncapped_fresh_removals_need_no_write_permit() {
+    let (_factory, store, clock) = open_store().await;
+    install(&store, &record(&name(1), 9_999_000, true, "u://gone")).await;
+    let _permit = store.write_permit().await.unwrap();
+    let sweep = sweep_removed(&store, clock.as_ref(), Duration::from_secs(1_000), 0);
+    assert!(matches!(
+      futures_util::poll!(std::pin::pin!(sweep)),
+      std::task::Poll::Ready(Ok(0))
+    ));
+    assert!(
+      crate::resource::store::read_record(&store, &name(1))
+        .await
+        .unwrap()
+        .is_some()
+    );
+  }
+
+  #[tokio::test]
+  async fn concurrent_winner_replaces_the_stale_batch_without_starving_the_sweep() {
+    let (_factory, store, clock) = open_store().await;
+    for seed in 1..=2 {
+      install(&store, &record(&name(seed), 1_000, true, "u://gone")).await;
+    }
+    // Queue a writer first so it commits between the sweep's scan and commit.
+    let permit = store.write_permit().await.unwrap();
+    let live = record(&name(1), 2_000, false, "u://live");
+    let mut writer = std::pin::pin!(install(&store, &live));
+    assert!(futures_util::poll!(&mut writer).is_pending());
+    let mut sweep = std::pin::pin!(sweep_removed(&store, clock.as_ref(), Duration::ZERO, 0));
+    assert!(futures_util::poll!(&mut sweep).is_pending());
+    drop(permit);
+    writer.await;
+    assert_eq!(sweep.await.unwrap(), 1);
+    assert_eq!(
+      crate::resource::store::read_record(&store, &name(1))
+        .await
+        .unwrap()
+        .as_ref(),
+      Some(&live)
+    );
+    assert!(
+      crate::resource::store::read_record(&store, &name(2))
+        .await
+        .unwrap()
+        .is_none()
+    );
+  }
+
+  #[tokio::test]
+  async fn an_intervening_write_on_every_pass_still_allows_retention_to_progress() {
+    let (_factory, store, clock) = open_store().await;
+    for seed in 1..=8 {
+      install(&store, &record(&name(seed), 1_000, true, "u://gone")).await;
+      let permit = store.write_permit().await.unwrap();
+      let live = record(&name(42), 2_000 + i64::from(seed), false, "u://live");
+      let mut writer = std::pin::pin!(install(&store, &live));
+      assert!(futures_util::poll!(&mut writer).is_pending());
+      let mut pass = std::pin::pin!(sweep_removed(&store, clock.as_ref(), Duration::ZERO, 0));
+      assert!(futures_util::poll!(&mut pass).is_pending());
+      drop(permit);
+      writer.await;
+      assert_eq!(pass.await.unwrap(), 1);
+      assert!(
+        crate::resource::store::read_record(&store, &name(seed))
+          .await
+          .unwrap()
+          .is_none()
+      );
+    }
   }
 
   /// Removal evidence stays convergence-eligible until

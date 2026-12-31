@@ -3065,13 +3065,13 @@ mod tests {
     let head = read_head(store.snapshot().await.unwrap().as_ref())
       .await
       .unwrap();
-    // At cap one, each bounded sweep evicts one oldest candidate.
-    for _ in 0..2 {
+    // Both excess removals fit in one batch; the next pass keeps the newest.
+    for expected in [2, 0] {
       assert_eq!(
         sweep_removed(store, &HostWallClock, RESOURCE_REMOVAL_RETENTION, 1)
           .await
           .unwrap(),
-        1
+        expected
       );
     }
     plane.tick(&runtime).await.unwrap();
