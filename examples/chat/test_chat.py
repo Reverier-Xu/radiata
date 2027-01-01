@@ -38,7 +38,9 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -216,10 +218,9 @@ def phase_dm_and_receipts(report: dict) -> None:
 
     # The user views the messages: the list IS the read event, so the
     # receipt flows now.
-    view = http("GET", 2, "/messages?unread=true")
-    assert any(m["msg_id"] == msg_id for m in view["messages"]), \
-        "u2 must hold the delivered dm"
-    assert view["receipts_sent"] == 1, f"viewing must emit exactly one receipt: {view}"
+    message, receipts = view_message(2, msg_id)
+    assert message["body"] == "hello u2" and message["from_user"] == "u1"
+    assert receipts == 1, "viewing must emit exactly one receipt"
     wait_outbox_state(1, msg_id, "read")
     dm_seconds = time.monotonic() - dm_started
     assert dm_seconds <= SLO_DEADLINE_SECONDS, \
@@ -260,15 +261,15 @@ def phase_dm_offline(report: dict) -> None:
     # operator join is needed.
     wait(lambda: sessions_via_status(4) >= 1 and len(roster(4)) == N,
          "c4 rejoined through the recovery plane without operator action", deadline_s=120)
+    flush_started = time.monotonic()
     flushed = http("POST", 1, "/flush")
     assert flushed["delivered"] >= 1, f"the flush must deliver the queued dm: {flushed}"
-    flush_started = time.monotonic()
     wait_outbox_state(1, msg_id, "sent")
 
     # The recipient views and the receipt crosses the restart boundary.
-    view = http("GET", 4, "/messages?unread=true")
-    assert any(m["msg_id"] == msg_id for m in view["messages"]), "u4 must hold the queued dm"
-    assert view["receipts_sent"] == 1
+    message, receipts = view_message(4, msg_id)
+    assert message["body"] == "while you were away" and message["from_user"] == "u1"
+    assert receipts == 1
     wait_outbox_state(1, msg_id, "read")
     offline_seconds = time.monotonic() - flush_started
     assert offline_seconds <= SLO_DEADLINE_SECONDS, \
@@ -280,59 +281,77 @@ def phase_dm_offline(report: dict) -> None:
     print("[offline] queue -> flush -> deliver -> user-driven receipt all verified")
 
 
-def phase_hub_death_recovery(report: dict) -> None:
-    recovery_started = time.monotonic()
-    """The owner-contract scenario: a leaf connected to exactly one
-    cluster node loses it. Messages in BOTH directions queue as pending,
-    the isolated leaf's recovery plane retries every member in its table,
-    it reconnects through a DIFFERENT node, and the pending traffic
-    enters and leaves normally - with receipts - after recovery."""
+def prepare_hub_links(cleanup: ExitStack, restore: ExitStack) -> None:
+    """Before joining, give each tested leaf a private bridge to c1 only.
+
+    Published HTTP ports remain usable. Restoring the shared network later
+    enables real WSS dials; it neither joins nor connects a Radiata node.
+    """
+    for leaf in (2, 3):
+        bridge = f"{NETWORK}-leaf{leaf}-{uuid.uuid4().hex[:10]}"
+        podman("network", "create", bridge)
+        cleanup.callback(podman, "network", "rm", bridge)
+        for node in (1, leaf):
+            name = f"{NAME_PREFIX}c{node}"
+            podman("network", "connect", "--alias", name, bridge, name)
+            # Detach the leaf from the private link *before* restarting
+            # the hub. Otherwise a recovered WSS session can use this link
+            # and be silently severed by cleanup after the mesh settles.
+            stack = cleanup if node == 1 else restore
+            stack.callback(podman, "network", "disconnect", bridge, name)
+        name = f"{NAME_PREFIX}c{leaf}"
+        podman("network", "disconnect", NETWORK, name)
+        restore.callback(podman, "network", "connect", NETWORK, name)
+
+
+def phase_hub_death_recovery(report: dict, restore: ExitStack) -> None:
+    """Lose the only path, queue in both directions, then restore the medium."""
+    ids = {i: node_id_of(i) for i in range(1, N + 1)}
+    hub = http("GET", 1, "/mesh-sessions")["links"]
+    before = {}
+    for leaf in (2, 3):
+        links = http("GET", leaf, "/mesh-sessions")["links"]
+        assert set(links) == {ids[1]} and ids[leaf] in hub, (leaf, links, hub)
+        before[leaf] = links[ids[1]]["id"]
     print("=== C4b hub loss: a leaf reconnects through another member ===")
     # Cross-leaf traffic rides the hub's transparent relay (no direct
     # session between u2 and u3 exists in the star).
     pre = http("POST", 2, "/dm", {"to": "u3", "body": "relayed through the hub"})
     assert pre["state"] == "sent", f"the hub must relay leaf-to-leaf traffic: {pre}"
-    view3 = http("GET", 3, "/messages?unread=true")
-    assert any(m["msg_id"] == pre["msg_id"] for m in view3["messages"])
-    assert view3["receipts_sent"] >= 1, "the relayed message is user-viewed and receipted"
-    wait_outbox_state(2, pre["msg_id"], "read")
+    wait_dm_read(3, pre["msg_id"], "relayed through the hub", sender=2)
 
-    # The hub dies: every leaf is fully isolated. The sends race the
-    # recovery plane: if a leaf has already re-dialed a peer, the send
-    # is `sent` over the new route; if not, it queues as `pending` and
-    # heals on flush. Both are contract outcomes - the ordering here is
-    # deliberately not assumed.
+    recovery_started = time.monotonic()
     podman("kill", "c1")
-    # Traffic in BOTH directions either queues as pending during the
-    # outage or rides the freshly re-dialed route.
-    out = http("POST", 2, "/dm", {"to": "u3", "body": "isolated outbound"})
-    assert out["state"] in ("pending", "sent"), f"unexpected send state: {out}"
-    inc = http("POST", 3, "//dm".replace("//", "/"), {"to": "u2", "body": "isolated inbound"})
-    assert inc["state"] in ("pending", "sent"), f"unexpected send state: {inc}"
+    wait(lambda: all(sessions_via_status(i) == 0 for i in (2, 3)),
+         "both leaves lost their only session")
+    queued = []
+    for sender, recipient, body in [(2, 3, "isolated outbound"), (3, 2, "isolated inbound")]:
+        dm = http("POST", sender, "/dm", {"to": f"u{recipient}", "body": body})
+        assert dm["state"] == outbox_state(sender, dm["msg_id"]) == "pending", dm
+        queued.append((sender, recipient, dm["msg_id"], body))
 
-    # The recovery plane retries every member in the table; u2 connects
-    # through a DIFFERENT node than the dead bootstrap - no operator
-    # action, no re-join.
-    wait(lambda: sessions_via_status(2) >= 1,
-         "u2 reconnected through another member (recovery plane)", deadline_s=180)
-    wait(lambda: sessions_via_status(3) >= 1,
-         "u3 reconnected through another member (recovery plane)", deadline_s=180)
+    restore.close()
+    after = {}
 
-    # The pending traffic enters and leaves normally after recovery.
-    flushed = http("POST", 2, "/flush")
-    if out["state"] == "pending":
-        assert flushed["delivered"] >= 1, f"u2's queued dm must flush: {flushed}"
-    flushed = http("POST", 3, "/flush")
-    if inc["state"] == "pending":
-        assert flushed["delivered"] >= 1, f"u3's queued dm must flush: {flushed}"
-    view3 = http("GET", 3, "/messages?unread=true")
-    assert any(m["body"] == "isolated outbound" for m in view3["messages"])
-    assert view3["receipts_sent"] >= 1, "the user views the queued dm and receipts it"
-    wait_outbox_state(2, out["msg_id"], "read")
-    view2 = http("GET", 2, "/messages?unread=true")
-    assert any(m["body"] == "isolated inbound" for m in view2["messages"])
-    assert view2["receipts_sent"] >= 1
-    wait_outbox_state(3, inc["msg_id"], "read")
+    def reconnected():
+        links = {i: http("GET", i, "/mesh-sessions")["links"] for i in range(2, N + 1)}
+        for leaf in (2, 3):
+            for peer in links:
+                link = links[leaf].get(ids[peer])
+                if (peer != leaf and link and link["id"] != before[leaf]
+                        and ids[leaf] in links[peer]):
+                    after[leaf] = {"peer": ids[peer], "session": link["id"]}
+                    break
+            else:
+                return False
+        return True
+
+    wait(reconnected, "new, mutually visible non-hub sessions", deadline_s=180)
+    for sender, recipient, msg_id, body in queued:
+        wait_dm_read(recipient, msg_id, body, sender=sender)
+    assert podman("inspect", "-f", "{{.State.Running}}", "c1").stdout.strip() == "false"
+    report["hub_loss_evidence"] = {"hub": ids[1], "old_sessions": before,
+                                   "new_sessions": after, "queued_then_read": [m[2] for m in queued]}
 
     # The hub restarts and heals back in through its persisted identity:
     # recovery gives it a route and the maintenance plane brings its
@@ -343,10 +362,8 @@ def phase_hub_death_recovery(report: dict) -> None:
          "the restarted hub rejoined and re-connected", deadline_s=240)
     back = http("POST", 2, "/dm", {"to": "u1", "body": "hub is back"})
     assert back["state"] == "sent", "a route to the hub must exist again"
-    http("GET", 1, "/messages?unread=true")
-    wait_outbox_state(2, back["msg_id"], "read")
-    # Recovery is an observation: the wall clock here includes two
-    # container restarts and the recovery backoff.
+    wait_dm_read(1, back["msg_id"], "hub is back", sender=2)
+    # Includes the fault, queued traffic, network restoration and hub restart.
     report["hub_death_recovery_seconds"] = round(time.monotonic() - recovery_started, 1)
     # The connection-degree contract: every node settles at or above
     # its maintenance target and the session vector stops changing. The
@@ -395,11 +412,6 @@ def phase_groups(report: dict) -> None:
     status, _ = http_status("POST", 2, "/groups/nope/join")
     assert status == 404, f"joining an unknown group must 404, got {status}"
 
-    # The fan-out asserts immediate delivery; wait out any residual
-    # post-recovery route churn with a probe dm to one recipient first.
-    wait(lambda: http("POST", 1, "/dm", {"to": "u2", "body": "route probe"})["state"] == "sent",
-         "u1's route toward the group members is direct again", deadline_s=120)
-
     # Fan-out: the sender derives recipients from the group resource.
     sent = http("POST", 1, "/groups/g1/send", {"body": "standup in five"})
     assert sent["recipients"]["u2"]["state"] == "sent"
@@ -408,10 +420,9 @@ def phase_groups(report: dict) -> None:
 
     # Per-member user-driven receipts.
     for node in (2, 3):
-        view = http("GET", node, "/messages?unread=true")
-        group_messages = [m for m in view["messages"] if m.get("group") == "g1"]
-        assert group_messages, f"u{node} must hold the group message"
-        assert view["receipts_sent"] >= 1
+        message, receipts = view_message(node, dm_ids[f"u{node}"])
+        assert message["group"] == "g1" and message["body"] == "standup in five"
+        assert receipts >= 1
     wait_outbox_state(1, dm_ids["u2"], "read")
     wait_outbox_state(1, dm_ids["u3"], "read")
     print("[group] fan-out and per-member receipts verified")
@@ -437,8 +448,8 @@ def phase_groups(report: dict) -> None:
          "c3 back online", deadline_s=240)
     flushed = http("POST", 1, "/flush")
     assert flushed["delivered"] >= 1, f"the queued group copy must flush: {flushed}"
-    view = http("GET", 3, "/messages?unread=true")
-    assert any(m["msg_id"] == offline_id for m in view["messages"])
+    message, _ = view_message(3, offline_id)
+    assert message["group"] == "g1" and message["body"] == "offline member check"
     wait_outbox_state(1, offline_id, "read")
     report["group_offline_member"] = "queued-delivered-read"
     print("[group] offline member copy queued, flushed, and receipted")
@@ -480,27 +491,44 @@ def cut_chat_link(preferred: int) -> int:
     return recipient
 
 
-def wait_dm_read(recipient: int, msg_id: str, body: str) -> None:
-    """Drive the existing DM and its user-triggered receipt, never a new DM."""
+def view_message(recipient: int, msg_id: str, deadline_s: float = 30, *, sender=None):
+    """Admission precedes persistence. Keep the first view that actually read this ID."""
+    found = None
+
     def viewable():
+        nonlocal found
         view = http("GET", recipient, "/messages?unread=true")
-        if any(m["msg_id"] == msg_id for m in view["messages"]):
-            return True
-        if outbox_state(1, msg_id) == "pending":
-            http("POST", 1, "/flush")
+        for message in view["messages"]:
+            if message["msg_id"] == msg_id:
+                found = message, view["receipts_sent"]
+                return True
+        if sender is not None and outbox_state(sender, msg_id) == "pending":
+            http("POST", sender, "/flush")
         return False
 
+    wait(viewable, f"u{recipient} received {msg_id}", deadline_s=deadline_s)
+    return found
+
+
+def wait_receipt(sender: int, recipient: int, msg_id: str) -> None:
+    """Retry only while the recipient still has this exact pending receipt."""
     def receipted():
-        if outbox_state(1, msg_id) == "read":
+        if outbox_state(sender, msg_id) == "read":
             return True
         outbox = http("GET", recipient, "/messages?box=outbox")["messages"]
-        if any(m.get("original_msg_id") == msg_id and m["to_user"] == "u1"
+        if any(m.get("original_msg_id") == msg_id and m["to_user"] == f"u{sender}"
                and m["kind"] == "read" and m["state"] == "pending" for m in outbox):
             http("POST", recipient, "/flush")
         return False
 
-    wait(viewable, f"u{recipient} received {msg_id}", deadline_s=60)
-    wait(receipted, f"u1's outbox {msg_id} -> read", deadline_s=60)
+    wait(receipted, f"u{sender}'s outbox {msg_id} -> read", deadline_s=60)
+
+
+def wait_dm_read(recipient: int, msg_id: str, body: str, *, sender: int = 1) -> None:
+    """Drive the existing DM and its user-triggered receipt, never a new DM."""
+    message, _ = view_message(recipient, msg_id, 60, sender=sender)
+    assert message["from_user"] == f"u{sender}" and message["body"] == body
+    wait_receipt(sender, recipient, msg_id)
     inbox = http("GET", recipient, "/messages?box=inbox")["messages"]
     copies = [m for m in inbox if m["body"] == body or m["msg_id"] == msg_id]
     assert len(copies) == 1, f"{msg_id}: {len(copies)} copies of {body!r}"
@@ -547,11 +575,14 @@ def phase_validation() -> None:
 
 def main() -> None:
     report: dict = {}
-    phase_join_and_mesh()
-    phase_identity_pin()
-    phase_announcements()
-    phase_dm_and_receipts(report)
-    phase_hub_death_recovery(report)
+    Path("chat-report.json").unlink(missing_ok=True)
+    with ExitStack() as cleanup, ExitStack() as restore:
+        prepare_hub_links(cleanup, restore)
+        phase_join_and_mesh()
+        phase_identity_pin()
+        phase_announcements()
+        phase_dm_and_receipts(report)
+        phase_hub_death_recovery(report, restore)
     phase_dm_offline(report)
     phase_groups(report)
     phase_dissolve()

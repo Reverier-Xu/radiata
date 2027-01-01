@@ -6,7 +6,7 @@
 #
 #   ./run_acceptance.sh              # matrix + boundary + fuzz (2 seeds)
 #   ./run_acceptance.sh --no-fuzz    # skip the fuzz phase
-set -uo pipefail
+set -euo pipefail
 cd "$(dirname "$0")"
 
 ARGS=("$@")

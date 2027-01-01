@@ -11,27 +11,14 @@
 #
 # CONTAINER_ENGINE selects the container CLI (default podman; CI uses
 # docker).
-set -uo pipefail
+set -euo pipefail
 cd "$(dirname "$0")"
-ENGINE=${CONTAINER_ENGINE:-podman}
 ATTEMPTS=${1:-6}
 IMAGE=${2:-radiata-chat-node:latest}
 
 for attempt in $(seq 1 "$ATTEMPTS"); do
   ./down.sh >/dev/null 2>&1
-  "$ENGINE" network create radiata-chat >/dev/null 2>&1
-  for i in $(seq 1 5); do
-    "$ENGINE" run -d --name "c$i" --hostname "c$i" --network radiata-chat \
-      -v "radiata-chat-data-$i:/data" -e "LISTEN=wss://c$i:9443" -e "CHAT_USER=u$i" \
-      -e "RUST_LOG=info,radiata=debug" -p "$((19080 + i)):8080" \
-      "$IMAGE" >/dev/null
-  done
-  for i in $(seq 1 5); do
-    for _ in $(seq 1 60); do
-      curl -sf "http://127.0.0.1:$((19080 + i))/whoami" >/dev/null && break
-      sleep 1
-    done
-  done
+  SKIP_BUILD=1 IMAGE="$IMAGE" RUST_LOG=info,radiata=debug ./up.sh >/dev/null
   if python3 test_chat.py > "/tmp/chat_soak_$attempt.log" 2>&1; then
     echo "attempt $attempt: PASS"
   else

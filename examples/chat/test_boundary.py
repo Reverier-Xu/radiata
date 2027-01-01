@@ -19,7 +19,7 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-from test_chat import NAME_PREFIX, cut_chat_link, node_id_of, podman, wait_dm_read
+from test_chat import NAME_PREFIX, cut_chat_link, node_id_of, podman, view_message, wait_dm_read, wait_receipt
 
 N = 5
 BASE_PORT = 19080
@@ -78,39 +78,13 @@ def wait_outbox_state(node: int, msg_id: str, expected: str, deadline_s: float =
          f"u{node}'s outbox {msg_id} -> {expected}", deadline_s=deadline_s)
 
 
-def wait_viewable(node: int, msg_id: str, deadline_s: float = 30):
-    """Waits until `msg_id` is viewable in the recipient's inbox, then
-    returns that message.
-
-    The `/dm` verdict reads `sent` on the wire admission ack, which
-    proves current-process admission only: the chunk pump and the
-    receiver's store write complete asynchronously afterwards. A large
-    body spans many wire chunks, so it becomes viewable well after the
-    sender's HTTP call returns. Viewability must therefore be waited
-    for; the body comparison stays byte-exact, so a truncated or
-    reordered chunk sequence still fails (it either never decodes into
-    the inbox, or decodes wrong).
-    """
-    seen = {}
-
-    def probe():
-        match = [m for m in inbox(node, unread=True)["messages"]
-                 if m["msg_id"] == msg_id]
-        if not match:
-            return False
-        seen["message"] = match[0]
-        return True
-
-    wait(probe, f"u{node}'s inbox {msg_id} becomes viewable", deadline_s=deadline_s)
-    return seen["message"]
-
-
 def b_empty_body_dm():
     """An empty body is legal chat content: delivered, viewable, receipted.
     The data plane carries bytes; validation is the sender's job."""
     result = http("POST", 1, "/dm", {"to": "u2", "body": ""})
     assert result["state"] == "sent", f"empty body must deliver: {result}"
-    wait_viewable(2, result["msg_id"])
+    message, _ = view_message(2, result["msg_id"])
+    assert message["body"] == ""
     wait_outbox_state(1, result["msg_id"], "read")
     print("[b1] empty-body dm delivers, views, receipts")
 
@@ -118,7 +92,7 @@ def b_empty_body_dm():
 def b_whitespace_body_dm():
     result = http("POST", 1, "/dm", {"to": "u2", "body": "   \n\t  "})
     assert result["state"] == "sent", f"whitespace body must deliver: {result}"
-    message = wait_viewable(2, result["msg_id"])
+    message, _ = view_message(2, result["msg_id"])
     assert message["body"] == "   \n\t  ", "whitespace must round-trip exactly"
     wait_outbox_state(1, result["msg_id"], "read")
     print("[b2] whitespace-only body round-trips byte-exact")
@@ -128,7 +102,7 @@ def b_unicode_body_dm():
     body = "héllo 世界 🌍🚀 テスト — dashes — emoji 👍🏽"
     result = http("POST", 1, "/dm", {"to": "u3", "body": body})
     assert result["state"] == "sent", f"unicode body must deliver: {result}"
-    message = wait_viewable(3, result["msg_id"])
+    message, _ = view_message(3, result["msg_id"])
     assert message["body"] == body, \
         f"unicode must round-trip byte-exact through chunking, got {message['body']!r}"
     wait_outbox_state(1, result["msg_id"], "read")
@@ -147,7 +121,7 @@ def b_multichunk_large_dm():
     started = time.monotonic()
     result = http("POST", 1, "/dm", {"to": "u2", "body": body}, timeout=60)
     assert result["state"] == "sent", f"the large body must deliver: {result['state']}"
-    message = wait_viewable(2, result["msg_id"])
+    message, _ = view_message(2, result["msg_id"])
     assert message["body"] == body, \
         f"large body corrupted in transit: {len(message['body'])} vs {len(body)}"
     wait_outbox_state(1, result["msg_id"], "read")
@@ -222,27 +196,34 @@ def b_receipt_plane_edges():
     assert flushed["delivered"] == 0, f"an empty outbox must flush zero: {flushed}"
     # Stop the author before the first view so the receipt must queue.
     author = node_id_of(4)
-    result = http("POST", 4, "/dm", {"to": "u5", "body": "offline receipt"})
+    # Restart an already restarted leaf: c5's original join history is
+    # the independent S3 task-observability witness.
+    result = http("POST", 4, "/dm", {"to": "u3", "body": "offline receipt"})
     assert result["state"] == "sent", result
     msg_id = result["msg_id"]
     podman("stop", "-t", "5", f"{NAME_PREFIX}c4")
     try:
-        wait(lambda: author not in http("GET", 5, "/mesh-sessions")["peers"],
-             "u5 no longer has a session to the author")
-        wait_viewable(5, msg_id)
-        pending = [m for m in http("GET", 5, "/messages?box=outbox")["messages"]
+        wait(lambda: author not in http("GET", 3, "/mesh-sessions")["peers"],
+             "u3 no longer has a session to the author")
+        message, count = view_message(3, msg_id)
+        assert message["body"] == "offline receipt" and count == 0
+        pending = [m for m in http("GET", 3, "/messages?box=outbox")["messages"]
                    if m["kind"] == "read" and m.get("original_msg_id") == msg_id
                    and m["state"] == "pending"]
         assert len(pending) == 1 and pending[0]["to_node"] == author, pending
+        podman("restart", "-t", "5", f"{NAME_PREFIX}c3")
+        wait(lambda: sessions_via(3) >= 1, "the reader restarted while the author was offline", deadline_s=120)
+        assert pending[0] in http("GET", 3, "/messages?box=outbox")["messages"]
+        assert not any(m["msg_id"] == msg_id for m in inbox(3, unread=True)["messages"])
+        stored = [m for m in inbox(3)["messages"] if m["msg_id"] == msg_id]
+        assert stored == [message] and message["seen"] is True, stored
     finally:
         podman("start", f"{NAME_PREFIX}c4")
     wait(lambda: sessions_via(4) >= 1, "u4 reconnected", deadline_s=120)
     assert outbox_state(4, msg_id) == "sent"
-    flushed = http("POST", 5, "/flush")
-    assert flushed["delivered"] >= 1, flushed
-    wait_outbox_state(4, msg_id, "read")
+    wait_receipt(4, 3, msg_id)
     assert any(m["msg_id"] == pending[0]["msg_id"] and m["state"] == "sent"
-               for m in http("GET", 5, "/messages?box=outbox")["messages"])
+               for m in http("GET", 3, "/messages?box=outbox")["messages"])
     print("[b9] unknown read and empty flush are no-ops; queued receipt reaches the author")
 
 
