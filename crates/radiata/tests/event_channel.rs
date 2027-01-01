@@ -31,6 +31,12 @@ async fn publish_reaches_the_tag_subscribers_with_the_payload() {
   let alpha = EventTag::parse("example.com/events/alpha").unwrap();
   let beta = EventTag::parse("example.com/events/beta").unwrap();
 
+  // Tagged payloads share the receiver type, not a wildcard typed channel.
+  assert!(matches!(
+    node.watch::<radiata::TaggedEvent>(EventOptions::new()),
+    Err(error) if error.kind() == radiata::ErrorKind::InvalidInput
+  ));
+
   // A publish with no subscriber for its tag is dropped, never buffered.
   let mut beta_events = node.subscribe(beta.clone(), EventOptions::new()).unwrap();
   node.publish(alpha.clone(), Arc::from([1_u8])).unwrap();
@@ -139,4 +145,8 @@ async fn the_builtin_domain_stays_reserved_on_the_event_channel() {
     .unwrap_err();
   assert_eq!(refused.kind(), radiata::ErrorKind::ShuttingDown);
   assert!(node.subscribe(stopped, EventOptions::new()).is_err());
+  assert!(matches!(
+    node.watch::<radiata::TaggedEvent>(EventOptions::new()),
+    Err(error) if error.kind() == radiata::ErrorKind::ShuttingDown
+  ));
 }

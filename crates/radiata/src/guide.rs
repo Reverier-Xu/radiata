@@ -1128,8 +1128,10 @@
 //! under it and hand
 //! [`subscribe`](crate::NodeHandle::subscribe) receivers the same tag.
 //! Every item is a [`TaggedEvent`](crate::TaggedEvent) carrying the
-//! publishing tag and the payload; the core never inspects either. The
-//! channel keeps the hub's contract: bounded per-subscriber channels (a
+//! publishing tag and the payload. There is no wildcard subscription:
+//! on a running node `watch::<TaggedEvent>` returns
+//! [`InvalidInput`](crate::ErrorKind::InvalidInput).
+//! The channel keeps the hub's contract: bounded per-subscriber channels (a
 //! slow subscriber lags, so the publisher never blocks), no replay
 //! of publishes made before the subscription, and nothing retained
 //! across a restart: it is an in-process signaling surface. For durable

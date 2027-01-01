@@ -537,13 +537,20 @@ impl NodeHandle {
   /// channel after the final events; buffered items remain readable even
   /// while a handle to the stopped node is retained.
   ///
-  /// An [`EventOptions::predicate`] is accepted only on a
-  /// [`ResourceChanged`] subscription (it is the only event type with a
+  /// On a running node `watch::<TaggedEvent>` returns
+  /// [`crate::ErrorKind::InvalidInput`]. Caller-published events require a tag;
+  /// use [`Self::subscribe`]. An [`EventOptions::predicate`] is accepted only
+  /// on a [`ResourceChanged`] subscription (it is the only event type with a
   /// resource identity and label space to filter on); any other event
   /// type fails closed here.
   pub fn watch<E: Event>(&self, options: EventOptions) -> Result<EventSubscription<E>> {
     self.runtime.admit_events("node events", || {
-      validate_typed_watch_options::<E>(&options)?;
+      if TypeId::of::<E>() == TypeId::of::<TaggedEvent>() {
+        return Err(Error::invalid_input(
+          "TaggedEvent requires subscribe(tag, options)",
+        ));
+      }
+      validate_event_predicate::<E>(&options)?;
       Ok(self.events.subscribe::<E>(options))
     })
   }
@@ -557,8 +564,8 @@ impl NodeHandle {
   /// The channel shares the typed event hub's contract: subscriptions
   /// are bounded (each subscriber lags independently, so the publisher
   /// never blocks), an event with no live subscriber is
-  /// dropped, and nothing is retained for replay. The nine sealed crate
-  /// event types keep their own typed channel; the two coexist.
+  /// dropped, and nothing is retained for replay. Built-in events keep
+  /// their own typed channels.
   ///
   /// The built-in `radiata.woooo.tech` domain is reserved: the crate's
   /// builtin events are the sealed types, so a caller event lives under
@@ -581,15 +588,14 @@ impl NodeHandle {
   /// replayed.
   ///
   /// The built-in `radiata.woooo.tech` domain is reserved for the
-  /// crate's sealed event types and is refused here. The only other
-  /// failure is a node that is not running.
+  /// crate's sealed event types and is refused here. A subscription
+  /// predicate is also invalid: opaque payloads have no resource labels.
+  /// The node must be running.
   pub fn subscribe(
     &self, tag: EventTag, options: EventOptions,
   ) -> Result<EventSubscription<TaggedEvent>> {
     self.runtime.admit_events("tag-keyed event channel", || {
-      // A tagged payload is opaque bytes: there is no label space for a
-      // subscription predicate to evaluate, so it fails closed.
-      validate_tagged_watch_options(&options)?;
+      validate_event_predicate::<TaggedEvent>(&options)?;
       require_caller_domain(tag.domain(), "tag-keyed event channel")?;
       Ok(self.events.subscribe_tagged(tag, options))
     })
@@ -662,22 +668,9 @@ impl NodeHandle {
   }
 }
 
-/// Validates the typed watch's options against the subscribed event
-/// type: a subscription predicate is only meaningful on a
-/// [`ResourceChanged`] subscription, and any other event type
-/// fails closed.
-fn validate_typed_watch_options<E: Event>(options: &EventOptions) -> Result<()> {
+/// Only resource changes carry labels that a predicate can evaluate.
+fn validate_event_predicate<E: Event>(options: &EventOptions) -> Result<()> {
   if options.predicate_ref().is_some() && TypeId::of::<E>() != TypeId::of::<ResourceChanged>() {
-    return Err(Error::invalid_input("event subscription predicate"));
-  }
-  Ok(())
-}
-
-/// Validates the tag-keyed subscription's options: a tagged payload is
-/// opaque bytes, so a subscription predicate has no label space to
-/// evaluate and fails closed.
-fn validate_tagged_watch_options(options: &EventOptions) -> Result<()> {
-  if options.predicate_ref().is_some() {
     return Err(Error::invalid_input("event subscription predicate"));
   }
   Ok(())
@@ -685,7 +678,7 @@ fn validate_tagged_watch_options(options: &EventOptions) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-  use super::validate_typed_watch_options;
+  use super::validate_event_predicate;
   use crate::{ErrorKind, EventOptions, MemberChanged, ResourceChanged, SubscriptionPredicate};
 
   #[tokio::test]
@@ -743,14 +736,14 @@ mod tests {
   fn a_predicate_is_accepted_only_on_a_resource_changed_watch() {
     let predicate = SubscriptionPredicate::new().domain("example.net").unwrap();
     let options = EventOptions::new().predicate(predicate);
-    assert!(validate_typed_watch_options::<ResourceChanged>(&options).is_ok());
+    assert!(validate_event_predicate::<ResourceChanged>(&options).is_ok());
     assert_eq!(
-      validate_typed_watch_options::<MemberChanged>(&options)
+      validate_event_predicate::<MemberChanged>(&options)
         .unwrap_err()
         .kind(),
       ErrorKind::InvalidInput
     );
-    // Absent predicate: every typed watch validates.
-    assert!(validate_typed_watch_options::<MemberChanged>(&EventOptions::new()).is_ok());
+    // Without a predicate there is no label-space requirement.
+    assert!(validate_event_predicate::<MemberChanged>(&EventOptions::new()).is_ok());
   }
 }
