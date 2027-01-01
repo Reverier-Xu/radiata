@@ -364,15 +364,25 @@ pub(crate) async fn run_outbound(
     DeliveryLeg::Session(_) => Point::new(&source, &next_hop, "source", "out"),
   };
   let stream = async {
-    let result = pump_chunks(
+    let chunks = pump_chunks(
       &leg,
       tracking.as_ref(),
       &trace_id,
       request.body,
       point,
       &mut queued,
-    )
-    .await;
+    );
+    // Wake a parked local producer on receiver loss. Stop watching before
+    // End: it releases the admission and must not mask an earlier body error
+    // if the receiver disappears while the terminal waits for capacity.
+    let result = match &leg {
+      DeliveryLeg::Local(local) => tokio::select! {
+        biased;
+        kind = local.receiver_closed() => Err(kind),
+        result = chunks => result,
+      },
+      DeliveryLeg::Session(_) => chunks.await,
+    };
     let reason = match result {
       Ok(()) => EndReason::Completed,
       Err(_) => EndReason::Interrupted,

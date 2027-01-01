@@ -53,12 +53,13 @@ async fn start_node(seed: u64, collector: Arc<Collector>) -> NodeHandle {
   start_configured(seed, collector, NodeConfig::new()).await
 }
 
-async fn start_configured(seed: u64, collector: Arc<Collector>, config: NodeConfig) -> NodeHandle {
+async fn start_configured(
+  seed: u64, consumer: Arc<dyn PacketConsumer>, config: NodeConfig,
+) -> NodeHandle {
   common::init_tracing();
   let storage = Arc::new(MemoryStorageFactory::new(required_capabilities()));
   let keys = Arc::new(ScriptedKeys::full_at(1_500_000 + seed * 1_000));
   let mut extensions = radiata::ExtensionRegistry::new();
-  let consumer: Arc<dyn PacketConsumer> = Arc::clone(&collector) as Arc<dyn PacketConsumer>;
   extensions
     .register_protocol(
       ProtocolDefinition::new(
@@ -186,6 +187,76 @@ async fn local_self_delivery_reaches_the_consumer_on_an_isolated_node() {
   .await;
   assert_eq!(collector.packets.lock().unwrap()[1].2, b"async");
 
+  handle.shutdown().await.unwrap();
+}
+
+/// `accept` can hand the body off and finish. The lifetime that matters is
+/// the receiver's, not the callback's or the next producer poll.
+#[tokio::test]
+async fn dropping_a_local_body_releases_a_parked_producer_and_its_route() {
+  use futures_util::StreamExt;
+  use tokio::sync::{mpsc, oneshot};
+
+  #[derive(Debug)]
+  struct Handoff(mpsc::Sender<IncomingStream>);
+  impl PacketConsumer for Handoff {
+    fn accept(&self, packet: IncomingStream) -> radiata::BoxFuture<'_, radiata::Result<()>> {
+      Box::pin(async move {
+        self.0.send(packet).await.unwrap();
+        Ok(())
+      })
+    }
+  }
+
+  let (tx, mut inbox) = mpsc::channel(1);
+  let config = NodeConfig::new().with_route_capacity(1).unwrap();
+  let handle = start_configured(5, Arc::new(Handoff(tx)), config).await;
+  let local = handle.local_node().await.unwrap().node_id().clone();
+  let open = || {
+    handle
+      .open_stream(
+        StreamTarget::Exact(local.clone()),
+        protocol(),
+        policy(),
+        StreamMetadata::new(),
+      )
+      .unwrap()
+  };
+  let (polled, parked) = oneshot::channel();
+  let (held, released) = oneshot::channel::<()>();
+  let tail = futures_util::stream::once(async move {
+    let _held = held;
+    polled.send(()).unwrap();
+    std::future::pending().await
+  });
+  let first = open().send_async(body(b"prefix").chain(tail)).unwrap();
+  tokio::time::timeout(Duration::from_secs(5), async {
+    let mut packet = inbox.recv().await.unwrap();
+    assert_eq!(&*packet.body().next().await.unwrap().unwrap(), b"prefix");
+    parked.await.unwrap();
+    assert_eq!(
+      handle.routes().get(&first).unwrap().state(),
+      &RouteState::Streaming
+    );
+    drop(packet);
+    released.await.unwrap_err();
+    assert_eq!(
+      wait_until_terminal(&handle, &first).await,
+      RouteState::Failed(ErrorKind::StreamInterrupted)
+    );
+    assert_eq!(handle.routes().get(&first).unwrap().bytes_forwarded(), 6);
+
+    let next = open().send_async(body(b"next")).unwrap();
+    let mut packet = inbox.recv().await.unwrap();
+    assert_eq!(&*packet.body().next().await.unwrap().unwrap(), b"next");
+    assert!(packet.body().next().await.is_none());
+    assert_eq!(
+      wait_until_terminal(&handle, &next).await,
+      RouteState::Delivered
+    );
+  })
+  .await
+  .expect("losing the receiver must wake the parked pump before shutdown");
   handle.shutdown().await.unwrap();
 }
 

@@ -637,6 +637,11 @@
 //! best-effort basis. If the upstream queue is full, that report can be
 //! lost. Use an application-level receipt when delivery must be confirmed.
 //!
+//! For self-delivery, dropping the incoming body before the end is queued
+//! interrupts the producer even if it is waiting for more input. Returning
+//! from the consumer callback does not interrupt a body handed off to
+//! another task. Neither outcome changes the original admission ACK.
+//!
 //! With the built-in stream and node policies, the origin tries the
 //! preferred path first. If the first session dies before the open is
 //! queued, or a relay explicitly reports no route before admission, the

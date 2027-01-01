@@ -1775,6 +1775,58 @@ mod slow_consumer_tests {
   }
 
   #[tokio::test]
+  async fn a_closed_local_receiver_does_not_mask_a_body_error_waiting_to_send_end() {
+    use crate::{
+      Error, ErrorKind, RouteState,
+      packet::{OutboundRequest, RouteRecord, StreamTarget},
+      routing::{
+        RouteTable, insert_route,
+        outbound::{PumpTracking, run_outbound},
+      },
+      session::DeliveryLeg,
+    };
+    let context = Arc::new(session_for(Arc::new(DrainingConsumer::new(None))));
+    let local = context.local().clone();
+    let routes = RouteTable::default();
+    insert_route(&routes, 1, RouteRecord::new(trace(1), local.clone())).unwrap();
+    let (ack_notify, mut ack) = tokio::sync::oneshot::channel();
+    let window = INCOMING_STREAM_CHUNKS + INCOMING_STREAM_TERMINAL_SLOTS;
+    let body = (0..window)
+      .map(|_| Ok(Arc::<[u8]>::from([1])))
+      .chain([Err(Error::caller("producer"))]);
+    let request = OutboundRequest {
+      replyable: false,
+      trace_id: trace(1),
+      target: StreamTarget::Exact(local.clone()),
+      routing_policy: crate::RoutingPolicy::DIRECT,
+      load_balancer: None,
+      max_hops: 1,
+      protocol: ProtocolTag::parse(PROTOCOL).unwrap(),
+      metadata: crate::StreamMetadata::new(),
+      ack_notify,
+      body: Box::pin(futures_util::stream::iter(body)),
+    };
+    let tracking = PumpTracking {
+      routes: routes.clone(),
+      events: Arc::default(),
+    };
+    let leg = DeliveryLeg::Local(LocalLeg::new(&context, trace(1)));
+    let mut pump = Box::pin(run_outbound(leg, local, request, Some(tracking), None));
+    // No yield: the consumer has not run. Only End can be blocked, having
+    // already taken the admission out of the table after the source failed.
+    assert!(futures_util::poll!(&mut pump).is_pending());
+    assert!(ack.try_recv().unwrap().is_ok());
+    assert!(context.local_delivery.incoming.lock().unwrap().is_empty());
+    let mut consumers = std::mem::take(&mut *context.consumers.lock().unwrap());
+    consumers.shutdown().await;
+    pump.await;
+    assert_eq!(
+      routes.lock().unwrap()[&trace(1)].state,
+      RouteState::Failed(ErrorKind::CallerError)
+    );
+  }
+
+  #[tokio::test]
   async fn dropping_a_completed_local_leg_preserves_the_next_stream_on_the_same_trace() {
     use crate::packet::wire::EndReason;
 

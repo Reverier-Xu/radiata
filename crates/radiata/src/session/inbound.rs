@@ -842,6 +842,30 @@ impl LocalLeg {
     Ok(())
   }
 
+  /// Bind to this admission's actual channel, releasing the table lock
+  /// before either waiting for capacity or watching the receiver close.
+  fn body_sender(&self) -> Result<mpsc::Sender<StreamItem>, ErrorKind> {
+    self
+      .plane
+      .incoming
+      .lock()
+      .map_err(|_| ErrorKind::Internal)?
+      .get(&self.trace_id)
+      .map(|admitted| admitted.stream.clone())
+      .ok_or(ErrorKind::StreamInterrupted)
+  }
+
+  /// A consumer may hand the packet off, so watch its receiver, not `accept`.
+  pub(crate) async fn receiver_closed(&self) -> ErrorKind {
+    match self.body_sender() {
+      Ok(stream) => {
+        stream.closed().await;
+        ErrorKind::StreamInterrupted
+      }
+      Err(kind) => kind,
+    }
+  }
+
   /// The local leg's chunk: one `StreamItem` into the admitted stream's
   /// bounded body channel. This pump feeds one stream, so the consumer's
   /// window is plain backpressure: the session reader's bounded overload
@@ -850,17 +874,7 @@ impl LocalLeg {
   /// still bounded by the drain patience: a consumer that never drains
   /// its window must not park the pump forever.
   async fn deliver_chunk(&self, chunk: ChunkFrame) -> Result<(), ErrorKind> {
-    let stream = {
-      let incoming = self
-        .plane
-        .incoming
-        .lock()
-        .map_err(|_| ErrorKind::Internal)?;
-      incoming
-        .get(&chunk.trace_id)
-        .map(|admitted| admitted.stream.clone())
-        .ok_or(ErrorKind::StreamInterrupted)?
-    };
+    let stream = self.body_sender()?;
     let patience = self.packet.policy.stream_drain_patience;
     let mut pending = PendingChunk {
       point: Some(Point::local(self.packet.local())),
