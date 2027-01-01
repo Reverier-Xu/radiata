@@ -190,9 +190,9 @@ async fn join_differing_pair(issuer: &mut Node, member: &mut Node) -> radiata::N
   let mut attempts = 0_u32;
   loop {
     attempts += 1;
-    let joined = match member
+    let merged = match member
       .handle
-      .join(
+      .merge(
         issuer.endpoint().clone(),
         radiata::MergeCredential::parse(&secret).unwrap(),
       )
@@ -201,7 +201,7 @@ async fn join_differing_pair(issuer: &mut Node, member: &mut Node) -> radiata::N
       Ok(task) => task.wait().await,
       Err(error) => Err(error),
     };
-    match joined {
+    match merged {
       Ok(view) => {
         member.id = Some(view.node().clone());
         break;
@@ -212,7 +212,7 @@ async fn join_differing_pair(issuer: &mut Node, member: &mut Node) -> radiata::N
         ))
         .await;
       }
-      Err(error) => panic!("pair join failed persistently: {error:?}"),
+      Err(error) => panic!("pair merge failed persistently: {error:?}"),
     }
   }
   member.listen().await;
@@ -238,7 +238,7 @@ async fn join_bystander(issuer: &Node, member: &Node) -> Node {
     .unwrap();
   bystander
     .handle
-    .join(
+    .merge(
       issuer.endpoint().clone(),
       radiata::MergeCredential::parse(issued.credential().expose_secret()).unwrap(),
     )
@@ -675,7 +675,7 @@ async fn assert_join_refused(mut issuer: Node, joiner: Node) {
   let error = tokio::time::timeout(PROBE_TIMEOUT, async {
     joiner
       .handle
-      .join(
+      .merge(
         issuer.endpoint().clone(),
         radiata::MergeCredential::parse(issued.credential().expose_secret()).unwrap(),
       )
@@ -685,7 +685,7 @@ async fn assert_join_refused(mut issuer: Node, joiner: Node) {
       .await
   })
   .await
-  .expect("incompatible join did not terminate")
+  .expect("incompatible merge did not terminate")
   .unwrap_err();
   assert_eq!(error.kind(), ErrorKind::AuthenticationFailed);
   for (role, node) in [("issuer", &issuer), ("joiner", &joiner)] {

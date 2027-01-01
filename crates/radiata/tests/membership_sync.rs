@@ -656,11 +656,11 @@ async fn merge_with_retry(node: &Node, endpoint: Endpoint, secret: &str) {
   loop {
     attempts = attempts.wrapping_add(1);
     let credential = radiata::MergeCredential::parse(secret).unwrap();
-    let joined = match node.handle.join(endpoint.clone(), credential).await {
+    let merged = match node.handle.merge(endpoint.clone(), credential).await {
       Ok(task) => task.wait().await,
       Err(error) => Err(error),
     };
-    match joined {
+    match merged {
       Ok(_) => return,
       Err(error) if std::time::Instant::now() < deadline => {
         tokio::time::sleep(retry_backoff(attempts)).await;

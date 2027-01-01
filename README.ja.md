@@ -17,7 +17,7 @@ cargo add radiata --git https://github.com/Reverier-Xu/radiata
 cargo add tokio --features macros,rt-multi-thread
 ```
 
-`src/main.rs` を次のコードに置き換えます。この例では、手元のマシンで 2 つのノードを起動します。最初のノードはループバックアドレスの空きポートで接続を待ち受け、参加用の認証情報を発行します。もう一方のノードは、その認証情報を使って TLS 経由でクラスタに参加します。
+`src/main.rs` を次のコードに置き換えます。この例では、手元のマシンで 2 つのノードを起動します。最初のノードはループバックアドレスの空きポートで接続を待ち受け、統合用の認証情報を発行します。もう一方のノードは、その認証情報を使って TLS 経由で双方のクラスタを統合します。
 
 ```rust
 use radiata::{Endpoint, NodeBuilder, Result, adapters::redb_store};
@@ -31,9 +31,9 @@ async fn main() -> Result<()> {
     let endpoint = listen.wait().await?.endpoint().clone();
     let invite = alice.credentials().issue().await?.wait().await?;
 
-    let join = bob.join(endpoint, invite.into_credential()).await?;
-    let joined = join.wait().await?;
-    assert_eq!(joined.peer(), alice.local_node().await?.node_id());
+    let merge = bob.merge(endpoint, invite.into_credential()).await?;
+    let merged = merge.wait().await?;
+    assert_eq!(merged.peer(), alice.local_node().await?.node_id());
 
     bob.shutdown().await?;
     alice.shutdown().await?;

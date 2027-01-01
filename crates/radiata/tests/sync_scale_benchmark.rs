@@ -461,7 +461,7 @@ async fn sync_bindings_over_page_limit_converge_through_two_pages() {
       let credential = radiata::MergeCredential::parse(&secret).unwrap();
       let joined = match member
         .handle
-        .join(nodes[0].endpoint.clone(), credential)
+        .merge(nodes[0].endpoint.clone(), credential)
         .await
       {
         Ok(task) => task.wait().await,
@@ -638,7 +638,7 @@ async fn run_128_node_star(config: NodeConfig, merge_deadline: Duration) {
       let credential = radiata::MergeCredential::parse(&secret).unwrap();
       let joined = match member
         .handle
-        .join(nodes[0].endpoint.clone(), credential)
+        .merge(nodes[0].endpoint.clone(), credential)
         .await
       {
         Ok(task) => task.wait().await,

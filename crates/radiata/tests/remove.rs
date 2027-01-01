@@ -201,7 +201,7 @@ async fn remove_disconnects_and_excludes_the_subject_through_ordinary_sync() {
   let credential = MergeCredential::parse(issued.credential().expose_secret()).unwrap();
   let error = subject
     .handle
-    .join(issuer_endpoint, credential)
+    .merge(issuer_endpoint, credential)
     .await
     .unwrap()
     .wait()
@@ -293,7 +293,7 @@ async fn checkpoint_gc_allows_fresh_admission_of_the_same_identity() {
   let credential = MergeCredential::parse(spent.credential().expose_secret()).unwrap();
   let rejected = member
     .handle
-    .join(endpoint.clone(), credential)
+    .merge(endpoint.clone(), credential)
     .await
     .unwrap()
     .wait()
@@ -312,7 +312,7 @@ async fn checkpoint_gc_allows_fresh_admission_of_the_same_identity() {
   let credential = MergeCredential::parse(fresh.credential().expose_secret()).unwrap();
   let admitted = member
     .handle
-    .join(endpoint, credential)
+    .merge(endpoint, credential)
     .await
     .unwrap()
     .wait()

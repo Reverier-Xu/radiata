@@ -578,8 +578,8 @@ async fn bounded<F: std::future::Future>(future: F, what: &str) -> F::Output {
   }
 }
 
-/// The live join credential of one node (any number of joins until
-/// rotation or expiry, so receivers need no per-join rotation).
+/// The live merge credential of one node (any number of merges until
+/// rotation or expiry, so receivers need no per-merge rotation).
 async fn issue_credential(slot: &Slot) -> String {
   let issued = bounded(
     async {
@@ -599,7 +599,7 @@ async fn issue_credential(slot: &Slot) -> String {
   issued.credential().expose_secret().to_owned()
 }
 
-/// One join with bounded retries; a transient refusal consumes no
+/// One merge with bounded retries; a transient refusal consumes no
 /// credential, so the same secret retries.
 async fn merge_with_retry(
   joiner: &Slot, endpoint: &Endpoint, secret: &str, what: &str,
@@ -608,19 +608,19 @@ async fn merge_with_retry(
   let mut attempts = 0_u32;
   loop {
     attempts = attempts.wrapping_add(1);
-    let joined = match bounded(
-      joiner.handle().join(
+    let merged = match bounded(
+      joiner.handle().merge(
         endpoint.clone(),
         MergeCredential::parse(secret).expect("valid credential"),
       ),
-      "merge join",
+      "merge submission",
     )
     .await
     {
       Ok(task) => bounded(task.wait(), "merge wait").await,
       Err(error) => Err(error),
     };
-    match joined {
+    match merged {
       Ok(view) => return view,
       Err(_) if std::time::Instant::now() < deadline => {
         tokio::time::sleep(retry_backoff(attempts)).await;

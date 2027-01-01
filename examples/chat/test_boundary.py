@@ -9,7 +9,7 @@ it.
 Complements test_chat.py: that matrix proves the scenario contracts;
 this one pins the edges.
 
-Run: python3 test_boundary.py   (after ./up.sh and a joined star)
+Run: python3 test_boundary.py   (after ./up.sh and a merged star)
 """
 
 import json
@@ -196,7 +196,7 @@ def b_receipt_plane_edges():
     assert flushed["delivered"] == 0, f"an empty outbox must flush zero: {flushed}"
     # Stop the author before the first view so the receipt must queue.
     author = node_id_of(4)
-    # Restart an already restarted leaf: c5's original join history is
+    # Restart an already restarted leaf: c5's original merge history is
     # the independent S3 task-observability witness.
     result = http("POST", 4, "/dm", {"to": "u3", "body": "offline receipt"})
     assert result["state"] == "sent", result

@@ -167,7 +167,7 @@ async fn join_while_first_upgrade_waits(address: &str) {
       .unwrap()
       .into_credential();
     member
-      .join(endpoint.clone(), credential)
+      .merge(endpoint.clone(), credential)
       .await
       .unwrap()
       .wait()
@@ -239,22 +239,22 @@ async fn reads_and_packets_flow_while_a_join_is_wedged_on_a_silent_peer() {
 
   wait_for_local_descriptor(&member).await;
 
-  // The wedge: a join against a peer that accepts TCP and never speaks.
+  // The wedge: a merge against a peer that accepts TCP and never speaks.
   let (wedged_endpoint, silent) = silent_peer().await;
   let mut join_events = member
     .watch::<radiata::TaskChanged>(EventOptions::new())
     .unwrap();
-  let join = member.join(wedged_endpoint, credential).await.unwrap();
+  let merge = member.merge(wedged_endpoint, credential).await.unwrap();
   let (held, _) = tokio::time::timeout(DRIVE_BOX, silent.accept())
     .await
-    .expect("join must reach the silent peer")
+    .expect("merge must reach the silent peer")
     .unwrap();
   drop(silent);
 
   // Drive to Running through the task event (value-based and exact,
   // no polling race): the dial is now wedged for the full deadline, and
   // every probe below must answer from the loop's own lanes. The
-  // receive is scoped to the join task's
+  // receive is scoped to the merge task's
   // own id: the core's controller passes share the stream by design.
   loop {
     let event = tokio::time::timeout(READ_BOX, join_events.recv())
@@ -264,7 +264,7 @@ async fn reads_and_packets_flow_while_a_join_is_wedged_on_a_silent_peer() {
     let radiata::EventReceive::Item(event) = event else {
       continue;
     };
-    if event.task() != join.id() {
+    if event.task() != merge.id() {
       continue;
     }
     assert!(
@@ -281,7 +281,7 @@ async fn reads_and_packets_flow_while_a_join_is_wedged_on_a_silent_peer() {
     let radiata::EventReceive::Item(event) = event else {
       continue;
     };
-    if event.task() != join.id() {
+    if event.task() != merge.id() {
       continue;
     }
     assert!(
@@ -334,7 +334,7 @@ async fn reads_and_packets_flow_while_a_join_is_wedged_on_a_silent_peer() {
   let attempts = loop {
     let view = member
       .tasks()
-      .get(join.id().clone())
+      .get(merge.id().clone())
       .await
       .unwrap()
       .unwrap();

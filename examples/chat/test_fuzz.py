@@ -60,9 +60,9 @@ POLL = 0.5
 # The hub's fixed merge limiter admits 16 handshakes per source per
 # 60 s window, and on a single-host mesh every container's dial shares
 # one normalized source address: the deterministic pre-merge fan-in is
-# paced in waves that fit the window, so no join rides its per-join
+# paced in waves that fit the window, so no merge rides its per-merge
 # retry deadline into a timing-dependent rejection. One under the
-# limit covers handshake retries inside a single join command.
+# limit covers handshake retries inside a single merge command.
 MERGE_WINDOW_S = 61.0
 MERGE_WAVE = 15
 
@@ -308,25 +308,25 @@ def node_id_of(node: int, user: str) -> str | None:
 # the state convergence.
 # --------------------------------------------------------------------------
 
-def op_join_chat(model: Model, rng: random.Random, node: int):
-  """A live node joins the cluster through the bootstrap hub (c1)."""
+def op_merge_chat(model: Model, rng: random.Random, node: int):
+  """A live node merges through the bootstrap hub (c1)."""
   del rng
   bootstrap_host = f"{NAME_PREFIX}c1" if NAME_PREFIX else "c1"
   status, payload = http(
     node,
     "POST",
-    "/join-chat",
+    "/merge-chat",
     {"bootstrap_http": f"{bootstrap_host}:8080", "bootstrap_wss": f"wss://{bootstrap_host}:9443"},
     timeout=30,
   )
-  if status != 200 or not (payload or {}).get("joined"):
-    raise HarnessError(f"join endpoint failed: {status} {payload}")
+  if status != 200 or not (payload or {}).get("merged"):
+    raise HarnessError(f"merge endpoint failed: {status} {payload}")
   model.merged.add(node)
   peers = sorted(u for u in model.merged if u != node and u in model.alive)
   path = [
-    (node, "member dial started", f"wss://{bootstrap_host}:9443", "the join dial started"),
+    (node, "member dial started", f"wss://{bootstrap_host}:9443", "the merge dial started"),
     (node, "member dial settled", (f"wss://{bootstrap_host}:9443", "connected=true"),
-     "the join dial connected"),
+     "the merge dial connected"),
   ]
   # Every established member learns the newcomer through the descriptor
   # page plane: each peer must install the newcomer's descriptor, not
@@ -449,7 +449,7 @@ def op_dm(model: Model, rng: random.Random, node: int):
   to = f"u{rng.choice(peers)}"
   body = f"fuzz-{rng.randrange(1 << 30)}"
   # The sender resolves the target through its LOCAL identity view; the
-  # user resource may still be converging there right after a join.
+  # user resource may still be converging there right after a merge.
   # A 404 is a convergence gap, not a model violation: wait it out.
   deadline = time.monotonic() + 30
   while True:
@@ -621,7 +621,7 @@ def op_label(model: Model, rng: random.Random, node: int):
   # Path: every live merged peer must install the higher-revision
   # descriptor: labels travel only through the page plane.
   updater = node_id_of(node, f"u{node}") or model.node_ids[node]
-  # Bare-id match: see the join-chat note on tracing field formatting.
+  # Bare-id match: see the merge-chat note on tracing field formatting.
   path = [
     (peer, "member descriptor installed", updater,
      f"c{peer} installed the relabeled descriptor of c{node}")
@@ -722,19 +722,19 @@ def op_flush(model: Model, rng: random.Random, node: int):
 
 
 def op_rotate_credential(model: Model, rng: random.Random, node: int):
-  """Rotates the bootstrap hub's join credential generation: the retired
-  generation stops admitting immediately, an in-flight join re-fetches
-  its token on retry, and every later join issues from the new
+  """Rotates the bootstrap hub's merge credential generation: the retired
+  generation stops admitting immediately, an in-flight merge re-fetches
+  its token on retry, and every later merge issues from the new
   generation. No model change: membership is untouched by an
   issuer-side rotation. The assertion is that rotation never strands
-  the join plane. The issuer is the bootstrap hub c1, which never
+  the merge plane. The issuer is the bootstrap hub c1, which never
   carries fuzzed ops itself, so the precondition reads the model and
   the mutator drives c1 regardless of the picked node."""
   del rng, node
   status, payload = http(1, "POST", "/rotate-token", timeout=30)
   if status != 200 or not (payload or {}).get("rotated"):
     raise HarnessError(f"rotate endpoint failed: {status} {payload}")
-  status, token = http(1, "GET", "/join-token")
+  status, token = http(1, "GET", "/merge-token")
   if status != 200 or not (token or {}).get("credential"):
     raise HarnessError(f"post-rotation issue failed: {status} {token}")
   return None, []
@@ -745,7 +745,7 @@ def op_rotate_credential(model: Model, rng: random.Random, node: int):
 # operations legal (no messaging from a dead node); the state map covers
 # the post-conditions.
 OPERATIONS = [
-  ("join-chat", lambda m, node: node in m.alive and node not in m.merged and node not in m.left, op_join_chat),
+  ("merge-chat", lambda m, node: node in m.alive and node not in m.merged and node not in m.left, op_merge_chat),
   ("leave", lambda m, node: node in m.merged and node in m.alive and len(m.merged) > 3, op_leave),
   ("disconnect", lambda m, node: node in m.merged and node in m.alive and node not in m.left, op_disconnect),
   ("dm", lambda m, node: node in m.merged and node in m.alive and node not in m.left, op_dm),
@@ -857,7 +857,7 @@ def main() -> None:
     "--graph-seed", type=int, default=None,
     help="with --extra-edges: pre-shape a seeded random connected graph "
     "(shuffled backbone + extra edges dialed via /connect) under the "
-    "join star, so the operation matrix runs over chaotic multi-hop "
+    "merge star, so the operation matrix runs over chaotic multi-hop "
     "paths instead of a pure star",
   )
   parser.add_argument(
@@ -899,8 +899,8 @@ def main() -> None:
   # The topology shape: every node first merges through the bootstrap hub
   # (so trust bindings propagate cluster-wide), then a seeded random set
   # of extra edges is dialed via /connect on top of the star, and the
-  # operation matrix then runs over chaotic multi-hop paths. Join ops
-  # no-op afterwards (everything is merged); the join-timing races stay
+  # operation matrix then runs over chaotic multi-hop paths. Merge ops
+  # no-op afterwards (everything is merged); the merge-timing races stay
   # covered by the pure-star lanes.
   if args.graph_seed is not None:
     graph_rng = random.Random(args.graph_seed)
@@ -909,7 +909,7 @@ def main() -> None:
     bootstrap_host = hosts[1]
     wave_started = time.monotonic()
     for node in range(2, N + 1):
-      # Wave pacing: after every MERGE_WAVE joins, wait out the rest of
+      # Wave pacing: after every MERGE_WAVE merges, wait out the rest of
       # the hub's limiter window before starting the next wave.
       if (node - 2) > 0 and (node - 2) % MERGE_WAVE == 0:
         wait = MERGE_WINDOW_S - (time.monotonic() - wave_started)
@@ -918,19 +918,19 @@ def main() -> None:
           time.sleep(wait)
         wave_started = time.monotonic()
       deadline = time.monotonic() + 60
-      joined = False
-      while time.monotonic() < deadline and not joined:
+      merged = False
+      while time.monotonic() < deadline and not merged:
         status, payload = http(
-          node, "POST", "/join-chat",
+          node, "POST", "/merge-chat",
           {"bootstrap_http": f"{bootstrap_host}:8080",
            "bootstrap_wss": f"wss://{bootstrap_host}:9443"},
           timeout=30,
         )
-        joined = status == 200 and (payload or {}).get("joined")
-        if not joined:
+        merged = status == 200 and (payload or {}).get("merged")
+        if not merged:
           time.sleep(0.5)
-      if not joined:
-        raise HarnessError(f"c{node} pre-join never settled")
+      if not merged:
+        raise HarnessError(f"c{node} pre-merge never settled")
     model.merged.update(u for u in model.alive)
     perm = list(range(1, N + 1))
     graph_rng.shuffle(perm)

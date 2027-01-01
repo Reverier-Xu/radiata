@@ -57,10 +57,11 @@ impl IdFamily for MergeFamily {
 pub(crate) type MergeId = Id<MergeFamily>;
 
 crate::task::declare_core_tasks! {
-  JOIN, TASK_JOIN_TAG, "radiata.woooo.tech/tasks/join", Network, false, Network, None;
+  MERGE, TASK_MERGE_TAG, "radiata.woooo.tech/tasks/join", Network, false, Network, None;
 }
 
-/// The completed merge returned by `MergeCluster`.
+/// The peers that completed [`crate::NodeHandle::merge`], not a snapshot
+/// of the converged cluster.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MergeView {
   node: NodeId,
@@ -83,7 +84,7 @@ impl MergeView {
   }
 }
 
-/// The join result: the local node and the merged peer.
+/// The merge result: the local node and the merged peer.
 pub(crate) fn encode_join(view: &MergeView) -> Result<TaskOutput> {
   encode(&MergeViewWire {
     node: view.node().as_str().to_owned(),
@@ -472,7 +473,7 @@ pub(crate) async fn adopt_merge(
     expected: StoreExpectation::Exact(local.0.digest().clone()),
   }];
   // This node was offline when the cluster collected its departure. A
-  // newly authorized join supersedes exactly the old local copy in the
+  // newly authorized merge supersedes exactly the old local copy in the
   // same transaction as the grant, never a concurrent departure.
   let readmitted = removal.is_some();
   if let Some((expected, record)) = removal {
@@ -975,6 +976,14 @@ mod tests {
       },
     },
   };
+
+  #[test]
+  fn merge_preserves_the_original_task_tag() {
+    assert_eq!(
+      crate::TaskKind::MERGE.as_str(),
+      "radiata.woooo.tech/tasks/join"
+    );
+  }
 
   async fn open_context(
     factory: &Arc<dyn crate::provider::StorageFactory>, keys: &Arc<ScriptedKeys>,

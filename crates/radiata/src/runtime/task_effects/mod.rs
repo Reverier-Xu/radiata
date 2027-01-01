@@ -30,7 +30,7 @@ use std::{
 };
 
 pub(crate) use identity::{
-  issue_cleanup_checkpoint, issue_merge_credential, join, leave, patch_metadata, remove,
+  issue_cleanup_checkpoint, issue_merge_credential, leave, merge, patch_metadata, remove,
   resolve_frozen_journal, rotate_merge_credential,
 };
 pub(crate) use listener::{listen, start_recovery, stop_listener};

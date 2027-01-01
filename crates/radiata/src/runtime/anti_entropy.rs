@@ -147,7 +147,7 @@ mod tests {
       .await?;
     member.listeners().create(endpoint).await?.wait().await?;
     member
-      .join(listener.endpoint().clone(), issued.into_credential())
+      .merge(listener.endpoint().clone(), issued.into_credential())
       .await?
       .wait()
       .await?;

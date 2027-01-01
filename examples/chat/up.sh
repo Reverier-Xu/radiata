@@ -5,7 +5,7 @@
 #   FUZZ=1 ./up.sh     # audit build + audit-target debug logs for the fuzz harness
 #
 # Topology at start: standalone nodes; the driver chooses the shape
-# (test_chat.py joins a star through c1, the fuzz harness merges
+# (test_chat.py merges a star through c1, the fuzz harness merges
 # organically, scale_sweep builds chains/trees via bootstrap choice).
 #
 # CONTAINER_ENGINE selects the container CLI (default podman; CI uses
@@ -76,4 +76,4 @@ for i in $(seq 1 "$N"); do
 done
 
 echo "cluster up: $N chat nodes; http on 127.0.0.1:$((BASE_HTTP_PORT + 1))..$((BASE_HTTP_PORT + N))"
-echo "next: join c2..cN through c1 (python3 test_chat.py drives everything)"
+echo "next: merge c2..cN through c1 (python3 test_chat.py drives everything)"

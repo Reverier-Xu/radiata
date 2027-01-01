@@ -2,7 +2,7 @@
 //! declarative verb surface. One spawned manager owns admission (id
 //! composition, dedup/coalescing, the `Pending` publication), three
 //! bounded worker pools (one counting semaphore per slot class: the
-//! core local kinds, the join/connect dials, and the caller-registered
+//! core local kinds, the merge/connect dials, and the caller-registered
 //! extension workflows, over the per-task reconcile futures), the
 //! bounded retry schedule with per-kind policies, and the shutdown
 //! drain (cancellable kinds exit on the cancel watch; the journaled
@@ -55,7 +55,7 @@ use crate::{
 pub(crate) const TASK_CHANNEL_CAPACITY: usize = 32;
 
 /// The three execution-slot channels, one per slot class (see
-/// [`crate::task::SlotClass`]). A join or connect dial can hold its
+/// [`crate::task::SlotClass`]). A merge or connect dial can hold its
 /// slot for a whole dial deadline, so the dials draw from their own
 /// semaphore while every core local kind keeps its own budget: four
 /// wedged dials must never queue a resource write. The caller-registered
@@ -144,7 +144,7 @@ impl RetryPolicy {
   }
 }
 
-/// Join and connect dials: four attempts, 100 ms to 10 s.
+/// Merge and connect dials: four attempts, 100 ms to 10 s.
 const NETWORK_RETRY: RetryPolicy = RetryPolicy {
   max_attempts: 4,
   initial: Duration::from_millis(100),
@@ -1790,12 +1790,12 @@ mod tests {
     // its terminal phase while the local backlog is saturated.
     let dial = client
       .submit(
-        TaskSpec::new(TaskKind::JOIN, TaskPayload::None),
-        ok_effect(crate::identity::merge::encode_join(&merge_view()).expect("join output")),
+        TaskSpec::new(TaskKind::MERGE, TaskPayload::None),
+        ok_effect(crate::identity::merge::encode_join(&merge_view()).expect("merge output")),
       )
       .await
       .expect("the network backlog is a separate budget");
-    handle::<MergeView>(&client, &dial, TaskKind::JOIN)
+    handle::<MergeView>(&client, &dial, TaskKind::MERGE)
       .wait()
       .await
       .expect("dial terminal");
@@ -1810,7 +1810,7 @@ mod tests {
     for _ in 0..super::TASK_RECONCILE_BACKLOG {
       client
         .submit(
-          TaskSpec::new(TaskKind::JOIN, TaskPayload::None),
+          TaskSpec::new(TaskKind::MERGE, TaskPayload::None),
           wedged_effect(),
         )
         .await
@@ -1818,7 +1818,7 @@ mod tests {
     }
     let refused = client
       .submit(
-        TaskSpec::new(TaskKind::JOIN, TaskPayload::None),
+        TaskSpec::new(TaskKind::MERGE, TaskPayload::None),
         wedged_effect(),
       )
       .await
@@ -1939,17 +1939,17 @@ mod tests {
     )]);
     let id = client
       .submit(
-        TaskSpec::new(TaskKind::JOIN, TaskPayload::None),
+        TaskSpec::new(TaskKind::MERGE, TaskPayload::None),
         scripted.effect(),
       )
       .await
       .expect("admission");
-    let error = handle::<MergeView>(&client, &id, TaskKind::JOIN)
+    let error = handle::<MergeView>(&client, &id, TaskKind::MERGE)
       .wait()
       .await
       .expect_err("terminal dial contract");
     assert_eq!(error.kind(), ErrorKind::AuthenticationFailed);
-    let status = handle::<MergeView>(&client, &id, TaskKind::JOIN)
+    let status = handle::<MergeView>(&client, &id, TaskKind::MERGE)
       .status()
       .expect("live task status");
     assert_eq!(status.attempts(), 1);
@@ -2507,10 +2507,10 @@ mod tests {
       )
       .await
       .expect("admission");
-    // The task succeeded as a sync round; a handle admitted for a join
-    // decodes the stored bytes under the join verb's payload shape, and
+    // The task succeeded as a sync round; a handle admitted for a merge
+    // decodes the stored bytes under the merge verb's payload shape, and
     // the mismatch surfaces as the typed internal decode failure.
-    let error = handle::<MergeView>(&client, &id, TaskKind::JOIN)
+    let error = handle::<MergeView>(&client, &id, TaskKind::MERGE)
       .wait()
       .await
       .expect_err("kind mismatch");

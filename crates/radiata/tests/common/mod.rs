@@ -46,7 +46,7 @@ pub const PENDING_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/pending-tran
 pub const CHECKPOINT_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/cleanup-checkpoint";
 
 /// Issue one stable credential. Only a transiently busy store may
-/// require resubmission beyond the join task's own retry policy.
+/// require resubmission beyond the merge task's own retry policy.
 pub async fn merge_with_retry(
   node: &radiata::NodeHandle, issuer: &radiata::NodeHandle, endpoint: radiata::Endpoint,
 ) {
@@ -62,7 +62,7 @@ pub async fn merge_with_retry(
   merge_with_secret_retry(node, endpoint, issued.credential().expose_secret()).await;
 }
 
-/// Retry the join with an already issued secret, without rotating it again.
+/// Retry the merge with an already issued secret, without rotating it again.
 pub async fn merge_with_secret_retry(
   node: &radiata::NodeHandle, endpoint: radiata::Endpoint, secret: &str,
 ) {
@@ -70,11 +70,11 @@ pub async fn merge_with_secret_retry(
     let mut backoff = Duration::from_millis(200);
     loop {
       let credential = radiata::MergeCredential::parse(secret).unwrap();
-      let joined = match node.join(endpoint.clone(), credential).await {
+      let merged = match node.merge(endpoint.clone(), credential).await {
         Ok(task) => task.wait().await,
         Err(error) => Err(error),
       };
-      match joined {
+      match merged {
         Ok(_) => return,
         Err(error) if error.kind() == radiata::ErrorKind::NotReady => {
           tokio::time::sleep(backoff).await;

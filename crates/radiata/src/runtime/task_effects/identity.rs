@@ -40,7 +40,7 @@ use crate::{
   transport::registry::Transport,
 };
 
-/// Admits one join: the receiver's listen endpoint plus the live join
+/// Admits one merge: the receiver's listen endpoint plus the live merge
 /// credential it issued. The effect dials, merges, and keeps the session
 /// open.
 ///
@@ -48,7 +48,7 @@ use crate::{
 /// selector must resolve in the registry. The dial, the merge handshake,
 /// and the frozen-store refusal are effect-time and surface on the task's
 /// [`Task::wait`].
-pub(crate) async fn join(
+pub(crate) async fn merge(
   extensions: &ExtensionRegistry, tasks: &TaskClient, receiver: Endpoint,
   credential: MergeCredential,
 ) -> Result<Task<MergeView>> {
@@ -60,17 +60,21 @@ pub(crate) async fn join(
     let transport = Arc::clone(&transport);
     let receiver = receiver.clone();
     let credential = Arc::clone(&credential);
-    Box::pin(async move { reconcile_join(deps, transport, receiver, credential).await })
+    Box::pin(async move { reconcile_merge(deps, transport, receiver, credential).await })
   });
   let id = tasks
-    .submit(TaskSpec::new(TaskKind::JOIN, TaskPayload::None), effect)
+    .submit(TaskSpec::new(TaskKind::MERGE, TaskPayload::None), effect)
     .await?;
-  Ok(Task::from_parts(id, TaskKind::JOIN, tasks.observer.clone()))
+  Ok(Task::from_parts(
+    id,
+    TaskKind::MERGE,
+    tasks.observer.clone(),
+  ))
 }
 
-/// The join effect: dial under the configured deadline, merge with the
-/// presented credential, and keep the session open.
-async fn reconcile_join(
+/// Dial under the configured deadline, merge with the presented
+/// credential, and keep the session open.
+async fn reconcile_merge(
   deps: Arc<OperationDeps>, transport: Arc<dyn Transport>, receiver: Endpoint,
   credential: Arc<MergeCredential>,
 ) -> Result<EffectOutcome> {
@@ -91,7 +95,7 @@ async fn reconcile_join(
     let hint = connection
       .merge_hint()
       .cloned()
-      .ok_or_else(|| Error::authentication_failed("join hint"))?;
+      .ok_or_else(|| Error::authentication_failed("merge hint"))?;
     let secret = CredentialSecret::from_credential(&credential);
     let (session, view, readmitted) = planes.driver.merge(&mut connection, &hint, secret).await?;
     if readmitted {
@@ -426,7 +430,7 @@ async fn reconcile_credential(deps: Arc<OperationDeps>, rotate: bool) -> Result<
     .driver
     .issuer()
     .lock()
-    .map_err(|_| Error::poisoned("join credential issuer"))?;
+    .map_err(|_| Error::poisoned("merge credential issuer"))?;
   let issued = if rotate {
     issuer.rotate(planes.entropy.as_ref(), now())?
   } else {

@@ -992,7 +992,7 @@ macro_rules! task_result {
 }
 
 task_result!(
-  MergeView => [JOIN] via crate::identity::merge::decode_join,
+  MergeView => [MERGE] via crate::identity::merge::decode_join,
   LeaveOutcome => [LEAVE] via crate::identity::leave::decode_leave,
   NodeId => [CONNECT] via crate::session::decode_connect,
   i64 => [ISSUE_CLEANUP_CHECKPOINT] via crate::identity::cleanup::decode_checkpoint,

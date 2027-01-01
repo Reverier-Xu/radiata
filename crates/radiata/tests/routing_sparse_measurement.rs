@@ -534,7 +534,7 @@ async fn join_with_retry(member: &mut Node, anchor: &Node, endpoint: Endpoint) {
     attempts += 1;
     let joined = match member
       .handle
-      .join(
+      .merge(
         endpoint.clone(),
         radiata::MergeCredential::parse(&secret).unwrap(),
       )
@@ -549,7 +549,7 @@ async fn join_with_retry(member: &mut Node, anchor: &Node, endpoint: Endpoint) {
         let backoff = Duration::from_millis(250_u64.saturating_mul(1 << attempts.min(4)));
         tokio::time::sleep(backoff.min(Duration::from_secs(4))).await;
       }
-      Err(error) => panic!("join failed persistently (attempt {attempts}): {error:?}"),
+      Err(error) => panic!("merge failed persistently (attempt {attempts}): {error:?}"),
     }
   }
 }

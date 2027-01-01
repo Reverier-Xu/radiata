@@ -5,18 +5,18 @@ async operation model, where every mutating verb admits a task that
 walks the phase machine inside the task manager, is made observable and
 stressed.
 
-S1 join storm    - 3 extra nodes spawn and join simultaneously; every
-                   join-chat succeeds, the roster and the degree mesh
+S1 merge storm   - 3 extra nodes spawn and merge simultaneously; every
+                   merge-chat succeeds, the roster and the degree mesh
                    converge at N=8, and cross-DM between the new nodes
                    delivers with user-driven receipts
-S2 wedged join   - a node whose bootstrap_wss points at a dead endpoint
-                   issues join-chat in a background thread (the join
+S2 wedged merge  - a node whose bootstrap_wss points at a dead endpoint
+                   issues merge-chat in a background thread (the merge
                    task retries then fails); WHILE it is wedged two
                    existing members exchange DMs inside the normal
                    latency box; the wedged call returns a typed failure
                    within a bounded box, and /tasks shows the failed
-                   join task with its retry attempts
-S3 observability - /tasks shows a surviving node's own join task
+                   merge task with its retry attempts
+S3 observability - /tasks shows a surviving node's own merge task
                    Succeeded and every rendered kind stays inside the
                    core kind set
 S4 leave         - POST /leave returns success, the node log records
@@ -26,7 +26,7 @@ S4 leave         - POST /leave returns success, the node log records
                    tables (every survivor's peer set is exactly the
                    other survivors)
 
-Run: python3 test_tasks.py   (after ./up.sh, the matrix's joined star)
+Run: python3 test_tasks.py   (after ./up.sh, the matrix's merged star)
 """
 
 import json
@@ -40,7 +40,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 N = 5                      # the base mesh the suite runs on (up.sh's star)
-STORM_NODES = (6, 7, 8)    # the extra join-storm nodes: spawned, then torn down
+STORM_NODES = (6, 7, 8)    # the extra merge-storm nodes: spawned, then torn down
 BASE_PORT = 19080
 SLO_DEADLINE_SECONDS = 10
 NETWORK = os.environ.get("NETWORK", "radiata-chat")
@@ -50,10 +50,10 @@ IMAGE = os.environ.get("IMAGE", "radiata-chat-node:latest")
 # container CLI; every flag used here exists in both engines.
 ENGINE = os.environ.get("CONTAINER_ENGINE", "podman")
 
-# The core task tag names /tasks renders in PascalCase. This example
+# The public task names /tasks renders in PascalCase. This example
 # registers no custom task reconcilers.
 EXPECTED_KINDS = {
-    "Join", "Leave", "Remove", "Connect",
+    "Merge", "Leave", "Remove", "Connect",
     "IssueCleanupCheckpoint", "ResolveFrozenJournal", "Listen",
     "StopListener", "PutResource", "DeleteResource", "PatchNodeMetadata",
     "IssueCredential", "RotateCredential", "StartRecovery",
@@ -190,8 +190,8 @@ def dm_until_routed(sender: int, recipient: int, body: str) -> None:
         time.sleep(1)
 
 
-def s1_concurrent_join_storm() -> None:
-    print("=== S1 concurrent join storm ===")
+def s1_concurrent_merge_storm() -> None:
+    print("=== S1 concurrent merge storm ===")
     try:
         for index in STORM_NODES:
             spawn_chat_node(index)
@@ -200,20 +200,20 @@ def s1_concurrent_join_storm() -> None:
                  f"c{index}'s http api is ready", deadline_s=90)
         total = N + len(STORM_NODES)
 
-        # All three extra nodes join at the same instant: issuing a
-        # credential is non-rotating, so the joins race through the same
-        # bootstrap, and every join is a task on the joiner's manager.
-        def join(node: int) -> None:
-            status, payload = http_status("POST", node, "/join-chat",
+        # All three extra nodes merge at the same instant: issuing a
+        # credential is non-rotating, so the merges race through the same
+        # bootstrap, each as a task on the initiating node's manager.
+        def merge(node: int) -> None:
+            status, payload = http_status("POST", node, "/merge-chat",
                                           {"bootstrap_http": "c1:8080",
                                            "bootstrap_wss": "wss://c1:9443"},
                                           timeout=90)
-            assert status == 200 and payload and payload.get("joined"), \
-                f"c{node} join failed: {status} {payload}"
+            assert status == 200 and payload and payload.get("merged"), \
+                f"c{node} merge failed: {status} {payload}"
 
         with ThreadPoolExecutor(max_workers=len(STORM_NODES)) as pool:
-            list(pool.map(join, STORM_NODES))
-        print(f"[storm] c6..c8 joined concurrently ({len(STORM_NODES)} racing join tasks)")
+            list(pool.map(merge, STORM_NODES))
+        print(f"[storm] c6..c8 merged concurrently ({len(STORM_NODES)} racing merge tasks)")
 
         wait(lambda: all(len(roster(node)) == total for node in range(1, total + 1)),
              f"the identity roster converged to {total} users on every node", deadline_s=180)
@@ -232,16 +232,16 @@ def s1_concurrent_join_storm() -> None:
         print("[storm] c6..c8 torn down (containers and volumes)")
 
 
-def s2_wedged_join_does_not_block_data_plane() -> None:
-    print("=== S2 wedged join does not block the data plane ===")
+def s2_wedged_merge_does_not_block_data_plane() -> None:
+    print("=== S2 wedged merge does not block the data plane ===")
     wedged: dict = {}
 
-    # One request submits one join task. Only the task manager retries
+    # One request submits one merge task. Only the task manager retries
     # the dead endpoint, and the handler returns that task's failure.
-    previous = {t["id"] for t in http("GET", 4, "/tasks") if t["kind"] == "Join"}
+    previous = {t["id"] for t in http("GET", 4, "/tasks") if t["kind"] == "Merge"}
     def wedge() -> None:
         started = time.monotonic()
-        status, payload = http_status("POST", 4, "/join-chat",
+        status, payload = http_status("POST", 4, "/merge-chat",
                                       {"bootstrap_http": "c1:8080",
                                        "bootstrap_wss": "wss://c-dead-endpoint:9443"},
                                       timeout=180)
@@ -253,45 +253,45 @@ def s2_wedged_join_does_not_block_data_plane() -> None:
     thread.start()
     # WHILE c4 is wedged, ordinary members keep the data plane's box,
     # both directions.
-    dm_in_slo_box(2, 3, "the data plane must not stall while a join is wedged")
+    dm_in_slo_box(2, 3, "the data plane must not stall while a merge is wedged")
     dm_in_slo_box(3, 2, "the return direction must stay inside the box too")
     thread.join(timeout=180)
-    assert "status" in wedged, "the wedged join-chat call never returned"
+    assert "status" in wedged, "the wedged merge-chat call never returned"
     assert wedged["status"] == 502 and wedged["payload"], \
-        f"the wedged join must return a typed failure: {wedged}"
+        f"the wedged merge must return a typed failure: {wedged}"
     assert "error" in wedged["payload"] and wedged["payload"].get("kind") == "Io", \
         f"the dead endpoint must report a network error: {wedged['payload']}"
     assert wedged["elapsed"] <= 120, \
-        f"the wedged join must fail within the bounded box, took {wedged['elapsed']:.1f}s"
-    print(f"[wedged] join-chat failed typed after {wedged['elapsed']:.1f}s "
+        f"the wedged merge must fail within the bounded box, took {wedged['elapsed']:.1f}s"
+    print(f"[wedged] merge-chat failed typed after {wedged['elapsed']:.1f}s "
           f"while dms stayed inside the {SLO_DEADLINE_SECONDS}s box")
 
     tasks = http("GET", 4, "/tasks")
     assert isinstance(tasks, list) and tasks, "the task page must be a non-empty array"
-    joins = [t for t in tasks if t["kind"] == "Join" and t["id"] not in previous]
-    assert len(joins) == 1 and joins[0]["phase"] == "Failed", \
-        f"one request must produce one failed join task: {joins}"
-    assert joins[0]["attempts"] >= 2, f"the failed join must show its retry attempts: {joins[0]}"
-    print(f"[wedged] /tasks shows the join task Failed after {joins[0]['attempts']} attempts")
+    merges = [t for t in tasks if t["kind"] == "Merge" and t["id"] not in previous]
+    assert len(merges) == 1 and merges[0]["phase"] == "Failed", \
+        f"one request must produce one failed merge task: {merges}"
+    assert merges[0]["attempts"] >= 2, f"the failed merge must show its retry attempts: {merges[0]}"
+    print(f"[wedged] /tasks shows the merge task Failed after {merges[0]['attempts']} attempts")
 
 
 def s3_task_observability() -> None:
     print("=== S3 task observability ===")
     # The task table is per process incarnation: task ids do not outlive
     # a restart, and the matrix restarts c1, c2, c3, and c4 mid-run:
-    # their original join tasks are legitimately gone (the recovery plane
-    # re-connected them without an operator join). c5 is the one node
-    # whose process survived every phase, so its own join task must still
+    # their original merge tasks are legitimately gone (the recovery plane
+    # re-connected them without an operator merge). c5 is the one node
+    # whose process survived every phase, so its own merge task must still
     # read Succeeded there.
     tasks = http("GET", 5, "/tasks")
     assert isinstance(tasks, list) and tasks, "the task page must be a non-empty array"
-    own = [t for t in tasks if t["kind"] == "Join" and t["phase"] == "Succeeded"]
-    assert own, f"u5's own join task must read Succeeded: {tasks}"
+    own = [t for t in tasks if t["kind"] == "Merge" and t["phase"] == "Succeeded"]
+    assert own, f"u5's own merge task must read Succeeded: {tasks}"
     assert all(t["attempts"] >= 1 for t in tasks), "every task must show its attempt count"
     unexpected = {t["kind"] for t in tasks} - EXPECTED_KINDS
     assert not unexpected, f"unknown task kinds rendered: {unexpected}"
     kinds = sorted({t["kind"] for t in tasks})
-    print(f"[tasks] u5's join task Succeeded; kinds render inside the core set: {kinds}")
+    print(f"[tasks] u5's merge task Succeeded; kinds render inside the core set: {kinds}")
 
 
 def s4_leave_terminal_semantics() -> None:
@@ -329,8 +329,8 @@ def s4_leave_terminal_semantics() -> None:
 
 
 def main() -> None:
-    s1_concurrent_join_storm()
-    s2_wedged_join_does_not_block_data_plane()
+    s1_concurrent_merge_storm()
+    s2_wedged_merge_does_not_block_data_plane()
     s3_task_observability()
     s4_leave_terminal_semantics()
     print("\n=== task scenarios: PASS ===")

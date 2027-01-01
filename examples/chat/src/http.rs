@@ -712,9 +712,8 @@ async fn send_group_message(
 }
 
 /// Issues one merge credential. Issuing is non-rotating: the same live
-/// generation admits any number of concurrent joins until it is rotated
-/// or expires.
-async fn join_token(state: State<SharedState>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+/// generation admits concurrent merges until it is rotated or expires.
+async fn merge_token(state: State<SharedState>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
   let issued = state
     .node
     .credentials()
@@ -730,10 +729,10 @@ async fn join_token(state: State<SharedState>) -> Result<Json<Value>, (StatusCod
   })))
 }
 
-/// Rotates this issuer's join credential generation: the retired
+/// Rotates this issuer's merge credential generation: the retired
 /// generation stops admitting immediately, and the returned credential
-/// is the new generation's first issue. A caller whose in-flight join
-/// used the retired generation must submit a new join.
+/// is the new generation's first issue. A caller whose in-flight merge
+/// used the retired generation must submit a new merge.
 async fn rotate_token(state: State<SharedState>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
   let issued = state
     .node
@@ -752,7 +751,7 @@ async fn rotate_token(state: State<SharedState>) -> Result<Json<Value>, (StatusC
 }
 
 #[derive(serde::Deserialize)]
-pub struct JoinRequest {
+pub struct MergeRequest {
   /// Bootstrap node's HTTP address, e.g. "c1:8080".
   pub bootstrap_http: String,
   /// Bootstrap node's wss endpoint, e.g. "wss://c1:9443".
@@ -772,13 +771,13 @@ fn dial_error(error: radiata::Error) -> (StatusCode, Json<Value>) {
   )
 }
 
-/// Concurrent joins share the bootstrap's live credential generation.
-/// The task manager retries transient dial failures within one join task.
-async fn join_chat(
-  state: State<SharedState>, Json(request): Json<JoinRequest>,
+/// Concurrent merges share the bootstrap's live credential generation.
+/// The task manager retries transient dial failures within one merge task.
+async fn merge_chat(
+  state: State<SharedState>, Json(request): Json<MergeRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
   let endpoint = radiata::Endpoint::parse(&request.bootstrap_wss).map_err(name_error)?;
-  let token = crate::http_client::get_json(&request.bootstrap_http, "/join-token")
+  let token = crate::http_client::get_json(&request.bootstrap_http, "/merge-token")
     .await
     .map_err(|error| {
       (
@@ -800,13 +799,13 @@ async fn join_chat(
   })?;
   state
     .node
-    .join(endpoint, credential)
+    .merge(endpoint, credential)
     .await
     .map_err(dial_error)?
     .wait()
     .await
     .map_err(dial_error)?;
-  Ok(Json(json!({"joined": true})))
+  Ok(Json(json!({"merged": true})))
 }
 
 /// The node's full session table plus its connection-degree contract,
@@ -866,15 +865,14 @@ async fn tasks(state: State<SharedState>) -> Result<Json<Value>, (StatusCode, Js
   while let Some(page) = next {
     let view = state.node.tasks().list(page).await.map_err(internal)?;
     tasks.extend(view.items().iter().map(|task| {
-      // The stable short kind name: the tag's kebab-case name segment in
-      // PascalCase ("radiata.woooo.tech/tasks/put-resource" renders as
-      // "PutResource"), the spelling the acceptance suite pins.
-      let kind = task
-        .kind()
-        .as_str()
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
+      // Merge retains its historical task tag. Render the public verb
+      // rather than that tag's suffix in the operator-facing view.
+      let name = if task.kind() == &radiata::TaskKind::MERGE {
+        "merge"
+      } else {
+        task.kind().as_str().rsplit('/').next().unwrap_or("")
+      };
+      let kind = name
         .split('-')
         .map(|part| {
           let mut chars = part.chars();
@@ -1069,9 +1067,9 @@ pub fn router(state: SharedState) -> Router {
     .route("/groups/{name}/join", post(join_group))
     .route("/groups/{name}/send", post(send_group_message))
     .route("/groups/{name}/dissolve", post(dissolve_group))
-    .route("/join-token", get(join_token))
+    .route("/merge-token", get(merge_token))
     .route("/rotate-token", post(rotate_token))
-    .route("/join-chat", post(join_chat))
+    .route("/merge-chat", post(merge_chat))
     .route("/metadata", get(get_metadata).post(update_metadata))
     .route("/labels/{user}", get(member_labels))
     .route("/mesh-sessions", get(mesh_sessions))

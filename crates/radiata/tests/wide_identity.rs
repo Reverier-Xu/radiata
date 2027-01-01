@@ -239,7 +239,7 @@ async fn atomic_join_with_maximum_keys_and_signatures_survives_reopen() {
     .await
     .unwrap();
   let merged = joiner
-    .join(listener.endpoint().clone(), issued.into_credential())
+    .merge(listener.endpoint().clone(), issued.into_credential())
     .await
     .unwrap()
     .wait()

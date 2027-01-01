@@ -877,15 +877,15 @@ mod tests {
     let mut registry = ExtensionRegistry::new();
     assert!(
       registry
-        .task_reconciler_policy(&crate::TaskKind::JOIN)
+        .task_reconciler_policy(&crate::TaskKind::MERGE)
         .is_none()
     );
     registry.register_default().unwrap();
-    let join = registry
-      .task_reconciler_policy(&crate::TaskKind::JOIN)
+    let merge = registry
+      .task_reconciler_policy(&crate::TaskKind::MERGE)
       .expect("register_default declares every core verb");
-    assert_eq!(join.slot_class, crate::task::SlotClass::Network);
-    assert!(!join.drains_on_shutdown);
+    assert_eq!(merge.slot_class, crate::task::SlotClass::Network);
+    assert!(!merge.drains_on_shutdown);
     let leave = registry
       .task_reconciler_policy(&crate::TaskKind::LEAVE)
       .expect("register_default declares every core verb");
@@ -894,7 +894,7 @@ mod tests {
     // Core verbs are policy-only: no reconciler resolves for them.
     assert!(
       registry
-        .task_reconciler(crate::TaskKind::JOIN.tag())
+        .task_reconciler(crate::TaskKind::MERGE.tag())
         .is_none()
     );
 
@@ -910,8 +910,8 @@ mod tests {
 
     registry.register_default().unwrap();
     assert_eq!(
-      registry.task_reconciler_policy(&crate::TaskKind::JOIN),
-      Some(join)
+      registry.task_reconciler_policy(&crate::TaskKind::MERGE),
+      Some(merge)
     );
   }
 

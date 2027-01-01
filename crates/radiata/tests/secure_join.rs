@@ -93,7 +93,7 @@ async fn merge_with_retry(
   loop {
     attempts = attempts.wrapping_add(1);
     let joined = match node
-      .join(endpoint.clone(), MergeCredential::parse(secret).unwrap())
+      .merge(endpoint.clone(), MergeCredential::parse(secret).unwrap())
       .await
     {
       Ok(task) => task.wait().await,
@@ -117,7 +117,7 @@ async fn merge_ok(node: &NodeHandle, endpoint: &Endpoint, secret: &str) -> radia
   let deadline = std::time::Instant::now() + Duration::from_secs(300);
   loop {
     let joined = match node
-      .join(endpoint.clone(), MergeCredential::parse(secret).unwrap())
+      .merge(endpoint.clone(), MergeCredential::parse(secret).unwrap())
       .await
     {
       Ok(task) => task.wait().await,
@@ -257,7 +257,7 @@ async fn secure_join_wrong_credential_fails_without_merge() {
   let wrong = MergeCredential::parse("join_BAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8").unwrap();
   let error = joiner
     .handle
-    .join(listener.endpoint().clone(), wrong)
+    .merge(listener.endpoint().clone(), wrong)
     .await
     .unwrap()
     .wait()
@@ -1239,7 +1239,7 @@ async fn secure_join_merge_rate_window_refuses_before_signing() {
   .await;
   for _ in 0..16 {
     let error = attacker
-      .join(
+      .merge(
         listener.endpoint().clone(),
         MergeCredential::parse("join_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").unwrap(),
       )
@@ -1258,7 +1258,7 @@ async fn secure_join_merge_rate_window_refuses_before_signing() {
   // The seventeenth attempt from the same source (all loopback reconnects
   // normalize to one source) is refused before any signing work.
   let error = attacker
-    .join(listener.endpoint().clone(), hostile)
+    .merge(listener.endpoint().clone(), hostile)
     .await
     .unwrap()
     .wait()
@@ -1336,7 +1336,7 @@ async fn secure_join_copied_credential_shares_generation_until_rotated() {
   let copied = MergeCredential::parse(&credential_text).unwrap();
   let merge = second
     .handle
-    .join(listener.endpoint().clone(), copied)
+    .merge(listener.endpoint().clone(), copied)
     .await
     .unwrap()
     .wait()
@@ -1369,7 +1369,7 @@ async fn secure_join_copied_credential_shares_generation_until_rotated() {
   let copied = MergeCredential::parse(&credential_text).unwrap();
   let error = third
     .handle
-    .join(listener.endpoint().clone(), copied)
+    .merge(listener.endpoint().clone(), copied)
     .await
     .unwrap()
     .wait()
@@ -1591,7 +1591,7 @@ async fn secure_join_merge_after_listener_stop_fails_closed() {
   .await;
   let error = late
     .handle
-    .join(listener.endpoint().clone(), issued.into_credential())
+    .merge(listener.endpoint().clone(), issued.into_credential())
     .await
     .unwrap()
     .wait()

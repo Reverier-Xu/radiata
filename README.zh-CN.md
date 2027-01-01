@@ -17,7 +17,7 @@ cargo add radiata --git https://github.com/Reverier-Xu/radiata
 cargo add tokio --features macros,rt-multi-thread
 ```
 
-将 `src/main.rs` 替换为以下代码。示例在本机启动两个节点：第一个节点在回环地址上监听一个空闲端口并签发加入凭据，第二个节点使用该凭据通过 TLS 加入集群。
+将 `src/main.rs` 替换为以下代码。示例在本机启动两个节点：第一个节点在回环地址上监听一个空闲端口并签发合并凭据，第二个节点使用该凭据通过 TLS 合并双方的集群。
 
 ```rust
 use radiata::{Endpoint, NodeBuilder, Result, adapters::redb_store};
@@ -31,9 +31,9 @@ async fn main() -> Result<()> {
     let endpoint = listen.wait().await?.endpoint().clone();
     let invite = alice.credentials().issue().await?.wait().await?;
 
-    let join = bob.join(endpoint, invite.into_credential()).await?;
-    let joined = join.wait().await?;
-    assert_eq!(joined.peer(), alice.local_node().await?.node_id());
+    let merge = bob.merge(endpoint, invite.into_credential()).await?;
+    let merged = merge.wait().await?;
+    assert_eq!(merged.peer(), alice.local_node().await?.node_id());
 
     bob.shutdown().await?;
     alice.shutdown().await?;

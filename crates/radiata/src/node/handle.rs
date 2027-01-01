@@ -156,12 +156,13 @@ impl NodeHandle {
     Topology::new(&self.runtime, self.extensions.routing().graph())
   }
 
-  /// The public trust observations: `list` pages the trust set.
+  /// Trusted key bindings, including those with a retained leave record.
+  /// See [`crate::TrustedIdentityView::has_leave`].
   pub fn trust(&self) -> Trust {
     Trust::new(&self.runtime)
   }
 
-  /// The cluster's live join credentials: `issue` hands out the live
+  /// This node's merge credentials: `issue` hands out the live
   /// generation, `rotate` replaces it.
   pub fn credentials(&self) -> Credentials {
     Credentials::new(&self.runtime)
@@ -225,20 +226,28 @@ impl NodeHandle {
 
   // -- cluster lifecycle ----------------------------------------------
 
-  /// Merges this node into the receiver's cluster by presenting the
-  /// join credential: `receiver` is the receiver's listen endpoint and
-  /// `credential` is the live credential the receiver issued
-  /// ([`NodeHandle::credentials`]). Returns the admitted [`Task`], whose
-  /// `wait` resolves with the merged membership view.
+  /// Merges this node's cluster with the receiver's cluster. Either side
+  /// may already have other members. Dial the receiver's listen endpoint
+  /// with the live credential it issued ([`Self::credentials`]).
+  ///
+  /// One authorized merge connects the two clusters. [`Task::wait`]
+  /// identifies the two peers; it does not wait for membership, trust
+  /// bindings or resources to converge. Those spread asynchronously,
+  /// not in a cluster-wide atomic transaction.
+  ///
+  /// If either cluster has issued cleanup checkpoints, first ensure that
+  /// **both** populations have converged on prior departures and retired
+  /// stale replicas. The higher watermark applies to both histories and
+  /// can otherwise suppress a Leave before it reaches an offline member.
   ///
   /// Admission-time failures are the pure shape checks (a stopped node,
   /// an endpoint whose transport selector does not resolve); the dial,
   /// the merge handshake, and the frozen-store refusal are effect-time
   /// and surface on the task's `wait`.
-  pub async fn join(
+  pub async fn merge(
     &self, receiver: Endpoint, credential: MergeCredential,
   ) -> Result<Task<MergeView>> {
-    runtime::join(
+    runtime::merge(
       &self.extensions,
       self.runtime.admit()?,
       receiver,
@@ -282,10 +291,10 @@ impl NodeHandle {
   }
 
   /// Connects to an already-admitted peer using key trust only: no
-  /// join credential is consulted or required, the expected peer's
+  /// merge credential is consulted or required, the expected peer's
   /// trusted identity binding gates the handshake, and the negotiated
   /// feature policy is the same exact offer/selection machinery as a
-  /// join.
+  /// merge.
   ///
   /// Typed dial contract: a peer whose trusted binding has not spread
   /// to this node yet fails with [`crate::ErrorKind::NotFound`], a
@@ -345,7 +354,7 @@ impl NodeHandle {
   ///
   /// Removal is not a permanent ban. After collection under a
   /// [cleanup checkpoint](Self::issue_cleanup_checkpoint), the subject
-  /// can join again with a fresh authorization. Rotate the receiver's
+  /// can merge again with a fresh authorization. Rotate the receiver's
   /// credential first: an already used generation cannot restore an old
   /// grant after its binding is collected.
   pub async fn remove(&self, subject: NodeId) -> Result<Task<()>> {
@@ -385,9 +394,9 @@ impl NodeHandle {
   /// reconciliation re-derives the same contradiction and the store
   /// refuses all admission-sensitive operations.
   ///
-  /// Restart first. When exactly one pending join has an absent or
+  /// Restart first. When exactly one pending merge has an absent or
   /// indeterminate receipt, the node can reopen frozen so the operator
-  /// can use this command. Multiple unresolved joins, corrupt records
+  /// can use this command. Multiple unresolved merges, corrupt records
   /// or conflicting digests require storage repair before startup.
   /// Authoritative reconciliation takes precedence; this command is the
   /// operator-confirmed last resort for the permanent-contradiction

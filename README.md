@@ -17,7 +17,7 @@ cargo add radiata --git https://github.com/Reverier-Xu/radiata
 cargo add tokio --features macros,rt-multi-thread
 ```
 
-Replace `src/main.rs` with the following. It starts two nodes on your machine. The first listens on a free loopback port and issues a credential. The second uses it to join over TLS.
+Replace `src/main.rs` with the following. It starts two nodes on your machine. The first listens on a free loopback port and issues a credential. The second uses it to merge their clusters over TLS.
 
 ```rust
 use radiata::{Endpoint, NodeBuilder, Result, adapters::redb_store};
@@ -31,9 +31,9 @@ async fn main() -> Result<()> {
     let endpoint = listen.wait().await?.endpoint().clone();
     let invite = alice.credentials().issue().await?.wait().await?;
 
-    let join = bob.join(endpoint, invite.into_credential()).await?;
-    let joined = join.wait().await?;
-    assert_eq!(joined.peer(), alice.local_node().await?.node_id());
+    let merge = bob.merge(endpoint, invite.into_credential()).await?;
+    let merged = merge.wait().await?;
+    assert_eq!(merged.peer(), alice.local_node().await?.node_id());
 
     bob.shutdown().await?;
     alice.shutdown().await?;

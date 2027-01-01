@@ -24,7 +24,7 @@ pub(crate) use supervisor::{
 };
 pub(crate) use task_effects::{
   apply_receipt_retention, connect, delete_resource, issue_cleanup_checkpoint,
-  issue_merge_credential, join, leave, listen, patch_metadata, put_resource, register_trigger,
+  issue_merge_credential, leave, listen, merge, patch_metadata, put_resource, register_trigger,
   remove, remove_trigger, resolve_frozen_journal, rotate_merge_credential, start_recovery,
   stop_listener, sync_round,
 };

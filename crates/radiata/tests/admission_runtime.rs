@@ -79,7 +79,7 @@ async fn merge(
 ) -> radiata::Result<radiata::MergeView> {
   node
     .handle
-    .join(endpoint.clone(), credential)
+    .merge(endpoint.clone(), credential)
     .await?
     .wait()
     .await
@@ -179,7 +179,7 @@ async fn admission_runtime_indeterminate_blocks_rotation_reuse_and_listening() {
     MergeCredential::parse("join_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").unwrap();
   let merge_result = match fresh_joiner
     .handle
-    .join(listener.endpoint().clone(), gate_credential)
+    .merge(listener.endpoint().clone(), gate_credential)
     .await
   {
     Ok(task) => task.wait().await,

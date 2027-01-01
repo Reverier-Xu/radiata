@@ -50,7 +50,7 @@ async fn transport_provider_carries_a_full_secure_merge() {
   let secret = issued.credential().expose_secret().to_owned();
 
   let merge = joiner
-    .join(endpoint, MergeCredential::parse(&secret).unwrap())
+    .merge(endpoint, MergeCredential::parse(&secret).unwrap())
     .await
     .unwrap()
     .wait()

@@ -6,7 +6,7 @@ reconnect, and offline-recipient scenarios.
 
 Phases
 ------
-C0 join (star)    - c2..c5 merge through c1: one connection per node,
+C0 merge (star)   - c2..c5 merge through c1: one connection per node,
                     the library's recovery plane owns the topology; the
                     identity roster converges identically on every node
 C1 identity pin   - every identity resource carries its own node's id
@@ -145,29 +145,29 @@ def wait_outbox_state(node: int, msg_id: str, expected: str, deadline_s: float =
          f"u{node}'s outbox {msg_id} -> {expected}", deadline_s=deadline_s)
 
 
-def phase_join_and_mesh() -> None:
-    print("=== C0 join & mesh ===")
-    # All four leaves join concurrently: issuing a credential is
+def phase_merge_and_mesh() -> None:
+    print("=== C0 merge & mesh ===")
+    # All four leaves merge concurrently: issuing a credential is
     # non-rotating and one live generation admits every subject, so the
-    # joins race through the same bootstrap without serializing.
-    def join(node: int) -> None:
+    # merges race through the same bootstrap without serializing.
+    def merge(node: int) -> None:
         deadline = time.monotonic() + 60
         while True:
-            status, payload = http_status("POST", node, "/join-chat",
+            status, payload = http_status("POST", node, "/merge-chat",
                                           {"bootstrap_http": "c1:8080",
                                            "bootstrap_wss": "wss://c1:9443"},
                                           timeout=30)
-            if status == 200 and payload and payload.get("joined"):
+            if status == 200 and payload and payload.get("merged"):
                 return
             if status is not None and status != 502:
-                raise SystemExit(f"c{node} join failed permanently: {status} {payload}")
+                raise SystemExit(f"c{node} merge failed permanently: {status} {payload}")
             if time.monotonic() > deadline:
-                raise SystemExit(f"c{node} never joined")
+                raise SystemExit(f"c{node} never merged")
             time.sleep(1)
     with ThreadPoolExecutor(max_workers=N - 1) as pool:
-        list(pool.map(join, range(2, N + 1)))
-    print(f"[join] c2..c{N} merged concurrently")
-    # The join star is the initial topology: the hub holds N-1 sessions
+        list(pool.map(merge, range(2, N + 1)))
+    print(f"[merge] c2..c{N} merged concurrently")
+    # The merge star is the initial topology: the hub holds N-1 sessions
     # and every leaf its one bootstrap session. The connection-degree
     # maintenance plane may then densify the leaves toward the derived
     # target k(N) - routing and recovery are the library's job, the
@@ -258,7 +258,7 @@ def phase_dm_offline(report: dict) -> None:
     podman("start", "c4")
     # The restarted node rejoins passively: its persisted member table
     # seeds the recovery plane, which dials the members back. No
-    # operator join is needed.
+    # operator merge is needed.
     wait(lambda: sessions_via_status(4) >= 1 and len(roster(4)) == N,
          "c4 rejoined through the recovery plane without operator action", deadline_s=120)
     flush_started = time.monotonic()
@@ -578,7 +578,7 @@ def main() -> None:
     Path("chat-report.json").unlink(missing_ok=True)
     with ExitStack() as cleanup, ExitStack() as restore:
         prepare_hub_links(cleanup, restore)
-        phase_join_and_mesh()
+        phase_merge_and_mesh()
         phase_identity_pin()
         phase_announcements()
         phase_dm_and_receipts(report)

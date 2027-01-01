@@ -235,7 +235,7 @@ async fn join(
   // The task manager owns the retry budget for transient dial failures.
   let view = state
     .node
-    .join(endpoint, credential)
+    .merge(endpoint, credential)
     .await
     .map_err(dial_error)?
     .wait()

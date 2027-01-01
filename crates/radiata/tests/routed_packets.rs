@@ -407,7 +407,7 @@ async fn boot_star(
       attempts += 1;
       let result = match nodes[member_index]
         .handle
-        .join(
+        .merge(
           endpoint.clone(),
           radiata::MergeCredential::parse(&secret).unwrap(),
         )
@@ -430,7 +430,7 @@ async fn boot_star(
           )
           .await;
         }
-        Err(error) => panic!("join failed persistently (attempt {attempts}): {error:?}"),
+        Err(error) => panic!("merge failed persistently (attempt {attempts}): {error:?}"),
       }
     }
   }

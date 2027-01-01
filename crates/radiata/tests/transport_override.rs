@@ -53,7 +53,7 @@ async fn merge_over(
   let secret = issued.credential().expose_secret().to_owned();
 
   let merge = joiner
-    .join(dial, MergeCredential::parse(&secret).unwrap())
+    .merge(dial, MergeCredential::parse(&secret).unwrap())
     .await
     .unwrap()
     .wait()
