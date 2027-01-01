@@ -493,15 +493,14 @@ impl NodeHandle {
   /// partial success report; earlier commits are not rolled back. Issue
   /// it again while [`crate::ReceiptRetentionReport::remaining`] reports
   /// true. The retention worker runs the same pass on the recovery
-  /// schedule; this forces one idempotent pass on demand (tests,
-  /// operations, a bounded drain of a large backlog). Receipts whose last
-  /// owner reference has committed away arrive at the anchor through the
-  /// retention-candidate path (the final-removal transaction records the
-  /// candidate and a later pass drives it through the owning cleanup state
-  /// machine); a receipt that still carries owner references is never
-  /// anchored.
-  /// Returns the admitted [`Task`], whose `wait` resolves with the pass
-  /// report.
+  /// schedule; this forces one pass on demand.
+  ///
+  /// Normal completion forgets the referenced receipt in the transaction
+  /// that removes its last owner. Interrupted cleanup can instead leave a
+  /// candidate for this pass to anchor. The retention delay starts at that
+  /// anchor, not at the original commit. Ordinary unreferenced writes, such
+  /// as resource updates, create neither marker and keep their receipts
+  /// across passes. Forgetting a receipt never frees its transaction ID.
   ///
   /// Admission-time failures are the pure shape checks only (a stopped
   /// node); the frozen-store refusal is effect-time and surfaces on the

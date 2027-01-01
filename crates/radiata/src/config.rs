@@ -408,6 +408,10 @@ impl NodeConfig {
     Ok(self)
   }
 
+  /// Sets the nonzero delay from a receipt's cleanup anchor to eligibility
+  /// for collection (default: 30 days). This is not a TTL on all commits:
+  /// ordinary writes without an anchor or retention candidate are not swept.
+  /// See [`NodeHandle::apply_receipt_retention`](crate::NodeHandle::apply_receipt_retention).
   pub fn with_receipt_retention(mut self, value: Duration) -> Result<Self> {
     value.zero_checked("receipt retention")?;
     self.receipt_retention = value;

@@ -228,7 +228,7 @@ impl StoreScan for ReferenceScan<'_> {
 // Oracle verdicts, deliberately independent of the production helpers
 // `crate::provider::commit_precheck`/`classify_receipt`/`condition_matches`:
 // those helpers are the single implementation
-// behind the redb/json adapters, so a reference provider that calls them
+// behind the redb adapter, so a reference provider that calls them
 // inherits every production drift and stops being an oracle: the
 // adapter contract lanes would compare the adapters against a copy of
 // themselves and a semantic drift would never surface as a divergence.
@@ -240,9 +240,9 @@ impl StoreScan for ReferenceScan<'_> {
 // the shared helpers.
 
 /// Reconcile verdict from the "Reconciliation" bullet of the `Storage`
-/// contract: no stored receipt means the transaction never applied; a
-/// receipt under the exact digest is the committed one; the same
-/// transaction id under any other digest is the digest conflict.
+/// contract: a missing receipt reports `Aborted` even if an applied
+/// transaction's receipt was later forgotten. An exact digest reports
+/// the committed receipt; another digest reports a conflict.
 fn reference_reconcile_verdict(
   receipts: &BTreeMap<TransactionId, CommitReceipt>, transaction: &TransactionId, digest: &Digest,
 ) -> ReconcileOutcome {
