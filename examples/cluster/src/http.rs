@@ -100,16 +100,21 @@ async fn status(state: State<SharedState>) -> Result<Json<Value>, (StatusCode, J
   // The library annotates every member page entry with its lifecycle
   // status (active / left), so an operator and the scenario
   // tests can tell live members from departed evidence.
-  let member_statuses: std::collections::BTreeMap<String, String> = members
-    .items()
-    .iter()
-    .map(|view| {
-      (
-        view.node_id().as_str().to_owned(),
-        format!("{:?}", view.status()).to_lowercase(),
-      )
-    })
-    .collect();
+  let mut member_statuses = std::collections::BTreeMap::new();
+  let mut member_metadata = serde_json::Map::new();
+  for view in members.items() {
+    let id = view.node_id().as_str();
+    member_statuses.insert(id, format!("{:?}", view.status()).to_lowercase());
+    let labels: serde_json::Map<String, Value> = view
+      .labels()
+      .entries()
+      .map(|(key, value)| (key.as_str().to_owned(), json!(value.as_str())))
+      .collect();
+    member_metadata.insert(
+      id.to_owned(),
+      json!({"revision": view.owner_revision(), "labels": labels}),
+    );
+  }
   let sessions = node
     .sessions()
     .list(PageSpec::first(PAGE_LIMIT).map_err(internal_error)?)
@@ -136,6 +141,7 @@ async fn status(state: State<SharedState>) -> Result<Json<Value>, (StatusCode, J
     "uptime_secs": state.started.elapsed().as_secs(),
     "members": members.items().len(),
     "member_statuses": member_statuses,
+    "member_metadata": member_metadata,
     "sessions": counter("sessions"),
     "links": links,
     "listeners": counter("listeners"),
@@ -845,15 +851,14 @@ pub fn router(state: SharedState) -> Router {
 mod tests {
   use std::{sync::Arc, time::Duration};
 
-  use axum::extract::State;
+  use axum::{Json, extract::State};
   use futures_util::{StreamExt, stream};
   use radiata::{ExtensionRegistry, NodeBuilder, ProtocolTag, StreamPolicy, StreamTarget};
 
-  use super::{AppState, PROBE_PROTOCOL, status};
+  use super::{AppState, PROBE_PROTOCOL, SharedState, status, update_metadata};
   use crate::ProbeConsumer;
 
-  #[tokio::test]
-  async fn status_counts_one_multi_chunk_probe_only_after_clean_eof() {
+  async fn test_state() -> SharedState {
     let mut extensions = ExtensionRegistry::new();
     let probe = ProbeConsumer::register(&mut extensions).unwrap();
     let node = NodeBuilder::new(radiata::adapters::memory_store())
@@ -862,12 +867,47 @@ mod tests {
       .await
       .unwrap();
     let node_id = node.local_node().await.unwrap().node_id().clone();
-    let state = Arc::new(AppState {
+    Arc::new(AppState {
       node,
       node_id,
       probe,
       started: std::time::Instant::now(),
-    });
+    })
+  }
+
+  #[tokio::test]
+  async fn status_reports_member_labels_at_the_returned_owner_revision() {
+    let state = test_state().await;
+    state
+      .node
+      .listeners()
+      .create(radiata::Endpoint::parse("wss://127.0.0.1:0").unwrap())
+      .await
+      .unwrap()
+      .wait()
+      .await
+      .unwrap();
+    let labels = serde_json::json!({"example.org/labels/slo": "sample-1"});
+    let response = update_metadata(
+      State(state.clone()),
+      Json(serde_json::json!({"labels": labels})),
+    )
+    .await
+    .unwrap();
+    let observed = status(State(state.clone())).await.unwrap();
+    let id = state.node_id.as_str();
+    assert_eq!(observed["member_statuses"][id], "active");
+    assert!(response["revision"].is_u64());
+    assert_eq!(
+      observed["member_metadata"][id],
+      serde_json::json!({"revision": response["revision"], "labels": labels})
+    );
+    state.node.shutdown().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn status_counts_one_multi_chunk_probe_only_after_clean_eof() {
+    let state = test_state().await;
     let (finish, wait) = tokio::sync::oneshot::channel();
     let body = stream::iter([Ok(Arc::from([1_u8])), Ok(Arc::from([2_u8]))]).chain(stream::once(
       async move {

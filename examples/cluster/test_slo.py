@@ -15,25 +15,28 @@ Strata
 3. routed-packet     - label-selected send through the registered
                        first-match load balancer; multi-hop relay inside
                        the hop budget when the pair is not adjacent
-4. node-metadata     - owner-revision descriptor write
-5. resource-metadata - resource write commit
+4. node-metadata     - descriptor revision and label seen by all peers
+5. resource-metadata - resource version and labels seen by all peers
 
 The setup phases (readiness, join, topology shaping, label convergence,
 warm-up) are untimed. Audit path evidence: with SLO=1 ./up.sh the
 containers build with the library's audit feature and up.sh tails each
 container into .run/logs/n<i>.log; this harness asserts the semantic
-path events (descriptor installed, resource pass settled, journal
-resolved) appear in the node logs.
+path events (descriptor installed, resource pass settled, dial started)
+appear during the suite, not that any event proves a particular sample.
 
 Run: SLO=1 ./up.sh && python3 test_slo.py && ./down.sh
 """
 
 import json
+import re
+import secrets
 import sys
 import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPException
 from pathlib import Path
 
 N = 9
@@ -49,6 +52,9 @@ STRATA = [
     "resource-metadata",
 ]
 LOG_DIR = Path(__file__).parent / ".run" / "logs"
+REPORT = Path(__file__).with_name("slo-report.json")
+SLO_LABEL = "example.org/labels/slo"
+AUDIT_EVENTS = ("member descriptor installed", "resource pass settled", "member dial started")
 
 # Fixed senders keep every stratum's sample path deterministic.
 ADMISSION_NODE = 3
@@ -76,7 +82,7 @@ def try_http(method: str, node: int, path: str, body: dict | None = None, timeou
         return None
 
 
-def percentile(samples: list[int], p: float) -> int:
+def percentile(samples: list[float], p: float) -> float:
     ordered = sorted(samples)
     index = max(0, min(len(ordered) - 1, int(len(ordered) * p)))
     return ordered[index]
@@ -135,10 +141,11 @@ def wait_members(expected: int, deadline_s: float = 120) -> None:
         time.sleep(0.5)
 
 
-def shape_topology() -> None:
-    """Ring edges over the join star: the routed stratum's sender then
-    reaches the labeled target only through the default next-hop relay."""
+def shape_topology() -> dict[int, str]:
+    """Add ring edges over the join star; admission does not reveal the route."""
     ids = {node: node_id(node) for node in range(1, N + 1)}
+    if len(set(ids.values())) != N or not all(isinstance(i, str) and i for i in ids.values()):
+        raise SystemExit("expected distinct node IDs on all cluster ports")
     for node in range(2, N):
         peer = node + 1
         result = try_http("POST", node, "/connect", {
@@ -148,6 +155,7 @@ def shape_topology() -> None:
         print(f"[topology] n{node} -> n{peer}: "
               f"{'connected' if result is not None else 'failed (may already exist)'}")
     time.sleep(1)
+    return ids
 
 
 def label_target_and_wait(sender: int, target: int, deadline_s: float = 90) -> None:
@@ -171,28 +179,124 @@ def label_target_and_wait(sender: int, target: int, deadline_s: float = 90) -> N
         time.sleep(1)
 
 
-def sample(command) -> tuple[dict, bool]:
-    """Runs one sample command and records the raw wall-clock window."""
-    started_ms = time.time_ns() // 1_000_000
+def valid_version(version: dict, writer: str) -> bool:
+    return (isinstance(version, dict) and version.get("writer") == writer
+            and type(version.get("timestamp_millis")) is int and version["timestamp_millis"] > 0
+            and version.get("removal") is False
+            and isinstance(version.get("digest"), str)
+            and re.fullmatch("[0-9a-f]{64}", version["digest"]) is not None)
+
+
+def metadata_sample(record: dict, ids: dict[int, str], started: int) -> None:
+    """One write, then poll only outstanding observers within the same budget."""
+    deadline = started + DEADLINE_MS * 1_000_000
+
+    def remaining() -> float:
+        seconds = (deadline - time.monotonic_ns()) / 1e9
+        if seconds <= 0:
+            raise TimeoutError("metadata convergence deadline")
+        return seconds
+
+    descriptor = record["stratum"] == "node-metadata"
+    owner = METADATA_NODE if descriptor else RESOURCE_NODE
+    writer = ids[owner]
+    marker = secrets.token_hex(12)
+    pending = [node for node in ids if node != owner]
+    observations = {}
+    record.update(writer=writer, pending=pending, observations=observations)
+    if descriptor:
+        labels = {SLO_LABEL: marker}
+        record["labels"] = labels
+        write = http("POST", owner, "/metadata", {"labels": labels}, timeout=remaining())
+        record["write"] = write
+        revision = write["revision"]
+        if type(revision) is not int or revision <= 0:
+            raise ValueError("invalid owner revision")
+    else:
+        name = f"radiata.woooo.tech/resources/slo-{record['run']}-{record['index']}"
+        path = f"/resources/{name}"
+        body = {"type": "slo", "uri": f"demo.org/slo/{marker}"}
+        expected = {"name": name, "labels": {**body, "custom": {}}}
+        record["expected"] = expected
+        write = http("PUT", owner, path, body, timeout=remaining())
+        record["write"] = write
+        if (write["accepted"] is not True or write["is_winner"] is not True
+                or not valid_version(write["version"], writer)):
+            raise ValueError("expected a winning live version from the writer")
+        expected["version"] = write["version"]
+
+    while pending:
+        for node in pending.copy():
+            if descriptor:
+                status = http("GET", node, "/status", timeout=remaining())
+                if status["node_id"] != ids[node]:
+                    raise ValueError(f"unexpected observer identity on n{node}")
+                view = status["member_metadata"].get(writer)
+                member_status = status["member_statuses"].get(writer)
+                matched = (member_status == "active" and view is not None
+                           and type(view["revision"]) is int and view["revision"] == revision
+                           and view["labels"].get(SLO_LABEL) == marker)
+            else:
+                try:
+                    view = http("GET", node, path, timeout=remaining())
+                except urllib.error.HTTPError as error:
+                    error.close()
+                    if error.code != 404:
+                        raise
+                    view = None
+                matched = (view == expected and valid_version(view["version"], writer))
+            elapsed = (time.monotonic_ns() - started) / 1e6
+            observations[node] = {"elapsed_ms": elapsed, "view": view}
+            if descriptor:
+                observations[node]["member_status"] = member_status
+            if matched and elapsed <= DEADLINE_MS:
+                pending.remove(node)
+        if pending:
+            time.sleep(min(0.1, remaining()))
+    record["slowest_observation_ms"] = max(o["elapsed_ms"] for o in observations.values())
+
+
+def sample(record: dict, ids: dict[int, str]) -> None:
+    """Keep wall-clock timestamps, but decide on the unrounded monotonic interval."""
+    record["started_at_ms"] = time.time_ns() // 1_000_000
+    started = time.monotonic_ns()
+    stratum = record["stratum"]
+    outcome = "ok"
     try:
-        command()
-        outcome = "ok"
-    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError) as error:
+        if stratum == "admission":
+            result = http("POST", ADMISSION_NODE, "/join", {
+                "bootstrap_http": "n1:8080",
+                "bootstrap_wss": "wss://n1:9443",
+            }, timeout=DEADLINE_MS / 1000)
+            record["response"] = result
+            if result["merged"] is not True or result["peer"] != ids[1]:
+                raise ValueError("expected merge through n1")
+        elif stratum in ("direct-packet", "routed-packet"):
+            if stratum == "direct-packet":
+                result = http("POST", DIRECT_NODE, "/stream-probe", timeout=DEADLINE_MS / 1000)
+            else:
+                result = http("POST", ROUTED_NODE, "/packets/routed", {
+                    "selector": "example.org/labels/zone=edge",
+                }, timeout=DEADLINE_MS / 1000)
+            record["response"] = result
+            ack = result["admission_ack_us"]
+            if type(ack) is not int or not 0 <= ack <= DEADLINE_MS * 1000:
+                raise ValueError("invalid or late admission ACK")
+            if stratum == "routed-packet" and result["destination"] != ids[ROUTED_TARGET]:
+                raise ValueError("unexpected routed destination")
+        else:
+            metadata_sample(record, ids, started)
+    except (OSError, HTTPException, KeyError, TypeError, ValueError, AttributeError) as error:
         outcome = f"error: {error}"
-    ended_ms = time.time_ns() // 1_000_000
-    elapsed = ended_ms - started_ms
-    if outcome == "ok" and elapsed > DEADLINE_MS:
+    elapsed_ns = time.monotonic_ns() - started
+    record["ended_at_ms"] = time.time_ns() // 1_000_000
+    record["elapsed_ms"] = elapsed_ns / 1e6
+    if outcome == "ok" and elapsed_ns > DEADLINE_MS * 1_000_000:
         outcome = "over-deadline"
-    return {
-        "started_at_ms": started_ms,
-        "ended_at_ms": ended_ms,
-        "elapsed_ms": elapsed,
-        "outcome": outcome,
-    }, outcome == "ok"
+    record["outcome"] = outcome
 
 
-def run_samples() -> list[dict]:
-    counter = 0
+def run_samples(ids: dict[int, str]) -> list[dict]:
     samples: list[dict] = []
     for run in range(1, RUNS + 1):
         for stratum in STRATA:
@@ -203,43 +307,16 @@ def run_samples() -> list[dict]:
                     # receiver); the harness paces its samples inside
                     # that budget.
                     time.sleep(8)
-                counter += 1
-                if stratum == "admission":
-                    command = lambda: http("POST", ADMISSION_NODE, "/join", {
-                        "bootstrap_http": "n1:8080",
-                        "bootstrap_wss": "wss://n1:9443",
-                    }, timeout=DEADLINE_MS / 1000 + 2)
-                elif stratum == "direct-packet":
-                    command = lambda: http("POST", DIRECT_NODE, "/stream-probe",
-                                           timeout=DEADLINE_MS / 1000 + 2)
-                elif stratum == "routed-packet":
-                    command = lambda: http("POST", ROUTED_NODE, "/packets/routed", {
-                        "selector": "example.org/labels/zone=edge",
-                    }, timeout=DEADLINE_MS / 1000 + 2)
-                elif stratum == "node-metadata":
-                    command = lambda: http("POST", METADATA_NODE, "/metadata", {
-                        "labels": {"example.org/labels/slo": f"sample-{counter}"},
-                    }, timeout=DEADLINE_MS / 1000 + 2)
-                else:
-                    command = lambda: http(
-                        "PUT", RESOURCE_NODE,
-                        f"/resources/radiata.woooo.tech/resources/slo-{run}-{index}",
-                        {"type": "slo", "uri": f"demo.org/slo/{run}/{index}"},
-                        timeout=DEADLINE_MS / 1000 + 2)
-                record, ok = sample(command)
-                record.update({
-                    "run": run,
-                    "index": index,
-                    "stratum": stratum,
-                })
+                record = {"run": run, "index": index, "stratum": stratum}
+                sample(record, ids)
                 samples.append(record)
-                mark = "ok" if ok else f"FAILED ({record['outcome']})"
+                mark = "ok" if record["outcome"] == "ok" else f"FAILED ({record['outcome']})"
                 print(f"[sample] run {run} {stratum:<18} #{index}: "
-                      f"{record['elapsed_ms']:>6} ms  {mark}")
+                      f"{record['elapsed_ms']:>9.3f} ms  {mark}")
     return samples
 
 
-def write_report(samples: list[dict]) -> bool:
+def write_report(samples: list[dict], ids: dict[int, str], audit: dict) -> bool:
     per_stratum = {}
     for stratum in STRATA:
         stratum_samples = [s for s in samples if s["stratum"] == stratum]
@@ -251,7 +328,11 @@ def write_report(samples: list[dict]) -> bool:
             "p95_ms": percentile(ok_latencies, 0.95) if ok_latencies else None,
             "max_ms": max(ok_latencies) if ok_latencies else None,
         }
-    passed = all(s["outcome"] == "ok" for s in samples)
+    expected = [(run, stratum, index) for run in range(1, RUNS + 1) for stratum in STRATA
+                for index in range(1, SAMPLES_PER_STRATUM + 1)]
+    actual = [(s["run"], s["stratum"], s["index"]) for s in samples]
+    passed = (actual == expected and audit["ok"] and len(ids) == N
+              and all(s["outcome"] == "ok" for s in samples))
     report = {
         "schema": "radiata.woooo.tech/schemas/v1/slo-report",
         "profile": {
@@ -261,45 +342,57 @@ def write_report(samples: list[dict]) -> bool:
             "strata": STRATA,
             "samples_per_stratum_per_run": SAMPLES_PER_STRATUM,
         },
+        "node_ids": ids,
+        "audit": audit,
         "summary": per_stratum,
         "result": "pass" if passed else "fail",
         "samples": samples,
     }
-    path = Path(__file__).parent / "slo-report.json"
-    path.write_text(json.dumps(report, indent=2) + "\n")
-    print(f"[report] {len(samples)} samples written to {path.name}: "
+    REPORT.write_text(json.dumps(report, indent=2) + "\n")
+    print(f"[report] {len(samples)} samples written to {REPORT.name}: "
           f"{'PASS' if passed else 'FAIL'}")
     return passed
 
 
-def assert_audit_paths() -> None:
-    """Path-level evidence: the semantic decision points the library
-    emits under the audit feature must appear in the per-node logs."""
-    logs = sorted(LOG_DIR.glob("n*.log"))
-    if not logs:
-        raise SystemExit("no per-node logs found; restart the cluster with SLO=1 ./up.sh")
-    corpus = "".join(path.read_text(errors="replace") for path in logs)
-    missing = [
-        event for event in (
-            "member descriptor installed",
-            "resource pass settled",
-            "member dial started",
-        ) if event not in corpus
-    ]
-    if missing:
-        raise SystemExit(f"audit path evidence missing from the node logs: {missing}")
-    print(f"[audit] descriptor/resource/journal path events present in {len(logs)} node logs")
+def audit_paths(offsets: dict[Path, int]) -> dict:
+    """Only count audit-target events appended since before setup."""
+    events = {event: [] for event in AUDIT_EVENTS}
+    errors = []
+    for path, offset in offsets.items():
+        try:
+            with path.open("rb") as log:
+                if log.seek(0, 2) <= offset:
+                    errors.append(f"no new log data: {path.name}")
+                    continue
+                log.seek(offset)
+                for raw in log:
+                    line = re.sub(r"\x1b\[[0-9;]*m", "", raw.decode(errors="replace"))
+                    if "audit:" not in line:
+                        continue
+                    for event in AUDIT_EVENTS:
+                        if (path.name not in events[event]
+                                and re.search(rf"(?:^|\s)audit:\s+{event}(?:\s|$)", line)):
+                            events[event].append(path.name)
+        except OSError as error:
+            errors.append(str(error))
+    missing = [event for event in events if not events[event]]
+    return {"ok": not errors and not missing, "events": events, "missing": missing, "errors": errors}
 
 
 def main() -> None:
+    REPORT.unlink(missing_ok=True)  # A setup failure must not leave a previous PASS in place.
+    paths = [LOG_DIR / f"n{node}.log" for node in range(1, N + 1)]
+    offsets = {path: path.stat().st_size if path.is_file() else 0 for path in paths}
     wait_ready()
     join_phase()
     wait_members(N)
-    shape_topology()
+    ids = shape_topology()
     label_target_and_wait(ROUTED_NODE, ROUTED_TARGET)
-    samples = run_samples()
-    passed = write_report(samples)
-    assert_audit_paths()
+    samples = run_samples(ids)
+    audit = audit_paths(offsets)
+    passed = write_report(samples, ids, audit)
+    if not audit["ok"]:
+        raise SystemExit(f"SLO FAILED: audit path evidence missing; use SLO=1 ./up.sh: {audit}")
     if not passed:
         failed = [s for s in samples if s["outcome"] != "ok"]
         raise SystemExit(f"SLO FAILED: {len(failed)} sample(s) outside the "
