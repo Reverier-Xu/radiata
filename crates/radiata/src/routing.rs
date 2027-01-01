@@ -215,6 +215,12 @@ fn unescape(escaped: char) -> Option<char> {
   })
 }
 
+/// Only the four whitespace characters escaped by `escape_value` are
+/// syntax. Other Unicode whitespace is opaque value data.
+fn is_selector_whitespace(character: char) -> bool {
+  matches!(character, ' ' | '\t' | '\n' | '\r')
+}
+
 /// A cursor over the selector input. The grammar is flat (parentheses
 /// nest at most one level inside a set list), so a hand-rolled cursor
 /// keeps the bounds and failure modes explicit.
@@ -243,7 +249,7 @@ impl<'a> SelectorParser<'a> {
   }
 
   fn skip_whitespace(&mut self) {
-    while self.peek().is_some_and(char::is_whitespace) {
+    while self.peek().is_some_and(is_selector_whitespace) {
       self.advance();
     }
   }
@@ -253,7 +259,9 @@ impl<'a> SelectorParser<'a> {
   fn parse_key(&mut self) -> Result<QualifiedTag> {
     let start = self.position;
     while let Some(character) = self.peek() {
-      if character.is_whitespace() || matches!(character, '=' | '!' | '(' | ')' | ',' | '\\') {
+      if is_selector_whitespace(character)
+        || matches!(character, '=' | '!' | '(' | ')' | ',' | '\\')
+      {
         break;
       }
       self.advance();
@@ -284,7 +292,7 @@ impl<'a> SelectorParser<'a> {
           self.advance();
           value.push(escaped);
         }
-        _ if character.is_whitespace() => break,
+        _ if is_selector_whitespace(character) => break,
         ',' | ')' if in_list => break,
         '(' | ')' | ',' | '=' | '!' => {
           return Err(Error::invalid_input("selector value"));
@@ -368,7 +376,7 @@ impl<'a> SelectorParser<'a> {
             let boundary = after
               .chars()
               .next()
-              .is_none_or(|character| character.is_whitespace() || character == '(');
+              .is_none_or(|character| is_selector_whitespace(character) || character == '(');
             if boundary {
               for _ in keyword.chars() {
                 self.advance();
@@ -2105,6 +2113,65 @@ mod tests {
     );
     let plain = Selector::parse("example.org/labels/note=xyz").unwrap();
     assert_ne!(escaped, plain);
+  }
+
+  #[test]
+  fn selector_values_preserve_opaque_utf8_and_ordinary_escapes() {
+    let key = "radiata.woooo.tech/labels/zone";
+    let plain = labels(&[("zone", "edge")]);
+    for (value, encoded) in [
+      ("edge ", r"edge\ "),
+      ("edge\t", r"edge\t"),
+      ("edge\n", r"edge\n"),
+      ("edge\r", r"edge\r"),
+      (r"edge\,()=!", r"edge\\\,\(\)\=\!"),
+      ("edge\u{a0}", "edge\u{a0}"),
+      ("\u{a0}edge", "\u{a0}edge"),
+      ("ed\u{2003}ge", "ed\u{2003}ge"),
+      ("\u{2028}", "\u{2028}"),
+      ("\u{b}界\u{c}\u{85}\u{3000}", "\u{b}界\u{c}\u{85}\u{3000}"),
+    ] {
+      let exact = labels(&[("zone", value)]);
+      for (text, positive) in [
+        (format!("{key}={encoded}"), true),
+        (format!("{key}!={encoded}"), false),
+        (format!("{key} in ({encoded})"), true),
+        (format!("{key} notin ({encoded})"), false),
+      ] {
+        let selector = Selector::parse(&text).unwrap();
+        assert_eq!(selector.matches(&exact), positive, "{text:?}");
+        assert_eq!(selector.matches(&plain), !positive, "{text:?}");
+        assert_eq!(selector.as_str(), text);
+        assert_eq!(Selector::parse(selector.as_str()).unwrap(), selector);
+      }
+    }
+    let set = Selector::parse(&format!("{key} in (edge\u{a0}, edge, edge\u{a0})")).unwrap();
+    assert_eq!(set.as_str(), format!("{key} in (edge,edge\u{a0})"));
+  }
+
+  #[test]
+  fn selector_syntax_uses_only_space_tab_lf_and_cr() {
+    let key = "radiata.woooo.tech/labels/zone";
+    for ws in [' ', '\t', '\n', '\r'] {
+      let text =
+        format!("{ws}{key}{ws}in{ws}({ws}edge{ws},{ws}core{ws}){ws}{key}{ws}={ws}edge{ws}");
+      let selector = Selector::parse(&text).unwrap();
+      assert_eq!(
+        selector.as_str(),
+        format!("{key} in (core,edge) {key}=edge")
+      );
+    }
+    for ch in ['\u{b}', '\u{c}', '\u{85}', '\u{a0}', '\u{2003}', '\u{2028}'] {
+      for text in [
+        format!("{ch}{key}"),
+        format!("{key}{ch}=edge"),
+        format!("{key}{ch}in (edge)"),
+        format!("{key} notin{ch}(edge)"),
+        format!("{key}{ch}!{key}"),
+      ] {
+        assert!(Selector::parse(&text).is_err(), "{text:?}");
+      }
+    }
   }
 
   /// Grammar bounds hold: over-limit input, predicates, set members, and

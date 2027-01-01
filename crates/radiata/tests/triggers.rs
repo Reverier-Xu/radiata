@@ -406,6 +406,53 @@ async fn write(node: &NodeHandle, name: &ResourceName, kind: &str) -> ResourceVe
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selector_preserves_opaque_values_in_queries_watches_and_restarted_triggers() {
+  let keys = Arc::new(ScriptedKeys::full_at(9_500_000));
+  let storage = Arc::new(MemoryStorageFactory::new(common::required_capabilities()));
+  let extensions = || extensions_with(Arc::new(ApplyDocuments::default()));
+  let predicate = SubscriptionPredicate::new()
+    .selector("radiata.woooo.tech/resources/type = document\u{a0} ")
+    .unwrap();
+  {
+    let node = start_on(storage.clone(), keys.clone(), extensions()).await;
+    node
+      .triggers()
+      .register_event("apply", predicate.clone(), probe_kind())
+      .await
+      .unwrap()
+      .wait()
+      .await
+      .unwrap();
+    node.shutdown().await.unwrap();
+  }
+
+  let node = start_on(storage, keys, extensions()).await;
+  wait_for_refresh(&node).await;
+  let mut fires = node.watch::<TriggerFired>(EventOptions::new()).unwrap();
+  let mut changes = node
+    .watch::<ResourceChanged>(EventOptions::new().predicate(predicate.clone()))
+    .unwrap();
+  let plain = ResourceName::parse("example.org/resources/plain").unwrap();
+  let exact = ResourceName::parse("example.org/resources/exact").unwrap();
+  // The first event on each ordered stream must skip the plain value.
+  write(&node, &plain, "document").await;
+  let version = write(&node, &exact, "document\u{a0}").await;
+  assert_eq!(next(&mut changes).await.resource(), &exact);
+  check_application(&node, next(&mut fires).await, &exact, &version).await;
+  let page = node
+    .resources()
+    .select(
+      predicate.label_selector().unwrap().clone(),
+      PageSpec::first(8).unwrap(),
+    )
+    .await
+    .unwrap();
+  assert_eq!(page.items().len(), 1);
+  assert_eq!(page.items()[0].name(), &exact);
+  node.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_task_kind_distinguishes_two_resources_with_identical_labels() {
   let app = Arc::new(ApplyDocuments::default());
   let node = start_node(extensions_with(app.clone())).await;
