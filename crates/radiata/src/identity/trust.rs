@@ -4,7 +4,7 @@
 //!
 //! [`TrustedIdentityView`] exposes the retained key. A departed member's
 //! key remains usable for verifying historical evidence, not for session
-//! admission. Check membership separately for the current status.
+//! admission. Membership and reachability are separate observations.
 
 use crate::{NodeId, PageCursor, PublicKey, view::page_view};
 
@@ -13,6 +13,7 @@ use crate::{NodeId, PageCursor, PublicKey, view::page_view};
 pub struct TrustedIdentityView {
   node_id: NodeId,
   public_key: PublicKey,
+  has_leave: bool,
 }
 
 impl TrustedIdentityView {
@@ -24,10 +25,18 @@ impl TrustedIdentityView {
     &self.public_key
   }
 
-  pub(crate) const fn new(node_id: NodeId, public_key: PublicKey) -> Self {
+  /// Whether this snapshot also holds a Leave for this exact binding. Such a
+  /// binding verifies historical records but cannot admit a session.
+  /// Collection may remove both the Leave and this binding.
+  pub fn has_leave(&self) -> bool {
+    self.has_leave
+  }
+
+  pub(crate) const fn new(node_id: NodeId, public_key: PublicKey, has_leave: bool) -> Self {
     Self {
       node_id,
       public_key,
+      has_leave,
     }
   }
 }
@@ -85,7 +94,8 @@ mod tests {
     limit: usize,
   ) -> crate::paging::Paged<TrustedIdentityView> {
     let store = open(factory).await;
-    super::store::paged_trust(&store, cursor, limit)
+    let snapshot = store.snapshot().await.unwrap();
+    super::store::paged_trust(snapshot.as_ref(), cursor, limit)
       .await
       .unwrap()
   }
@@ -102,11 +112,17 @@ mod tests {
 
     let page = paged_trust(&factory, None, 1).await;
     assert_eq!(page.items.len(), 1);
-    assert_eq!(page.items[0], TrustedIdentityView::new(node(2), key(2)));
+    assert_eq!(
+      page.items[0],
+      TrustedIdentityView::new(node(2), key(2), false)
+    );
     assert!(page.next.is_some());
     let page = paged_trust(&factory, page.next.as_deref(), 8).await;
     assert_eq!(page.items.len(), 1);
-    assert_eq!(page.items[0], TrustedIdentityView::new(node(3), key(3)));
+    assert_eq!(
+      page.items[0],
+      TrustedIdentityView::new(node(3), key(3), false)
+    );
     assert!(page.next.is_none());
   }
 }
@@ -184,29 +200,37 @@ pub(crate) mod store {
   /// page's last raw key, resumed strictly past it (one end-of-stream
   /// rule for every paged read).
   pub(crate) async fn paged_trust(
-    store: &MetadataStore, cursor: Option<&[u8]>, limit: usize,
+    snapshot: &dyn StoreSnapshot, cursor: Option<&[u8]>, limit: usize,
   ) -> Result<crate::paging::Paged<TrustedIdentityView>> {
     let namespace = crate::identity::records::identity_binding_namespace()?;
-    let snapshot = store.snapshot().await?;
-    crate::paging::scan_paged(
-      snapshot.as_ref(),
-      &namespace,
-      &[],
-      cursor,
-      limit,
-      |_key, bytes| {
-        let binding = crate::identity::records::IdentityBinding::decode(
-          &RowEnvelope::open(bytes)
-            .map_err(|_| crate::Error::invalid_input("trust binding decode"))?,
-        )
-        .map_err(|_| crate::Error::invalid_input("trust binding decode"))?;
-        Ok(Some(TrustedIdentityView::new(
-          binding.node().clone(),
-          binding.public_key().clone(),
-        )))
-      },
-    )
-    .await
+    let page = crate::paging::scan_paged(snapshot, &namespace, &[], cursor, limit, |key, bytes| {
+      let binding = crate::identity::records::IdentityBinding::decode(
+        &RowEnvelope::open(bytes)
+          .map_err(|_| crate::Error::invalid_input("trust binding decode"))?,
+      )
+      .map_err(|_| crate::Error::invalid_input("trust binding decode"))?;
+      if binding.node().as_str().as_bytes() != key {
+        return Err(crate::Error::invalid_input("trust binding key"));
+      }
+      Ok(Some(binding))
+    })
+    .await?;
+    let mut items = Vec::with_capacity(page.items.len());
+    for binding in page.items {
+      // A corrupt row must still prevent admission, but its key alone is not
+      // evidence of a departure. Decode only the records for this page.
+      let leave = crate::identity::leave::leave_in(snapshot, binding.node()).await?;
+      let has_leave = leave.is_some_and(|(_, record)| record.public_key() == binding.public_key());
+      items.push(TrustedIdentityView::new(
+        binding.node().clone(),
+        binding.public_key().clone(),
+        has_leave,
+      ));
+    }
+    Ok(crate::paging::Paged {
+      items,
+      next: page.next,
+    })
   }
 
   #[cfg(test)]

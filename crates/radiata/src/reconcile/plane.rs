@@ -2644,6 +2644,13 @@ mod tests {
       Some(stamp)
     ));
     assert!(is_left(context.store(), &node(101)).await.unwrap());
+    // Conservative exclusion by key is not a valid Leave observation.
+    let snapshot = context.store().snapshot().await.unwrap();
+    assert!(
+      crate::identity::trust::store::paged_trust(snapshot.as_ref(), None, 8)
+        .await
+        .is_err()
+    );
   }
 
   #[tokio::test]

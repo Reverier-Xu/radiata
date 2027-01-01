@@ -10,8 +10,9 @@ impl Supervisor {
   /// and bounded (keyset-paginated like every other view).
   pub(in crate::runtime) async fn page_trust(&self, page: PageSpec) -> Result<TrustPage> {
     let context = self.context()?;
+    let snapshot = context.store().snapshot().await?;
     let paged = paged_trust(
-      context.store(),
+      snapshot.as_ref(),
       page.cursor().map(PageCursor::as_bytes),
       page.limit(),
     )
