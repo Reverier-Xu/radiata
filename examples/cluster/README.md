@@ -29,7 +29,7 @@ Every admitted member can sign a leave for another member. The host must keep al
 
 `GET /status` lists current members in `member_statuses` and `member_metadata`. Both `reachable` and `unreachable` count as members: the value describes whether the observer currently sees a path. Absence is not evidence of a leave. Check the identity's `has_leave` flag in `GET /trust` for a retained leave record. Follow `next` with `?cursor=<hex>` until it is null.
 
-If either cluster previously issued a cleanup checkpoint, do not merge until all older departures have converged within each cluster and stale replicas have been retired. The highest watermark applies to both histories.
+`POST /merge` does not issue a cleanup checkpoint. As metadata sync proceeds, the greatest existing checkpoint timestamp on either side applies to both histories, regardless of which node initiated the merge. If neither side has a checkpoint, there is no watermark. Before merging, ensure each cluster has converged on all departures at or below the winning watermark and retire stale replicas. Otherwise a returning replica can restore a removed member.
 
 - `POST /leave` acknowledges irreversible local identity replacement and deletion of the old identity's core metadata. The node shuts down; restart it to merge with the replacement identity.
 - `POST /remove` with `{"node_id":"<peer ID>"}` signs the same leave for a peer. It neither shuts down the peer nor erases its data. As the record spreads, the peer disappears from `GET /status` membership while `GET /trust` lists its verification key with `has_leave: true`. The peer cannot reconnect while the leave is retained.

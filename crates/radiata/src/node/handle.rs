@@ -235,10 +235,14 @@ impl NodeHandle {
   /// bindings or resources to converge. Those spread asynchronously,
   /// not in a cluster-wide atomic transaction.
   ///
-  /// If either cluster has issued cleanup checkpoints, first ensure that
-  /// **both** populations have converged on prior departures and retired
-  /// stale replicas. The higher watermark applies to both histories and
-  /// can otherwise suppress a Leave before it reaches an offline member.
+  /// Merging adopts the latest [cleanup checkpoint](Self::issue_cleanup_checkpoint)
+  /// from either cluster: the greatest timestamp applies to **both** histories.
+  /// If only one side has a checkpoint, it wins. If neither does, the merge
+  /// creates none. Checkpoints converge asynchronously, not as part of `wait`.
+  ///
+  /// Before merging, ensure each cluster has applied all departures covered
+  /// by that watermark and retire stale replicas. Otherwise an offline peer
+  /// can miss a collected Leave and reintroduce a removed member.
   ///
   /// Admission-time failures are the pure shape checks (a stopped node,
   /// an endpoint whose transport selector does not resolve); the dial,
@@ -362,8 +366,8 @@ impl NodeHandle {
   }
 
   /// Starts a new cleanup checkpoint GC epoch at the current wall
-  /// clock. Max-wins: a stored checkpoint with a higher
-  /// watermark survives. Issue only after all remaining nodes are online,
+  /// clock. The highest watermark wins, including across [`Self::merge`].
+  /// Issue only after all remaining nodes are online,
   /// have converged, and their clocks agree within one second. The caller
   /// must establish this: live sessions alone do not prove convergence.
   /// Stop using departed replicas and wait until the issuing clock covers

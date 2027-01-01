@@ -47,7 +47,7 @@ Run `cargo run`. The program checks the peer's identity and exits silently on su
 
 Alice and Bob can each already belong to a cluster with other members. One authorized `merge` connects the clusters. `wait()` identifies the two peers, not an atomic update across the network. Membership, trusted key bindings and resources converge asynchronously.
 
-**Before merging:** If either cluster has issued a cleanup checkpoint, the higher watermark will apply to both. Make sure prior departures have converged within each cluster and retire stale replicas first. Otherwise an offline peer can miss a collected leave record and bring a removed member back into the directory.
+**Cleanup checkpoints on merge:** The merged cluster adopts the greatest existing checkpoint timestamp from either side for both histories. If only one cluster has a checkpoint, it applies to both. If neither does, merging creates none. The watermark spreads through asynchronous metadata sync. Before merging, ensure each cluster has converged on all departures at or below that watermark and retire stale replicas. Otherwise an offline peer can miss a collected leave record and bring a removed member back into the directory.
 
 `node.members().get` and `list` show current members known locally. `Reachable` and `Unreachable` describe whether this node currently observes a path, not whether the peer belongs to the cluster. Once a leave is applied, `get` returns `None` and `list` omits the peer. Absence alone does not prove departure. Check `has_leave()` on the key binding in `node.trust().list` for retained evidence.
 

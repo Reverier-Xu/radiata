@@ -152,12 +152,17 @@
 //! peers can reconnect across the original boundary without another merge.
 //! Local task implementations and schedules do not migrate.
 //!
-//! **Cleanup boundary:** checkpoints are global time watermarks, not scoped
-//! to the original membership. Before merging if either side has issued a
-//! checkpoint, ensure both sides have converged on all older departures
-//! and retire stale replicas. Otherwise the arriving watermark can collect
-//! a Leave before an offline peer sees it, allowing an old descriptor and
-//! binding to return. Do not merge those histories until this is resolved.
+//! **Cleanup checkpoints on merge.** The merged cluster adopts the greatest
+//! existing checkpoint timestamp from either side, regardless of who dials
+//! or which record arrives last. If only one side has a checkpoint, it applies
+//! to both histories. If neither does, merging does not create one. Ordinary
+//! metadata sync propagates the watermark; `wait()` does not wait for GC.
+//!
+//! For example, if A has watermark 100 and B has 200, both histories are
+//! subject to 200, including A's departures stamped exactly 200. Before
+//! merging, make sure each cluster has converged on its covered departures
+//! and retire stale replicas. Otherwise an offline member can miss a Leave
+//! and bring a removed identity back into the directory.
 //!
 //! [`members()`](crate::NodeHandle::members) shows members known locally.
 //! [`MemberStatus`](crate::MemberStatus) reports whether this node currently

@@ -1,6 +1,9 @@
 //! Operator-issued cleanup checkpoints.
 //!
 //! Every peer adopts the maximum UNIX millisecond watermark it has seen.
+//! Merging clusters uses this same rule during ordinary synchronization:
+//! one watermark covers both histories. Equal timestamps have the same GC
+//! effect regardless of issuer. The merge handshake issues no checkpoint.
 //! Before issuing one, the host must ensure that all members have converged
 //! on the leave decisions, that clocks agree within one second, and that
 //! the watermark covers those decisions. Collecting a leave also forgets
