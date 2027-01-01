@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::{
   chat::WireMessage,
-  store::{ChatStore, InboxMessage},
+  store::{ChatStore, OutboxMessage, ReadResult},
 };
 
 /// The metadata-plane naming scheme. Three resource kinds live under one
@@ -33,9 +33,7 @@ const TYPE_ANNOUNCE: &str = "chat-announce";
 /// the example caps group rosters.
 const MAX_MEMBERS: usize = 16;
 
-/// The bounded retry for a raced group-join read-modify-write: one
-/// attempt per observed concurrent joiner is more than enough headroom
-/// for the 5-node matrix, and a hot roster still fails closed.
+/// Bound retries when the local roster changes between read and write.
 const JOIN_RETRIES: usize = 16;
 
 pub struct AppState {
@@ -371,35 +369,28 @@ async fn send_dm(
   let peer = resolve_user(&state, &request.to)
     .await
     .ok_or_else(|| not_found("unknown user"))?;
-  let msg_id = state
+  queue_message(&state, peer, request.to, None, request.body)
+    .await
+    .map(Json)
+}
+
+async fn queue_message(
+  state: &SharedState, peer: NodeId, user: String, group: Option<String>, body: String,
+) -> Result<Value, (StatusCode, Json<Value>)> {
+  let message = state
     .store
     .record_outbox(
-      "dm",
-      None,
-      request.to.clone(),
+      state.node_id.as_str(),
+      group,
+      user,
       peer.as_str().to_owned(),
-      Some(request.body.clone()),
-      None,
+      body,
     )
     .await
     .map_err(internal)?;
-  let message = WireMessage {
-    kind: "dm".to_owned(),
-    msg_id: msg_id.clone(),
-    group: None,
-    from_user: state.user.clone(),
-    to_user: Some(request.to),
-    body: Some(request.body),
-    at_millis: now_millis(),
-  };
-  let delivered = send_wire(&state, &peer, &message).await.is_ok();
-  if delivered {
-    state.store.mark_sent(&msg_id).await.map_err(internal)?;
-  }
-  Ok(Json(json!({
-    "msg_id": msg_id,
-    "state": if delivered { "sent" } else { "pending" },
-  })))
+  let msg_id = message.msg_id.clone();
+  let sent = send_pending(state, message).await?;
+  Ok(json!({"msg_id": msg_id, "state": if sent { "sent" } else { "pending" }}))
 }
 
 /// Retries every pending outbound message, read receipts included: the
@@ -410,33 +401,7 @@ async fn flush(state: State<SharedState>) -> Result<Json<Value>, (StatusCode, Js
   let mut delivered = 0_usize;
   let mut still_pending = 0_usize;
   for message in pending {
-    let msg_id = if message.kind == "read" {
-      let Some(original) = message.original_msg_id else {
-        // Legacy receipts lack the author's id. Keep them pending rather
-        // than guessing from an unrelated local outbox id.
-        still_pending += 1;
-        continue;
-      };
-      original
-    } else {
-      message.msg_id.clone()
-    };
-    let peer = NodeId::parse(&message.to_node).map_err(internal)?;
-    let wire = WireMessage {
-      kind: message.kind.clone(),
-      msg_id,
-      group: message.group.clone(),
-      from_user: state.user.clone(),
-      to_user: Some(message.to_user.clone()),
-      body: message.body.clone(),
-      at_millis: message.created_at_millis,
-    };
-    if send_wire(&state, &peer, &wire).await.is_ok() {
-      state
-        .store
-        .mark_sent(&message.msg_id)
-        .await
-        .map_err(internal)?;
+    if send_pending(&state, message).await? {
       delivered += 1;
     } else {
       still_pending += 1;
@@ -463,14 +428,14 @@ async fn list_messages(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
   match query.r#box.as_deref().unwrap_or("inbox") {
     "inbox" => {
-      let (messages, newly_seen) = state
+      let (messages, receipts) = state
         .store
-        .list_inbox(query.unread.unwrap_or(false))
+        .list_inbox(query.unread.unwrap_or(false), state.node_id.as_str())
         .await
         .map_err(internal)?;
       let mut receipts_sent = 0_usize;
-      for message in &newly_seen {
-        if send_read_receipt(&state, message).await? {
+      for receipt in receipts {
+        if send_pending(&state, receipt).await? {
           receipts_sent += 1;
         }
       }
@@ -495,51 +460,49 @@ pub struct ReadRequest {
 async fn mark_read(
   state: State<SharedState>, Json(request): Json<ReadRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-  let Some(message) = state
+  match state
     .store
-    .mark_inbox_seen(&request.msg_id)
+    .mark_inbox_seen(&request.msg_id, state.node_id.as_str())
     .await
     .map_err(internal)?
-  else {
-    return Ok(Json(
+  {
+    ReadResult::Ambiguous => Err(conflict_msg(
+      "ambiguous message id; use /messages to view the inbox",
+    )),
+    ReadResult::Unchanged => Ok(Json(
       json!({"receipt_sent": false, "reason": "already seen or unknown"}),
-    ));
-  };
-  let sent = send_read_receipt(&state, &message).await?;
-  Ok(Json(json!({"receipt_sent": sent})))
+    )),
+    ReadResult::Queued(receipt) => {
+      let sent = send_pending(&state, *receipt).await?;
+      Ok(Json(json!({"receipt_sent": sent})))
+    }
+  }
 }
 
-async fn send_read_receipt(
-  state: &SharedState, message: &InboxMessage,
+/// Receipt sends and retries share the persisted target and wire id.
+async fn send_pending(
+  state: &SharedState, message: OutboxMessage,
 ) -> Result<bool, (StatusCode, Json<Value>)> {
-  // Persist the resolved author for retries: from_node may be the last relay.
-  let peer = resolve_user(state, &message.from_user)
-    .await
-    .ok_or_else(|| not_found("author node unknown"))?;
-  let receipt = WireMessage {
-    kind: "read".to_owned(),
-    msg_id: message.msg_id.clone(),
-    group: message.group.clone(),
-    from_user: state.user.clone(),
-    to_user: Some(message.from_user.clone()),
-    body: None,
-    at_millis: now_millis(),
+  let Some(msg_id) = message.wire_id().map(str::to_owned) else {
+    return Ok(false);
   };
-  let receipt_id = state
-    .store
-    .record_outbox(
-      "read",
-      message.group.clone(),
-      message.from_user.clone(),
-      peer.as_str().to_owned(),
-      None,
-      Some(message.msg_id.clone()),
-    )
-    .await
-    .map_err(internal)?;
-  let sent = send_wire(state, &peer, &receipt).await.is_ok();
+  let peer = NodeId::parse(&message.to_node).map_err(internal)?;
+  let wire = WireMessage {
+    kind: message.kind,
+    msg_id,
+    group: message.group,
+    from_user: state.user.clone(),
+    to_user: Some(message.to_user),
+    body: message.body,
+    at_millis: message.created_at_millis,
+  };
+  let sent = send_wire(state, &peer, &wire).await.is_ok();
   if sent {
-    state.store.mark_sent(&receipt_id).await.map_err(internal)?;
+    state
+      .store
+      .mark_sent(&message.msg_id)
+      .await
+      .map_err(internal)?;
   }
   Ok(sent)
 }
@@ -612,10 +575,8 @@ async fn create_group(
   ))
 }
 
-/// Joins one group: a read-modify-write over the member label under an
-/// exact-version precondition. A raced join conflicts explicitly and
-/// retries with a fresh read, so concurrent joins keep their updates;
-/// the retry bound keeps a hotly-contended roster from spinning forever.
+/// A local version conflict triggers a fresh read. Concurrent writes on
+/// separate nodes still converge to one roster, not the union of both.
 async fn join_group(
   state: State<SharedState>, AxumPath(name): AxumPath<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
@@ -730,46 +691,22 @@ async fn send_group_message(
     return Err(not_found("unknown or dissolved group"));
   };
   let members = members_of(&view["labels"]);
-  let recipients: Vec<&String> = members
-    .iter()
-    .filter(|member| *member != &state.user)
-    .collect();
   let mut results = serde_json::Map::new();
-  let at_millis = now_millis();
-  for member in recipients {
-    let Some(peer) = resolve_user(&state, member).await else {
-      results.insert(member.clone(), json!({"state": "unknown-user"}));
-      continue;
+  for member in members.into_iter().filter(|member| member != &state.user) {
+    let result = match resolve_user(&state, &member).await {
+      Some(peer) => {
+        queue_message(
+          &state,
+          peer,
+          member.clone(),
+          Some(name.clone()),
+          request.body.clone(),
+        )
+        .await?
+      }
+      None => json!({"state": "unknown-user"}),
     };
-    let msg_id = state
-      .store
-      .record_outbox(
-        "group",
-        Some(name.clone()),
-        member.clone(),
-        peer.as_str().to_owned(),
-        Some(request.body.clone()),
-        None,
-      )
-      .await
-      .map_err(internal)?;
-    let wire = WireMessage {
-      kind: "group".to_owned(),
-      msg_id: msg_id.clone(),
-      group: Some(name.clone()),
-      from_user: state.user.clone(),
-      to_user: Some(member.clone()),
-      body: Some(request.body.clone()),
-      at_millis,
-    };
-    let delivered = send_wire(&state, &peer, &wire).await.is_ok();
-    if delivered {
-      state.store.mark_sent(&msg_id).await.map_err(internal)?;
-    }
-    results.insert(
-      member.clone(),
-      json!({"state": if delivered { "sent" } else { "pending" }, "msg_id": msg_id}),
-    );
+    results.insert(member, result);
   }
   Ok(Json(json!({"group": name, "recipients": results})))
 }

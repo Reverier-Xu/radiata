@@ -87,10 +87,14 @@ impl radiata::PacketConsumer for ChatConsumer {
         "read" => {
           // A read receipt only ever flips the sender's own outbox
           // state; it never fabricates inbox or group knowledge.
-          let by = message.from_user.clone();
           self
             .store
-            .mark_read(&message.msg_id, &by)
+            .mark_read(
+              &message.msg_id,
+              &message.from_user,
+              packet.source().as_str(),
+              message.group.as_deref(),
+            )
             .await
             .map(|_found| ())
             .map_err(store_error)
