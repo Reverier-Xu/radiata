@@ -8,7 +8,7 @@ excluded, replaced, or reclassified after start.
 
 Strata
 ------
-1. admission         - join round-trip (idempotent re-admission through
+1. admission         - merge round-trip (idempotent re-admission through
                        the bootstrap credential generation)
 2. direct-packet     - data-plane probe to a session peer, admission-ack
                        bounded
@@ -18,7 +18,7 @@ Strata
 4. node-metadata     - descriptor revision and label seen by all peers
 5. resource-metadata - resource version and labels seen by all peers
 
-The setup phases (readiness, join, topology shaping, label convergence,
+The setup phases (readiness, merge, topology shaping, label convergence,
 warm-up) are untimed. Audit path evidence: with SLO=1 ./up.sh the
 containers build with the library's audit feature and up.sh tails each
 container into .run/logs/n<i>.log; this harness asserts the semantic
@@ -106,25 +106,25 @@ def wait_ready(deadline_s: float = 120) -> None:
     print(f"[ready] all {N} instances answer /status ({time.monotonic() - started:.1f}s)")
 
 
-def join_phase() -> None:
-    print(f"[join] merging n2..n{N} through n1, concurrently")
+def merge_phase() -> None:
+    print(f"[merge] merging n2..n{N} through n1, concurrently")
 
-    def join(node: int) -> None:
+    def merge(node: int) -> None:
         deadline = time.monotonic() + 120
         while True:
-            result = try_http("POST", node, "/join", {
+            result = try_http("POST", node, "/merge", {
                 "bootstrap_http": "n1:8080",
                 "bootstrap_wss": "wss://n1:9443",
             }, timeout=45)
             if result is not None and result.get("merged"):
-                print(f"[join] n{node} merged")
+                print(f"[merge] n{node} merged")
                 return
             if time.monotonic() > deadline:
                 raise SystemExit(f"n{node} never merged")
             time.sleep(1)
 
     with ThreadPoolExecutor(max_workers=N - 1) as pool:
-        list(pool.map(join, range(2, N + 1)))
+        list(pool.map(merge, range(2, N + 1)))
 
 
 def wait_members(expected: int, deadline_s: float = 120) -> None:
@@ -142,7 +142,7 @@ def wait_members(expected: int, deadline_s: float = 120) -> None:
 
 
 def shape_topology() -> dict[int, str]:
-    """Add ring edges over the join star; admission does not reveal the route."""
+    """Add ring edges over the merge star; admission does not reveal the route."""
     ids = {node: node_id(node) for node in range(1, N + 1)}
     if len(set(ids.values())) != N or not all(isinstance(i, str) and i for i in ids.values()):
         raise SystemExit("expected distinct node IDs on all cluster ports")
@@ -233,7 +233,7 @@ def metadata_sample(record: dict, ids: dict[int, str], started: int) -> None:
                     raise ValueError(f"unexpected observer identity on n{node}")
                 view = status["member_metadata"].get(writer)
                 member_status = status["member_statuses"].get(writer)
-                matched = (member_status == "active" and view is not None
+                matched = (member_status in ("reachable", "unreachable") and view is not None
                            and type(view["revision"]) is int and view["revision"] == revision
                            and view["labels"].get(SLO_LABEL) == marker)
             else:
@@ -264,7 +264,7 @@ def sample(record: dict, ids: dict[int, str]) -> None:
     outcome = "ok"
     try:
         if stratum == "admission":
-            result = http("POST", ADMISSION_NODE, "/join", {
+            result = http("POST", ADMISSION_NODE, "/merge", {
                 "bootstrap_http": "n1:8080",
                 "bootstrap_wss": "wss://n1:9443",
             }, timeout=DEADLINE_MS / 1000)
@@ -384,7 +384,7 @@ def main() -> None:
     paths = [LOG_DIR / f"n{node}.log" for node in range(1, N + 1)]
     offsets = {path: path.stat().st_size if path.is_file() else 0 for path in paths}
     wait_ready()
-    join_phase()
+    merge_phase()
     wait_members(N)
     ids = shape_topology()
     label_target_and_wait(ROUTED_NODE, ROUTED_TARGET)

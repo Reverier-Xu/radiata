@@ -1,5 +1,5 @@
 //! The HTTP surface: a resource getter/setter plus cluster operations
-//! (join, connect, status), all backed by radiata's public facade.
+//! (merge, connect, status), all backed by radiata's public facade.
 
 use std::sync::Arc;
 
@@ -49,7 +49,7 @@ fn to_hex(bytes: &[u8]) -> String {
 }
 
 fn from_hex(value: &str) -> Option<Vec<u8>> {
-  if !value.len().is_multiple_of(2) {
+  if !value.len().is_multiple_of(2) || !value.as_bytes().iter().all(u8::is_ascii_hexdigit) {
     return None;
   }
   (0..value.len())
@@ -150,8 +150,8 @@ async fn status(state: State<SharedState>) -> Result<Json<Value>, (StatusCode, J
   })))
 }
 
-/// Concurrent joins by distinct members share the live generation.
-async fn join_token(state: State<SharedState>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+/// Concurrent merges by distinct members share the live generation.
+async fn merge_token(state: State<SharedState>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
   let issued = state
     .node
     .credentials()
@@ -168,8 +168,8 @@ async fn join_token(state: State<SharedState>) -> Result<Json<Value>, (StatusCod
 }
 
 /// Explicitly retire the bootstrap's current generation before readmission.
-/// The next /join fetches the new credential through /join-token as usual.
-async fn rotate_join_token(
+/// The next /merge fetches the new credential through /merge-token as usual.
+async fn rotate_merge_token(
   state: State<SharedState>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
   state
@@ -187,7 +187,7 @@ async fn rotate_join_token(
 }
 
 #[derive(serde::Deserialize)]
-pub struct JoinRequest {
+pub struct MergeRequest {
   /// Bootstrap node's HTTP address, e.g. "n1:8080".
   pub bootstrap_http: String,
   /// Bootstrap node's wss endpoint, e.g. "wss://n1:9443".
@@ -207,11 +207,11 @@ fn dial_error(error: radiata::Error) -> (StatusCode, Json<Value>) {
   )
 }
 
-async fn join(
-  state: State<SharedState>, Json(request): Json<JoinRequest>,
+async fn merge(
+  state: State<SharedState>, Json(request): Json<MergeRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
   let endpoint = radiata::Endpoint::parse(&request.bootstrap_wss).map_err(bad_request)?;
-  let token = http_client::get_json(&request.bootstrap_http, "/join-token")
+  let token = http_client::get_json(&request.bootstrap_http, "/merge-token")
     .await
     .map_err(|error| {
       (
@@ -584,11 +584,13 @@ async fn remove_resource(
 
 /// Verification bindings, not membership status: a left member's key
 /// stays available until its leave evidence is collected.
-async fn trust(state: State<SharedState>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+async fn trust(
+  state: State<SharedState>, Query(query): Query<ListQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
   let page = state
     .node
     .trust()
-    .list(PageSpec::first(PAGE_LIMIT).map_err(bad_request)?)
+    .list(page_spec(query.limit, query.cursor)?)
     .await
     .map_err(internal_error)?;
   let items: Vec<Value> = page
@@ -597,12 +599,17 @@ async fn trust(state: State<SharedState>) -> Result<Json<Value>, (StatusCode, Js
     .map(|view| {
       json!({
         "node_id": view.node_id().as_str(),
+        "has_leave": view.has_leave(),
         "algorithm": view.public_key().algorithm().as_str(),
         "public_key": to_hex(view.public_key().as_bytes()),
       })
     })
     .collect();
-  Ok(Json(json!({"items": items, "count": items.len()})))
+  Ok(Json(json!({
+    "items": items,
+    "count": items.len(),
+    "next": page.next().map(|cursor| to_hex(cursor.as_bytes())),
+  })))
 }
 
 /// Signs a leave for another member. Completion confirms local persistence,
@@ -825,9 +832,9 @@ async fn recovery(state: State<SharedState>) -> Json<Value> {
 pub fn router(state: SharedState) -> Router {
   Router::new()
     .route("/status", get(status))
-    .route("/join-token", get(join_token))
-    .route("/rotate-join-token", post(rotate_join_token))
-    .route("/join", post(join))
+    .route("/merge-token", get(merge_token))
+    .route("/rotate-merge-token", post(rotate_merge_token))
+    .route("/merge", post(merge))
     .route("/connect", post(connect))
     .route("/leave", post(leave))
     .route("/resources", get(list_resources))
@@ -855,6 +862,17 @@ mod tests {
   use radiata::{ExtensionRegistry, NodeBuilder, ProtocolTag, StreamPolicy, StreamTarget};
 
   use super::{AppState, PROBE_PROTOCOL, SharedState, status, update_metadata};
+
+  #[test]
+  fn page_cursors_are_hexadecimal_bytes() {
+    assert_eq!(super::from_hex("0AFf"), Some(vec![10, 255]));
+    for cursor in ["0", "+1", "0界"] {
+      assert!(matches!(
+        super::page_spec(None, Some(cursor.into())),
+        Err((axum::http::StatusCode::BAD_REQUEST, _))
+      ));
+    }
+  }
   use crate::ProbeConsumer;
 
   async fn test_state() -> SharedState {

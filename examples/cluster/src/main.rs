@@ -1,9 +1,9 @@
 //! radiata-cluster-node: a customer-style service over the radiata
-//! library. Each instance exposes an HTTP resource getter/setter, joins
-//! a sparse cluster through a bootstrap peer, and reports observation
-//! counters, without touching any radiata internals. Joining is
-//! operator-driven (POST /join): issuing a credential never rotates
-//! the generation, so concurrent self-joins share it.
+//! library. Each instance exposes an HTTP resource getter/setter, merges
+//! through a bootstrap peer, and reports observation counters without
+//! touching any radiata internals. Merges are operator-driven (POST /merge):
+//! issuing a credential never rotates the generation, so concurrent
+//! merges share it.
 
 mod http;
 mod http_client;

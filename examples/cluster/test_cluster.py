@@ -4,7 +4,7 @@
 Phases
 ------
 1. readiness      - every instance's /status answers
-2. join           - n2..n9 merge through the n1 bootstrap; every node
+2. merge          - n2..n9 merge through the n1 bootstrap; every node
                     must observe 9 members
 3. topology       - shape the sparse graph (ring + chords, degree 4) and
                     verify every node reports 4 sessions
@@ -36,8 +36,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from link_fault import relay
 
 N = 9
-# n1's ring/chord neighbors (2, 4, 7, 9) join directly and stay connected.
-RELAY_JOINERS = {3, 5, 6, 8}
+# n1's ring/chord neighbors (2, 4, 7, 9) merge directly and stay connected.
+RELAY_NODES = {3, 5, 6, 8}
 BASE_PORT = 18080  # instance i serves http://127.0.0.1:{BASE_PORT + i}
 
 
@@ -95,28 +95,28 @@ def node_id(node: int) -> str:
     return http("GET", node, "/status")["node_id"]
 
 
-def join_phase(bootstrap: str) -> None:
-    """Joins n2..n9 CONCURRENTLY: issuing a credential is non-rotating
-    and one live generation admits every subject, so the joins race
+def merge_phase(bootstrap: str) -> None:
+    """Merges n2..n9 CONCURRENTLY: issuing a credential is non-rotating
+    and one live generation admits every subject, so the merges race
     through the same bootstrap without serializing."""
-    print("[join] merging n2..n9 through n1, concurrently")
+    print("[merge] merging n2..n9 through n1, concurrently")
 
-    def join(node: int) -> None:
+    def merge(node: int) -> None:
         deadline = time.monotonic() + 120
         while True:
-            result = try_http("POST", node, "/join", {
+            result = try_http("POST", node, "/merge", {
                 "bootstrap_http": "n1:8080",
-                "bootstrap_wss": bootstrap if node in RELAY_JOINERS else "wss://n1:9443",
+                "bootstrap_wss": bootstrap if node in RELAY_NODES else "wss://n1:9443",
             }, timeout=45)
             if result is not None and result.get("merged"):
-                print(f"[join] n{node} merged")
+                print(f"[merge] n{node} merged")
                 return
             if time.monotonic() > deadline:
                 raise SystemExit(f"n{node} never merged")
             time.sleep(1)
 
     with ThreadPoolExecutor(max_workers=N - 1) as pool:
-        list(pool.map(join, range(2, N + 1)))
+        list(pool.map(merge, range(2, N + 1)))
 
 
 def wait_members(expected: int, deadline_s: float = 120) -> None:
@@ -157,7 +157,7 @@ def shape_topology(ids: dict[int, str]) -> dict[int, set[str]]:
 def wait_topology(ids: dict[int, str], neighbors: dict[int, set[str]], bootstrap: str | None = None) -> None:
     expected = {node: peers.copy() for node, peers in neighbors.items()}
     if bootstrap is not None:
-        for node in RELAY_JOINERS:
+        for node in RELAY_NODES:
             expected[1].add(ids[node])
             expected[node].add(ids[1])
     deadline = time.monotonic() + 45
@@ -167,10 +167,10 @@ def wait_topology(ids: dict[int, str], neighbors: dict[int, set[str]], bootstrap
         if all(set(links[node]) == peers and statuses[node]["sessions"] == len(peers)
                for node, peers in expected.items()):
             if bootstrap is not None:
-                for node in RELAY_JOINERS:
+                for node in RELAY_NODES:
                     link = links[node][ids[1]]
                     if link["endpoint"] != bootstrap or not link["id"] or not links[1][ids[node]]["id"]:
-                        raise SystemExit(f"n{node} did not join n1 through {bootstrap}: {link}")
+                        raise SystemExit(f"n{node} did not merge with n1 through {bootstrap}: {link}")
                 print("[topology] verified ring+chords and all four relayed bootstrap links")
             else:
                 print("[topology] verified exact ring+chord neighbors after relay shutdown")
@@ -283,17 +283,17 @@ def phase_correctness_and_latency() -> dict:
     return report
 
 
-def rejoin(method: str, node: int) -> None:
+def merge_again(method: str, node: int) -> None:
     """A restarted instance has no sessions; the operator re-enlists it
-    through the bootstrap (POST /join)."""
+    through the bootstrap (POST /merge)."""
     deadline = time.monotonic() + 120
     while True:
-        result = try_http("POST", node, "/join", {
+        result = try_http("POST", node, "/merge", {
             "bootstrap_http": "n1:8080",
             "bootstrap_wss": "wss://n1:9443",
         }, timeout=45)
         if result is not None and result.get("merged"):
-            print(f"[rejoin] n{node} merged again ({method})")
+            print(f"[merge] n{node} merged again ({method})")
             return
         if time.monotonic() > deadline:
             raise SystemExit(f"n{node} never re-merged ({method})")
@@ -318,7 +318,7 @@ def phase_fault_recovery(report: dict) -> None:
     print("[fault] podman start n5 (restart, same volume)")
     restart_started = time.monotonic()
     podman("start", "n5")
-    rejoin("start", 5)
+    merge_again("start", 5)
     deadline = time.monotonic() + 90
     while True:
         view = try_http("GET", 5, "/resources/demo.org/resources/fault-1", timeout=2)
@@ -337,7 +337,7 @@ def phase_fault_recovery(report: dict) -> None:
     podman("kill", "n2")
     _, crash_digest, _ = put_and_converge(4, "demo.org/resources/fault-2", "after-crash")
     podman("start", "n2")
-    rejoin("start", 2)
+    merge_again("start", 2)
     deadline = time.monotonic() + 90
     while True:
         view = try_http("GET", 2, "/resources/demo.org/resources/fault-2", timeout=2)
@@ -369,7 +369,7 @@ def main() -> None:
     random.seed(20260910)
     wait_ready()
     with relay("n1", network=os.environ.get("NETWORK", "radiata-cluster"), engine="podman") as bootstrap:
-        join_phase(bootstrap)
+        merge_phase(bootstrap)
         wait_members(N)
         ids = {node: node_id(node) for node in range(1, N + 1)}
         neighbors = shape_topology(ids)

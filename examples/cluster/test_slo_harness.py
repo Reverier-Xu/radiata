@@ -36,7 +36,7 @@ class SloHarnessTest(unittest.TestCase):
         self.assertGreater(timeout, 0)
         self.assertLessEqual(timeout, 10)
         self.sleep(0.001)
-        if path == "/join":
+        if path == "/merge":
             return {"merged": True, "peer": self.ids[1]}
         if path == "/stream-probe":
             return {"admission_ack_us": 10}
@@ -57,7 +57,7 @@ class SloHarnessTest(unittest.TestCase):
             if node == 9:
                 self.change_last(view)
             return {"node_id": self.ids[node], "member_metadata": {self.ids[5]: view},
-                    "member_statuses": {self.ids[5]: "active"}}
+                    "member_statuses": {self.ids[5]: "unreachable" if node == 9 else "reachable"}}
         self.assertNotEqual(node, 6)
         self.assertEqual(path, self.path)
         view = {"name": path.removeprefix("/resources/"), "version": self.version.copy(),
@@ -156,7 +156,7 @@ class SloHarnessTest(unittest.TestCase):
                         log.write(new_data)
 
             with patch.multiple(slo, LOG_DIR=logs, REPORT=report, wait_ready=lambda: None,
-                                join_phase=lambda: None, wait_members=lambda n: None,
+                                merge_phase=lambda: None, wait_members=lambda n: None,
                                 shape_topology=lambda: self.ids, label_target_and_wait=append_logs):
                 new_data = events.replace("audit", "other")
                 output = io.StringIO()

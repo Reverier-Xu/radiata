@@ -6,8 +6,8 @@
 #                      # for the SLO harness (test_slo.py path evidence)
 #
 # Topology (after test_cluster.py shapes it): ring + chords. n1 is the
-# join bootstrap; every other instance fetches the
-# join token from it over HTTP.
+# merge bootstrap; every other instance fetches the
+# merge token from it over HTTP.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -45,7 +45,7 @@ start_node() {
   if [ "$i" = "1" ]; then
     echo "starting $name (bootstrap)..."
   else
-    echo "starting $name (joins are driven by the test harness, one at a time)..."
+    echo "starting $name (merges are driven by the test harness)..."
   fi
   podman run -d --name "$name" --hostname "$name" --network "$NETWORK" \
     -v "radiata-data-$i:/data" "${EXTRA_ENV[@]}" \

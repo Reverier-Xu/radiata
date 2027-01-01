@@ -2,12 +2,12 @@
 """Governance and edge-case scenarios over the 9-instance demo cluster,
 driven strictly from the operator seat: HTTP APIs plus container
 lifecycle only. Complements test_cluster.py (data-plane convergence and
-fault recovery) and test_lifecycle.py (join/leave/partition lifecycle)
+fault recovery) and test_lifecycle.py (merge/leave/partition lifecycle)
 with the remaining public-surface features and their corner conditions:
 
 Phases
 ------
-S0 join        - n2..n9 merge through the n1 bootstrap sequentially
+S0 merge       - n2..n9 merge through the n1 bootstrap sequentially
 S1 selectors   - label-selector queries converge to identical result
                  sets on every node (exists, =, !=, in, notin, !exists);
                  malformed selectors fail closed with 400
@@ -23,7 +23,7 @@ S5 remove      - n2 signs a leave for n9. All survivors mark n9 left,
                  drop its sessions and reject rejoin without erasing
                  n9's local identity or data
 S6 checkpoint  - survivors collect the leave, descriptor and binding.
-                 n1 rotates its credential generation; an explicit join
+                 n1 rotates its credential generation; an explicit merge
                  restores n9 with its original key
 
 Run: python3 test_governance.py   (after ./down.sh && ./up.sh)
@@ -105,7 +105,7 @@ def write_resource(writer: int, name: str, labels: dict) -> str:
 
 
 def version_of(node: int, name: str, deadline_s: float = 30) -> dict | None:
-    """Polls one node's version view with a bound: right after a join
+    """Polls one node's version view with a bound: right after a merge
     burst the runtime is still absorbing sync traffic, so a single 3s
     read can time out even though the record is already local."""
     started = time.monotonic()
@@ -162,24 +162,28 @@ def page_all(node: int, path: str, body: dict | None):
             return items, pages
 
 
-def observed_member(node: int, subject: str, expected: str | None, binding: dict | None) -> bool:
+def observed_member(node: int, subject: str, binding: dict | None) -> bool:
     """Missing evidence counts only on successful reads of the full survivor set."""
     status = try_http("GET", node, "/status", timeout=3)
     trust = try_http("GET", node, "/trust", timeout=3)
     if status is None or trust is None:
         return False
     observed = next((item for item in trust["items"] if item["node_id"] == subject), None)
-    return (status["members"] == (N if expected is not None else N - 1)
-            and status["member_statuses"].get(subject) == expected and observed == binding)
+    if observed != binding:
+        return False
+    members = status["member_statuses"]
+    if binding is None or binding["has_leave"]:
+        return status["members"] == N - 1 and subject not in members
+    return status["members"] == N and members.get(subject) in ("reachable", "unreachable")
 
 
-def phase_join() -> None:
-    print("=== S0 join: n2..n9 merge through n1, one at a time ===")
+def phase_merge() -> None:
+    print("=== S0 merge: n2..n9 merge through n1, one at a time ===")
     for node in range(2, N + 1):
-        status, payload = http_status("POST", node, "/join", BOOTSTRAP, timeout=120)
+        status, payload = http_status("POST", node, "/merge", BOOTSTRAP, timeout=120)
         assert status == 200 and payload and payload.get("merged"), \
-            f"n{node} join failed: {status} {payload}"
-        print(f"[join] n{node} merged")
+            f"n{node} merge failed: {status} {payload}"
+        print(f"[merge] n{node} merged")
     wait(lambda: all(
         (try_http("GET", node, "/status", timeout=3) or {}).get("members") == N
         for node in range(1, N + 1)
@@ -340,8 +344,8 @@ def assert_refused(status: int | None, payload: dict | None, description: str) -
         f"{description}: expected a membership refusal, got {status} {payload}"
 
 
-def join_must_fail(description: str) -> None:
-    status, payload = http_status("POST", 9, "/join", BOOTSTRAP, timeout=120)
+def merge_must_fail(description: str) -> None:
+    status, payload = http_status("POST", 9, "/merge", BOOTSTRAP, timeout=120)
     assert_refused(status, payload, description)
     assert http("GET", 9, "/status")["sessions"] == 0, f"{description}: n9 reconnected"
 
@@ -350,7 +354,7 @@ def phase_remove_member(report: dict) -> dict:
     print("=== S5 n2 signs a leave for n9 ===")
     subject = node_id(9)
     binding = next(item for item in http("GET", 1, "/trust")["items"] if item["node_id"] == subject)
-    assert binding["algorithm"] and binding["public_key"]
+    assert binding["algorithm"] and binding["public_key"] and binding["has_leave"] is False
     name = "demo.org/resources/before-remove"
     digest = write_resource(9, name, {"demo.org/labels/value": "kept"})
     converge(list(range(1, N + 1)), name, digest)
@@ -363,24 +367,25 @@ def phase_remove_member(report: dict) -> dict:
     for _ in range(2):
         result = http("POST", 2, "/remove", {"node_id": subject})
         assert result["removed"], "repeating removal must still leave the same member departed"
-    wait(lambda: all(observed_member(node, subject, "left", binding) for node in range(1, N)),
-         "all survivors mark n9 left and retain its verification key")
+    departed = {**binding, "has_leave": True}
+    wait(lambda: all(observed_member(node, subject, departed) for node in range(1, N)),
+         "all survivors exclude n9 and retain its leave and verification key")
     report["leave_propagation_s"] = time.monotonic() - started
     report["removed_subject"] = subject
     wait(lambda: (try_http("GET", 9, "/status") or {}).get("sessions") == 0,
          "n9's sessions closed", deadline_s=60)
 
     # The bootstrap learned the leave through sync. Its local dial must
-    # fail with NotTrusted, and it must not admit n9 via /join-token.
+    # fail with NotTrusted, and it must not admit n9 via /merge-token.
     status, payload = http_status("POST", 1, "/connect", {"node_id": subject, "endpoint": "wss://n9:9443"})
     assert status == 403 and (payload or {}).get("kind") == "NotTrusted", \
         f"dial to a left member must be refused locally, got {status} {payload}"
-    join_must_fail("warm join")
+    merge_must_fail("warm merge")
     podman("kill", "n9")
     podman("start", "n9")
     wait(lambda: try_http("GET", 9, "/status") is not None, "n9 restarted")
     assert node_id(9) == subject, "removal replaced the remote identity"
-    join_must_fail("join after restart")
+    merge_must_fail("merge after restart")
     converge(list(range(1, N + 1)), name, digest)
     return binding
 
@@ -396,7 +401,7 @@ def phase_checkpoint(report: dict, binding: dict) -> None:
     assert status == 200 and isinstance(payload.get("watermark"), int) and payload["watermark"] >= 1, \
         f"checkpoint epoch failed: {status} {payload}"
     report["checkpoint_watermark"] = payload["watermark"]
-    wait(lambda: all(observed_member(node, subject, None, None) for node in range(1, N)),
+    wait(lambda: all(observed_member(node, subject, None) for node in range(1, N)),
          "all survivors forgot n9's descriptor and key")
 
     # The old member-mode handshake used for recovery cannot substitute
@@ -411,13 +416,13 @@ def phase_checkpoint(report: dict, binding: dict) -> None:
     assert http_status("GET", 9, f"/resources/{name}")[0] == 404, "n9 received data before rejoining"
     assert http("GET", 9, "/status")["sessions"] == 0, "checkpoint alone restored n9's sessions"
 
-    # /join fetches the current generation without rotating it. Reusing
+    # /merge fetches the current generation without rotating it. Reusing
     # n9's original admission cannot reactivate the collected identity.
-    rotated = http("POST", 1, "/rotate-join-token")
+    rotated = http("POST", 1, "/rotate-merge-token")
     assert rotated["rotated"] and rotated["node_id"] == node_id(1)
-    joined = http("POST", 9, "/join", BOOTSTRAP, timeout=120)
-    assert joined["merged"] and joined["peer"] == node_id(1) and node_id(9) == subject
-    wait(lambda: all(observed_member(node, subject, "active", binding) for node in range(1, N)),
+    result = http("POST", 9, "/merge", BOOTSTRAP, timeout=120)
+    assert result["merged"] and result["peer"] == node_id(1) and node_id(9) == subject
+    wait(lambda: all(observed_member(node, subject, binding) for node in range(1, N)),
          "survivors admitted n9 with its original key")
     converge(list(range(1, N + 1)), name, digest)
     report["readmitted_subject"] = node_id(9)
@@ -430,7 +435,7 @@ def main() -> None:
     wait(lambda: all(status is not None for status in statuses().values()),
          "all instances answer /status")
 
-    phase_join()
+    phase_merge()
     phase_selectors(report)
     phase_removal(report)
     phase_pagination(report)

@@ -1,4 +1,4 @@
-//! A minimal HTTP/1.1 JSON client, used to fetch join tokens from the
+//! A minimal HTTP/1.1 JSON client, used to fetch merge tokens from the
 //! bootstrap node and to answer the same calls from axum handlers. A
 //! real customer service would use reqwest; this keeps the demo
 //! dependency tree small while staying async-clean.
