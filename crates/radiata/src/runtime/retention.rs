@@ -204,7 +204,10 @@ pub(super) async fn sweep_collected_tombstones(deps: &OperationDeps) -> Result<(
       store,
       planes.entropy.as_ref(),
       watermark,
-      |node| member_changed(deps.events(), &planes.member_revision, node),
+      |node| {
+        deps.extensions().routing().graph().forget_origin(&node);
+        member_changed(deps.events(), &planes.member_revision, node);
+      },
     )
     .await?;
   }

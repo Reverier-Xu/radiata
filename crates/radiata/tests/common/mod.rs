@@ -88,24 +88,78 @@ pub async fn merge_with_secret_retry(
   .expect("merge did not finish within 60 seconds");
 }
 
-/// Wait for a descriptor and its Leave annotation through ordinary sync.
-pub async fn wait_member_status(
-  observer: &radiata::NodeHandle, subject: &radiata::NodeId, expected: radiata::MemberStatus,
-) {
+/// Membership does not require an observed path to the subject.
+pub async fn wait_member(observer: &radiata::NodeHandle, subject: &radiata::NodeId) {
   tokio::time::timeout(Duration::from_secs(90), async {
     while observer
       .members()
       .get(subject.clone())
       .await
       .unwrap()
-      .is_none_or(|view| view.status() != expected)
+      .is_none()
     {
       observer.sync().await.unwrap();
       tokio::time::sleep(Duration::from_millis(5)).await;
     }
   })
   .await
-  .unwrap_or_else(|_| panic!("{subject} never reached {expected:?}"));
+  .unwrap_or_else(|_| panic!("{subject} never appeared in membership"));
+}
+
+/// Retained Leave records can push the trust list beyond the live cluster size.
+pub async fn leave_ids(observer: &radiata::NodeHandle) -> Vec<radiata::NodeId> {
+  let mut ids = Vec::new();
+  let mut spec = radiata::PageSpec::first(64).unwrap();
+  loop {
+    let page = observer.trust().list(spec).await.unwrap();
+    ids.extend(
+      page
+        .items()
+        .iter()
+        .filter(|view| view.has_leave())
+        .map(|view| view.node_id().clone()),
+    );
+    let Some(next) = page.next() else {
+      return ids;
+    };
+    spec = radiata::PageSpec::after(next.clone(), 64).unwrap();
+  }
+}
+
+/// Absence alone could mean the descriptor has not arrived or GC already ran.
+pub async fn leave_observed(observer: &radiata::NodeHandle, subject: &radiata::NodeId) -> bool {
+  if !leave_ids(observer).await.contains(subject)
+    || observer
+      .members()
+      .get(subject.clone())
+      .await
+      .unwrap()
+      .is_some()
+  {
+    return false;
+  }
+  let mut spec = radiata::PageSpec::first(64).unwrap();
+  loop {
+    let page = observer.members().list(spec).await.unwrap();
+    if page.items().iter().any(|view| view.node_id() == subject) {
+      return false;
+    }
+    let Some(next) = page.next() else {
+      return true;
+    };
+    spec = radiata::PageSpec::after(next.clone(), 64).unwrap();
+  }
+}
+
+pub async fn wait_leave(observer: &radiata::NodeHandle, subject: &radiata::NodeId) {
+  tokio::time::timeout(Duration::from_secs(90), async {
+    while !leave_observed(observer, subject).await {
+      observer.sync().await.unwrap();
+      tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+  })
+  .await
+  .unwrap_or_else(|_| panic!("Leave never observed for {subject}"));
 }
 
 /// One resource write with bounded retries: a commit racing the

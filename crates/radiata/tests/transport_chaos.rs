@@ -16,8 +16,8 @@
 //! protocols as a side effect of the seeded listener order.
 //!
 //! Convergence contract under churn: exactly the surviving members plus
-//! rejoiners stay `Active` everywhere, the left identities stay
-//! tombstoned as `Left`, and relayed packets still cross the star into
+//! rejoiners appear in every roster, the departed identities retain
+//! Leave evidence, and relayed packets still cross the star into
 //! a bus line multi-hop after the churn window. The relay gates are
 //! deliberately a few hops, not the full seventeen-hop tail: a starved
 //! runner's per-hop latency accumulates with hop count, and the lane
@@ -756,27 +756,8 @@ async fn member_views(slot: &Slot) -> Vec<radiata::MemberView> {
   }
 }
 
-/// The number of `Active` members one node currently sees.
-async fn active_members(slot: &Slot) -> usize {
-  member_views(slot)
-    .await
-    .iter()
-    .filter(|member| member.status() == MemberStatus::Active)
-    .count()
-}
-
-/// The left tombstones one node still carries.
-async fn left_members(slot: &Slot) -> Vec<NodeId> {
-  member_views(slot)
-    .await
-    .iter()
-    .filter(|member| member.status() == MemberStatus::Left)
-    .map(|member| member.node_id().clone())
-    .collect()
-}
-
 /// Drives deterministic sync rounds and waits until every listed node
-/// reports `expected` active members and a connected recovery plane.
+/// reports `expected` members and a connected recovery plane.
 async fn wait_converged(slots: &[Slot], expected: usize, what: &str) {
   let indices: Vec<usize> = (0..slots.len()).collect();
   wait_converged_indices(slots, &indices, expected, what).await;
@@ -785,7 +766,7 @@ async fn wait_converged(slots: &[Slot], expected: usize, what: &str) {
 /// Bounded wait until every indexed slot reports an authenticated path
 /// (the any-one-route contract), driving sync rounds like the
 /// convergence wait. Used where the roster criterion cannot apply: a
-/// hub lost without a tombstone keeps its Active row everywhere.
+/// hub lost without a tombstone keeps its member row everywhere.
 async fn wait_recovery_connected(slots: &[Slot], indices: &[usize], what: &str) {
   let deadline = std::time::Instant::now() + CONVERGE_TIMEOUT;
   loop {
@@ -862,7 +843,7 @@ async fn wait_converged_indices(slots: &[Slot], indices: &[usize], expected: usi
     // single slow core (the CI starvation-gate failure shape).
     let checks = futures_util::future::join_all(indices.iter().map(|index| async move {
       let slot = &slots[*index];
-      let members = active_members(slot).await == expected;
+      let members = member_views(slot).await.len() == expected;
       let recovery = bounded(slot.handle().recovery(), "recovery view")
         .await
         .map(|view| view.is_connected())
@@ -911,9 +892,9 @@ async fn wait_converged_indices(slots: &[Slot], indices: &[usize], expected: usi
           .iter()
           .map(|member| member.node_id().clone())
           .collect();
-        let missing = views
+        let unreachable = views
           .iter()
-          .filter(|member| member.status() != MemberStatus::Active)
+          .filter(|member| member.status() == MemberStatus::Unreachable)
           .map(|member| format!("{}={:?}", member.node_id(), member.status()))
           .collect::<Vec<_>>()
           .join(",");
@@ -941,7 +922,7 @@ async fn wait_converged_indices(slots: &[Slot], indices: &[usize], expected: usi
           expected,
           recovery_connected = recovery.is_connected(),
           sessions,
-          missing,
+          unreachable,
           absent,
           "convergence straggler"
         );
@@ -1102,7 +1083,9 @@ async fn sixty_four_node_mixed_transport_chaos() {
   wait_converged(&slots, NODES, "assembly").await;
   for slot in &slots {
     assert!(
-      left_members(slot).await.is_empty(),
+      bounded(common::leave_ids(slot.handle()), "assembly trust")
+        .await
+        .is_empty(),
       "no tombstones exist after assembly"
     );
   }
@@ -1129,7 +1112,7 @@ async fn sixty_four_node_mixed_transport_chaos() {
 
   // Every survivor restores an authenticated path (the any-one-route
   // contract; the roster itself never shrinks: the hub left no
-  // tombstone, so its member row stays Active everywhere).
+  // tombstone, so it remains a member everywhere).
   let survivors: Vec<usize> = (1..NODES).collect();
   wait_recovery_connected(&slots, &survivors, "hub loss: survivors re-mesh").await;
 
@@ -1176,7 +1159,7 @@ async fn sixty_four_node_mixed_transport_chaos() {
   // the departed edge used.
 
   // (1) Kicks: cut six live edges. The loopback cables carry only the
-  // built-in transports; use TLS to replace a Unix join for the cut.
+  // built-in transports; use TLS to replace a Unix merge for the cut.
   let kicks = [(1, 0), (30, 0), (40, 39), (60, 59), (5, 0), (20, 19)];
   for (step, (from, preferred)) in kicks.into_iter().enumerate() {
     let scheme = edge_scheme[from].expect("designed edge");
@@ -1249,13 +1232,17 @@ async fn sixty_four_node_mixed_transport_chaos() {
     .clone();
     assert_ne!(replacement, former, "the leave replaced the identity");
 
-    // The survivors converge on 63 actives with the former identity
+    // The survivors converge on 63 members with the former identity
     // tombstoned everywhere the leave record has landed.
     let survivors: Vec<usize> = (0..NODES).filter(|index| *index != leaver).collect();
     wait_converged_indices(&slots, &survivors, NODES - 1, "after leave").await;
     for index in &survivors {
       assert!(
-        left_members(&slots[*index]).await.contains(&former),
+        bounded(
+          common::leave_observed(slots[*index].handle(), &former),
+          "survivor leave"
+        )
+        .await,
         "the former identity must be tombstoned everywhere"
       );
     }
@@ -1294,8 +1281,14 @@ async fn sixty_four_node_mixed_transport_chaos() {
     assert_eq!(view.node(), &replacement, "{what}");
     assert_eq!(view.peer(), &ids[target], "{what}");
     wait_converged(&slots, NODES, "after rejoin").await;
-    assert_eq!(active_members(&slots[leaver]).await, NODES, "{what}");
-    assert!(left_members(&slots[leaver]).await.contains(&former));
+    assert_eq!(member_views(&slots[leaver]).await.len(), NODES, "{what}");
+    assert!(
+      bounded(
+        common::leave_observed(slots[leaver].handle(), &former),
+        "replacement leave evidence"
+      )
+      .await
+    );
     relay_packet(&slots[leaver], &slots[target], "post-rejoin relay").await;
   }
 
@@ -1343,7 +1336,7 @@ async fn sixty_four_node_mixed_transport_chaos() {
   wait_converged(&slots, NODES, "post-churn").await;
   for (index, slot) in slots.iter().enumerate() {
     assert_eq!(
-      active_members(slot).await,
+      member_views(slot).await.len(),
       NODES,
       "node {index} lost members under churn"
     );
@@ -1355,7 +1348,11 @@ async fn sixty_four_node_mixed_transport_chaos() {
   for former in [&ids[3], &ids[35]] {
     for slot in &slots {
       assert!(
-        left_members(slot).await.contains(former),
+        bounded(
+          common::leave_observed(slot.handle(), former),
+          "post-churn leave"
+        )
+        .await,
         "the tombstone of {} must survive the churn everywhere",
         former.as_str()
       );

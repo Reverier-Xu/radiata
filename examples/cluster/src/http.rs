@@ -97,9 +97,8 @@ async fn status(state: State<SharedState>) -> Result<Json<Value>, (StatusCode, J
     .list(PageSpec::first(PAGE_LIMIT).map_err(internal_error)?)
     .await
     .map_err(internal_error)?;
-  // The library annotates every member page entry with its lifecycle
-  // status (active / left), so an operator and the scenario
-  // tests can tell live members from departed evidence.
+  // Membership is presence in this directory. Status describes only
+  // observed reachability; retained leave evidence lives in /trust.
   let mut member_statuses = std::collections::BTreeMap::new();
   let mut member_metadata = serde_json::Map::new();
   for view in members.items() {
@@ -896,7 +895,7 @@ mod tests {
     .unwrap();
     let observed = status(State(state.clone())).await.unwrap();
     let id = state.node_id.as_str();
-    assert_eq!(observed["member_statuses"][id], "active");
+    assert_eq!(observed["member_statuses"][id], "reachable");
     assert!(response["revision"].is_u64());
     assert_eq!(
       observed["member_metadata"][id],

@@ -1,5 +1,5 @@
 //! Event-parity invariant: the event set fires exactly as pinned here for
-//! one scripted join/leave/resource sequence.
+//! one scripted merge/leave/resource sequence.
 //!
 //! The pins below are per node, per event type. A total cross-type
 //! order is not deterministic (concurrent effects interleave under the
@@ -15,9 +15,9 @@ use std::{
 
 use radiata::{
   Endpoint, Event, EventOptions, EventReceive, EventSubscription, IdentityReplaced, MemberChanged,
-  MemberStatus, NodeBuilder, NodeConfig, NodeHandle, NodeId, PageSpec, RecoveryChanged,
-  ResourceChanged, ResourceLabels, ResourceName, ResourceOrigin, ResourceUri, ResourceWrite,
-  RouteChanged, SessionChanged,
+  NodeBuilder, NodeConfig, NodeHandle, NodeId, PageSpec, RecoveryChanged, ResourceChanged,
+  ResourceLabels, ResourceName, ResourceOrigin, ResourceUri, ResourceWrite, RouteChanged,
+  SessionChanged,
   extension::{KeyProvider, StorageFactory},
 };
 
@@ -286,15 +286,6 @@ async fn member_visible(node: &NodeHandle, peer: &NodeId) -> bool {
   page.items().iter().any(|view| view.node_id() == peer)
 }
 
-async fn member_left(node: &NodeHandle, peer: &NodeId) -> bool {
-  node
-    .members()
-    .get(peer.clone())
-    .await
-    .unwrap()
-    .is_some_and(|view| view.status() == MemberStatus::Left)
-}
-
 async fn session_gone(node: &NodeHandle, peer: &NodeId) -> bool {
   let page = node
     .sessions()
@@ -304,7 +295,7 @@ async fn session_gone(node: &NodeHandle, peer: &NodeId) -> bool {
   page.items().iter().all(|view| view.peer() != peer)
 }
 
-/// The scripted sequence: credential rotation, listener, join, one
+/// The scripted sequence: credential rotation, listener, merge, one
 /// resource write, one manual convergence round, one leave. Every step
 /// is driven to completion (task waits, convergence polls) before the
 /// next, so each node's per-type emission order is causal and pinnable.
@@ -313,17 +304,17 @@ async fn session_gone(node: &NodeHandle, peer: &NodeId) -> bool {
 /// - issuer `MemberChanged`: self at listen (first descriptor), member at the
 ///   sync round (descriptor install), member again at the leave record
 ///   (removal);
-/// - issuer `SessionChanged`: member twice (join registration, teardown when
+/// - issuer `SessionChanged`: member twice (merge registration, teardown when
 ///   the leaver closes the socket);
 /// - issuer `ResourceChanged`: the member's synced row, once, with `Remote`
 ///   origin (a peer-converged commit reports like a local one);
-/// - member `MemberChanged`: self exactly once, even when join publication
+/// - member `MemberChanged`: self exactly once, even when merge publication
 ///   races the first resource write. The one member-initiated round carries the
 ///   member's rows to the issuer; the issuer's own rows flow back on the
 ///   issuer's rounds, which never run in this script, so no issuer-side install
 ///   fires on the member;
-/// - member `SessionChanged`: issuer once (join registration; the leave's local
-///   teardown retires the table entry without a second event);
+/// - member `SessionChanged`: issuer once (merge registration; the leave's
+///   local teardown retires the table entry without a second event);
 /// - member `ResourceChanged`: the one written name, with `Local` origin;
 /// - member `IdentityReplaced`: exactly once (the leave);
 /// - `RouteChanged`: sync traffic on both sides; `RecoveryChanged`: none.
@@ -359,7 +350,7 @@ async fn existing_events_fire_exactly_once_for_the_scripted_sequence() {
     .await
     .unwrap();
 
-  // Join: one authenticated session on each side.
+  // Merge: one authenticated session on each side.
   common::merge_with_secret_retry(
     &member,
     listener.endpoint().clone(),
@@ -367,7 +358,7 @@ async fn existing_events_fire_exactly_once_for_the_scripted_sequence() {
   )
   .await;
 
-  // Do not wait for the join's asynchronous self-publication here. The
+  // Do not wait for the merge's asynchronous self-publication here. The
   // resource write also ensures that same listenerless descriptor.
   member
     .resources()
@@ -420,7 +411,7 @@ async fn existing_events_fire_exactly_once_for_the_scripted_sequence() {
   until("issuer never observed the leave record", || {
     let issuer = probe_issuer.clone();
     let member_id = probe_member_id.clone();
-    async move { member_left(&issuer, &member_id).await }
+    async move { common::leave_observed(&issuer, &member_id).await }
   })
   .await;
   let probe_issuer = issuer.clone();
@@ -453,7 +444,7 @@ async fn existing_events_fire_exactly_once_for_the_scripted_sequence() {
       .map(|event| event.peer().clone())
       .collect::<Vec<_>>(),
     vec![member_id.clone(), member_id.clone()],
-    "issuer sessions: member at join, member at teardown"
+    "issuer sessions: member at merge, member at teardown"
   );
   let issuer_resource = drain(&mut issuer_events.resource);
   assert_eq!(
@@ -495,7 +486,7 @@ async fn existing_events_fire_exactly_once_for_the_scripted_sequence() {
       .map(|event| event.node_id().clone())
       .collect::<Vec<_>>(),
     vec![member_id.clone()],
-    "member member-set: one self install across join and write; no issuer round"
+    "member member-set: one self install across merge and write; no issuer round"
   );
   let member_session = drain(&mut member_events.session);
   assert_eq!(
@@ -504,7 +495,7 @@ async fn existing_events_fire_exactly_once_for_the_scripted_sequence() {
       .map(|event| event.peer().clone())
       .collect::<Vec<_>>(),
     vec![issuer_id.clone()],
-    "member sessions: issuer at join; the leave teardown retires silently"
+    "member sessions: issuer at merge; the leave teardown retires silently"
   );
   let member_resource = drain(&mut member_events.resource);
   assert_eq!(

@@ -12,7 +12,7 @@
 //! but refuse to overwrite unsupported descriptor versions. The read path
 //! reports either failure because the register's content is unknown.
 
-use std::time::SystemTime;
+use std::{collections::BTreeSet, sync::Arc, time::SystemTime};
 
 use minicbor::{Decode, Encode, bytes::ByteVec};
 
@@ -37,42 +37,32 @@ crate::task::declare_core_tasks! {
   PATCH_NODE_METADATA, TASK_PATCH_NODE_METADATA_TAG, "radiata.woooo.tech/tasks/patch-node-metadata", Local, false, Once, None;
 }
 
-/// The connectivity of one member as observed locally.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum ConnectivityStatus {
-  /// No live session or candidate endpoint observed, or connectivity not
-  /// evaluated (descriptor-only load-balancing candidates).
-  Unknown,
-  /// Has candidate endpoints but no authenticated session.
-  Reachable,
-  /// Has an authenticated session.
-  Connected,
-}
-
-/// One public member observation: the exact owner-marked descriptor plus the
-/// local connectivity view.
+/// One owner's descriptor together with the observer's route availability
+/// at the time of this read. Only the descriptor contributes to the digest.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MemberView {
   node_id: NodeId,
   public_key: PublicKey,
   owner_revision: u64,
   digest: Digest,
-  connectivity: ConnectivityStatus,
-  status: MemberStatus,
+  reachable: bool,
   endpoints: Vec<Endpoint>,
   labels: LabelSet,
 }
 
-/// Membership as observed from local leave records. A departed member's
-/// descriptor remains visible as evidence until checkpoint collection.
+/// Locally known topological reachability, not a membership decision or a
+/// guarantee of delivery. No probes are sent. A partition can give two
+/// observers different answers about the same member.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum MemberStatus {
-  /// No terminal removal record exists for the node.
-  Active,
-  /// The node or another member signed a leave record for this node.
-  Left,
+  /// Self, a live session peer, or a destination reachable from such a
+  /// peer through unexpired directed links within the topology hop bound.
+  Reachable,
+  /// No such path is currently known. A partial graph (for example, while
+  /// merging or without link-state negotiation) can miss a working route.
+  /// This does not prevent the routing plane from trying other branches.
+  Unreachable,
 }
 
 impl MemberView {
@@ -92,10 +82,6 @@ impl MemberView {
     &self.digest
   }
 
-  pub fn connectivity(&self) -> ConnectivityStatus {
-    self.connectivity
-  }
-
   pub fn endpoints(&self) -> &[Endpoint] {
     &self.endpoints
   }
@@ -105,33 +91,28 @@ impl MemberView {
     &self.labels
   }
 
-  /// Count only [`MemberStatus::Active`] entries when computing live
-  /// membership from a member page.
+  /// Independent of advertised endpoints. Both states count as members.
   pub fn status(&self) -> MemberStatus {
-    self.status
+    if self.reachable {
+      MemberStatus::Reachable
+    } else {
+      MemberStatus::Unreachable
+    }
   }
 
   pub(crate) fn new(
-    node_id: NodeId, public_key: PublicKey, owner_revision: u64, digest: Digest,
-    connectivity: ConnectivityStatus, endpoints: Vec<Endpoint>, labels: LabelSet,
+    node_id: NodeId, public_key: PublicKey, owner_revision: u64, digest: Digest, reachable: bool,
+    endpoints: Vec<Endpoint>, labels: LabelSet,
   ) -> Self {
     Self {
       node_id,
       public_key,
       owner_revision,
       digest,
-      connectivity,
-      status: MemberStatus::Active,
+      reachable,
       endpoints,
       labels,
     }
-  }
-
-  /// Annotates the view with the node's removal state; the observation
-  /// layer derives it from the terminal-record stores.
-  pub(crate) fn with_status(mut self, status: MemberStatus) -> Self {
-    self.status = status;
-    self
   }
 }
 
@@ -263,7 +244,7 @@ page_view!(
 
 /// Use the descriptor's CBOR budget in both directions. The variable
 /// fields, including endpoints and labels, have the same wire shape;
-/// the digest and two status codes cost less than the omitted schema
+/// the digest and reachability bit cost less than the omitted schema
 /// string and version fields.
 pub(crate) fn encode_member(view: &MemberView) -> Result<TaskOutput> {
   let wire = MemberViewWire {
@@ -274,8 +255,7 @@ pub(crate) fn encode_member(view: &MemberView) -> Result<TaskOutput> {
     ),
     owner_revision: view.owner_revision(),
     digest: view.digest().as_bytes().to_vec(),
-    connectivity: connectivity_code(view.connectivity()),
-    status: member_status_code(view.status()),
+    reachable: view.reachable,
     endpoints: view
       .endpoints()
       .iter()
@@ -293,16 +273,15 @@ pub(crate) fn decode_member(bytes: &[u8]) -> Result<MemberView> {
     .iter()
     .map(|endpoint| decode_field(Endpoint::parse(endpoint)))
     .collect::<Result<Vec<_>>>()?;
-  let view = MemberView::new(
+  Ok(MemberView::new(
     decode_field(NodeId::parse(&wire.node_id))?,
     decode_field(public_key(&wire.public_key))?,
     wire.owner_revision,
     decode_digest(&wire.digest)?,
-    connectivity(wire.connectivity)?,
+    wire.reachable,
     endpoints,
     labels(wire.labels)?,
-  );
-  Ok(view.with_status(member_status_from_code(wire.status)?))
+  ))
 }
 
 #[derive(Decode, Encode)]
@@ -319,12 +298,10 @@ struct MemberViewWire {
   #[cbor(with = "minicbor::bytes")]
   digest: Vec<u8>,
   #[n(4)]
-  connectivity: u8,
+  reachable: bool,
   #[n(5)]
-  status: u8,
-  #[n(6)]
   endpoints: Vec<String>,
-  #[n(7)]
+  #[n(6)]
   labels: Vec<LabelWire>,
 }
 
@@ -342,52 +319,10 @@ fn public_key(bytes: &[u8]) -> Result<PublicKey> {
     .map_err(|_| Error::internal(crate::task::output::DECODE_FAILURE))
 }
 
-/// The connectivity codes: the wire is the closed set's index, so a
-/// value outside it is a payload drift.
-const CONNECTIVITY_UNKNOWN: u8 = 0;
-const CONNECTIVITY_REACHABLE: u8 = 1;
-const CONNECTIVITY_CONNECTED: u8 = 2;
-
-fn connectivity_code(status: ConnectivityStatus) -> u8 {
-  match status {
-    ConnectivityStatus::Unknown => CONNECTIVITY_UNKNOWN,
-    ConnectivityStatus::Reachable => CONNECTIVITY_REACHABLE,
-    ConnectivityStatus::Connected => CONNECTIVITY_CONNECTED,
-  }
-}
-
-fn connectivity(code: u8) -> Result<ConnectivityStatus> {
-  match code {
-    CONNECTIVITY_UNKNOWN => Ok(ConnectivityStatus::Unknown),
-    CONNECTIVITY_REACHABLE => Ok(ConnectivityStatus::Reachable),
-    CONNECTIVITY_CONNECTED => Ok(ConnectivityStatus::Connected),
-    _ => Err(Error::internal(crate::task::output::DECODE_FAILURE)),
-  }
-}
-
-/// The member-status codes: the wire is the closed set's index, so a
-/// value outside it is a payload drift.
-const MEMBER_ACTIVE: u8 = 0;
-const MEMBER_LEFT: u8 = 1;
-
-fn member_status_code(status: MemberStatus) -> u8 {
-  match status {
-    MemberStatus::Active => MEMBER_ACTIVE,
-    MemberStatus::Left => MEMBER_LEFT,
-  }
-}
-
-fn member_status_from_code(code: u8) -> Result<MemberStatus> {
-  match code {
-    MEMBER_ACTIVE => Ok(MemberStatus::Active),
-    MEMBER_LEFT => Ok(MemberStatus::Left),
-    _ => Err(Error::internal(crate::task::output::DECODE_FAILURE)),
-  }
-}
-
 /// A member's descriptor or departure records changed, including during
 /// checkpoint collection. Transient: re-read the member view for its
-/// current state; a collected member may no longer be present.
+/// current state. A departure removes the member from the directory even
+/// before collection. Changes to routes alone do not emit this event.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MemberChanged {
   node_id: NodeId,
@@ -597,40 +532,33 @@ pub(crate) fn apply_metadata_patch(
   )
 }
 
-/// Membership reads and patch results project departure independently of
-/// the live session and the descriptor's candidate endpoints.
-pub(crate) fn observed_member(
-  descriptor: &NodeDescriptor, connected: bool, left: bool,
-) -> Result<MemberView> {
-  let connectivity = if connected {
-    ConnectivityStatus::Connected
-  } else if descriptor.endpoints().is_empty() {
-    ConnectivityStatus::Unknown
-  } else {
-    ConnectivityStatus::Reachable
-  };
-  let status = if left {
-    MemberStatus::Left
-  } else {
-    MemberStatus::Active
-  };
-  Ok(member_view(descriptor, connectivity)?.with_status(status))
+/// One local observation shared across a directory page or a load-balancer
+/// read. Departures come from the same snapshot as the descriptors.
+#[derive(Debug)]
+pub(crate) struct MemberProjection {
+  pub(crate) snapshot: Box<dyn crate::provider::StoreSnapshot>,
+  pub(crate) departed: Arc<BTreeSet<NodeId>>,
+  pub(crate) reachable: crate::routing::graph::Reachability,
 }
 
-/// The single descriptor -> public member view mapper: annotates the
-/// owner-revision descriptor with the session-table connectivity decision.
-/// Every public member view (exact lookup, paged population read, and
-/// routed candidate reads) flows through here so the view shape cannot
-/// drift between them.
-pub(crate) fn member_view(
-  descriptor: &NodeDescriptor, status: ConnectivityStatus,
-) -> Result<MemberView> {
+impl MemberProjection {
+  pub(crate) fn project(&self, descriptor: &NodeDescriptor) -> Result<Option<MemberView>> {
+    let node = descriptor.node();
+    if self.departed.contains(node) {
+      return Ok(None);
+    }
+    member_view(descriptor, self.reachable.contains(node)).map(Some)
+  }
+}
+
+/// Project an observation without writing local routing state into metadata.
+pub(crate) fn member_view(descriptor: &NodeDescriptor, reachable: bool) -> Result<MemberView> {
   Ok(MemberView::new(
     descriptor.node().clone(),
     descriptor.public_key().clone(),
     descriptor.revision(),
     node_descriptor_digest(descriptor)?,
-    status,
+    reachable,
     descriptor.endpoints().to_vec(),
     descriptor.labels().clone(),
   ))

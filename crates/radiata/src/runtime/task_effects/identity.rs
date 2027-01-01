@@ -20,14 +20,13 @@ use crate::{
     cleanup::{encode_checkpoint, issue_checked_checkpoint},
     credential::MergeCredential,
     leave::{
-      encode_leave, is_left_in, journal_leave, persist_leave_record_under, run_leave,
-      sign_removal_record,
+      encode_leave, journal_leave, persist_leave_record_under, run_leave, sign_removal_record,
     },
     merge::encode_join,
     trust::store::trusted_bindings_in,
   },
   membership::{
-    apply_metadata_patch, descriptor_namespace, encode_member, observed_member,
+    apply_metadata_patch, descriptor_namespace, encode_member, member_view,
     page::decode_stored_row,
     store as membership_store,
     sync::{PublishedEndpoints, announce_leave, member_changed},
@@ -348,10 +347,9 @@ async fn reconcile_patch_metadata(
     return Err(Error::conflict("node metadata revision"));
   }
   let updated = apply_metadata_patch(&current, patch)?;
-  // The owner has no self-session. Read departure and encode the result
-  // before committing so neither failure can mask a successful patch.
-  let left = is_left_in(snapshot.as_ref(), &local).await?;
-  let output = encode_member(&observed_member(&updated, false, left)?)?;
+  // The receipt describes this local edit, not membership in a remote
+  // directory. Self is reachable without an endpoint or session.
+  let output = encode_member(&member_view(&updated, true)?)?;
   membership_store::store_descriptor_under(
     &permit,
     store,
@@ -570,8 +568,7 @@ mod patch_tests {
 
   use super::{EffectOutcome, reconcile_patch_metadata};
   use crate::{
-    ConnectivityStatus, Endpoint, EventOptions, EventReceive, MemberChanged, MemberStatus,
-    NodeMetadataPatch, PageSpec,
+    Endpoint, EventOptions, EventReceive, MemberChanged, MemberStatus, NodeMetadataPatch, PageSpec,
     identity::{
       leave::{persist_leave_record, sign_leave_record},
       lifecycle::ensure_self_binding,
@@ -604,17 +601,14 @@ mod patch_tests {
       .unwrap();
     let remove = NodeMetadataPatch::new().remove_endpoint(endpoint).unwrap();
     let mut revision = 1;
-    for status in [MemberStatus::Active, MemberStatus::Left] {
-      if status == MemberStatus::Left {
+    for departed in [false, true] {
+      if departed {
         let record = sign_leave_record(context, context.keys()).await.unwrap();
         persist_leave_record(context.store(), entropy.as_ref(), &record)
           .await
           .unwrap();
       }
-      for (patch, connectivity) in [
-        (&add, ConnectivityStatus::Reachable),
-        (&remove, ConnectivityStatus::Unknown),
-      ] {
+      for (patch, count) in [(&add, 1), (&remove, 0)] {
         let before = revisions.current();
         let EffectOutcome::Done { output, .. } =
           reconcile_patch_metadata(Arc::clone(deps), revision, patch.clone())
@@ -628,19 +622,19 @@ mod patch_tests {
           matches!(changes.try_recv().unwrap(), EventReceive::Item(change) if change.node_id() == local)
         );
         assert_eq!(revisions.current(), before + 1);
-        assert_eq!(updated.status(), status);
-        assert_eq!(updated.connectivity(), connectivity);
+        assert_eq!(updated.status(), MemberStatus::Reachable);
+        assert_eq!(updated.endpoints().len(), count);
         revision += 1;
         assert_eq!(updated.owner_revision(), revision);
         assert_eq!(
           supervisor.member(local.clone()).await.unwrap().as_ref(),
-          Some(&updated)
+          (!departed).then_some(&updated)
         );
         let page = supervisor
           .page_members(PageSpec::first(8).unwrap())
           .await
           .unwrap();
-        assert_eq!(page.items(), &[updated]);
+        assert_eq!(page.items(), (!departed).then_some(updated).as_slice());
       }
     }
     assert!(matches!(changes.try_recv().unwrap(), EventReceive::Empty));

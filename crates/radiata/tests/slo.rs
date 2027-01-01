@@ -28,8 +28,8 @@
 //! ## SLO 1 - removal propagation
 //!
 //! **Measured**: from the instant the issuer's `remove` commit resolves
-//! until every remaining member reports the subject as `MemberStatus::Left`
-//! and holds no session to it. Each must refuse a dial to the subject with
+//! until every remaining member retains the subject's Leave, excludes it
+//! from membership and holds no session to it. Each must refuse a dial with
 //! `ErrorKind::NotTrusted`. The subject itself is not an observer.
 //!
 //! **Bound**: [`CONVERGENCE_BOUND`] = `DETECTION_CADENCE_TICKS x
@@ -86,8 +86,8 @@ use std::{
 };
 
 use radiata::{
-  Endpoint, ErrorKind, MemberStatus, NodeBuilder, NodeConfig, NodeHandle, NodeId, PageSpec,
-  ResourceLabels, ResourceName, ResourceUri, ResourceWrite, extension::KeyProvider,
+  Endpoint, ErrorKind, NodeBuilder, NodeConfig, NodeHandle, NodeId, PageSpec, ResourceLabels,
+  ResourceName, ResourceUri, ResourceWrite, extension::KeyProvider,
 };
 
 mod common;
@@ -292,13 +292,7 @@ async fn await_catalog_within(
 }
 
 async fn removal_observed(observer: &NodeHandle, subject: &NodeId) -> bool {
-  observer
-    .members()
-    .get(subject.clone())
-    .await
-    .unwrap()
-    .is_some_and(|view| view.status() == MemberStatus::Left)
-    && !has_session(observer, subject).await
+  common::leave_observed(observer, subject).await && !has_session(observer, subject).await
 }
 
 /// Polls (nudging one deterministic anti-entropy round per pass) until
@@ -370,7 +364,7 @@ async fn removal_propagates_to_every_remaining_member_within_the_detection_caden
     await_trust_count(&node.handle, 3, what).await;
   }
   for node in [&hub, &member_a] {
-    common::wait_member_status(&node.handle, &member_b.id, MemberStatus::Active).await;
+    common::wait_member(&node.handle, &member_b.id).await;
   }
 
   hub
@@ -466,7 +460,7 @@ async fn reconnected_member_catches_up_within_the_detection_cadence() {
     await_catalog_within(&node.handle, &base, SETUP_TIMEOUT, what).await;
   }
 
-  // Withdraw the last ingress, then break B's still-live join stream.
+  // Withdraw the last ingress, then break B's still-live merge stream.
   common::links::stop_listening(&hub.handle).await;
   for member in [&member_a, &member_b] {
     assert!(has_session(&hub.handle, &member.id).await);

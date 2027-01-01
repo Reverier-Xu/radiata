@@ -35,17 +35,13 @@ use std::{
 };
 
 use crate::{
-  ConnectivityStatus, Error, LabelKey, LabelSet, MemberPage, NodeId, PageCursor, QualifiedTag,
-  Result, RoutingPolicy,
+  Error, LabelKey, LabelSet, MemberPage, NodeId, PageCursor, QualifiedTag, Result, RoutingPolicy,
   api::{BoxFuture, insert_once},
-  identity::leave::{LEAVE_NAMESPACE, leave_record_key},
   label::validate_bounded_value,
-  membership::{descriptor_namespace, member_view, page::decode_stored_row},
-  paging::{PAGE_MAX_ITEMS, Paged, finish_page, scan_paged},
+  membership::{MemberProjection, descriptor_namespace, page::decode_stored_row},
+  paging::{PAGE_MAX_ITEMS, finish_page, scan_paged},
   protocol::tag::{CATEGORY_LABELS, CATEGORY_RESOURCES, require_caller_domain},
-  provider::StoreSnapshot,
   resource::RESERVED_RESOURCE_LABEL_KEYS,
-  storage::families,
 };
 
 pub(crate) mod forward;
@@ -528,8 +524,8 @@ pub(crate) mod private {
 pub trait LoadBalancingPolicy: fmt::Debug + Send + Sync + 'static {
   /// Selects exactly one eligible NodeId among the matching candidates.
   /// Implementations consume bounded pages; core independently validates
-  /// the returned ID against the authoritative descriptor store, so an ID
-  /// outside the observed pages fails closed at the route boundary.
+  /// the returned ID against current membership and labels, not the set
+  /// of pages the policy chose to read. Reachability is advisory.
   fn select<'a>(
     &'a self, selector: &'a Selector, candidates: &'a dyn CandidateNodeReader,
   ) -> BoxFuture<'a, Result<NodeId>>;
@@ -869,69 +865,33 @@ pub(crate) fn receive_open_envelope(
     .receive(local, peer, |_| Err(Error::unsupported("route forwarding")))
 }
 
-/// The descriptor-store-backed candidate reader: streams bounded pages of
-/// live members whose owned labels satisfy the selector, in canonical node
-/// order (candidates are exposed incrementally, never as a
-/// whole-population allocation).
-#[derive(Debug)]
-pub(crate) struct StoreCandidateReader {
-  snapshot: Box<dyn StoreSnapshot>,
-}
+impl private::Sealed for MemberProjection {}
 
-impl StoreCandidateReader {
-  pub(crate) fn new(snapshot: Box<dyn StoreSnapshot>) -> Self {
-    Self { snapshot }
-  }
-}
-
-impl private::Sealed for StoreCandidateReader {}
-
-impl CandidateNodeReader for StoreCandidateReader {
+/// Carry one membership and topology observation across candidate pages.
+impl CandidateNodeReader for MemberProjection {
   fn next_matching_nodes<'a>(
     &'a self, selector: &'a Selector, cursor: Option<PageCursor>, limit: usize,
   ) -> BoxFuture<'a, Result<MemberPage>> {
     Box::pin(async move {
       let limit = limit.clamp(1, PAGE_MAX_ITEMS);
-      let namespace = descriptor_namespace()?;
-      let snapshot = self.snapshot.as_ref();
-      let leave = families::namespace(LEAVE_NAMESPACE)?;
-      let mut items = Vec::new();
-      let mut next = cursor.map(|cursor| cursor.as_bytes().to_vec());
-      // Check terminal keys on the descriptor snapshot, without collecting
-      // the entire departed population. Refill skipped slots before exposing
-      // a page: even a limit-one reader must see the first eligible match.
-      loop {
-        let batch = scan_paged(
-          snapshot,
-          &namespace,
-          &[],
-          next.as_deref(),
-          limit - items.len(),
-          |_key, bytes| {
-            Ok(
-              decode_stored_row(bytes)
-                .ok()
-                .filter(|descriptor| selector.matches(descriptor.labels())),
-            )
-          },
-        )
-        .await?;
-        for descriptor in batch.items {
-          let node = descriptor.node();
-          if snapshot
-            .get(&leave, &leave_record_key(node))
-            .await?
-            .is_some()
-          {
-            continue;
-          }
-          items.push(member_view(&descriptor, ConnectivityStatus::Unknown)?);
-        }
-        next = batch.next;
-        if items.len() == limit || next.is_none() {
-          return finish_page(Paged { items, next }, MemberPage::new);
-        }
-      }
+      let page = scan_paged(
+        self.snapshot.as_ref(),
+        &descriptor_namespace()?,
+        &[],
+        cursor.as_ref().map(PageCursor::as_bytes),
+        limit,
+        |_, bytes| {
+          let Some(descriptor) = decode_stored_row(bytes)
+            .ok()
+            .filter(|d| selector.matches(d.labels()))
+          else {
+            return Ok(None);
+          };
+          self.project(&descriptor)
+        },
+      )
+      .await?;
+      finish_page(page, MemberPage::new)
     })
   }
 }
@@ -1281,7 +1241,7 @@ mod tests {
 
   use proptest::strategy::Strategy as _;
 
-  use super::{CandidateNodeReader, DefaultLoadBalancer, Selector, StoreCandidateReader};
+  use super::{CandidateNodeReader, DefaultLoadBalancer, MemberProjection, Selector};
   use crate::{
     Endpoint, ErrorKind, LabelKey, LabelSet, LabelValue, NodeId, Result, TraceId,
     provider::StorageFactory,
@@ -1705,12 +1665,18 @@ mod tests {
     factory
   }
 
-  async fn candidate_reader() -> StoreCandidateReader {
+  async fn candidate_reader() -> MemberProjection {
     let factory = candidate_store().await;
     let store = crate::storage::MetadataStore::open(&factory, std::time::Duration::from_secs(10))
       .await
       .unwrap();
-    StoreCandidateReader::new(store.snapshot().await.unwrap())
+    MemberProjection {
+      snapshot: store.snapshot().await.unwrap(),
+      departed: Arc::default(),
+      reachable: super::TopologyGraph::new()
+        .reachable_from(&node(2), &[], 1, &Default::default())
+        .unwrap(),
+    }
   }
 
   /// Candidates stream in bounded pages in canonical node order, exposing
@@ -1729,6 +1695,7 @@ mod tests {
       .unwrap();
     assert_eq!(page.items().len(), 1);
     assert_eq!(page.items()[0].node_id(), &node(2));
+    assert_eq!(page.items()[0].status(), crate::MemberStatus::Reachable);
     assert!(page.items()[0].labels().get(&key("zone")).is_some());
     let cursor = page.next().unwrap().clone();
     let page = reader
@@ -1737,6 +1704,7 @@ mod tests {
       .unwrap();
     assert_eq!(page.items().len(), 1);
     assert_eq!(page.items()[0].node_id(), &node(4));
+    assert_eq!(page.items()[0].status(), crate::MemberStatus::Unreachable);
     let cursor = page.next().unwrap().clone();
     let page = reader
       .next_matching_nodes(&selector, Some(cursor), 1)

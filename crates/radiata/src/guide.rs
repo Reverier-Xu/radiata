@@ -141,14 +141,34 @@
 //! receiver-evidenced exchanges hop by hop, so a wider topology only
 //! shortens paths; it is never a convergence requirement.
 //!
-//! Joining establishes membership. A lost session does not undo it:
-//! the runtime maintains connections, and callers need not establish a
-//! direct session before addressing a member. Use [`NodeHandle::leave`](crate::NodeHandle::leave)
+//! A newly initialized node is a one-member cluster. Two clusters can
+//! merge even when **both already have multiple members**. One
+//! node issues a credential; a node in the other cluster calls
+//! [`merge`](crate::NodeHandle::merge) with that node's endpoint and
+//! credential. One authorization suffices. The task identifies the two
+//! peers, not a cluster-wide atomic commit. The clusters exchange their
+//! metadata asynchronously over authenticated paths. Neither participant is
+//! a permanent gateway. After learning the necessary bindings and endpoints,
+//! peers can reconnect across the original boundary without another merge.
+//! Local task implementations and schedules do not migrate.
+//!
+//! **Cleanup boundary:** checkpoints are global time watermarks, not scoped
+//! to the original membership. Before merging if either side has issued a
+//! checkpoint, ensure both sides have converged on all older departures
+//! and retire stale replicas. Otherwise the arriving watermark can collect
+//! a Leave before an offline peer sees it, allowing an old descriptor and
+//! binding to return. Do not merge those histories until this is resolved.
+//!
+//! [`members()`](crate::NodeHandle::members) shows members known locally.
+//! [`MemberStatus`](crate::MemberStatus) reports whether this node currently
+//! observes a path to a member (`Reachable` or `Unreachable`). Loss of a
+//! path does not end membership, and callers need not establish a direct
+//! session before addressing a member. Use [`leave`](crate::NodeHandle::leave)
 //! to leave the cluster, not to simulate a temporary network outage.
 //!
 //! A member can publish no endpoints and still participate via outbound
 //! sessions. It counts towards the degree target but is not a dial candidate.
-//! Members marked [`Left`](crate::MemberStatus::Left) do not count towards
+//! Departed identities do not count towards
 //! the degree target and are not candidates for automatic dialing.
 //! Recovery, degree maintenance and bridge probes share one endpoint sweep
 //! per member. For a stable published list, every built-in policy tries each
@@ -510,8 +530,9 @@
 //! satisfy it stream to the sender incrementally, in canonical node order, and
 //! a registered load-balancing policy selects exactly one eligible destination
 //! from them. Core independently re-validates the pick against the
-//! authoritative descriptor store before any frame moves, so an ID
-//! outside the observed candidates fails closed at the route boundary.
+//! authoritative descriptor and Leave records on one fresh snapshot before
+//! sending. Eligibility depends on membership and matching labels, not which
+//! pages the policy read or whether topology has converged.
 //!
 //! The built-in [`DefaultLoadBalancer`](crate::DefaultLoadBalancer) picks
 //! the first matching candidate: the default lane for label-addressed
@@ -928,10 +949,13 @@
 //! ```
 //!
 //! For either operation, receivers check the issuer's signature and the
-//! subject's binding. While the record is retained, the subject is
-//! [`Left`](crate::MemberStatus::Left) rather than
-//! [`Active`](crate::MemberStatus::Active). Peers that have applied it
-//! reject local dials to that subject with [`NotTrusted`](crate::ErrorKind::NotTrusted).
+//! subject's binding. Once a peer applies the record, `members().get`
+//! returns `None` for the subject and `members().list` omits it. Absence
+//! alone does not prove departure: the peer may never have learned the
+//! member. Check the key binding in `trust().list` instead:
+//! [`has_leave`](crate::TrustedIdentityView::has_leave) reports whether
+//! the peer retains a leave record for it. While it does, local dials to
+//! that subject fail with [`NotTrusted`](crate::ErrorKind::NotTrusted).
 //! A refusal by the remote endpoint can instead appear as a generic
 //! authentication failure. A removed node that learns of its own departure
 //! closes its sessions; it does not need to be reachable for removal to work.

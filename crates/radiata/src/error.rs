@@ -14,7 +14,7 @@ pub enum ErrorKind {
   NotFound,
   NotReady,
   /// The identity is not trusted, including when a retained leave
-  /// record marks the member as [`crate::MemberStatus::Left`].
+  /// record excludes it from membership.
   NotTrusted,
   Unsupported,
   UnsupportedSchema,
@@ -220,7 +220,7 @@ impl Error {
 
   /// The poisoned-lock mapper for every shared core table (the session
   /// and task tables, the extension and listener registries, the route
-  /// records, the recovery controller, the join-credential issuer, and
+  /// records, the recovery controller, the merge-credential issuer, and
   /// the connection-task list): every lock-mapping call site passes its
   /// table's shared literal, so lock-poison diagnostics keep one
   /// spelling per table across all sites and never panic.

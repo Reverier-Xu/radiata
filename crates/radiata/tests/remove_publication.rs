@@ -4,13 +4,13 @@
 
 use std::{sync::Arc, time::Duration};
 
-use radiata::{EventOptions, EventReceive, MemberStatus, SessionChanged};
+use radiata::{EventOptions, EventReceive, SessionChanged};
 
 mod common;
 #[path = "common/publication.rs"]
 mod publication;
 
-use common::{ScriptedKeys, wait_member_status};
+use common::{ScriptedKeys, wait_leave, wait_member};
 use publication::{GatedKeys, assert_publication_refused, listen, local_id, start_node};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -26,7 +26,7 @@ async fn local_remove_mid_handshake_refuses_session_publication() {
   let member_endpoint = listen(&member).await;
   common::merge_with_retry(&member, &issuer, issuer_endpoint.clone()).await;
   let member_id = local_id(&member).await;
-  wait_member_status(&issuer, &member_id, MemberStatus::Active).await;
+  wait_member(&issuer, &member_id).await;
 
   let dial = issuer_keys
     .park_dial(&member, issuer_endpoint, issuer_id.clone())
@@ -39,10 +39,10 @@ async fn local_remove_mid_handshake_refuses_session_publication() {
     .wait()
     .await
     .unwrap();
-  wait_member_status(&issuer, &member_id, MemberStatus::Left).await;
+  wait_leave(&issuer, &member_id).await;
   assert!(issuer_keys.is_parked());
 
-  // The existing join session is retired exactly once. The in-flight
+  // The existing merge session is retired exactly once. The in-flight
   // reconnect must not announce a replacement when its proof completes.
   let retired = tokio::time::timeout(Duration::from_secs(5), events.recv())
     .await
@@ -76,8 +76,8 @@ async fn synced_leave_mid_handshake_refuses_session_publication() {
   common::merge_with_retry(&member, &issuer, issuer_endpoint.clone()).await;
   let member_id = local_id(&member).await;
   common::merge_with_retry(&peer, &issuer, issuer_endpoint).await;
-  wait_member_status(&peer, &member_id, MemberStatus::Active).await;
-  wait_member_status(&member, &peer_id, MemberStatus::Active).await;
+  wait_member(&peer, &member_id).await;
+  wait_member(&member, &peer_id).await;
 
   let dial = peer_keys
     .park_dial(&member, peer_endpoint, peer_id.clone())
@@ -89,7 +89,7 @@ async fn synced_leave_mid_handshake_refuses_session_publication() {
     .wait()
     .await
     .unwrap();
-  wait_member_status(&peer, &member_id, MemberStatus::Left).await;
+  wait_leave(&peer, &member_id).await;
   assert!(peer_keys.is_parked());
 
   // Subscribe only after convergence: earlier session changes are unrelated

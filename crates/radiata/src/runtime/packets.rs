@@ -10,15 +10,15 @@ use std::sync::Arc;
 
 use tracing::{debug, info};
 
-use super::supervisor::Supervisor;
+use super::{recovery::ExclusionCache, supervisor::Supervisor, views::member_projection};
 use crate::{
   Error, ErrorKind, ExtensionRegistry, NodeId, QualifiedTag, Result, RouteChanged, RouteHandle,
   RouteNextHop, RouteState, Selector, StreamTarget, TraceId,
-  identity::{leave::is_left, lifecycle::LocalIdentityContext},
+  identity::{leave::is_left_in, lifecycle::LocalIdentityContext, trust::store::require_not_left},
   membership::store as membership_store,
   node::EventHub,
   packet::{OutboundRequest, observe::TARGET, validate_caller_path},
-  routing::{PlannedRoute, RouteTable, StoreCandidateReader, plan_of, resolve_plan, update_route},
+  routing::{PlannedRoute, RouteTable, plan_of, resolve_plan, update_route},
   session::{
     DeliveryLeg, LocalLeg,
     stream::{SessionEntry, SessionPacketContext, SessionTable},
@@ -95,6 +95,7 @@ pub(super) struct PacketAdmission {
   route_policy: QualifiedTag,
   extensions: Arc<ExtensionRegistry>,
   sessions: SessionTable,
+  exclusion_cache: ExclusionCache,
   local: NodeId,
   routes: RouteTable,
   events: Arc<EventHub>,
@@ -107,6 +108,7 @@ impl PacketAdmission {
       route_policy: supervisor.dependencies.route_policy.clone(),
       extensions: Arc::clone(&supervisor.dependencies.extensions),
       sessions: supervisor.dependencies.sessions.clone(),
+      exclusion_cache: supervisor.exclusion_cache.clone(),
       local: supervisor.packet.local().clone(),
       routes: supervisor.dependencies.routes.clone(),
       events: Arc::clone(&supervisor.dependencies.events),
@@ -307,8 +309,10 @@ impl PacketAdmission {
     if self.live_entry(first)?.is_none() {
       return Err(Error::route_unavailable("stream path"));
     }
+    let snapshot = context.store().snapshot().await?;
     for hop in path {
-      if membership_store::read_descriptor(context.store(), hop)
+      require_not_left(snapshot.as_ref(), hop).await?;
+      if membership_store::read_descriptor_in(snapshot.as_ref(), hop)
         .await?
         .is_none()
       {
@@ -423,15 +427,25 @@ impl PacketAdmission {
       .extensions
       .load_balancer(load_balancer)
       .ok_or_else(|| Error::invalid_input("packet load balancer"))?;
+    let selected = {
+      let reader = member_projection(
+        context.store().snapshot().await?,
+        &self.local,
+        &self.sessions,
+        &self.extensions,
+        &self.exclusion_cache,
+      )
+      .await?;
+      policy.select(selector, &reader).await?
+    };
+    // Revalidate both facts on a single fresh snapshot after the policy
+    // returns.
     let snapshot = context.store().snapshot().await?;
-    let reader = StoreCandidateReader::new(snapshot);
-    let selected = policy.select(selector, &reader).await?;
-    // Authoritative re-validation of the selected destination.
-    let descriptor = membership_store::read_descriptor(context.store(), &selected).await?;
+    let descriptor = membership_store::read_descriptor_in(snapshot.as_ref(), &selected).await?;
     let Some(descriptor) = descriptor else {
       return Err(Error::not_found("packet destination"));
     };
-    if !selector.matches(descriptor.labels()) || is_left(context.store(), &selected).await? {
+    if !selector.matches(descriptor.labels()) || is_left_in(snapshot.as_ref(), &selected).await? {
       return Err(Error::not_trusted("packet destination"));
     }
     Ok(selected)
@@ -568,7 +582,15 @@ mod tests {
       .select_matching_destination(&context, &matching(), Some(&tag))
       .await;
     assert_eq!(result.unwrap_err().kind(), ErrorKind::NotTrusted);
-    let reader = StoreCandidateReader::new(context.store().snapshot().await.unwrap());
+    let reader = member_projection(
+      context.store().snapshot().await.unwrap(),
+      &admission.local,
+      &admission.sessions,
+      &admission.extensions,
+      &admission.exclusion_cache,
+    )
+    .await
+    .unwrap();
     assert!(
       reader
         .next_matching_nodes(&matching(), None, 1)
@@ -678,6 +700,31 @@ mod tests {
       assert_eq!(route.path, expected);
       assert!(route.fallback.is_some());
     }
+  }
+
+  #[tokio::test]
+  async fn a_retained_descriptor_does_not_authorize_a_departed_transit_hop() {
+    let (reference, config) = reference_and_config();
+    let (supervisor, entropy, sessions) = supervisor_over(reference.clone(), config).await;
+    let context = supervisor.context().unwrap();
+    ensure_self_binding(&context, entropy.as_ref())
+      .await
+      .unwrap();
+    for seed in [2, 3, 4] {
+      install_member(&supervisor, &reference, seed, &[9443]).await;
+    }
+    insert_live_session(&sessions, member_id(2), entropy.as_ref(), DialClass::Caller);
+    let admission = PacketAdmission::new(&supervisor);
+    let path = [member_id(2), member_id(3), member_id(4)];
+    let route = async || admission.caller_route(&context, &path[2], &path, 4).await;
+    assert_eq!(route().await.unwrap(), path);
+    let record = sign_removal_record(&context, context.keys(), &path[1])
+      .await
+      .unwrap();
+    persist_leave_record(context.store(), entropy.as_ref(), &record)
+      .await
+      .unwrap();
+    assert_eq!(route().await.unwrap_err().kind(), ErrorKind::NotTrusted);
   }
 
   #[tokio::test]

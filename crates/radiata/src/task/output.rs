@@ -122,9 +122,9 @@ mod tests {
   use std::time::{Duration, SystemTime};
 
   use crate::{
-    ConnectivityStatus, Digest, Endpoint, LabelKey, LabelSet, LabelValue, LeaveOutcome, ListenerId,
-    MemberStatus, MemberView, MergeView, NodeId, ReceiptRetentionReport, RecoveryView,
-    ResourceLabels, ResourceMutationView, ResourceName, ResourceUri, ResourceVersion, ResourceView,
+    Digest, Endpoint, LabelKey, LabelSet, LabelValue, LeaveOutcome, ListenerId, MemberView,
+    MergeView, NodeId, ReceiptRetentionReport, RecoveryView, ResourceLabels, ResourceMutationView,
+    ResourceName, ResourceUri, ResourceVersion, ResourceView,
     identity::{
       cleanup::{decode_checkpoint, encode_checkpoint},
       credential::{decode_credential, encode_credential},
@@ -188,11 +188,10 @@ mod tests {
       crate::identity::testing::scripted_public_key_from_seed([5; 32]),
       9,
       Digest::from_bytes([7; 32]),
-      ConnectivityStatus::Reachable,
+      false,
       vec![Endpoint::parse("wss://127.0.0.1:9000").expect("endpoint")],
       labels(),
     )
-    .with_status(MemberStatus::Left)
   }
 
   /// Every core payload survives its own encode/decode pair unchanged:
@@ -324,11 +323,10 @@ mod tests {
       crate::identity::testing::scripted_public_key_from_seed([5; 32]),
       9,
       Digest::from_bytes([7; 32]),
-      ConnectivityStatus::Reachable,
+      true,
       Vec::new(),
       maximal_labels(),
-    )
-    .with_status(MemberStatus::Left);
+    );
     let encoded = encode_member(&member).expect("a maximal member view encodes");
     assert!(
       encoded.bytes().len() > 16 * 1024,
@@ -384,7 +382,7 @@ mod tests {
       1,
     )
     .with_labels(labels());
-    let view = member_view(&descriptor, ConnectivityStatus::Connected).unwrap();
+    let view = member_view(&descriptor, true).unwrap();
     let encoded = encode_member(&view).unwrap();
     assert!(encoded.bytes().len() > super::OUTPUT_LIMITS.max_body_len());
     assert!(encoded.bytes().len() <= descriptor.encode().unwrap().len());

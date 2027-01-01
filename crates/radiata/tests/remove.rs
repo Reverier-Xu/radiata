@@ -11,7 +11,7 @@ use radiata::{
 
 mod common;
 
-use common::{MemoryStorageFactory, ScriptedKeys, wait_member_status};
+use common::{MemoryStorageFactory, ScriptedKeys, wait_leave, wait_member};
 
 const SYNC_SCHEDULE: &str = "{*}-{*}-{*}T{*}:{*}:{*}Z";
 
@@ -154,7 +154,7 @@ async fn remove_disconnects_and_excludes_the_subject_through_ordinary_sync() {
   let observer = start_node(3).await;
   common::merge_with_retry(&observer.handle, &issuer.handle, issuer_endpoint.clone()).await;
   for node in [&issuer, &observer] {
-    wait_member_status(&node.handle, &subject_id, MemberStatus::Active).await;
+    wait_member(&node.handle, &subject_id).await;
   }
   assert!(connected(&issuer.handle, &subject_id).await);
   let removal = issuer.handle.remove(subject_id.clone()).await.unwrap();
@@ -163,19 +163,7 @@ async fn remove_disconnects_and_excludes_the_subject_through_ordinary_sync() {
   assert!(!connected(&issuer.handle, &subject_id).await);
 
   for node in [&issuer, &observer] {
-    wait_member_status(&node.handle, &subject_id, MemberStatus::Left).await;
-    let members = node
-      .handle
-      .members()
-      .list(PageSpec::first(8).unwrap())
-      .await
-      .unwrap();
-    assert!(
-      members
-        .items()
-        .iter()
-        .any(|view| view.node_id() == &subject_id && view.status() == MemberStatus::Left)
-    );
+    wait_leave(&node.handle, &subject_id).await;
     let error = node
       .handle
       .connect(subject_endpoint.clone(), subject_id.clone())
@@ -262,11 +250,13 @@ async fn checkpoint_gc_allows_fresh_admission_of_the_same_identity() {
   let node = &issuer.handle;
   common::merge_with_retry(&member.handle, node, endpoint.clone()).await;
   let id = local_id(&member.handle).await;
-  wait_member_status(node, &id, MemberStatus::Active).await;
+  wait_member(node, &id).await;
   let key = trusted_key(node, &id).await;
+  assert!(!common::leave_ids(node).await.contains(&id));
 
   node.remove(id.clone()).await.unwrap().wait().await.unwrap();
-  wait_member_status(node, &id, MemberStatus::Left).await;
+  wait_leave(node, &id).await;
+  assert_eq!(trusted_key(node, &id).await, key);
   node
     .issue_cleanup_checkpoint()
     .await
@@ -319,8 +309,9 @@ async fn checkpoint_gc_allows_fresh_admission_of_the_same_identity() {
     .await
     .unwrap();
   assert_eq!(admitted.node(), &id);
-  wait_member_status(node, &id, MemberStatus::Active).await;
+  wait_member(node, &id).await;
   assert_eq!(trusted_key(node, &id).await, key);
+  assert!(!common::leave_ids(node).await.contains(&id));
   assert!(connected(node, &id).await);
   node.shutdown().await.unwrap();
   member.handle.shutdown().await.unwrap();
@@ -367,7 +358,7 @@ async fn late_joiner_receives_the_leave_and_the_writers_prior_metadata() {
   })
   .await;
   wait_resource(&issuer.handle, &name).await;
-  wait_member_status(&issuer.handle, &id, MemberStatus::Active).await;
+  wait_member(&issuer.handle, &id).await;
   issuer
     .handle
     .remove(id.clone())
@@ -381,7 +372,7 @@ async fn late_joiner_receives_the_leave_and_the_writers_prior_metadata() {
 
   let late = start_node(14).await;
   common::merge_with_retry(&late.handle, &issuer.handle, endpoint).await;
-  wait_member_status(&late.handle, &id, MemberStatus::Left).await;
+  wait_leave(&late.handle, &id).await;
   assert_eq!(trusted_key(&late.handle, &id).await, key);
   wait_resource(&late.handle, &name).await;
   issuer.handle.shutdown().await.unwrap();
@@ -410,12 +401,12 @@ async fn checkpoint_converges_and_keeps_the_cluster_compositional() {
   // The issuer's guard enumerates members from its descriptor store, so
   // both members' descriptors must be converged before the epoch starts:
   // each holds a live merge session back to the issuer.
-  wait_member_status(&issuer.handle, &subject_id, MemberStatus::Active).await;
-  wait_member_status(&issuer.handle, &observer_id, MemberStatus::Active).await;
+  wait_member(&issuer.handle, &subject_id).await;
+  wait_member(&issuer.handle, &observer_id).await;
 
   // The observer only knows the subject through ordinary sync. The node
   // that originally admitted the subject must also honor this Leave.
-  wait_member_status(&observer.handle, &subject_id, MemberStatus::Active).await;
+  wait_member(&observer.handle, &subject_id).await;
   observer
     .handle
     .remove(subject_id.clone())
@@ -424,7 +415,8 @@ async fn checkpoint_converges_and_keeps_the_cluster_compositional() {
     .wait()
     .await
     .unwrap();
-  wait_member_status(&issuer.handle, &subject_id, MemberStatus::Left).await;
+  wait_leave(&observer.handle, &subject_id).await;
+  wait_leave(&issuer.handle, &subject_id).await;
   wait_disconnected(&issuer.handle, &subject_id).await;
 
   // Start the epoch. Max-wins: the second issue never rolls the watermark
@@ -487,7 +479,7 @@ async fn offline_removal_is_idempotent_until_checkpoint_gc() {
   common::merge_with_retry(&subject.handle, &issuer.handle, endpoint).await;
   let subject_id = local_id(&subject.handle).await;
   let node = &issuer.handle;
-  wait_member_status(node, &subject_id, MemberStatus::Active).await;
+  wait_member(node, &subject_id).await;
   trusted_key(node, &subject_id).await;
   subject.handle.shutdown().await.unwrap();
   wait_disconnected(node, &subject_id).await;
@@ -502,7 +494,7 @@ async fn offline_removal_is_idempotent_until_checkpoint_gc() {
     .wait()
     .await
     .unwrap();
-  wait_member_status(node, &subject_id, MemberStatus::Left).await;
+  wait_leave(node, &subject_id).await;
   assert!(
     matches!(changes.try_recv().unwrap(), radiata::EventReceive::Item(change) if change.node_id() == &subject_id)
   );
@@ -589,12 +581,23 @@ async fn checkpoint_refuses_an_unreachable_member_without_writing_an_epoch() {
   let member_id = local_id(&member.handle).await;
   // The guard enumerates members from the issuer's descriptor store, so
   // the member's descriptor must be converged before the shutdown.
-  wait_member_status(&issuer.handle, &member_id, MemberStatus::Active).await;
+  wait_member(&issuer.handle, &member_id).await;
 
   // The member leaves the mesh without a terminal record: its descriptor
   // stays an active member, its session tears down.
   member.handle.shutdown().await.unwrap();
   wait_disconnected(&issuer.handle, &member_id).await;
+  assert_eq!(
+    issuer
+      .handle
+      .members()
+      .get(member_id)
+      .await
+      .unwrap()
+      .unwrap()
+      .status(),
+    MemberStatus::Unreachable
+  );
 
   // The precondition rejects the issue while the member is unreachable.
   let error = issuer

@@ -20,11 +20,13 @@ mod observability;
 mod resource;
 mod session;
 
-use std::collections::BTreeSet;
-
 pub use observability::ObservabilitySnapshot;
 
-use crate::{Error, NodeId, Result, session::stream::SessionTable};
+use super::recovery::{ExclusionCache, departed_exclusions};
+use crate::{
+  ExtensionRegistry, NodeId, Result, membership::MemberProjection, packet::STREAM_PATH_MAX_HOPS,
+  provider::StoreSnapshot, session::stream::SessionTable, sync_common::alive_peers,
+};
 
 /// The runtime-collected inputs of one observability snapshot: one named
 /// field per well-known counter tag.
@@ -40,18 +42,23 @@ pub(crate) struct ObservabilityCounts {
   pub(crate) storage_available: bool,
 }
 
-/// The connected-peer set of one view read: a session whose reader loop
-/// ended (`alive == false`, entry not yet removed) is not a connected
-/// peer. Member and session views sample the same `alive()` predicate;
-/// liveness may change between observations.
-fn connected_peers(sessions: &SessionTable) -> Result<BTreeSet<NodeId>> {
-  Ok(
-    sessions
-      .lock()
-      .map_err(|_| Error::poisoned("session table"))?
-      .iter()
-      .filter(|(_, entry)| entry.alive())
-      .map(|(peer, _)| peer.clone())
-      .collect(),
-  )
+/// Sample sessions before the graph so a just-retired first hop cannot
+/// survive on the strength of a cached advertisement alone.
+pub(super) async fn member_projection(
+  snapshot: Box<dyn StoreSnapshot>, local: &NodeId, sessions: &SessionTable,
+  extensions: &ExtensionRegistry, cache: &ExclusionCache,
+) -> Result<MemberProjection> {
+  let departed = departed_exclusions(cache, snapshot.as_ref()).await?;
+  let peers = alive_peers(sessions)?;
+  let reachable = extensions.routing().graph().reachable_from(
+    local,
+    &peers,
+    STREAM_PATH_MAX_HOPS as u32,
+    &departed,
+  )?;
+  Ok(MemberProjection {
+    snapshot,
+    departed,
+    reachable,
+  })
 }

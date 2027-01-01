@@ -3,7 +3,7 @@
 //! a session, or a reason to skip an otherwise eligible branch.
 
 use std::{
-  collections::{BTreeMap, VecDeque},
+  collections::{BTreeMap, BTreeSet, VecDeque},
   sync::{Arc, Mutex},
   time::{Duration, Instant, SystemTime},
 };
@@ -56,6 +56,25 @@ impl Row {
       received: Instant::now(),
       via,
     }
+  }
+}
+
+type Adjacency = BTreeMap<NodeId, Arc<[(NodeId, u16)]>>;
+
+/// A read-local index of the rows reached within the budget. Keep the
+/// shared, sorted neighbour slices rather than cloning up to 65k leaf IDs.
+#[derive(Debug)]
+pub(crate) struct Reachability(Adjacency);
+
+impl Reachability {
+  /// The directory has already excluded departed destinations. A member
+  /// without its own report can still be reached as a final hop.
+  pub(crate) fn contains(&self, node: &NodeId) -> bool {
+    self.0.contains_key(node)
+      || self
+        .0
+        .values()
+        .any(|edges| edges.binary_search_by_key(&node, |(id, _)| id).is_ok())
   }
 }
 
@@ -204,17 +223,13 @@ impl TopologyGraph {
     state.feedback.insert(key, (outcome, Instant::now()));
   }
 
-  /// Minimize additive link cost subject to the relay budget. Relaxing
-  /// layer by layer preserves a dearer short prefix when the cheaper
-  /// detour cannot finish within budget. Only the first hop is binding.
-  pub(crate) fn path(
-    &self, origin: &NodeId, destination: &NodeId, peers: &[NodeId], remaining_hops: u32,
-  ) -> Option<Vec<NodeId>> {
-    if remaining_hops == 0 || peers.is_empty() {
-      return None;
-    }
-    let state = self.lock().ok()?;
-    let mut adjacency: BTreeMap<_, _> = state
+  /// Snapshot shared rows for traversal outside the lock. Only a route to
+  /// a specific destination considers feedback and its fallback first hop.
+  fn adjacency(
+    &self, origin: &NodeId, peers: &[NodeId], destination: Option<&NodeId>,
+  ) -> Result<(Adjacency, Option<NodeId>)> {
+    let state = self.lock()?;
+    let mut adjacency: Adjacency = state
       .rows
       .iter()
       .filter(|(_, row)| row.received.elapsed() < EXPIRE)
@@ -230,7 +245,8 @@ impl TopologyGraph {
         .binary_search_by_key(&peer, |(id, _)| id)
         .map(|i| local[i].1)
         .unwrap_or(HOP_COST);
-      if let Some((outcome, at)) = state.feedback.get(&(destination.clone(), peer.clone()))
+      if let Some(destination) = destination
+        && let Some((outcome, at)) = state.feedback.get(&(destination.clone(), peer.clone()))
         && at.elapsed() < RENEW
       {
         match outcome {
@@ -246,6 +262,65 @@ impl TopologyGraph {
     }
     drop(state);
     adjacency.insert(origin.clone(), live.into());
+    Ok((adjacency, proven.map(|(peer, _)| peer.clone())))
+  }
+
+  /// A collected identity must not regain its old transit links when the
+  /// corresponding departure ceases to exclude it from traversal.
+  pub(crate) fn forget_origin(&self, origin: &NodeId) {
+    if let Ok(mut state) = self.lock() {
+      // Preserve the revision and the original lease: neither a delayed
+      // duplicate nor a reordered withdrawal can repopulate the old links.
+      if let Some(row) = state.rows.get_mut(origin) {
+        row.links.neighbors = Arc::default();
+      }
+      state.pending.retain(|node| node != origin);
+    }
+  }
+
+  /// Count physical edges, including the live first hop. Breadth-first
+  /// discovery reaches each node with the largest possible budget left.
+  pub(crate) fn reachable_from(
+    &self, origin: &NodeId, peers: &[NodeId], max_hops: u32, departed: &BTreeSet<NodeId>,
+  ) -> Result<Reachability> {
+    if max_hops == 0 || peers.is_empty() {
+      return Ok(Reachability(Adjacency::from([(
+        origin.clone(),
+        Arc::default(),
+      )])));
+    }
+    let (mut unseen, _) = self.adjacency(origin, peers, None)?;
+    let bound = max_hops.min(STREAM_PATH_MAX_HOPS as u32);
+    let mut reached = Adjacency::new();
+    let mut queue = VecDeque::new();
+    if let Some(row) = unseen.remove_entry(origin) {
+      queue.push_back((row, 0));
+    }
+    while let Some(((from, edges), depth)) = queue.pop_front() {
+      if depth + 1 < bound {
+        for (to, _) in edges.iter() {
+          if !departed.contains(to)
+            && let Some(row) = unseen.remove_entry(to)
+          {
+            queue.push_back((row, depth + 1));
+          }
+        }
+      }
+      reached.insert(from, edges);
+    }
+    Ok(Reachability(reached))
+  }
+
+  /// Minimize additive link cost subject to the relay budget. Relaxing
+  /// layer by layer preserves a dearer short prefix when the cheaper
+  /// detour cannot finish within budget. Only the first hop is binding.
+  pub(crate) fn path(
+    &self, origin: &NodeId, destination: &NodeId, peers: &[NodeId], remaining_hops: u32,
+  ) -> Option<Vec<NodeId>> {
+    if remaining_hops == 0 || peers.is_empty() {
+      return None;
+    }
+    let (adjacency, proven) = self.adjacency(origin, peers, Some(destination)).ok()?;
     let bound = super::path_entry_bound(remaining_hops)
       .min(adjacency.len())
       .min(STREAM_PATH_MAX_HOPS);
@@ -285,7 +360,7 @@ impl TopologyGraph {
       .iter()
       .rposition(|layer| layer.contains_key(destination))
     else {
-      return proven.map(|(peer, _)| vec![peer.clone()]);
+      return proven.map(|peer| vec![peer]);
     };
     let mut path = Vec::with_capacity(last + 1);
     let mut cursor = destination;
@@ -351,6 +426,114 @@ mod tests {
 
   fn path(values: &[usize]) -> Vec<NodeId> {
     values.iter().copied().map(node).collect()
+  }
+
+  #[test]
+  fn reachable_from_follows_only_live_first_hops_and_fresh_directed_edges() {
+    let graph = TopologyGraph::new();
+    let local = node(1);
+    graph.updates(&local, vec![(node(2), 10)]).unwrap();
+    graph.report(&local, &node(2), &[(node(3), 10)]);
+    graph.report(&local, &node(4), &[(node(5), 10)]);
+    graph.report(&local, &node(5), &[(node(4), 10), (node(6), 10)]);
+    graph.report(&local, &node(7), &[(node(5), 10)]);
+    graph.record(&node(9), &node(4), RouteOutcome::Delivered);
+    let reachable = |peers: &[usize], hops| {
+      let paths = graph
+        .reachable_from(&local, &path(peers), hops, &BTreeSet::new())
+        .unwrap();
+      (1..=9)
+        .map(node)
+        .filter(|id| paths.contains(id))
+        .collect::<BTreeSet<_>>()
+    };
+    let without_relay = graph
+      .reachable_from(&local, &path(&[4]), 4, &BTreeSet::from([node(5)]))
+      .unwrap();
+    assert!(!without_relay.contains(&node(6)));
+    assert_eq!(reachable(&[], 4), BTreeSet::from([node(1)]));
+    assert_eq!(reachable(&[4], 0), BTreeSet::from([node(1)]));
+    assert_eq!(
+      reachable(&[4, 8], 1),
+      BTreeSet::from([node(1), node(4), node(8)])
+    );
+    assert_eq!(
+      reachable(&[4], 2),
+      BTreeSet::from([node(1), node(4), node(5)])
+    );
+    assert_eq!(
+      reachable(&[4], 4),
+      BTreeSet::from([node(1), node(4), node(5), node(6)])
+    );
+    graph.forget_origin(&node(5));
+    assert!(!reachable(&[4], 4).contains(&node(6)));
+    graph.report(&local, &node(5), &[(node(6), 10)]);
+    assert!(
+      !reachable(&[4], 4).contains(&node(6)),
+      "a delayed duplicate must not restore the collected relay"
+    );
+    graph
+      .learn(
+        &local,
+        &node(4),
+        Links {
+          owner: node(5),
+          revision: 2,
+          neighbors: vec![(node(6), 10)].into(),
+          remaining: 4,
+        },
+      )
+      .unwrap();
+    assert!(reachable(&[4], 4).contains(&node(6)));
+    graph
+      .lock()
+      .unwrap()
+      .rows
+      .get_mut(&node(5))
+      .unwrap()
+      .received -= EXPIRE;
+    assert_eq!(
+      reachable(&[4], 4),
+      BTreeSet::from([node(1), node(4), node(5)])
+    );
+  }
+
+  #[test]
+  fn reachable_from_caps_physical_edges_at_the_stream_limit() {
+    let graph = TopologyGraph::new();
+    let local = node(0);
+    for i in 1..=STREAM_PATH_MAX_HOPS {
+      graph.report(&local, &node(i), &[(node(i + 1), 1)]);
+    }
+    let paths = graph
+      .reachable_from(&local, &[node(1)], u32::MAX, &BTreeSet::new())
+      .unwrap();
+    assert!((0..=STREAM_PATH_MAX_HOPS).all(|i| paths.contains(&node(i))));
+    assert!(!paths.contains(&node(STREAM_PATH_MAX_HOPS + 1)));
+  }
+
+  #[test]
+  fn reachable_from_includes_unadvertised_leaves_at_capacity() {
+    let graph = TopologyGraph::new();
+    let local = node(0);
+    let fanout = (MAX_ORIGINS - 1).div_ceil(MAX_NEIGHBORS);
+    let peers: Vec<_> = (1..=fanout).map(node).collect();
+    for i in 1..=MAX_ORIGINS {
+      let start = (i - 1) * MAX_NEIGHBORS + 2;
+      let neighbors: Vec<_> = (start..start + MAX_NEIGHBORS)
+        .map(|n| (node(n), 1))
+        .collect();
+      graph.report(&local, &node(i), &neighbors);
+    }
+    // The last origin is visible as a leaf, but its report did not fit.
+    let reached = graph
+      .reachable_from(&local, &peers, 3, &BTreeSet::new())
+      .unwrap();
+    assert_eq!(reached.0.len(), MAX_ORIGINS);
+    let outside = 2 + (MAX_ORIGINS - 1) * MAX_NEIGHBORS;
+    assert!(reached.contains(&node(MAX_ORIGINS)));
+    assert!(reached.contains(&node(outside - 1)));
+    assert!(!reached.contains(&node(outside)));
   }
 
   #[test]

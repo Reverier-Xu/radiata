@@ -86,8 +86,8 @@ pub use identity::{
 };
 pub use label::{LabelKey, LabelSet, LabelValue};
 pub use membership::{
-  ConnectivityStatus, MemberChanged, MemberPage, MemberStatus, MemberView, NodeMetadataPatch,
-  TopologyEdgeView, TopologyPage,
+  MemberChanged, MemberPage, MemberStatus, MemberView, NodeMetadataPatch, TopologyEdgeView,
+  TopologyPage,
   degree::{ConnectionDegreeState, ConnectionDegreeView},
 };
 pub use node::{

@@ -49,7 +49,9 @@ impl Members {
     }
   }
 
-  /// Queries one member's public observation.
+  /// Reads one current member. Returns `None` if its descriptor has not
+  /// arrived or a Leave excludes it, even before evidence collection.
+  /// A missing route alone never removes a member.
   pub async fn get(&self, node: NodeId) -> Result<Option<MemberView>> {
     self
       .runtime
@@ -57,7 +59,9 @@ impl Members {
       .await
   }
 
-  /// Pages the public membership observations.
+  /// Pages current member descriptors, excluding departed identities.
+  /// Each page samples local reachability once, without a network probe.
+  /// Topology changes may affect later reads without a metadata change.
   pub async fn list(&self, page: PageSpec) -> Result<MemberPage> {
     self
       .runtime
@@ -292,7 +296,7 @@ impl Trust {
   }
 }
 
-/// The cluster's live join credentials.
+/// This node's live merge credentials.
 pub struct Credentials {
   runtime: RuntimeClient,
 }
@@ -304,9 +308,9 @@ impl Credentials {
     }
   }
 
-  /// Issues the current live join credential generation without rotating
-  /// it: the issued credential admits any number of joins until the
-  /// generation is rotated or expires (ten minutes), so concurrent joins
+  /// Issues the current live merge credential generation without rotating
+  /// it: the issued credential admits any number of merges until the
+  /// generation is rotated or expires (ten minutes), so concurrent merges
   /// share one generation. With no live generation, one is created.
   /// Use [`Self::rotate`] to invalidate the current generation.
   ///
@@ -323,8 +327,8 @@ impl Credentials {
     runtime::issue_merge_credential(self.runtime.admit()?).await
   }
 
-  /// Replaces the live join credential generation: the issued
-  /// replacement admits joins from now on and the former generation
+  /// Replaces the live merge credential generation: the issued
+  /// replacement admits merges from now on and the former generation
   /// admits none. The receiver checks the generation and its expiry again
   /// after verifying both proofs, just before authorizing the membership
   /// commit. An earlier hello does not reserve admission. Rotation does

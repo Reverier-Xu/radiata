@@ -187,10 +187,6 @@ impl Supervisor {
   pub(super) fn recovery_view(&self) -> RecoveryView {
     controller_view(&self.recovery)
   }
-  /// Reads the same leave set as recovery for this snapshot.
-  pub(super) async fn departed_exclusions(&self, snapshot: &dyn StoreSnapshot) -> Result<Departed> {
-    departed_exclusions(&self.exclusion_cache, snapshot).await
-  }
 }
 
 /// The public recovery observation over the shared controller, with the
@@ -1955,18 +1951,18 @@ mod tests {
     let ticks = supervisor.tick_state().unwrap();
     let peer = member_id(101);
     record_removal(&ticks, &peer).await;
-    let member = supervisor.member(peer.clone()).await.unwrap().unwrap();
-    assert_eq!(member.status(), crate::MemberStatus::Left);
+    assert!(supervisor.member(peer.clone()).await.unwrap().is_none());
+    let store = supervisor.context().unwrap();
+    assert!(
+      crate::identity::leave::is_left(store.store(), &peer)
+        .await
+        .unwrap()
+    );
     let page = supervisor
       .page_members(crate::PageSpec::first(8).unwrap())
       .await
       .unwrap();
-    assert!(
-      page
-        .items()
-        .iter()
-        .any(|item| item.node_id() == &peer && item.status() == crate::MemberStatus::Left)
-    );
+    assert!(page.items().iter().all(|item| item.node_id() != &peer));
     ticks.recovery_tick_inner(|| 100, false).await.unwrap();
     ticks.connection_tasks().take().join_all().await;
     assert_eq!(connects.try_recv().unwrap().as_str(), "wss://127.0.0.1:102");

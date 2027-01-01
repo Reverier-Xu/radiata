@@ -41,12 +41,20 @@ async fn main() -> Result<()> {
 }
 ```
 
-Run `cargo run`. The program checks the peer's identity and exits silently on success. Each node keeps its identity and metadata in its own `.redb` file. Protect these files and share join credentials only with trusted peers. Use redb in production; `memory_store()` is for debugging and tests only.
+Run `cargo run`. The program checks the peer's identity and exits silently on success. Each node keeps its identity and metadata in its own `.redb` file. Protect these files and share merge credentials only with trusted peers. Use redb in production; `memory_store()` is for debugging and tests only.
 
-All admitted members have equal authority. Your application must ensure they remain trustworthy. `node.leave(ack)` irreversibly replaces the local identity, deletes its old core metadata, and shuts down the node. `node.remove(subject)` signs the same leave for a peer without erasing its data. Once a [cleanup checkpoint](examples/cluster/#membership-changes) has led to collection of the leave and binding, the peer can join again with a valid credential.
+## Merging clusters and observing members
+
+Alice and Bob can each already belong to a cluster with other members. One authorized `merge` connects the clusters. `wait()` identifies the two peers, not an atomic update across the network. Membership, trusted key bindings and resources converge asynchronously.
+
+**Before merging:** If either cluster has issued a cleanup checkpoint, the higher watermark will apply to both. Make sure prior departures have converged within each cluster and retire stale replicas first. Otherwise an offline peer can miss a collected leave record and bring a removed member back into the directory.
+
+`node.members().get` and `list` show current members known locally. `Reachable` and `Unreachable` describe whether this node currently observes a path, not whether the peer belongs to the cluster. Once a leave is applied, `get` returns `None` and `list` omits the peer. Absence alone does not prove departure. Check `has_leave()` on the key binding in `node.trust().list` for retained evidence.
+
+All members have equal authority. Your application must ensure they remain trustworthy. `node.leave(ack)` irreversibly replaces the local identity, deletes its old core metadata, and shuts down the node. `node.remove(subject)` signs the same leave for a peer without erasing its data. Once a [cleanup checkpoint](examples/cluster/#membership-changes) has led to collection of the leave and binding, rotate the receiver's credential and use `merge` for fresh authorization.
 
 - [Chat example](examples/chat/) — groups, direct messages, offline queues, and read receipts.
-- [Cluster example](examples/cluster/) — joining, leaving, and recovering from node failures.
+- [Cluster example](examples/cluster/) — merging clusters, leaving, and recovering from node failures.
 - For the API reference and `radiata::guide`, run `cargo doc -p radiata --no-deps --open` in a clone of this repository.
 
 ## Credits

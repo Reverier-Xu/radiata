@@ -128,8 +128,8 @@ impl NodeHandle {
 impl NodeHandle {
   // -- resource accessors -------------------------------------------
 
-  /// The public membership observations: point reads (`get`) and pages
-  /// (`list`).
+  /// Current members as observed locally. `get` and `list` exclude departed
+  /// identities. A member's status describes reachability, not membership.
   pub fn members(&self) -> Members {
     Members::new(&self.runtime)
   }
@@ -267,7 +267,7 @@ impl NodeHandle {
   /// [`ShutdownReason::Fatal`].
   ///
   /// This node signs its own departure. Peers that accept the record
-  /// mark the former identity as [`crate::MemberStatus::Left`], just as
+  /// exclude the former identity from [`Self::members`], just as
   /// for [`Self::remove`]. Only this local call authorizes identity
   /// replacement and deletion; receiving a record never does.
   ///
@@ -341,8 +341,8 @@ impl NodeHandle {
   /// responsible for their continued trustworthiness.
   ///
   /// [`Task::wait`] confirms local processing, not delivery to all peers.
-  /// Each peer that installs the record marks the subject as
-  /// [`crate::MemberStatus::Left`] and refuses it with
+  /// Each peer that installs the record excludes the subject from
+  /// [`Self::members`] and refuses it with
   /// [`crate::ErrorKind::NotTrusted`]. Removal never replaces the remote
   /// identity, erases remote data, or shuts down the remote node.
   /// Use [`Self::leave`] for this node instead; passing its own id to

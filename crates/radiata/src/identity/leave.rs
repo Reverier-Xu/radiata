@@ -531,6 +531,7 @@ async fn install_verified_leave(
 }
 
 /// Whether `node` has a leave record in the local store.
+#[cfg(test)]
 pub(crate) async fn is_left(store: &MetadataStore, node: &NodeId) -> Result<bool> {
   is_left_in(store.snapshot().await?.as_ref(), node).await
 }

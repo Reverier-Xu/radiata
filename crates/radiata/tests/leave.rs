@@ -464,7 +464,7 @@ async fn assert_forgotten_after_gc(node: &NodeHandle, former: &NodeId) {
 }
 
 /// The leaver announces its owner-signed leave record before rotating.
-/// The peer sees Left before checkpoint GC and forgets the former
+/// The peer retains the Leave before checkpoint GC and forgets the former
 /// identity afterwards, even across restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn leave_announces_to_connected_peers_before_rotating() {
@@ -511,7 +511,7 @@ async fn leave_announces_to_connected_peers_before_rotating() {
   let former = leaver.local_node().await.unwrap().node_id().clone();
   let listener_id = listener.local_node().await.unwrap().node_id().clone();
   tokio::time::timeout(Duration::from_secs(90), async {
-    while member_status(&listener, &former).await != Some(MemberStatus::Active)
+    while member_status(&listener, &former).await != Some(MemberStatus::Reachable)
       || !has_binding(&listener, &former).await
     {
       leaver.sync().await.unwrap();
@@ -541,27 +541,15 @@ async fn leave_announces_to_connected_peers_before_rotating() {
     ShutdownReason::ActiveLeave
   );
 
-  // A notification is only a wakeup; the member view must actually say Left.
+  // A notification is only a wakeup; require the Leave and roster exclusion.
   tokio::time::timeout(Duration::from_secs(60), async {
-    while member_status(&listener, &former).await != Some(MemberStatus::Left) {
+    while !common::leave_observed(&listener, &former).await {
       let _ = tokio::time::timeout(Duration::from_millis(200), member_events.recv()).await;
     }
   })
   .await
   .expect("the peer never observed the leave");
   drop(member_events);
-  assert!(has_binding(&listener, &former).await);
-  let page = listener
-    .members()
-    .list(PageSpec::first(8).unwrap())
-    .await
-    .unwrap();
-  assert!(
-    page
-      .items()
-      .iter()
-      .any(|member| member.node_id() == &former && member.status() == MemberStatus::Left)
-  );
 
   let mut revisions = listener.member_revision();
   let before_gc = revisions.current();
@@ -755,8 +743,13 @@ async fn recovery_heals_a_peer_after_repeated_transport_loss() {
   common::merge_with_retry(&b, &a, via_a.clone()).await;
   let a_id = a.local_node().await.unwrap().node_id().clone();
   let b_id = b.local_node().await.unwrap().node_id().clone();
-  common::wait_member_status(&a, &b_id, MemberStatus::Active).await;
-  common::wait_member_status(&b, &a_id, MemberStatus::Active).await;
+  for (node, peer) in [(&a, &b_id), (&b, &a_id)] {
+    common::wait_member(node, peer).await;
+    assert_eq!(
+      member_status(node, peer).await,
+      Some(MemberStatus::Reachable)
+    );
+  }
 
   // With no listener on b yet, a cannot dial it during the first outage.
   assert!(links.cut(&a_endpoint).await > 0);
@@ -776,7 +769,10 @@ async fn recovery_heals_a_peer_after_repeated_transport_loss() {
     .await
     .expect("the failed transport left a live session");
     assert!(has_binding(node, peer).await);
-    assert_eq!(member_status(node, peer).await, Some(MemberStatus::Active));
+    assert_eq!(
+      member_status(node, peer).await,
+      Some(MemberStatus::Unreachable)
+    );
   }
 
   b.connect(via_a, a_id.clone())
@@ -977,8 +973,7 @@ async fn leave_with_provider_handle(len: usize) {
 /// taxonomy, which covers real nodes, real TLS transport, and a durable
 /// reopen): both ends' public views converge
 /// back to reciprocal trust, one descriptor digest per member, and the
-/// restarted member observed as `Active` and `Connected`, never a
-/// leave.
+/// restarted member observed as reachable over a direct session.
 #[cfg(feature = "redb")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn redb_restarted_node_passively_reconnects() {
@@ -1047,7 +1042,7 @@ async fn restarted_node_passively_reconnects(
   }
   node.shutdown().await.unwrap();
 
-  // Restart on the SAME durable store: no Listen, no join, no connect;
+  // Restart on the SAME durable store: no Listen, no merge, no connect;
   // the only path back is recovery seeding from the persisted evidence.
   // The storage shutdown barrier covers every execution that could hold
   // the store's lock past the reply, so the
@@ -1113,9 +1108,7 @@ async fn restarted_node_passively_reconnects(
 /// after the reopen: for each member, the two trust pages name one
 /// NodeId-to-key binding and the two member views carry the identical
 /// descriptor digest; the peer additionally observes the restarted
-/// member as `Active` (an unannounced outage is not a leave) and
-/// `Connected` (the recovery-seeded session is live in its metadata
-/// plane).
+/// member as reachable over a live recovery-seeded session.
 #[cfg(feature = "redb")]
 async fn restart_views_agree(
   restarted: &NodeHandle, peer: &NodeHandle, restarted_id: &radiata::NodeId,
@@ -1128,7 +1121,10 @@ async fn restart_views_agree(
     let Some(peer_trust) = trust_view_of(peer, target).await else {
       return false;
     };
-    if restarted_trust.public_key() != peer_trust.public_key() {
+    if restarted_trust.public_key() != peer_trust.public_key()
+      || restarted_trust.has_leave()
+      || peer_trust.has_leave()
+    {
       return false;
     }
     let Some(restarted_member) = member_view_of(restarted, target).await else {
@@ -1140,14 +1136,18 @@ async fn restart_views_agree(
     if restarted_member.digest() != peer_member.digest() {
       return false;
     }
-    if target == restarted_id
-      && (peer_member.status() != radiata::MemberStatus::Active
-        || peer_member.connectivity() != radiata::ConnectivityStatus::Connected)
-    {
+    if target == restarted_id && peer_member.status() != MemberStatus::Reachable {
       return false;
     }
   }
-  true
+  peer
+    .sessions()
+    .list(PageSpec::first(8).unwrap())
+    .await
+    .unwrap()
+    .items()
+    .iter()
+    .any(|session| session.peer() == restarted_id)
 }
 
 /// One end's trust binding for `target`, if its trust page holds it.
