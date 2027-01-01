@@ -29,7 +29,7 @@ use crate::{
   CommitOutcome, CommitReceipt, Digest, Error, ProviderErrorContext, Result, StoreExpectation,
   StoreKey, StoreNamespace, StoreOperation, StoreRevision, StoreTransaction, StoreValue,
   TaskOutput, TransactionId,
-  provider::StoreSnapshot,
+  provider::{StoreSnapshot, commit_verdict},
   task::output::{decode, encode},
 };
 
@@ -350,7 +350,6 @@ pub(super) enum ReceiptCleanupOutcome {
   Forgotten(CommitReceipt),
   Aborted,
   Conflict,
-  Unknown(ReceiptIdentity),
 }
 
 impl MetadataStore {
@@ -559,9 +558,22 @@ impl MetadataStore {
     map_reference_outcome(self.commit(prepared).await?)
   }
 
+  /// A previous writer may have frozen the store while cleanup queued.
+  /// Do not hold the writer needed for recovery through a commit timeout.
+  async fn retention_writer(&self) -> Result<super::WriterPermit<'_>> {
+    let permit = self.write_permit().await?;
+    if self.is_blocked()? {
+      return Err(Error::not_ready("receipt retention"));
+    }
+    Ok(permit)
+  }
+
   pub(super) async fn cleanup_receipt(
     &self, target: &ReceiptIdentity, operation_id: TransactionId,
   ) -> crate::Result<ReceiptCleanupOutcome> {
+    // Scans only nominate targets. Recheck live references and deadlines
+    // under the writer permit for this decision, not the whole sweep.
+    let _permit = self.retention_writer().await?;
     let snapshot = self.snapshot().await?;
     let namespace = internal_namespace()?;
     let active_marker =
@@ -644,21 +656,17 @@ impl MetadataStore {
     };
     let prepared =
       prepare_internal_transaction(operation_id, snapshot.revision().clone(), operations)?;
-    match self.commit(prepared).await? {
-      CommitOutcome::Committed(receipt) if anchoring => {
-        Ok(ReceiptCleanupOutcome::Anchored(receipt))
-      }
-      CommitOutcome::Committed(receipt) => Ok(ReceiptCleanupOutcome::Forgotten(receipt)),
-      CommitOutcome::Aborted => Ok(ReceiptCleanupOutcome::Aborted),
-      CommitOutcome::Conflict => Ok(ReceiptCleanupOutcome::Conflict),
-      CommitOutcome::Unknown {
-        transaction,
-        operation_digest,
-      } => Ok(ReceiptCleanupOutcome::Unknown(ReceiptIdentity {
-        transaction,
-        operation_digest,
-      })),
-    }
+    drop(snapshot);
+    let receipt = match self.commit(prepared).await? {
+      CommitOutcome::Aborted => return Ok(ReceiptCleanupOutcome::Aborted),
+      CommitOutcome::Conflict => return Ok(ReceiptCleanupOutcome::Conflict),
+      outcome => commit_verdict(outcome, "receipt cleanup")?,
+    };
+    Ok(if anchoring {
+      ReceiptCleanupOutcome::Anchored(receipt)
+    } else {
+      ReceiptCleanupOutcome::Forgotten(receipt)
+    })
   }
 
   /// Applies receipt retention over the two eligibility key families.
@@ -856,12 +864,8 @@ impl MetadataStore {
       // revision, so only the used-ID marker says whether the receipt
       // was already forgotten and the marker is stale.
       ReceiptCleanupOutcome::Conflict => self.receipt_forgotten(&candidate.target).await?,
-      // References are still live (the state machine refuses to anchor a
-      // referenced receipt) or the commit outcome is unknown: keep the
-      // marker so the next pass retries.
-      ReceiptCleanupOutcome::Referenced
-      | ReceiptCleanupOutcome::Aborted
-      | ReceiptCleanupOutcome::Unknown(_) => false,
+      // No write occurred; retain the marker for another pass.
+      ReceiptCleanupOutcome::Referenced | ReceiptCleanupOutcome::Aborted => false,
     };
     if consume && self.consume_retention_candidate(candidate).await? {
       tracing::debug!(
@@ -889,6 +893,7 @@ impl MetadataStore {
   async fn consume_retention_candidate(
     &self, candidate: &RetentionCandidate,
   ) -> crate::Result<bool> {
+    let _permit = self.retention_writer().await?;
     let snapshot = self.snapshot().await?;
     let mut operations = Vec::new();
     operations
@@ -905,10 +910,10 @@ impl MetadataStore {
       operations,
     )?;
     drop(snapshot);
-    Ok(matches!(
-      self.commit(prepared).await?,
-      CommitOutcome::Committed(_)
-    ))
+    match self.commit(prepared).await? {
+      CommitOutcome::Aborted | CommitOutcome::Conflict => Ok(false),
+      outcome => commit_verdict(outcome, "retention candidate consumption").map(|_| true),
+    }
   }
 }
 
@@ -2149,19 +2154,10 @@ mod receipt_retention_tests {
     );
   }
 
-  /// The interrupted-flow resolution is the one path that still leaves a
-  /// retention candidate: its declared-uncommitted target's durable
-  /// evidence is indeterminate, so the final reference removal writes
-  /// the candidate marker carrying the receipt's operation digest, the
-  /// sweep anchors and consumes it, and the elapsed deadline forgets the
-  /// anchored receipt like any other (receipts
-  /// left behind by crash or interruption stay collectable).
-  #[tokio::test]
-  async fn retention_sweep_collects_the_receipt_an_interrupted_flow_left_behind() {
-    let factory = Arc::new(ReferenceFactory::new(required_capabilities()));
-    let clock = Arc::new(ManualClock::new(UNIX_EPOCH + Duration::from_secs(100)));
-    let store = open_engine(&factory, Duration::from_secs(10), Arc::clone(&clock)).await;
-    let (_, target) = commit_target(&store, 600).await;
+  /// An interrupted flow's final reference removal leaves a candidate
+  /// rather than guessing whether its target receipt can be forgotten.
+  async fn interrupted_target(store: &MetadataStore) -> ReceiptIdentity {
+    let (_, target) = commit_target(store, 600).await;
     let internal = internal_namespace().unwrap();
     let candidate_key = retention_candidate_key(target.transaction()).unwrap();
     let anchor_key = eligibility_anchor_key(target.transaction()).unwrap();
@@ -2248,8 +2244,141 @@ mod receipt_retention_tests {
         .is_none(),
       "the candidate is not an anchor"
     );
-    drop(snapshot);
+    target
+  }
 
+  #[tokio::test]
+  async fn retention_sweep_defers_writes_but_not_empty_scans_under_a_writer_permit() {
+    let factory = Arc::new(ReferenceFactory::new(required_capabilities()));
+    let clock = Arc::new(ManualClock::new(UNIX_EPOCH + Duration::from_secs(100)));
+    let store = open_engine(&factory, Duration::from_secs(10), clock.clone()).await;
+    let permit = store.write_permit().await.unwrap();
+    let empty = std::pin::pin!(store.apply_receipt_retention());
+    assert!(matches!(
+      futures_util::poll!(empty),
+      std::task::Poll::Ready(Ok(_))
+    ));
+    drop(permit);
+    interrupted_target(&store).await;
+    for (now, forgotten) in [(100, 0), (200, 1)] {
+      clock.set(UNIX_EPOCH + Duration::from_secs(now));
+      let permit = store.write_permit().await.unwrap();
+      let before = store.snapshot().await.unwrap().revision().clone();
+      let mut pass = std::pin::pin!(store.apply_receipt_retention());
+      assert!(futures_util::poll!(&mut pass).is_pending());
+      assert_eq!(store.snapshot().await.unwrap().revision(), &before);
+      drop(permit);
+      assert_eq!(pass.await.unwrap().forgotten(), forgotten);
+    }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn retention_sweep_reports_uncertainty_at_each_commit_without_replaying() {
+    use crate::{
+      ErrorKind, ReconcileOutcome,
+      identity::testing::{CommitFault, FaultingFactory, fresh_reference},
+    };
+    #[derive(Clone, Copy, Debug)]
+    enum Stage {
+      Anchor,
+      Consume,
+      Forget,
+    }
+    for stage in [Stage::Anchor, Stage::Consume, Stage::Forget] {
+      for fault in [
+        CommitFault::UnknownApplied,
+        CommitFault::UnknownNotApplied,
+        CommitFault::ErrorUnknownApplied,
+      ] {
+        let (reference, _) = fresh_reference();
+        let factory = FaultingFactory::new(&reference, vec![]);
+        let clock = Arc::new(ManualClock::new(UNIX_EPOCH + Duration::from_secs(100)));
+        let store = MetadataStore::open_with_clock(
+          &factory.as_factory(),
+          Duration::from_secs(10),
+          clock.clone(),
+        )
+        .await
+        .unwrap();
+        let target = interrupted_target(&store).await;
+        let expected = match stage {
+          Stage::Anchor => super::eligibility_sweep_operation_id(target.transaction()),
+          Stage::Consume => {
+            factory.push_commit_fault(CommitFault::Pass);
+            super::orphaned_candidate_operation_id(target.transaction())
+          }
+          Stage::Forget => {
+            store.apply_receipt_retention().await.unwrap();
+            clock.set(UNIX_EPOCH + Duration::from_secs(200));
+            super::retention_sweep_operation_id(target.transaction())
+          }
+        }
+        .unwrap();
+        let before = factory.committed_ops().len();
+        factory.push_commit_fault(fault);
+        let result = store.apply_receipt_retention().await;
+        assert_eq!(
+          result.unwrap_err().kind(),
+          ErrorKind::CommitUnknown,
+          "{stage:?}"
+        );
+        assert_eq!(
+          factory.committed_ops().len() - before,
+          if matches!(stage, Stage::Consume) {
+            2
+          } else {
+            1
+          }
+        );
+        assert_eq!(
+          store.reconcile_target().unwrap().unwrap().transaction,
+          expected
+        );
+        let applied = !matches!(fault, CommitFault::UnknownNotApplied);
+        if !applied {
+          // The failed write is still due. A second sweep must not wait
+          // for the slot while holding the global writer permit.
+          let start = tokio::time::Instant::now();
+          let error = store.apply_receipt_retention().await.unwrap_err();
+          assert_eq!(
+            (error.kind(), start.elapsed()),
+            (ErrorKind::NotReady, Duration::ZERO)
+          );
+        }
+        let outcome = store.reconcile().await.unwrap();
+        if applied {
+          assert!(matches!(outcome, ReconcileOutcome::Committed(_)));
+        } else {
+          assert_eq!(outcome, ReconcileOutcome::Aborted);
+        }
+        // A confirmed anchor or deletion must not be applied a second time.
+        let report = store.apply_receipt_retention().await.unwrap();
+        assert_eq!(
+          report.forgotten(),
+          u64::from(matches!(stage, Stage::Forget) && !applied)
+        );
+        let snapshot = store.snapshot().await.unwrap();
+        let internal = internal_namespace().unwrap();
+        let candidate = retention_candidate_key(target.transaction()).unwrap();
+        let anchor = eligibility_anchor_key(target.transaction()).unwrap();
+        assert!(snapshot.get(&internal, &candidate).await.unwrap().is_none());
+        assert_eq!(
+          snapshot.get(&internal, &anchor).await.unwrap().is_some(),
+          !matches!(stage, Stage::Forget)
+        );
+      }
+    }
+  }
+
+  #[tokio::test]
+  async fn retention_sweep_collects_the_receipt_an_interrupted_flow_left_behind() {
+    let factory = Arc::new(ReferenceFactory::new(required_capabilities()));
+    let clock = Arc::new(ManualClock::new(UNIX_EPOCH + Duration::from_secs(100)));
+    let store = open_engine(&factory, Duration::from_secs(10), clock.clone()).await;
+    let target = interrupted_target(&store).await;
+    let internal = internal_namespace().unwrap();
+    let candidate_key = retention_candidate_key(target.transaction()).unwrap();
+    let anchor_key = eligibility_anchor_key(target.transaction()).unwrap();
     let report = store.apply_receipt_retention().await.unwrap();
     assert_eq!(report.forgotten(), 0);
     assert!(!report.remaining());

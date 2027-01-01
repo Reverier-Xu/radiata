@@ -473,10 +473,11 @@ impl NodeHandle {
       .await
   }
 
-  /// Applies receipt retention across the node's metadata store: every
-  /// anchored receipt whose retention deadline has elapsed is forgotten
-  /// through the cleanup state machine, and every other receipt is left
-  /// exactly as it is. The pass is idempotent and latency bounded; issue
+  /// Runs a bounded pass over the node's receipt anchors and retention
+  /// candidates. Only expired, unreferenced receipts may be forgotten.
+  /// Each cleanup commits independently. If a commit is indeterminate,
+  /// `wait()` returns [`crate::ErrorKind::CommitUnknown`] rather than a
+  /// partial success report; earlier commits are not rolled back. Issue
   /// it again while [`crate::ReceiptRetentionReport::remaining`] reports
   /// true. The retention worker runs the same pass on the recovery
   /// schedule; this forces one idempotent pass on demand (tests,

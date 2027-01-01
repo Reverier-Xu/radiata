@@ -1044,14 +1044,17 @@ async fn exercise_unknown_receipt_operation(
       ReceiptReferenceOutcome::Unknown(identity) => identity,
       outcome => panic!("unexpected remove outcome: {outcome:?}"),
     },
-    FaultedReceiptOperation::Anchor | FaultedReceiptOperation::Forget => match store
-      .cleanup_receipt(&target, contract_transaction_id(96))
-      .await
-      .unwrap()
-    {
-      ReceiptCleanupOutcome::Unknown(identity) => identity,
-      outcome => panic!("unexpected cleanup outcome: {outcome:?}"),
-    },
+    FaultedReceiptOperation::Anchor | FaultedReceiptOperation::Forget => {
+      let error = store
+        .cleanup_receipt(&target, contract_transaction_id(96))
+        .await
+        .unwrap_err();
+      assert_eq!(error.kind(), ErrorKind::CommitUnknown);
+      // The store's frozen slot, not a second successful cleanup outcome,
+      // owns the exact identity that must survive recovery.
+      let pending = store.reconcile_target().unwrap().expect("frozen cleanup");
+      ReceiptIdentity::from_parts(pending.transaction, pending.digest)
+    }
   };
   assert_eq!(
     unknown.transaction(),
