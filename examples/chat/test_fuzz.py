@@ -4,7 +4,7 @@
 Model-driven stateful fuzzing over the chat HTTP surface: a random
 (but seed-reproducible) sequence of atomic cluster operations (merge,
 leave, disconnect, restart, dm, group traffic, node labeling) with a
-DUAL assertion after every operation:
+DUAL assertion after every operation by default:
 
   1. STATE: the cluster's observable state (rosters, sessions, labels,
      messages, resource views) converges to what the operation's entry
@@ -16,7 +16,11 @@ DUAL assertion after every operation:
 Run:
   FUZZ=1 ./up.sh
   python3 test_fuzz.py --seed 7 --ops 60
-  python3 test_fuzz.py --seed 7 --ops 60 --replay   # verbose op log
+  ./down.sh && FUZZ=1 ./up.sh
+  python3 test_fuzz.py --seed 1234 --ops 60
+
+A positive --no-wait-prob selects exploration, not acceptance. Final
+state checks cannot establish skipped operation-time events.
 
 On any violation the harness prints the seed, the full operation
 history, the failing assertion, and the relevant audit-log excerpts.
@@ -90,7 +94,7 @@ def http(node: int, method: str, path: str, body: dict | None = None, timeout: f
 def podman_logs(node: int, since_epoch: float) -> str:
   """The node's container logs newer than `since_epoch` (unix seconds)."""
   # RFC3339 with sub-second precision: podman accepts a raw unix epoch
-  # but docker does not, and truncation to whole seconds could admit a
+  # but engines differ, and truncation to whole seconds could admit a
   # pre-operation line into a path assertion.
   since = datetime.datetime.fromtimestamp(
     since_epoch, datetime.timezone.utc
@@ -101,7 +105,9 @@ def podman_logs(node: int, since_epoch: float) -> str:
     text=True,
     check=False,
   )
-  return result.stdout + result.stderr
+  if result.returncode:
+    raise HarnessError(f"c{node} logs failed: {result.stderr}")
+  return re.sub(r"\x1b\[[0-9;]*m", "", result.stdout + result.stderr)
 
 
 def log_stream_stale(node: int, since: float) -> bool:
@@ -117,7 +123,7 @@ def log_stream_stale(node: int, since: float) -> bool:
     check=False,
   )
   match = re.search(r"(\d{4}-\d{2}-\d{2}T[\d:.]+)", result.stdout + result.stderr)
-  if not match:
+  if result.returncode != 0 or not match:
     return True
   stamp = datetime.datetime.fromisoformat(match.group(1).replace("Z", "+00:00"))
   return stamp.timestamp() < since
@@ -146,6 +152,7 @@ class Model:
     self.merged: set[int] = {1}                  # members of the cluster
     self.left: set[int] = set()                  # nodes that left: gone for the run
     self.labels: dict[int, dict[str, str]] = {i: {} for i in self.alive}
+    self.label_revisions: dict[int, int] = {}  # latest write or removal per owner
     self.group_exists = False                    # g-fuzz created somewhere
     self.group_members: set[int] = set()         # users in the g-fuzz roster
     # Count cuts, not sampled operations or repeated checkpoint polls.
@@ -165,6 +172,13 @@ class Checker:
     self.model = model
     self.seed = seed
     self.history = history
+    self.checkpoints_verified = 0
+    self.no_wait_ops = 0
+    self.skipped_state_checks = 0
+    self.skipped_path_checks = 0
+    self.skipped_isolating_cuts = 0
+    self.unverifiable_paths = 0
+    self.unverifiable_ops = 0
 
   def fail(self, reason: str) -> HarnessError:
     trace = "\n".join(f"  op[{index}] {entry}" for index, entry in enumerate(self.history))
@@ -186,7 +200,7 @@ class Checker:
 
   def wait_path(
     self, node, since: float, needle, description: str,
-    deadline_s: float = 30, also: str | None = None,
+    deadline_s: float = 30, also: str | tuple[str, ...] | None = None,
   ):
     """One of `node`'s logs (a single node id or a tuple of candidates)
     must contain `needle` (and `also` on the same line when given)
@@ -198,10 +212,12 @@ class Checker:
     needles = (needle,) if isinstance(needle, str) else tuple(needle)
     deadline = time.monotonic() + deadline_s
 
+    fields = (also,) if isinstance(also, str) else (also or ())
+
     def hit(text: str) -> bool:
       return any(
-        any(n in line for n in needles) and (also is None or also in line)
-        for line in text.splitlines()
+        all(field in line for field in fields)
+        for line in path_lines(text, needles)
       )
 
     def hit_any() -> bool:
@@ -219,11 +235,10 @@ class Checker:
     # A dead log stream cannot prove or disprove the event: on a
     # single-host mesh the container log pipeline occasionally kills one
     # stream mid-run while the process keeps working.
-    # Degrade to a warning; the operation's state assertions and the
-    # peer-side propagation checks already gated the outcome. A
-    # multi-node target needs every stream alive to convict: the
-    # emitting endpoint may be exactly the dead one.
+    # Keep checking the other obligations but withhold acceptance. The
+    # emitting endpoint may be exactly the one with a stale stream.
     if any(log_stream_stale(target, since) for target in targets):
+      self.unverifiable_paths += 1
       print(f"[fuzz] WARN path unverifiable on {targets} (log stream stale): {description}")
       return
     raise self.fail(
@@ -309,22 +324,21 @@ def op_join_chat(model: Model, rng: random.Random, node: int):
   model.merged.add(node)
   peers = sorted(u for u in model.merged if u != node and u in model.alive)
   path = [
-    (node, "member dial started", None, "the join dial started"),
-    (node, "member dial settled", None, "the join dial connected"),
+    (node, "member dial started", f"wss://{bootstrap_host}:9443", "the join dial started"),
+    (node, "member dial settled", (f"wss://{bootstrap_host}:9443", "connected=true"),
+     "the join dial connected"),
   ]
   # Every established member learns the newcomer through the descriptor
   # page plane: each peer must install the newcomer's descriptor, not
   # merely display its roster (the roster state check reads only one
   # node's view).
-  newcomer = node_id_of(node, f"u{node}")
-  if newcomer:
-    # The id is matched bare: tracing wraps field values in quotes and
-    # ANSI formatting, so a `node=<id>` compound needle never matches.
-    path.extend(
-      (peer, "member descriptor installed", newcomer,
-       f"c{peer} installed the newcomer descriptor")
-      for peer in peers
-    )
+  newcomer = node_id_of(node, f"u{node}") or model.node_ids[node]
+  # Match the newcomer on the same audit line, independent of quoting.
+  path.extend(
+    (peer, "member descriptor installed", newcomer,
+     f"c{peer} installed the newcomer descriptor")
+    for peer in peers
+  )
   return None, path
 
 
@@ -339,6 +353,7 @@ def op_leave(model: Model, rng: random.Random, node: int):
   model.merged.discard(node)
   model.left.add(node)
   model.labels.pop(node, None)
+  model.label_revisions.pop(node, None)
   # The group roster is untouched by leave: the departed user's name
   # lingers in the resource label as evidence, exactly like their chat
   # identity resource.
@@ -349,7 +364,7 @@ def op_leave(model: Model, rng: random.Random, node: int):
     # the record (the tombstone lane still converges the record).
     (node, ("leave announcement starting", "leave announcement skipped"), None,
      "the leave went through the announcement plane"),
-    (peer, "leave record persisted on peer", None, "the leave record propagated to a peer"),
+    (peer, "leave record persisted on peer", model.node_ids[node], "the leave record propagated to a peer"),
   ]
 
 
@@ -364,7 +379,7 @@ def op_disconnect(model: Model, rng: random.Random, node: int):
   """Cut a real WSS session. Only isolation requires a new route."""
   live = model.merged & model.alive
   if node not in live or len(live) < 2:
-    return None, []
+    return None
   ids = model.node_ids
   neighbors = link_http("GET", node, "/mesh-sessions")["peers"]
   candidates = [i for i in sorted(live - {node}) if ids[i] in neighbors]
@@ -373,8 +388,8 @@ def op_disconnect(model: Model, rng: random.Random, node: int):
     if ids[node] in link_http("GET", peer, "/mesh-sessions")["peers"]:
       break
   else:
-    # In a no-wait run a recovering node may not yet have a live edge.
-    return None, []
+    # No fault was injected: do not count this as an executed cut.
+    return None
   # Use the same observations that prove the proxy was live and then
   # gone. A fast heal can precede even the first post-cut poll.
   samples = {node: [], peer: []}
@@ -400,7 +415,7 @@ def op_disconnect(model: Model, rng: random.Random, node: int):
   # Any autonomous dial plane can restore a route in either direction.
   # The operation log window would also include the proxy's own /connect.
   def dialed(source, target):
-    logs = re.sub(r"\x1b\[[0-9;]*m", "", podman_logs(source, cut_at))
+    logs = podman_logs(source, cut_at)
     return any(
       ids[target] in line and "connected=true" in line
       for line in path_lines(logs, "member dial settled")
@@ -430,7 +445,7 @@ def op_dm(model: Model, rng: random.Random, node: int):
   """One direct message between two live merged users."""
   peers = sorted(u for u in model.merged if u != node and u in model.alive)
   if not peers:
-    return None, []
+    return None
   to = f"u{rng.choice(peers)}"
   body = f"fuzz-{rng.randrange(1 << 30)}"
   # The sender resolves the target through its LOCAL identity view; the
@@ -514,8 +529,6 @@ def op_join_group(model: Model, rng: random.Random, node: int):
 def op_group_message(model: Model, rng: random.Random, node: int):
   """One group message from a live merged user; the group is created on
   first use so the group plane always carries real traffic."""
-  if node not in model.alive or node not in model.merged:
-    return None, []
   body = f"fuzz-{rng.randrange(1 << 30)}"
   status, payload = http(node, "POST", "/groups/g-fuzz/send", {"body": body})
   created_now = False
@@ -534,9 +547,9 @@ def op_group_message(model: Model, rng: random.Random, node: int):
         raise HarnessError("g-fuzz missing on a live merged node though the model has it")
       status, payload = http(node, "POST", "/groups/g-fuzz/send", {"body": body})
     else:
-      created, _ = http(node, "POST", "/groups", {"name": "g-fuzz"})
-      if created != 200:
-        return None, []
+      created, group = http(node, "POST", "/groups", {"name": "g-fuzz"})
+      if created != 200 or not (group or {}).get("created"):
+        raise HarnessError(f"create group failed: {created} {group}")
       created_now = True
       status, payload = http(node, "POST", "/groups/g-fuzz/send", {"body": body})
   if status != 200 or payload is None:
@@ -575,11 +588,9 @@ def label_converged(model: Model, node: int, key_name: str, value: str, revision
 def op_label(model: Model, rng: random.Random, node: int):
   """The node labels itself: conditional owner-metadata update, then
   descriptor convergence carries the label to the cluster."""
-  if node not in model.alive:
-    return None, []
   ok, payload = metadata_of(node)
   if not ok:
-    return None, []
+    raise HarnessError(f"c{node} metadata unreadable before label write")
   key = f"fuzz-{rng.randrange(1 << 16)}"
   value = f"v{rng.randrange(1 << 30)}"
   revision = payload.get("revision", 0)
@@ -601,6 +612,7 @@ def op_label(model: Model, rng: random.Random, node: int):
     time.sleep(POLL)
   landed_revision = (payload or {}).get("revision", revision)
   model.labels.setdefault(node, {})[key] = value
+  model.label_revisions[node] = landed_revision
   if node not in model.merged:
     # A standalone node's descriptor is outside the membership plane:
     # the update is local-only by design.
@@ -608,15 +620,13 @@ def op_label(model: Model, rng: random.Random, node: int):
   state_check = label_converged(model, node, key, value, landed_revision)
   # Path: every live merged peer must install the higher-revision
   # descriptor: labels travel only through the page plane.
-  updater = node_id_of(node, f"u{node}")
-  path = []
-  if updater:
-    # Bare-id match: see the join-chat note on tracing field formatting.
-    path = [
-      (peer, "member descriptor installed", updater,
-       f"c{peer} installed the relabeled descriptor of c{node}")
-      for peer in sorted(u for u in model.alive & model.merged if u != node)
-    ]
+  updater = node_id_of(node, f"u{node}") or model.node_ids[node]
+  # Bare-id match: see the join-chat note on tracing field formatting.
+  path = [
+    (peer, "member descriptor installed", updater,
+     f"c{peer} installed the relabeled descriptor of c{node}")
+    for peer in sorted(u for u in model.alive & model.merged if u != node)
+  ]
   return state_check, path
 
 
@@ -645,15 +655,10 @@ def op_label_remove(model: Model, rng: random.Random, node: int):
   """The node removes one of its own labels: the conditional update
   without the set. Absence is metadata too: the descriptor page plane
   must converge the removal."""
-  if node not in model.alive:
-    return None, []
-  mine = model.labels.get(node, {})
-  if not mine:
-    return None, []
-  key_name = rng.choice(sorted(mine))
+  key_name = rng.choice(sorted(model.labels[node]))
   ok, payload = metadata_of(node)
   if not ok:
-    return None, []
+    raise HarnessError(f"c{node} metadata unreadable before label removal")
   revision = payload.get("revision", 0)
   body = {"remove_labels": [key_name], "set_labels": {}, "expected_revision": revision}
   deadline = time.monotonic() + 20
@@ -670,6 +675,7 @@ def op_label_remove(model: Model, rng: random.Random, node: int):
     time.sleep(POLL)
   landed_revision = (payload or {}).get("revision", revision)
   del model.labels[node][key_name]
+  model.label_revisions[node] = landed_revision
   if node not in model.merged:
     # A standalone node's descriptor is outside the membership plane.
     return None, []
@@ -680,7 +686,11 @@ def op_restart(model: Model, rng: random.Random, node: int):
   """SIGKILL-style container restart: sessions drop cluster-wide, the
   store persists, the node heals back in through its persisted identity."""
   del rng
-  subprocess.run([ENGINE, "kill", f"{NAME_PREFIX}c{node}"], capture_output=True, check=False)
+  name = f"{NAME_PREFIX}c{node}"
+  subprocess.run([ENGINE, "kill", name], capture_output=True, check=True)
+  running = subprocess.check_output([ENGINE, "inspect", "-f", "{{.State.Running}}", name], text=True)
+  if running.strip() != "false":
+    raise HarnessError(f"c{node} did not stop")
   model.alive.discard(node)
   return None, []
 
@@ -702,12 +712,12 @@ def op_start(model: Model, rng: random.Random, node: int):
 
 
 def op_flush(model: Model, rng: random.Random, node: int):
-  """Drains the node's outbox: queued traffic must deliver or stay
-  queued with a typed reason."""
+  """A successful flush reports admitted and still-pending counts."""
   del rng, model
-  status, _ = http(node, "POST", "/flush")
-  if status not in (200, 0):
-    raise HarnessError(f"flush endpoint failed: {status}")
+  status, payload = http(node, "POST", "/flush")
+  if status != 200 or not all(type((payload or {}).get(key)) is int and payload[key] >= 0
+                              for key in ("delivered", "still_pending")):
+    raise HarnessError(f"flush endpoint failed: {status} {payload}")
   return None, []
 
 
@@ -753,25 +763,21 @@ OPERATIONS = [
 ]
 
 
-def checkpoint(checker: Checker, model: Model, state_check, path_expectations: list, since: float):
-  """The dual assertion: state convergence against the model (the shared
-  cluster checkpoint plus the operation's own predicate), then the
-  operation's audit path on the responsible nodes. `since` is the
-  operation's start: path events emitted any time during the operation
-  (including while the state checks or earlier peers' path checks were
-  still waiting) must stay inside the log window: a per-check window
-  silently filters out events of fast nodes checked after slow ones."""
-  live = sorted(model.alive & model.merged)
+def check_cluster(checker: Checker, model: Model, *, all_rosters: bool = False):
+  """Keep the per-operation roster probe; settle every live view at the end."""
+  live = sorted(model.roster())
 
   def state_ok():
-    ok, users = roster_of(min(live)) if live else (True, set())
-    if not ok:
-      return False, "roster unreachable"
-    expected_users = {f"u{i}" for i in model.merged if i in model.alive}
-    # Converged means: every live merged user's identity is visible; the
-    # departed ones may linger as evidence or be gone entirely.
-    if not expected_users.issubset(users):
-      return False, f"roster {sorted(users)} lacks {sorted(expected_users - users)}"
+    if not live:
+      return False, "no live merged node to check"
+    expected_users = {f"u{i}" for i in live}
+    # Departed identities may linger as evidence or be gone entirely.
+    for node in live if all_rosters else live[:1]:
+      ok, users = roster_of(node)
+      if not ok:
+        return False, f"c{node} roster unreachable"
+      if not expected_users.issubset(users):
+        return False, f"c{node} roster {sorted(users)} lacks {sorted(expected_users - users)}"
     # A live merged node holds a session only when a second live merged
     # member exists: a lone hub with nobody merged yet legitimately has
     # zero sessions.
@@ -782,7 +788,7 @@ def checkpoint(checker: Checker, model: Model, state_check, path_expectations: l
         return False, f"c{node} unreachable"
       if connected_required and sessions < 1:
         return False, f"c{node} has {sessions} sessions"
-    return True, f"roster={sorted(users)}"
+    return True, f"live users={sorted(expected_users)}"
 
   checker.wait_state("cluster state matches the model", state_ok, deadline_s=60)
   # A restarted node may have a session but still hold a stale group
@@ -791,11 +797,42 @@ def checkpoint(checker: Checker, model: Model, state_check, path_expectations: l
   if model.group_exists:
     description, predicate = group_roster_matches(model)
     checker.wait_state(description, predicate, deadline_s=60)
+
+
+def final_labels_match(model: Model):
+  """Only current fuzz labels, including removals, on still-live owners.
+  Standalone owners have no peer visibility obligation."""
+  for owner, revision in model.label_revisions.items():
+    if owner not in model.alive:
+      continue
+    readers = model.roster() if owner in model.merged else {owner}
+    for node in sorted(readers):
+      ok, view = metadata_of(owner) if node == owner else labels_of(node, f"u{owner}")
+      if not ok or view.get("revision", 0) < revision:
+        return False, f"c{node} lacks c{owner} metadata at revision >= {revision}"
+      got = {
+        key.rsplit("/", 1)[-1]: value for key, value in view.get("labels", {}).items()
+        if "/fuzz-" in key
+      }
+      if got != model.labels[owner]:
+        return False, f"c{node} sees c{owner} labels {got}, want {model.labels[owner]}"
+  return True, "current fuzz labels converged"
+
+
+def checkpoint(checker: Checker, model: Model, state_check, path_expectations: list, since: float):
+  """Check state and the operation's own path. Preserve the operation's
+  start window through state polling and all peers' audit checks."""
+  check_cluster(checker, model)
   if state_check is not None:
     description, predicate = state_check
     checker.wait_state(description, predicate, deadline_s=60)
+  missing_before = checker.unverifiable_paths
   for node, needle, also, description in path_expectations:
     checker.wait_path(node, since, needle, description, deadline_s=30, also=also)
+  if checker.unverifiable_paths == missing_before:
+    checker.checkpoints_verified += 1
+  else:
+    checker.unverifiable_ops += 1
 
 
 def pick_operation(model: Model, rng: random.Random, node: int):
@@ -813,9 +850,8 @@ def main() -> None:
   parser.add_argument("--node-start", type=int, default=2, help="first fuzzed node")
   parser.add_argument(
     "--no-wait-prob", type=float, default=0.0,
-    help="probability of skipping the convergence checkpoint after an op: "
-    "the command is issued into a possibly-unconverged cluster and the "
-    "next checked op absorbs the verification",
+    help="exploration only: probability of skipping an operation checkpoint; "
+    "later state checks do not verify skipped operations",
   )
   parser.add_argument(
     "--graph-seed", type=int, default=None,
@@ -830,11 +866,14 @@ def main() -> None:
     "(requires --graph-seed)",
   )
   args = parser.parse_args()
+  if args.ops <= 0:
+    parser.error("--ops must be positive")
+  if not 0 <= args.no_wait_prob <= 1:
+    parser.error("--no-wait-prob must be between 0 and 1")
 
   rng = random.Random(args.seed)
   model = Model(N)
   checker = Checker(model, args.seed, history=[])
-  history = checker.history
 
   # Freshness preflight: the model assumes a fresh cluster (only the
   # hub, nothing merged). A dirty cluster from a previous run would
@@ -929,7 +968,45 @@ def main() -> None:
       f"edges={len(edges)} dialed={dialed}"
     )
 
-  print(f"[fuzz] seed={args.seed} ops={args.ops} nodes={N}")
+  mode = "exploration" if args.no_wait_prob else "acceptance"
+  print(f"[fuzz] mode={mode} seed={args.seed} ops={args.ops} nodes={N}")
+  final_state = "not_verified"
+  try:
+    run_operations(args, rng, checker)
+    # No replay: previous membership, cut-time routes and audit events
+    # cannot be reconstructed from a later snapshot.
+    check_cluster(checker, model, all_rosters=True)
+    checker.wait_state("final fuzz labels", lambda: final_labels_match(model), deadline_s=60)
+    final_state = "verified"
+  except HarnessError as violation:
+    print(violation)
+    sys.exit(1)
+  finally:
+    unverified_cuts = model.isolating_cuts - model.cuts_with_verified_post_cut_dials
+    print(f"[fuzz] mode={mode} checkpoints_verified={checker.checkpoints_verified} "
+          f"no_wait_ops={checker.no_wait_ops} skipped_state_checks={checker.skipped_state_checks} "
+          f"skipped_path_checks={checker.skipped_path_checks} "
+          f"unverifiable_ops={checker.unverifiable_ops} "
+          f"unverifiable_paths={checker.unverifiable_paths} final_state={final_state}")
+    print(f"[fuzz] existing_edge_cuts={model.existing_edge_cuts} "
+          f"isolating_cuts={model.isolating_cuts} "
+          f"cuts_with_verified_post_cut_dials={model.cuts_with_verified_post_cut_dials} "
+          f"unverified_isolating_cuts={unverified_cuts} "
+          f"skipped_isolating_cuts={checker.skipped_isolating_cuts}")
+
+  if checker.unverifiable_paths or checker.checkpoints_verified + checker.no_wait_ops != args.ops:
+    sys.exit("[fuzz] incomplete checkpoint evidence")
+  if unverified_cuts != checker.skipped_isolating_cuts:
+    sys.exit("[fuzz] missing post-cut dial evidence")
+  if args.no_wait_prob:
+    print("[fuzz] exploration only; not an acceptance run. Skipped checkpoints remain unchecked.")
+  else:
+    print(f"[fuzz] seed={args.seed}: {args.ops} operations, zero violations")
+
+
+def run_operations(args, rng: random.Random, checker: Checker):
+  model = checker.model
+  history = checker.history
   step = 0
   executed = 0
   idle = 0
@@ -937,36 +1014,36 @@ def main() -> None:
     step += 1
     node = rng.randint(args.node_start, N)
     name, mutator = pick_operation(model, rng, node)
-    if name is None:
-      # No legal operation for the sampled node this step (every node in
-      # the rotation is departed or the pool is temporarily closed): an
-      # empty step is retried, never counted as work. A long idle streak
-      # means the model lost its operation pool entirely; fail loudly.
+    started = time.time()
+    previous_isolations = model.isolating_cuts
+    result = None
+    if name is not None:
+      history.append(f"{name} c{node}")
+      print(f"[op {step:04d}] {name} c{node}", flush=True)
+      result = mutator(model, rng, node)
+    if result is None:
+      # Sampling an absent edge or an unavailable recipient did no work.
+      if name is not None:
+        history[-1] += " [not executed]"
       idle += 1
       if idle > 200:
         raise HarnessError(f"operation pool exhausted after {idle} idle steps")
       continue
     idle = 0
     executed += 1
-    started = time.time()
-    history.append(f"{name} c{node}")
-    print(f"[op {step:04d}] {name} c{node}", flush=True)
-    state_check, path_expectations = mutator(model, rng, node)
+    state_check, path_expectations = result
     if rng.random() < args.no_wait_prob:
+      checker.no_wait_ops += 1
+      checker.skipped_isolating_cuts += model.isolating_cuts - previous_isolations
+      checker.skipped_state_checks += int(state_check is not None)
+      checker.skipped_path_checks += len(path_expectations)
       history[-1] += " [no-wait]"
+      print(f"[unchecked {step:04d}] {name} c{node} no-wait: shared checkpoint skipped, "
+            f"op_state={int(state_check is not None)} paths={len(path_expectations)}")
     else:
-      try:
-        checkpoint(checker, model, state_check, path_expectations, started - 1)
-      except HarnessError as violation:
-        print(violation)
-        sys.exit(1)
+      checkpoint(checker, model, state_check, path_expectations, started)
     history[-1] += f" ({time.time() - started:.1f}s)"
     print(f"[done {step:04d}] {name} c{node} {time.time() - started:.1f}s", flush=True)
-
-  print(f"[fuzz] existing_edge_cuts={model.existing_edge_cuts} "
-        f"isolating_cuts={model.isolating_cuts} "
-        f"cuts_with_verified_post_cut_dials={model.cuts_with_verified_post_cut_dials}")
-  print(f"[fuzz] seed={args.seed}: {args.ops} operations, zero violations")
 
 
 if __name__ == "__main__":
