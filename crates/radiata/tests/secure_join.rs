@@ -2019,31 +2019,34 @@ async fn caller_feature_registry_enters_handshake_selection_and_admission() {
   let joiner_id = joiner.local_node().await.unwrap().node_id().clone();
   let feature = FeatureTag::parse(PROBE_FEATURE).unwrap();
 
-  // The caller-registered feature survives into both sides' signed
-  // selections.
-  for (side, handle, peer) in [
-    ("receiver", &receiver, &joiner_id),
-    ("joiner", &joiner, &receiver_id),
-  ] {
-    let page = handle
-      .sessions()
-      .list(PageSpec::first(8).unwrap())
+  // Completing the caller task is not a barrier for publication on the
+  // responder. Wait only for the expected session, never a feature change.
+  let selected =
+    async |handle: &NodeHandle, peer: &radiata::NodeId, previous: Option<&radiata::SessionId>| {
+      let session = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+          if let Some(view) = common::links::session_to(handle, peer).await
+            && Some(view.id()) != previous
+          {
+            break view;
+          }
+          tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+      })
       .await
-      .unwrap();
-    let session = page
-      .items()
-      .iter()
-      .find(|session| session.peer() == peer)
-      .unwrap_or_else(|| panic!("{side} holds no session to its peer"));
-    assert!(
-      session
-        .selected_features()
-        .iter()
-        .any(|view| view.feature() == &feature),
-      "{side} selection misses the caller-registered feature: {:?}",
-      session.selected_features(),
-    );
-  }
+      .unwrap_or_else(|_| panic!("no new session to {peer} after {previous:?}"));
+      assert!(
+        session
+          .selected_features()
+          .iter()
+          .any(|view| view.feature() == &feature),
+        "session to {peer} misses the caller-registered feature: {:?}",
+        session.selected_features()
+      );
+      session.id().clone()
+    };
+  let inbound = selected(&receiver, &joiner_id, None).await;
+  let outbound = selected(&joiner, &receiver_id, None).await;
 
   // The feature-owned protocol admits packets on the negotiated session,
   // in both directions.
@@ -2059,32 +2062,22 @@ async fn caller_feature_registry_enters_handshake_selection_and_admission() {
     .wait()
     .await
     .unwrap();
-  let reconnected = std::time::Instant::now() + Duration::from_secs(10);
-  loop {
-    let replaced = joiner
-      .sessions()
-      .list(PageSpec::first(8).unwrap())
-      .await
-      .unwrap()
-      .items()
-      .iter()
-      .any(|session| {
-        session.peer() == &receiver_id
-          && session.generation() >= 1
-          && session
-            .selected_features()
-            .iter()
-            .any(|view| view.feature() == &feature)
-      });
-    if replaced {
-      break;
-    }
-    assert!(
-      std::time::Instant::now() < reconnected,
-      "the member reconnect never re-negotiated the caller feature"
-    );
-    tokio::time::sleep(Duration::from_millis(20)).await;
-  }
+  selected(&receiver, &joiner_id, Some(&inbound)).await;
+  selected(&joiner, &receiver_id, Some(&outbound)).await;
+  probe_round_trip(
+    &joiner,
+    &receiver_id,
+    &receiver_collector,
+    b"caller-reconnect",
+  )
+  .await;
+  probe_round_trip(
+    &receiver,
+    &joiner_id,
+    &joiner_collector,
+    b"responder-reconnect",
+  )
+  .await;
 
   receiver.shutdown().await.unwrap();
   joiner.shutdown().await.unwrap();
