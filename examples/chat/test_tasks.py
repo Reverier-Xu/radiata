@@ -39,6 +39,8 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
+from test_chat import view_message
+
 N = 5                      # the base mesh the suite runs on (up.sh's star)
 STORM_NODES = (6, 7, 8)    # the extra merge-storm nodes: spawned, then torn down
 BASE_PORT = 19080
@@ -166,10 +168,11 @@ def dm_in_slo_box(sender: int, recipient: int, body: str) -> float:
     started = time.monotonic()
     result = http("POST", sender, "/dm", {"to": f"u{recipient}", "body": body})
     assert result["state"] == "sent", f"an online peer must deliver: {result}"
-    view = http("GET", recipient, "/messages?unread=true")
-    assert any(m["msg_id"] == result["msg_id"] for m in view["messages"]), \
-        f"u{recipient} must hold the dm"
-    assert view["receipts_sent"] >= 1, f"viewing must emit a receipt: {view}"
+    # Admission can precede inbox persistence. Observe only the original
+    # message inside the same timed sample, without a sender-side flush.
+    message, receipts = view_message(recipient, result["msg_id"], SLO_DEADLINE_SECONDS)
+    assert message["from_user"] == f"u{sender}" and message["body"] == body
+    assert receipts >= 1, f"viewing must emit a receipt for {message['msg_id']}"
     wait_outbox_state(sender, result["msg_id"], "read")
     elapsed = time.monotonic() - started
     assert elapsed <= SLO_DEADLINE_SECONDS, \
@@ -236,6 +239,9 @@ def s2_wedged_merge_does_not_block_data_plane() -> None:
     print("=== S2 wedged merge does not block the data plane ===")
     wedged: dict = {}
 
+    wait(lambda: all(mesh_healthy(n) for n in range(1, N + 1)),
+         "the base mesh is healthy before the wedged merge")
+
     # One request submits one merge task. Only the task manager retries
     # the dead endpoint, and the handler returns that task's failure.
     previous = {t["id"] for t in http("GET", 4, "/tasks") if t["kind"] == "Merge"}
@@ -251,10 +257,19 @@ def s2_wedged_merge_does_not_block_data_plane() -> None:
 
     thread = threading.Thread(target=wedge)
     thread.start()
-    # WHILE c4 is wedged, ordinary members keep the data plane's box,
-    # both directions.
+    # Starting a thread alone is not evidence that the task was running.
+    def running_merge():
+        return next((t["id"] for t in http("GET", 4, "/tasks")
+                     if t["kind"] == "Merge" and t["id"] not in previous
+                     and t["phase"] == "Running"), None)
+
+    deadline = time.monotonic() + 10
+    while (active := running_merge()) is None:
+        assert thread.is_alive() and time.monotonic() < deadline, "never observed the wedged merge"
+        time.sleep(0.02)
     dm_in_slo_box(2, 3, "the data plane must not stall while a merge is wedged")
     dm_in_slo_box(3, 2, "the return direction must stay inside the box too")
+    assert running_merge() == active, "both DMs must finish while the same merge is running"
     thread.join(timeout=180)
     assert "status" in wedged, "the wedged merge-chat call never returned"
     assert wedged["status"] == 502 and wedged["payload"], \
@@ -329,8 +344,10 @@ def s4_leave_terminal_semantics() -> None:
 
 
 def main() -> None:
-    s1_concurrent_merge_storm()
+    # Isolate S2 from the three simultaneous network cuts at the end of S1.
+    # Its one fault is a wedged merge, not loss of an in-use relay.
     s2_wedged_merge_does_not_block_data_plane()
+    s1_concurrent_merge_storm()
     s3_task_observability()
     s4_leave_terminal_semantics()
     print("\n=== task scenarios: PASS ===")
