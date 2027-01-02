@@ -2023,18 +2023,8 @@ async fn caller_feature_registry_enters_handshake_selection_and_admission() {
   // responder. Wait only for the expected session, never a feature change.
   let selected =
     async |handle: &NodeHandle, peer: &radiata::NodeId, previous: Option<&radiata::SessionId>| {
-      let session = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-          if let Some(view) = common::links::session_to(handle, peer).await
-            && Some(view.id()) != previous
-          {
-            break view;
-          }
-          tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-      })
-      .await
-      .unwrap_or_else(|_| panic!("no new session to {peer} after {previous:?}"));
+      let session = common::links::published_session(handle, peer, previous).await;
+      assert!(session.generation() >= 1);
       assert!(
         session
           .selected_features()

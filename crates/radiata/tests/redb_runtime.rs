@@ -297,6 +297,7 @@ async fn redb_runtime_shutdown_releases_the_file_lock_after_routed_traffic() {
       .unwrap();
     common::merge_with_retry(&peer, &anchor, listener.endpoint().clone()).await;
     let peer_id = peer.local_node().await.unwrap().node_id().clone();
+    common::links::published_session(&anchor, &peer_id, None).await;
 
     let protocol = ProtocolTag::parse(PROTOCOL_TAG).unwrap();
     let mut sends = tokio::task::JoinSet::new();

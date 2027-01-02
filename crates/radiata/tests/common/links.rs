@@ -29,6 +29,27 @@ pub async fn session_to(node: &NodeHandle, peer: &NodeId) -> Option<SessionView>
     .cloned()
 }
 
+/// A successful local handshake does not wait for remote session publication.
+/// Observe the actual peer before starting a measurement, without retrying
+/// either connection establishment or any operation in the measured window.
+pub async fn published_session(
+  node: &NodeHandle, peer: &NodeId, previous: Option<&radiata::SessionId>,
+) -> SessionView {
+  use std::time::Duration;
+  tokio::time::timeout(Duration::from_secs(10), async {
+    loop {
+      if let Some(view) = session_to(node, peer).await
+        && Some(view.id()) != previous
+      {
+        return view;
+      }
+      tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+  })
+  .await
+  .unwrap_or_else(|_| panic!("no new session to {peer} after {previous:?}"))
+}
+
 /// Withdraw the sole dial target before cutting the live link.
 pub async fn stop_listening(node: &NodeHandle) {
   let listeners = node.listeners();
