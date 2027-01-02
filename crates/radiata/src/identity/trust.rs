@@ -71,9 +71,7 @@ mod tests {
   async fn open(
     factory: &std::sync::Arc<dyn crate::provider::StorageFactory>,
   ) -> crate::storage::MetadataStore {
-    crate::storage::MetadataStore::open(factory, std::time::Duration::from_secs(10))
-      .await
-      .unwrap()
+    crate::storage::MetadataStore::open(factory).await.unwrap()
   }
 
   /// Adopts one verified nonconflicting binding over a standalone
@@ -337,7 +335,7 @@ pub(crate) mod store {
     )?;
     // A discarded commit outcome would report the binding as adopted
     // without a committed outcome behind it: Conflict/Aborted
-    // definitively did not land, and Unknown leaves durability
+    // definitively did not land, and CommitUnknown leaves durability
     // indeterminate; the reconcile trust lane treats a surfaced conflict
     // as skippable and everything else as evidence failure.
     crate::provider::commit_verdict(

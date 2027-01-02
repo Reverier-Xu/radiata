@@ -27,7 +27,7 @@ use crate::{
   extension_registry::ExtensionRegistry,
   identity::{
     credential::MergeCredentialIssuer,
-    lifecycle::{LocalIdentityContext, initialize_membership, open_local_identity_with_crypto},
+    lifecycle::{LocalIdentityContext, ensure_self_binding, open_local_identity_with_crypto},
   },
   membership::{
     recovery::RecoveryController,
@@ -285,17 +285,15 @@ pub(crate) async fn spawn_runtime(
   // selector through the extension registry at call time (the built-in
   // tags merged with caller registrations), so configured attempts stay
   // observable at one boundary per transport.
-  let receipt_retention = dependencies.config.receipt_retention();
   let context = open_local_identity_with_crypto(
     &dependencies.storage_factory,
     dependencies.keys.as_ref(),
     dependencies.entropy.as_ref(),
-    receipt_retention,
     dependencies.extensions.crypto_registry(),
     dependencies.config.signature_algorithm().clone(),
   )
   .await?;
-  initialize_membership(&context, dependencies.entropy.as_ref()).await?;
+  ensure_self_binding(&context, dependencies.entropy.as_ref()).await?;
   dependencies.context = Some(Arc::new(context));
   // Both core protocol consumers need the initialized identity context.
   let sync_definition = sync_protocol_definition()?;
@@ -1201,112 +1199,17 @@ impl Supervisor {
 }
 
 #[cfg(test)]
-mod receipt_retention_sweep_tests {
+mod trigger_evaluation_tests {
   use std::{sync::Arc, time::Duration};
 
-  use tokio::sync::{mpsc, watch};
-
-  use super::{RuntimeDependencies, Supervisor, node_offer};
-  use crate::{
-    NodeConfig, Result, StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreValue,
-    TransactionId,
-    extension_registry::ExtensionRegistry,
-    identity::{
-      lifecycle::open_local_identity,
-      testing::{ScriptedKeys, SequenceEntropy},
-    },
-    protocol::feature,
-    provider::{KeyProvider, StorageFactory},
-    storage::receipt::retention_testing::anchor_receipt,
-  };
-
-  /// Builds a running supervisor over a fresh in-memory identity with the
-  /// caller's receipt-retention window. No sessions, no listeners: the
-  /// supervisor's tick-path sweeps run against a real metadata store.
-  async fn sweep_supervisor(
-    retention: Duration,
-  ) -> (
-    Supervisor,
-    Arc<crate::storage::contract::ReferenceFactory>,
-    Arc<dyn crate::api::Entropy>,
-  ) {
-    let reference = Arc::new(crate::storage::contract::ReferenceFactory::new(
-      crate::storage::contract::required_capabilities(),
-    ));
-    let factory: Arc<dyn StorageFactory> = reference.clone();
-    let keys: Arc<dyn KeyProvider> = ScriptedKeys::full().as_provider();
-    let entropy: Arc<dyn crate::api::Entropy> = Arc::new(SequenceEntropy::default());
-    let context = Arc::new(
-      open_local_identity(&factory, Some(&keys), entropy.as_ref(), retention)
-        .await
-        .unwrap(),
-    );
-    let config = NodeConfig::new().with_receipt_retention(retention).unwrap();
-    let mut extensions = ExtensionRegistry::new();
-    extensions.register_default().unwrap();
-    let extensions = Arc::new(extensions);
-    // The same registration-channel resolution the node builder applies.
-    let route_policy = extensions
-      .effective_route_policy(config.route_policy())
-      .unwrap();
-    let endpoint_policy = extensions
-      .effective_endpoint_policy(config.endpoint_policy(), config.endpoint_preference())
-      .unwrap();
-    let definitions = extensions.feature_definitions();
-    let registry = Arc::new(feature::FeatureRegistry::build(definitions).unwrap());
-    let offer = node_offer(&registry, config.required_features()).unwrap();
-    let (round_tx, round_rx) = mpsc::channel(super::SYNC_ROUND_CHANNEL_CAPACITY);
-    let (revision_tx, _) = watch::channel(0_u64);
-    let (packet_tx, _packet_rx) = mpsc::channel(super::PACKET_CHANNEL_CAPACITY);
-    let mut dependencies = RuntimeDependencies {
-      storage_factory: factory.clone(),
-      context: Some(context.clone()),
-      keys: Some(keys),
-      config,
-      route_policy,
-      endpoint_policy,
-      entropy: entropy.clone(),
-      extensions,
-      sessions: Default::default(),
-      routes: Default::default(),
-      events: Arc::new(crate::node::EventHub::new()),
-      member_revision: crate::node::MemberRevisionSignal::new(revision_tx),
-      leave_applied: crate::membership::sync::LeaveAppliedSignal::new(),
-      reconcile: None,
-      sync_round_requests: round_tx,
-      connection_tasks: Arc::default(),
-      listeners: Default::default(),
-      task_manager: None,
-      tasks: None,
-      operations: None,
-      runtime_seed: None,
-    };
-    // The operation handles are built the way `spawn_runtime` builds them,
-    // so the test drives the exact production construction path for the
-    // packet context and the session driver too.
-    let (leave_signal, _leave_signals) = mpsc::channel(super::LEAVE_SIGNAL_CAPACITY);
-    let operations = super::operation_deps(
-      &dependencies,
-      packet_tx.clone(),
-      offer,
-      registry,
-      leave_signal,
-      mpsc::channel(1).0,
-    )
-    .expect("operation handles");
-    dependencies.operations = Some(operations);
-    let supervisor = match Supervisor::new(dependencies, packet_tx, round_rx) {
-      Ok(supervisor) => supervisor,
-      Err(boxed) => panic!("supervisor construction failed: {}", boxed.0),
-    };
-    (supervisor, reference, entropy)
-  }
+  use super::test_support::{reference_and_config, supervisor_over};
 
   #[tokio::test]
   async fn the_evaluation_worker_loads_declarations_before_its_first_tick() {
     use crate::trigger::{prepare_event_trigger, put_trigger_row, remove_trigger_row};
 
-    let (supervisor, _, entropy) = sweep_supervisor(Duration::from_secs(60)).await;
+    let (factory, config) = reference_and_config();
+    let (supervisor, entropy, _) = supervisor_over(factory, config).await;
     let ticks = Arc::new(supervisor.tick_state().unwrap());
     let store = ticks.context().store();
     let target = crate::QualifiedTag::parse("example.com/tasks/probe").unwrap();
@@ -1333,132 +1236,6 @@ mod receipt_retention_sweep_tests {
       _ = triggers.changed() => assert!(triggers.event_rows().is_empty()),
       _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("no refresh after startup"),
     }
-  }
-
-  fn test_namespace() -> Result<StoreNamespace> {
-    Ok(StoreNamespace::new(crate::QualifiedTag::parse(
-      "radiata.woooo.tech/metadata/retention-tick-test",
-    )?))
-  }
-
-  /// Commits one ordinary caller transaction and returns its receipt: the
-  /// anchoring seam needs a real committed transaction identity.
-  async fn commit_one(
-    supervisor: &Supervisor, entropy: &dyn crate::api::Entropy, marker: &[u8],
-  ) -> crate::CommitReceipt {
-    let context = supervisor.context().unwrap();
-    let store = context.store();
-    let snapshot = store.snapshot().await.unwrap();
-    let prepared = store
-      .prepare_core_verb_transaction(
-        TransactionId::generate(entropy).unwrap(),
-        snapshot.revision().clone(),
-        vec![StoreOperation::Put {
-          namespace: test_namespace().unwrap(),
-          key: StoreKey::new(Arc::from(marker.to_vec())),
-          expected: StoreExpectation::Absent,
-          value: StoreValue::new(Arc::from(marker.to_vec())),
-        }],
-      )
-      .unwrap();
-    crate::provider::commit_verdict(store.commit(prepared).await.unwrap(), "retention test")
-      .unwrap()
-  }
-
-  /// The periodic receipt-retention sweep is the automatic driver
-  /// for the `receipt_retention` knob: once a receipt's deadline elapses,
-  /// the sweep alone forgets it, and the explicit command keeps working
-  /// as the idempotent on-demand pass.
-  #[tokio::test]
-  async fn tick_sweep_forgets_elapsed_anchored_receipts() {
-    let retention = Duration::from_millis(100);
-    let (supervisor, _factory, entropy) = sweep_supervisor(retention).await;
-    let ticks = supervisor.tick_state().unwrap();
-
-    // The explicit command keeps working: over an empty anchor set it is
-    // an idempotent no-op.
-    let report = supervisor
-      .context()
-      .unwrap()
-      .store()
-      .apply_receipt_retention()
-      .await
-      .unwrap();
-    assert_eq!(report.forgotten(), 0);
-    assert!(!report.remaining());
-
-    // Anchor one committed receipt and let its deadline elapse.
-    let receipt = commit_one(&supervisor, entropy.as_ref(), b"first").await;
-    assert!(
-      anchor_receipt(
-        supervisor.context().unwrap().store(),
-        entropy.as_ref(),
-        &receipt
-      )
-      .await
-      .unwrap()
-    );
-    tokio::time::sleep(retention + Duration::from_millis(250)).await;
-
-    // The manual command forgets the elapsed receipt. The ceremony
-    // behind the fixture forgets its own receipts inline, so no
-    // candidate population hides behind this pass: the forgotten count
-    // is exactly the receipt anchored above.
-    let report = supervisor
-      .context()
-      .unwrap()
-      .store()
-      .apply_receipt_retention()
-      .await
-      .unwrap();
-    assert_eq!(report.forgotten(), 1);
-    assert!(!report.remaining());
-    // A forgotten receipt never grows a second anchor.
-    assert!(
-      !anchor_receipt(
-        supervisor.context().unwrap().store(),
-        entropy.as_ref(),
-        &receipt
-      )
-      .await
-      .unwrap()
-    );
-
-    // The automated path: a second elapsed anchor is forgotten by the
-    // tick sweep alone, with no command issued.
-    let receipt = commit_one(&supervisor, entropy.as_ref(), b"second").await;
-    assert!(
-      anchor_receipt(
-        supervisor.context().unwrap().store(),
-        entropy.as_ref(),
-        &receipt
-      )
-      .await
-      .unwrap()
-    );
-    tokio::time::sleep(retention + Duration::from_millis(250)).await;
-    ticks.receipt_retention_sweep().await;
-    assert!(
-      !anchor_receipt(
-        supervisor.context().unwrap().store(),
-        entropy.as_ref(),
-        &receipt
-      )
-      .await
-      .unwrap(),
-      "the tick sweep must forget the elapsed anchor"
-    );
-
-    // The explicit command stays available and idempotent afterwards.
-    let report = supervisor
-      .context()
-      .unwrap()
-      .store()
-      .apply_receipt_retention()
-      .await
-      .unwrap();
-    assert_eq!(report.forgotten(), 0);
-    assert!(!report.remaining());
   }
 }
 
@@ -1487,8 +1264,8 @@ mod shutdown_drain_tests {
 
   use super::{CONTROL_CAPACITY, LifecyclePublisher, test_support};
   use crate::{
-    BoxFuture, CommitOutcome, Digest, ReconcileOutcome, ShutdownReason, StoreCapabilities,
-    StoreRequirements, StoreTransaction, TransactionId,
+    BoxFuture, CommitOutcome, ShutdownReason, StoreCapabilities, StoreRequirements,
+    StoreTransaction,
     extension::StoreSnapshot,
     provider::{Storage, StorageFactory},
     runtime::{
@@ -1547,12 +1324,6 @@ mod shutdown_drain_tests {
       &'a self, transaction: StoreTransaction,
     ) -> BoxFuture<'a, crate::Result<CommitOutcome>> {
       self.reference.commit(transaction)
-    }
-
-    fn reconcile<'a>(
-      &'a self, transaction: &'a TransactionId, digest: &'a Digest,
-    ) -> BoxFuture<'a, crate::Result<ReconcileOutcome>> {
-      self.reference.reconcile(transaction, digest)
     }
 
     fn flush<'a>(&'a self) -> BoxFuture<'a, crate::Result<()>> {
@@ -2351,14 +2122,9 @@ pub(crate) mod test_support {
     let keys = ScriptedKeys::full();
     let entropy: Arc<dyn crate::api::Entropy> = Arc::new(SequenceEntropy::default());
     let context = Arc::new(
-      open_local_identity(
-        &factory,
-        Some(&keys.as_provider()),
-        entropy.as_ref(),
-        std::time::Duration::from_secs(3_600),
-      )
-      .await
-      .unwrap(),
+      open_local_identity(&factory, Some(&keys.as_provider()), entropy.as_ref())
+        .await
+        .unwrap(),
     );
     let mut extensions = ExtensionRegistry::new();
     // Caller extensions first, then the explicit default path: the same

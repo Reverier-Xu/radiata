@@ -12,18 +12,17 @@ use std::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
   },
-  time::Duration,
 };
 
 use zeroize::Zeroizing;
 
 use super::lifecycle::{LocalIdentityContext, open_local_identity};
 use crate::{
-  BoxFuture, CommitOutcome, CreatedKey, CryptoRegistry, Digest, Error, KeyCapabilities,
-  KeyCreateState, KeyDeleteState, KeyHandle, KeyOperationId, LabelSet, NodeId,
-  ProviderErrorContext, ProviderErrorKind, PublicKey, QualifiedTag, ReconcileOutcome, Result,
-  Signature, SignatureAlgorithmId, StoreCapabilities, StoreKey, StoreNamespace, StoreOperation,
-  StoreRequirements, StoreRevision, StoreTransaction, StoreValue, TransactionId,
+  BoxFuture, CommitOutcome, CreatedKey, CryptoRegistry, Error, KeyCapabilities, KeyCreateState,
+  KeyDeleteState, KeyHandle, KeyOperationId, LabelSet, NodeId, ProviderErrorContext,
+  ProviderErrorKind, PublicKey, Result, Signature, SignatureAlgorithmId, StoreCapabilities,
+  StoreKey, StoreNamespace, StoreOperation, StoreRequirements, StoreRevision, StoreTransaction,
+  StoreValue,
   api::Entropy,
   provider::{KeyProvider, Storage, StorageFactory, StoreScan, StoreSnapshot},
   storage::{
@@ -31,9 +30,6 @@ use crate::{
     contract::{ReferenceFactory, required_capabilities},
   },
 };
-
-pub(crate) const RETENTION: Duration = Duration::from_secs(3_600);
-pub(crate) use crate::storage::pending::PENDING_NAMESPACE;
 
 /// Deterministic entropy: fills produce lowercase base-36 suffix values
 /// 1, 2, 3, ...; every test uses fewer than ten fills per id, so decimal
@@ -489,11 +485,6 @@ impl KeyProvider for ScriptedKeys {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CommitFault {
   Pass,
-  /// Returns `Aborted` after applying: the caller observes an equivocated
-  /// pre-commit rejection while the records actually committed.
-  Aborted,
-  /// Returns `Conflict` after applying: equivocated pre-commit conflict.
-  Conflict,
   /// Returns `Aborted` without touching the provider: a genuine pre-commit
   /// rejection that leaves every record absent.
   PureAborted,
@@ -501,7 +492,6 @@ pub(crate) enum CommitFault {
   /// pre-commit conflict that leaves every record absent.
   PureConflict,
   UnknownApplied,
-  ErrorUnknownApplied,
   UnknownNotApplied,
   HangApplied,
 }
@@ -516,7 +506,6 @@ pub(crate) struct FaultingFactory {
   pub(crate) reference: Arc<ReferenceFactory>,
   read_fault: ReadFault,
   script: Arc<Mutex<VecDeque<CommitFault>>>,
-  reconcile_script: Arc<Mutex<VecDeque<ReconcileOutcome>>>,
   hooks: Arc<Mutex<VecDeque<Option<CommitHook>>>>,
   committed_ops: Arc<Mutex<Vec<Vec<StoreOperation>>>>,
 }
@@ -535,7 +524,6 @@ impl FaultingFactory {
       reference: Arc::clone(reference),
       read_fault: Arc::default(),
       script: Arc::new(Mutex::new(script.into())),
-      reconcile_script: Arc::new(Mutex::new(VecDeque::new())),
       hooks: Arc::new(Mutex::new(VecDeque::new())),
       committed_ops: Arc::new(Mutex::new(Vec::new())),
     })
@@ -545,12 +533,17 @@ impl FaultingFactory {
     *self.read_fault.lock().unwrap() = Some(location);
   }
 
-  pub(crate) fn push_commit_fault(&self, fault: CommitFault) {
-    self.script.lock().unwrap().push_back(fault);
+  /// A post-commit lookup must not replace a definite rejection with a read
+  /// error.
+  pub(crate) fn fail_get_after_next_commit(&self, location: (StoreNamespace, StoreKey)) {
+    let read_fault = Arc::clone(&self.read_fault);
+    self.push_hook(Box::new(move || {
+      *read_fault.lock().unwrap() = Some(location)
+    }));
   }
 
-  pub(crate) fn push_reconcile_fault(&self, outcome: ReconcileOutcome) {
-    self.reconcile_script.lock().unwrap().push_back(outcome);
+  pub(crate) fn push_commit_fault(&self, fault: CommitFault) {
+    self.script.lock().unwrap().push_back(fault);
   }
 
   pub(crate) fn as_factory(self: &Arc<Self>) -> Arc<dyn StorageFactory> {
@@ -609,7 +602,6 @@ struct FaultingStorage {
   reference: Box<dyn Storage>,
   read_fault: ReadFault,
   script: Arc<Mutex<VecDeque<CommitFault>>>,
-  reconcile_script: Arc<Mutex<VecDeque<ReconcileOutcome>>>,
   hooks: Arc<Mutex<VecDeque<Option<CommitHook>>>>,
   committed_ops: Arc<Mutex<Vec<Vec<StoreOperation>>>>,
 }
@@ -632,7 +624,6 @@ impl StorageFactory for FaultingFactory {
         reference,
         read_fault: Arc::clone(&self.read_fault),
         script: Arc::clone(&self.script),
-        reconcile_script: Arc::clone(&self.reconcile_script),
         hooks: Arc::clone(&self.hooks),
         committed_ops: Arc::clone(&self.committed_ops),
       }) as Box<dyn Storage>)
@@ -674,45 +665,21 @@ impl Storage for FaultingStorage {
       .pop_front()
       .unwrap_or(CommitFault::Pass);
     Box::pin(async move {
-      let id = transaction.id().clone();
-      let digest = transaction.operation_digest().clone();
       match fault {
         CommitFault::Pass => self.reference.commit(transaction).await,
-        CommitFault::Aborted => {
-          assert!(matches!(
-            self.reference.commit(transaction).await?,
-            CommitOutcome::Committed(_)
-          ));
-          Ok(CommitOutcome::Aborted)
-        }
-        CommitFault::Conflict => {
-          assert!(matches!(
-            self.reference.commit(transaction).await?,
-            CommitOutcome::Committed(_)
-          ));
-          Ok(CommitOutcome::Conflict)
-        }
         CommitFault::PureAborted => Ok(CommitOutcome::Aborted),
         CommitFault::PureConflict => Ok(CommitOutcome::Conflict),
-        CommitFault::UnknownNotApplied => Ok(CommitOutcome::Unknown {
-          transaction: id,
-          operation_digest: digest,
-        }),
-        CommitFault::UnknownApplied | CommitFault::ErrorUnknownApplied => {
-          assert!(matches!(
-            self.reference.commit(transaction).await?,
-            CommitOutcome::Committed(_)
-          ));
-          if fault == CommitFault::ErrorUnknownApplied {
-            return Err(Error::provider(
-              ProviderErrorKind::CommitUnknown,
-              ProviderErrorContext::StorageCommit,
+        CommitFault::UnknownNotApplied | CommitFault::UnknownApplied => {
+          if fault != CommitFault::UnknownNotApplied {
+            assert!(matches!(
+              self.reference.commit(transaction).await?,
+              CommitOutcome::Committed(_)
             ));
           }
-          Ok(CommitOutcome::Unknown {
-            transaction: id,
-            operation_digest: digest,
-          })
+          Err(Error::provider(
+            ProviderErrorKind::CommitUnknown,
+            ProviderErrorContext::StorageCommit,
+          ))
         }
         CommitFault::HangApplied => {
           assert!(matches!(
@@ -722,18 +689,6 @@ impl Storage for FaultingStorage {
           future::pending().await
         }
       }
-    })
-  }
-
-  fn reconcile<'a>(
-    &'a self, transaction: &'a TransactionId, digest: &'a Digest,
-  ) -> BoxFuture<'a, Result<ReconcileOutcome>> {
-    let fault = self.reconcile_script.lock().unwrap().pop_front();
-    Box::pin(async move {
-      if let Some(outcome) = fault {
-        return Ok(outcome);
-      }
-      self.reference.reconcile(transaction, digest).await
     })
   }
 
@@ -751,21 +706,11 @@ pub(crate) fn fresh_reference() -> (Arc<ReferenceFactory>, Arc<dyn StorageFactor
 pub(crate) async fn open_context(
   factory: &Arc<dyn StorageFactory>, keys: &Arc<ScriptedKeys>, entropy: &Arc<SequenceEntropy>,
 ) -> Result<LocalIdentityContext> {
-  open_local_identity(
-    factory,
-    Some(&keys.as_provider()),
-    entropy.as_ref(),
-    RETENTION,
-  )
-  .await
+  open_local_identity(factory, Some(&keys.as_provider()), entropy.as_ref()).await
 }
 
 pub(crate) fn node(value: u128) -> NodeId {
   NodeId::parse(&format!("node-{value:021}")).unwrap()
-}
-
-pub(crate) fn namespace(tag: &str) -> StoreNamespace {
-  StoreNamespace::new(QualifiedTag::parse(tag).unwrap())
 }
 
 pub(crate) fn entry(
@@ -824,34 +769,6 @@ pub(crate) fn remove_entry(
     .unwrap()
     .entries
     .remove(&(namespace.clone(), key.clone()));
-}
-
-pub(crate) fn pending_keys(reference: &Arc<ReferenceFactory>) -> Vec<Vec<u8>> {
-  let namespace = namespace(PENDING_NAMESPACE);
-  let mut keys: Vec<Vec<u8>> = reference
-    .state
-    .lock()
-    .unwrap()
-    .entries
-    .keys()
-    .filter(|(entry_namespace, _)| entry_namespace == &namespace)
-    .map(|(_, key)| key.as_bytes().to_vec())
-    .collect();
-  keys.sort();
-  keys
-}
-
-pub(crate) fn receipt_ids(reference: &Arc<ReferenceFactory>) -> Vec<TransactionId> {
-  let mut ids: Vec<TransactionId> = reference
-    .state
-    .lock()
-    .unwrap()
-    .receipts
-    .keys()
-    .cloned()
-    .collect();
-  ids.sort();
-  ids
 }
 
 pub(crate) fn commit_calls(reference: &Arc<ReferenceFactory>) -> usize {

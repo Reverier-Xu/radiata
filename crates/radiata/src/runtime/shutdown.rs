@@ -63,8 +63,8 @@ pub(super) async fn finish_shutdown(
   }
 
   // The task manager goes first: it stops admitting, releases every
-  // cancellable effect, and awaits the journaled kinds (leave,
-  // frozen-journal resolution) to their terminal phase. Only then does the
+  // cancellable effect, and awaits a journaled leave until it reaches
+  // its terminal phase. Only then does the
   // node's own task set shut down: the effects still need the storage and
   // session machinery this teardown releases.
   if let Some(manager) = dependencies.task_manager.take() {

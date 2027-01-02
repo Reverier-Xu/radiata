@@ -15,6 +15,7 @@ use crate::{
       latest_checkpoint_millis_in, persist_checkpoint,
     },
     leave::{LeaveRecord, TerminalInstall, persist_leave_record, persist_leave_record_under},
+    lifecycle::LocalIdentityContext,
   },
   node::{EventHub, MemberRevisionSignal},
   provider::StoreSnapshot,
@@ -47,22 +48,59 @@ fn notify_leave(
   }
 }
 
-/// Local removal and reconciliation retire sessions after the durable
-/// install, even on replay. Replacing proof does not change membership.
-pub(crate) fn leave_installed(
-  sessions: &SessionTable, events: &Arc<EventHub>, revision: &MemberRevisionSignal, local: &NodeId,
-  subject: &NodeId, install: TerminalInstall,
-) -> Result<()> {
-  if install == TerminalInstall::Collected {
-    return Ok(());
+struct LeaveSessions<'a> {
+  context: &'a LocalIdentityContext,
+  sessions: &'a SessionTable,
+  events: &'a EventHub,
+  subject: &'a NodeId,
+}
+
+impl LeaveSessions<'_> {
+  fn retire(&self) -> Result<()> {
+    if self.context.identity().node() == self.subject {
+      retire_all_sessions(self.sessions, |peer| {
+        self.events.emit(SessionChanged::new(peer))
+      })?;
+    } else if retire_session(self.sessions, self.subject)? {
+      self.events.emit(SessionChanged::new(self.subject.clone()));
+    }
+    Ok(())
   }
-  if local == subject {
-    retire_all_sessions(sessions, |peer| events.emit(SessionChanged::new(peer)))?;
-  } else if retire_session(sessions, subject)? {
-    events.emit(SessionChanged::new(subject.clone()));
+}
+
+impl Drop for LeaveSessions<'_> {
+  fn drop(&mut self) {
+    // The exclusive permit admitted an unblocked store. Only this verified
+    // leave's commit can block it, including when the provider future drops
+    // on cancellation. Preserve the original failure, never confirm the leave.
+    if matches!(self.context.store().is_blocked(), Ok(true))
+      && let Err(error) = self.retire()
+    {
+      tracing::warn!(node = %self.subject, kind = ?error.kind(), "uncertain leave session retirement failed");
+    }
   }
-  notify_leave(events, revision, subject, install);
-  Ok(())
+}
+
+/// Local removal and reconciliation hold the writer permit through session
+/// retirement, even on replay. Only a confirmed install changes membership.
+pub(crate) async fn install_leave(
+  context: &LocalIdentityContext, entropy: &dyn Entropy, record: &LeaveRecord,
+  sessions: &SessionTable, events: &Arc<EventHub>, revision: &MemberRevisionSignal,
+) -> Result<TerminalInstall> {
+  let store = context.store();
+  let permit = store.write_permit().await?;
+  let guard = LeaveSessions {
+    context,
+    sessions,
+    events,
+    subject: record.node(),
+  };
+  let install = persist_leave_record_under(&permit, store, entropy, record).await?;
+  if install != TerminalInstall::Collected {
+    guard.retire()?;
+    notify_leave(events, revision, record.node(), install);
+  }
+  Ok(install)
 }
 
 /// A direct announcement is only for the authenticated leaver itself.
@@ -80,10 +118,7 @@ pub(super) async fn apply_announcement(
     .inspect_err(|error| {
       tracing::debug!(node = %source, kind = ?error.kind(), "leave record persist failed");
     })?;
-  // During a freeze even an exact replay may be the unconfirmed write.
-  if install == TerminalInstall::Collected
-    || (install == TerminalInstall::Unchanged && store.is_blocked()?)
-  {
+  if install == TerminalInstall::Collected {
     return Ok(());
   }
   notify_leave(events, revision, source, install);
@@ -217,22 +252,20 @@ impl Lane for TombstonesLane {
             continue;
           }
         };
-        let permit = store.write_permit().await?;
-        match persist_leave_record_under(&permit, store, entropy, &record).await {
+        match install_leave(
+          lane.identity,
+          entropy,
+          &record,
+          sessions,
+          lane.events,
+          lane.revision,
+        )
+        .await
+        {
           // A checkpoint can land after receive filtering, even earlier
           // in this batch. Never put a collected leave back in the engine.
           Ok(TerminalInstall::Collected) => refused.push((key.clone(), content.clone())),
-          Ok(TerminalInstall::Unchanged) if store.is_blocked()? => {
-            refused.push((key.clone(), content.clone()));
-          }
-          Ok(install) => leave_installed(
-            sessions,
-            lane.events,
-            lane.revision,
-            lane.identity.identity().node(),
-            record.node(),
-            install,
-          )?,
+          Ok(_) => {}
           // A missing binding can heal on the next pass. A self-signed
           // leave already carries its verification key, so even before
           // binding convergence a bad signature is a decided refusal.
@@ -265,10 +298,10 @@ impl Lane for TombstonesLane {
 mod tests {
   use super::*;
   use crate::{
-    EventOptions, MemberChanged, PublicKey, ReconcileOutcome,
+    EventOptions, MemberChanged, PublicKey,
     identity::{
       leave::{LEAVE_RECORD_DOMAIN, is_left, known_leave_records},
-      lifecycle::{LocalIdentityContext, ensure_self_binding},
+      lifecycle::ensure_self_binding,
       signature::signature_message,
       testing::{
         CommitFault, FaultingFactory, ScriptedKeys, SequenceEntropy, fresh_reference, open_context,
@@ -317,41 +350,18 @@ mod tests {
 
   #[tokio::test]
   async fn replayed_leave_record_confirms_again_without_notifying_twice() {
-    for fault in [
-      CommitFault::Pass,
-      CommitFault::UnknownApplied,
-      CommitFault::ErrorUnknownApplied,
-    ] {
-      check_leave_install(fault, None, Ok(())).await;
-    }
+    check_leave_install(CommitFault::Pass, Ok(())).await;
   }
 
   #[tokio::test]
   async fn unconfirmed_leave_sends_neither_receipt_nor_notification() {
-    check_leave_install(CommitFault::PureAborted, None, Err(ErrorKind::Conflict)).await;
-    check_leave_install(
-      CommitFault::UnknownNotApplied,
-      None,
-      Err(ErrorKind::Conflict),
-    )
-    .await;
-    check_leave_install(
-      CommitFault::UnknownApplied,
-      Some(ReconcileOutcome::Unknown),
-      Err(ErrorKind::CommitUnknown),
-    )
-    .await;
-    check_leave_install(
-      CommitFault::UnknownApplied,
-      Some(ReconcileOutcome::DigestConflict),
-      Err(ErrorKind::StorageCorrupt),
-    )
-    .await;
+    check_leave_install(CommitFault::PureAborted, Err(ErrorKind::Conflict)).await;
+    for fault in [CommitFault::UnknownNotApplied, CommitFault::UnknownApplied] {
+      check_leave_install(fault, Err(ErrorKind::CommitUnknown)).await;
+    }
   }
 
-  async fn check_leave_install(
-    fault: CommitFault, reconcile: Option<ReconcileOutcome>, expected: Result<(), ErrorKind>,
-  ) {
+  async fn check_leave_install(fault: CommitFault, expected: Result<(), ErrorKind>) {
     use futures_util::StreamExt as _;
 
     let (reference, _) = fresh_reference();
@@ -378,22 +388,14 @@ mod tests {
     let epoch = store.register_epoch();
     let commits = faults.committed_ops().len();
     faults.push_commit_fault(fault);
-    if let Some(outcome) = reconcile {
-      faults.push_reconcile_fault(outcome);
-    }
     let deliver = || {
       apply_announcement(
         store, &entropy, &events, &revision, &record, &leaver, &runtime,
       )
     };
-    // Index invalidation is not an acknowledgment. Uncertainty forces
-    // a rescan even if reconciliation later proves the write aborted;
-    // confirmation of a late commit forces another. Replays add none.
-    let rescans = match (fault, expected) {
-      (CommitFault::PureAborted, _) => 0,
-      (CommitFault::Pass, _) | (_, Err(_)) => 1,
-      _ => 2,
-    };
+    // Invalidate even when an unknown write landed nothing. This does
+    // not authorize an acknowledgment, and replay adds no invalidation.
+    let rescans = u64::from(fault != CommitFault::PureAborted);
     for expected_events in [1, 0] {
       let result = deliver().await;
       assert_eq!(result.map_err(|error| error.kind()), expected, "{fault:?}");
@@ -416,8 +418,12 @@ mod tests {
         assert!(receipts.is_empty());
         if kind != ErrorKind::Conflict {
           assert!(store.is_blocked().unwrap());
-          deliver().await.unwrap();
+          assert_eq!(deliver().await.unwrap_err().kind(), ErrorKind::NotReady);
           assert!(store.is_blocked().unwrap());
+          assert_eq!(
+            is_left(store, &leaver).await.unwrap(),
+            fault == CommitFault::UnknownApplied
+          );
           assert!(
             receipts.is_empty(),
             "replay acknowledged a still-frozen install"
@@ -455,8 +461,12 @@ mod tests {
   impl Receiver {
     async fn new() -> Self {
       let (_, factory) = fresh_reference();
+      Self::open(&factory).await
+    }
+
+    async fn open(factory: &Arc<dyn crate::provider::StorageFactory>) -> Self {
       let entropy = Arc::new(SequenceEntropy::default());
-      let context = open_context(&factory, &ScriptedKeys::full_at(9_900), &entropy)
+      let context = open_context(factory, &ScriptedKeys::full_at(9_900), &entropy)
         .await
         .unwrap();
       ensure_self_binding(&context, entropy.as_ref())
@@ -480,6 +490,10 @@ mod tests {
     }
 
     async fn apply(&self, rows: &LaneRows) -> LaneRows {
+      self.try_apply(rows).await.unwrap()
+    }
+
+    async fn try_apply(&self, rows: &LaneRows) -> Result<LaneRows> {
       let lane = LaneContext {
         identity: &self.context,
         entropy: &self.entropy,
@@ -497,13 +511,12 @@ mod tests {
           Some(&runtime),
           &self.sessions,
         )
-        .await
-        .unwrap();
+        .await;
       assert!(
         receipts.is_empty(),
         "reconciliation never sends leave receipts"
       );
-      outcome.refused
+      Ok(outcome?.refused)
     }
   }
 
@@ -599,6 +612,68 @@ mod tests {
     assert_eq!(receiver.context.identity().node(), &local);
     assert!(is_left(receiver.context.store(), &local).await.unwrap());
     assert_eq!(*receiver.revisions.borrow(), 1);
+  }
+
+  #[tokio::test]
+  async fn uncertain_local_removal_retires_every_session_without_confirming_membership() {
+    for fault in [
+      CommitFault::UnknownNotApplied,
+      CommitFault::UnknownApplied,
+      CommitFault::HangApplied,
+    ] {
+      let (reference, _) = fresh_reference();
+      let faults = FaultingFactory::new(&reference, vec![]);
+      let receiver = Receiver::open(&faults.as_factory()).await;
+      let identity = receiver.context.identity();
+      let issuer = node_at(9_950);
+      receiver.bind(&issuer, &scripted_public_key(9_951)).await;
+      let record = signed_leave(
+        identity.node(),
+        identity.public_key(),
+        &issuer,
+        9_951,
+        1_000,
+      );
+      let rows = vec![row(&record)];
+      let mut members = receiver
+        .events
+        .subscribe::<MemberChanged>(EventOptions::new());
+      let mut sessions = receiver
+        .events
+        .subscribe::<SessionChanged>(EventOptions::new());
+      let (first, _frames) = test_entry(receiver.entropy.as_ref());
+      let (second, _more_frames) = test_entry(receiver.entropy.as_ref());
+      receiver
+        .sessions
+        .lock()
+        .unwrap()
+        .extend([(issuer, first.clone()), (node_at(9_952), second.clone())]);
+      faults.push_commit_fault(fault);
+      if fault == CommitFault::HangApplied {
+        let mut apply = std::pin::pin!(receiver.try_apply(&rows));
+        assert!(futures_util::poll!(&mut apply).is_pending());
+      } else {
+        assert_eq!(
+          receiver.try_apply(&rows).await.unwrap_err().kind(),
+          ErrorKind::CommitUnknown
+        );
+      }
+      let store = receiver.context.store();
+      assert!(store.is_blocked().unwrap());
+      assert_eq!(
+        is_left(store, identity.node()).await.unwrap(),
+        fault != CommitFault::UnknownNotApplied
+      );
+      assert!(receiver.sessions.lock().unwrap().is_empty(), "{fault:?}");
+      assert!(!first.alive() && !second.alive());
+      assert_eq!(drained_events(&mut sessions).len(), 2);
+      assert_eq!(
+        receiver.try_apply(&rows).await.unwrap_err().kind(),
+        ErrorKind::NotReady
+      );
+      assert!(drained_events(&mut members).is_empty());
+      assert_eq!(*receiver.revisions.borrow(), 0);
+    }
   }
 
   #[tokio::test]

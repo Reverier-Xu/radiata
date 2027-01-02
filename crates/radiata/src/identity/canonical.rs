@@ -61,16 +61,13 @@
 ///   contexts:
 ///   - `canonical $context, schema_err $e, version_err $e` - strict canonical
 ///     decode keeping its own error context, then separate schema/version
-///     checks (the identity journal records).
+///     checks (the identity records).
 ///   - `strict remap $label, canonical $context, header_err $e` - strict
 ///     canonical decode with every decode failure remapped to `$label`, then
 ///     one combined schema/version check (the tombstone records).
 ///   - `lenient remap $label, header_err $e` - canonical decode without the
 ///     re-encode byte comparison (the leave intent, whose integrity comes from
 ///     the store's digest-checked transactions).
-/// - `construct new`: decode assembles through `Self::new` (in field order), so
-///   constructor validation (the purpose grammar) keeps applying to decoded
-///   values.
 /// - `fields`: one element per wire field after the header, in wire order with
 ///   its explicit `#[n(index)]`. The wire type token (`String`, `ByteVec`,
 ///   `u64`, ...) must match the field kind; a mismatch is a compile error,
@@ -84,16 +81,11 @@
 ///
 /// - `node`: encode `field.as_str().to_owned()`, decode `NodeId::parse`.
 /// - `text(T)`: encode `field.as_str().to_owned()`, decode `T::parse`.
-/// - `optional_text(T)`: as `text(T)` for an optional field. A trailing `None`
-///   is omitted by minicbor, preserving shorter legacy arrays.
-/// - `str`: encode `field.clone()`, decode passthrough.
 /// - `public_key(ctx)`: encode the algorithm-tagged public key bytes, decode a
 ///   tagged `PublicKey` (the algorithm identifier is embedded in the byte
 ///   string).
 /// - `handle`: encode `field.expose_provider_handle().to_vec()`, decode
 ///   `KeyHandle::from_provider_bytes(Arc::from(..)?)`.
-/// - `revision`: encode `field.as_bytes().to_vec()`, decode
-///   `StoreRevision::new(Arc::from(..)?)`.
 /// - `stamp`: passthrough integer (the record declares the wire type; stamps
 ///   are signed `i64` milliseconds).
 /// - `sig(ctx)`: encode the algorithm-tagged signature bytes, decode a tagged
@@ -106,12 +98,6 @@ macro_rules! canonical_record {
     (@enc text ($parse:ty) $source:expr) => {
         $source.as_str().to_owned()
     };
-    (@enc optional_text ($parse:ty) $source:expr) => {
-        $source.as_ref().map(|value| value.as_str().to_owned())
-    };
-    (@enc str ($($args:tt)*) $source:expr) => {
-        $source.clone()
-    };
     (@enc public_key ($($args:tt)*) $source:expr) => {
         ::minicbor::bytes::ByteVec::from(
             crate::identity::value::encode_tagged_bytes($source.algorithm(), $source.as_bytes()),
@@ -119,9 +105,6 @@ macro_rules! canonical_record {
     };
     (@enc handle ($($args:tt)*) $source:expr) => {
         ::minicbor::bytes::ByteVec::from($source.expose_provider_handle().to_vec())
-    };
-    (@enc revision ($($args:tt)*) $source:expr) => {
-        ::minicbor::bytes::ByteVec::from($source.as_bytes().to_vec())
     };
     (@enc stamp ($($args:tt)*) $source:expr) => {
         $source
@@ -139,12 +122,6 @@ macro_rules! canonical_record {
     (@dec text ($parse:ty) $w:ident . $f:ident) => {
         <$parse>::parse(&$w.$f)?
     };
-    (@dec optional_text ($parse:ty) $w:ident . $f:ident) => {
-        $w.$f.as_deref().map(<$parse>::parse).transpose()?
-    };
-    (@dec str ($($args:tt)*) $w:ident . $f:ident) => {
-        $w.$f
-    };
     (@dec public_key ($label:expr) $w:ident . $f:ident) => {
         crate::identity::value::decode_public_key($w.$f.as_slice())
             .map_err(|_| crate::Error::invalid_input($label))?
@@ -152,25 +129,12 @@ macro_rules! canonical_record {
     (@dec handle ($($args:tt)*) $w:ident . $f:ident) => {
         crate::KeyHandle::from_provider_bytes(std::sync::Arc::from($w.$f.to_vec()))?
     };
-    (@dec revision ($($args:tt)*) $w:ident . $f:ident) => {
-        crate::StoreRevision::new(std::sync::Arc::from($w.$f.to_vec()))?
-    };
     (@dec stamp ($($args:tt)*) $w:ident . $f:ident) => {
         $w.$f
     };
     (@dec sig ($label:expr) $w:ident . $f:ident) => {
         crate::identity::value::decode_signature($w.$f.as_slice())
             .map_err(|_| crate::Error::invalid_input($label))?
-    };
-
-    // ---- decode tail: struct literal, or the validating constructor ----
-    (@tail construct $ctor:ident, [$($d:tt)*] [$($n:tt)*]) => {
-        Self::$ctor($($n)*)
-    };
-    (@tail [$($d:tt)*] [$($n:tt)*]) => {
-        Ok(Self {
-            $($d)*
-        })
     };
 
     // ---- decode entry expressions, one per flavor ----
@@ -279,7 +243,6 @@ macro_rules! canonical_record {
             version $vty:ident $version:expr,
             limits $limits:expr,
             decode [$($decode:tt)*]
-            $(construct $ctor:ident,)?
             fields { $( $(#[$fattr:meta])* $typed:ident = $fname:ident : $wty:ty
                         => $kind:ident $kargs:tt )* }
             $(signed_body wire $bwire:ident fn $bfn:ident { $($bfields:tt)* })?
@@ -310,10 +273,9 @@ macro_rules! canonical_record {
             $($($pv)*)? fn decode(bytes: &[u8]) -> crate::Result<Self> {
                 let wire: $wire = canonical_record!(@decode_wire bytes [$($decode)*] $limits);
                 canonical_record!(@decode_checks wire [$($decode)*] ($schema) ($version));
-                canonical_record!(@tail $(construct $ctor,)?
-                    [ $( $typed: canonical_record!(@dec $kind $kargs wire . $fname), )* ]
-                    [ $( canonical_record!(@dec $kind $kargs wire . $fname), )* ]
-                )
+                Ok(Self {
+                    $( $typed: canonical_record!(@dec $kind $kargs wire . $fname), )*
+                })
             }
         }
 

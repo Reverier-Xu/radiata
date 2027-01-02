@@ -1,7 +1,7 @@
 //! Session-driver tests over real loopback TLS WebSocket connections.
 //!
 //! The merge lane proves the full bootstrap ordering with real
-//! proofs, exporter channel bindings, and journaled merge adoption; the
+//! proofs, exporter channel bindings, and atomic merge adoption; the
 //! member lane proves the credential-free reconnect mechanism both
 //! directions.
 
@@ -35,7 +35,7 @@ use crate::{
     },
     offer::{FeatureOffer, node_offer},
   },
-  provider::{ReconcileOutcome, StorageFactory},
+  provider::StorageFactory,
   transport::{
     TransportAdmission,
     cert::EphemeralCertificate,
@@ -385,7 +385,7 @@ fn peer_return_marker(node: &Node) -> NodeId {
   node.context.identity().node().clone()
 }
 
-// ---- atomic merge/reconciliation evidence ----
+// ---- atomic merge and reopen evidence ----
 
 /// A genuine pre-commit rejection of the merge commit
 /// leaves the issuer credential generation released, so one later attempt
@@ -393,19 +393,9 @@ fn peer_return_marker(node: &Node) -> NodeId {
 #[tokio::test]
 async fn session_merge_precommit_abort_releases_generation_for_same_credential_retry() {
   let (reference, _factory) = fresh_reference();
-  // Identity creation (3) and the self-binding (1) pass; the merge triple
-  // commit at position five is rejected before applying.
-  let faulting = FaultingFactory::new(
-    &reference,
-    vec![
-      CommitFault::Pass,
-      CommitFault::Pass,
-      CommitFault::Pass,
-      CommitFault::Pass,
-      CommitFault::UnknownNotApplied,
-    ],
-  );
+  let faulting = FaultingFactory::new(&reference, vec![]);
   let receiver = node_with_factory(faulting.as_factory()).await;
+  faulting.push_commit_fault(CommitFault::PureAborted);
   let merger = node().await;
   receiver
     .issuer
@@ -441,7 +431,7 @@ async fn session_merge_precommit_abort_releases_generation_for_same_credential_r
 }
 
 /// Dropping the final adoption result still permits the
-/// same identity to recover its stored grant through member
+/// same identity to use its persisted binding for member
 /// authentication after an authoritative reopen.
 #[tokio::test]
 async fn session_adoption_result_loss_recovers_via_member_reconnect() {
@@ -453,21 +443,11 @@ async fn session_adoption_result_loss_recovers_via_member_reconnect() {
     .rotate(receiver.entropy.as_ref(), SystemTime::now())
     .unwrap();
 
-  // The merger's adoption commit applies but reports unknown, and the
-  // in-process reconcile also stays unknown: the merge result is lost.
+  // The adoption commit applies, but its result is lost.
   let (reference, _factory) = fresh_reference();
-  let faulting = FaultingFactory::new(
-    &reference,
-    vec![
-      CommitFault::Pass,
-      CommitFault::Pass,
-      CommitFault::Pass,
-      CommitFault::Pass,
-      CommitFault::UnknownApplied,
-    ],
-  );
-  faulting.push_reconcile_fault(ReconcileOutcome::Unknown);
+  let faulting = FaultingFactory::new(&reference, vec![]);
   let merger = node_with_factory(faulting.as_factory()).await;
+  faulting.push_commit_fault(CommitFault::UnknownApplied);
   let merger_id = peer_return_marker(&merger);
 
   let (address, responder) = listen(&receiver, true).await;
@@ -484,17 +464,17 @@ async fn session_adoption_result_loss_recovers_via_member_reconnect() {
   // the final adoption result.
   assert!(responder.await.unwrap().is_ok());
 
-  // Authoritative reopen on the same provider with the same identity
-  // reconciles the pending adoption journal to committed: the merger now
-  // owns its stored grant.
+  assert!(merger.context.store().is_blocked().unwrap());
+  // Reopen reads the authoritative binding directly.
   let keys = merger.keys.clone();
   let entropy = merger.entropy.clone();
   drop(merger);
   let merger = reopen_node(keys, entropy, faulting.as_factory()).await;
+  assert!(!merger.context.store().is_blocked().unwrap());
   assert!(has_self_binding(&merger).await);
 
   // The recovered identity authenticates in member mode without any
-  // credential, proving its stored grant is usable.
+  // credential, proving the binding is usable.
   let (address, member_responder) = listen(&receiver, false).await;
   let mut connection = connect(address).await;
   let expected = merger

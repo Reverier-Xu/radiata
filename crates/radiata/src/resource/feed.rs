@@ -583,11 +583,7 @@ mod tests {
   /// Opens (or reopens) the store over `factory`: the same provider state
   /// across calls, so a drop-and-reopen is the store-level restart.
   async fn open(factory: &Arc<dyn StorageFactory>) -> Arc<crate::storage::MetadataStore> {
-    Arc::new(
-      crate::storage::MetadataStore::open(factory, Duration::from_secs(10))
-        .await
-        .unwrap(),
-    )
+    Arc::new(crate::storage::MetadataStore::open(factory).await.unwrap())
   }
 
   async fn install(
@@ -759,36 +755,15 @@ mod tests {
     assert_eq!(versions, vec![1, 2, 3]);
   }
 
-  /// A watch parked before an indeterminate commit still observes the
-  /// entry once the commit resolves to installed: the commit path notifies
-  /// nothing on the `Unknown` arm, so the watch's bounded re-check is what
-  /// carries the change.
+  /// A parked watch rechecks the durable feed even when the writer gets
+  /// CommitUnknown and cannot signal a confirmed installation.
   #[tokio::test]
-  async fn a_reconciled_indeterminate_commit_appends_once_and_reaches_a_parked_watch() {
-    use std::sync::atomic::AtomicUsize;
+  async fn an_unknown_applied_commit_reaches_a_parked_watch_and_replays_once_after_reopen() {
+    use crate::identity::testing::{CommitFault, FaultingFactory, fresh_reference};
 
-    use crate::storage::contract::{
-      ReferenceFactory,
-      fault::{UnknownFaultFactory, UnknownFaultMode},
-      required_capabilities,
-    };
-
-    // Stamp the base schema through a plain reference open first: the
-    // unknown fault must hit the register commit, not the open-time stamp.
-    let reference = Arc::new(ReferenceFactory::new(required_capabilities()));
-    let plain: Arc<dyn StorageFactory> = reference.clone();
-    drop(
-      crate::storage::MetadataStore::open(&plain, Duration::from_secs(10))
-        .await
-        .unwrap(),
-    );
-    let fault: Arc<dyn StorageFactory> = Arc::new(UnknownFaultFactory {
-      reference,
-      // The faulted commit lands and reports Unknown.
-      mode: UnknownFaultMode::Applied,
-      commit_calls: Arc::new(AtomicUsize::new(0)),
-    });
-    let store = open(&fault).await;
+    let (reference, plain) = fresh_reference();
+    let faults = FaultingFactory::new(&reference, vec![]);
+    let store = open(&faults.as_factory()).await;
 
     let mut watch = subscribe(&store, None).await;
     let parked = tokio::spawn(async move { watch.next().await });
@@ -796,36 +771,35 @@ mod tests {
     // feed, and the wait below starts well inside one re-check interval.
     tokio::time::sleep(Duration::from_millis(20)).await;
 
-    match commit_expected_record(
+    faults.push_commit_fault(CommitFault::UnknownApplied);
+    let error = commit_expected_record(
       &store,
       &SystemEntropy,
       &record(&name(1), 1_000, false),
       None,
     )
     .await
-    .unwrap()
-    {
-      ResourceCommitOutcome::Indeterminate => {}
-      other => panic!("the faulted commit must be indeterminate, got {other:?}"),
-    }
-    store.reconcile_if_frozen().await.unwrap();
+    .unwrap_err();
+    assert_eq!(error.kind(), crate::ErrorKind::CommitUnknown);
+    assert!(store.is_blocked().unwrap());
 
     let change = tokio::time::timeout(Duration::from_secs(10), parked)
       .await
-      .expect("the parked watch must not stall on a resolved commit")
+      .expect("the parked watch must not stall on a durable entry")
       .unwrap()
       .unwrap();
     assert_eq!(change.version(), 1);
     assert_eq!(change.name(), &name(1));
-
+    drop(store);
+    let reopened = open(&plain).await;
     assert_eq!(
-      read_head(store.snapshot().await.unwrap().as_ref())
+      read_head(reopened.snapshot().await.unwrap().as_ref())
         .await
         .unwrap(),
       1,
-      "the resolved commit appends exactly one entry"
+      "the applied commit appends exactly one entry"
     );
-    let mut replay = subscribe(&store, Some(0)).await;
+    let mut replay = subscribe(&reopened, Some(0)).await;
     assert_eq!(next(&mut replay).await.unwrap(), change);
   }
 

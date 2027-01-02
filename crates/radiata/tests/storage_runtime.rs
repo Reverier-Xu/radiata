@@ -16,15 +16,12 @@ const FRESH_START_EVENTS: &[&str] = &[
   "entropy",
   "open",
   "capabilities",
-  // The open-time schema gate reads (and fails closed on) the store's
-  // schema record and checks each incompatible membership namespace
-  // before anything discovers or recovers a journal.
+  // Check the schema record and three incompatible membership namespaces
+  // before any key calls.
   "snapshot",
   "get",
   "scan",
   "scan",
-  "scan",
-  "snapshot",
   "scan",
   "key-capabilities",
   "snapshot",
@@ -33,9 +30,6 @@ const FRESH_START_EVENTS: &[&str] = &[
   "entropy",
   "entropy",
   "entropy",
-  "get",
-  "get",
-  "scan",
   "commit",
   "create",
   "public-key",
@@ -43,35 +37,15 @@ const FRESH_START_EVENTS: &[&str] = &[
   "get",
   "get",
   "entropy",
-  "get",
-  "get",
-  "get",
-  "get",
-  "scan",
-  "get",
-  "get",
-  "scan",
-  "commit",
-  "entropy",
-  "snapshot",
-  "scan",
-  "get",
-  "get",
-  "get",
-  "get",
-  "scan",
   "commit",
   // A pending leave resumes before the node serves.
   "snapshot",
   "get",
-  // Born-with-cluster: install the self binding before checking for
-  // old join journals, which can leave the node frozen for the operator.
+  // Born-with-cluster: install the self binding.
   "snapshot",
   "get",
   "entropy",
   "commit",
-  "snapshot",
-  "scan",
 ];
 
 struct Providers {
@@ -137,7 +111,7 @@ async fn storage_runtime_success_orders_storage_probe_before_identity_and_releas
     providers.events.events(),
   );
   assert_eq!(providers.factory.open_calls(), 1);
-  assert_eq!(providers.factory.commit_calls(), 4);
+  assert_eq!(providers.factory.commit_calls(), 3);
   let calls = providers.keys.take_calls();
   assert!(
     matches!(
@@ -152,7 +126,7 @@ async fn storage_runtime_success_orders_storage_probe_before_identity_and_releas
 
   handle.shutdown().await.unwrap();
   assert_eq!(providers.storage_drops.count(), 1);
-  assert_eq!(providers.factory.commit_calls(), 4);
+  assert_eq!(providers.factory.commit_calls(), 3);
   assert_eq!(providers.keys.take_calls(), vec![]);
   drop(providers.factory);
   drop(providers.keys);
@@ -166,11 +140,9 @@ async fn storage_runtime_missing_capabilities_refused_at_open_without_key_calls(
     StoreCapabilities::new(DurabilityLevel::ProcessCrashAtomic)
       .conditional_batch(true)
       .ordered_scan(true)
-      .reconciliation(true)
       .exclusive_lifetime_lock(true),
     required_capabilities().conditional_batch(false),
     required_capabilities().ordered_scan(false),
-    required_capabilities().reconciliation(false),
     required_capabilities().exclusive_lifetime_lock(false),
   ];
 

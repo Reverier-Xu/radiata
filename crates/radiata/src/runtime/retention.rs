@@ -1,7 +1,6 @@
 //! The tick-driven retention sweeps: resource removal evidence,
-//! anchored receipts, the collected identity
-//! tombstones, and the trigger evaluation pass. Every pass is bounded by
-//! the host wall clock (or by its own record batch), tolerates failure as
+//! identity tombstones, and the trigger evaluation pass. Every pass is bounded
+//! by the host wall clock (or by its own record batch), tolerates failure as
 //! a warning (the next tick retries), and touches core metadata only.
 //!
 //! On an incarnation with a task manager (production always), each pass
@@ -100,7 +99,6 @@ pub(super) async fn run_retention_worker(state: Arc<TickState>) {
 impl TickState {
   pub(super) async fn retention_pass(&self) {
     self.resource_removal_sweep().await;
-    self.receipt_retention_sweep().await;
     self.collected_tombstone_sweep().await;
   }
 
@@ -126,28 +124,12 @@ impl TickState {
     }
   }
 
-  /// One host-wall-clock retention pass over the anchored receipts: every
-  /// receipt past its configured retention deadline is forgotten through
-  /// the cleanup state machine, so the `receipt_retention` knob has an
-  /// automatic driver alongside the explicit command. A failure (store
-  /// outage, frozen reconciliation) never panics the tick: it surfaces as
-  /// a warning and the next bounded pass retries.
-  pub(super) async fn receipt_retention_sweep(&self) {
-    if let Some(tasks) = self.tasks() {
-      run_controller_task(tasks, TaskKind::RECEIPT_RETENTION).await;
-      return;
-    }
-    if let Err(error) = sweep_receipts(self.context().store()).await {
-      tracing::warn!(kind = ?error.kind(), "receipt retention sweep failed");
-    }
-  }
-
   /// One bounded GC pass collects leave records at or before the local
   /// watermark with their matching bindings and descriptors. The checkpoint is
   /// the pass's gate: a node that never issued or received one has no
   /// eligible watermark, so the sweep stays off the tick entirely. The
   /// pass itself is bounded by its record
-  /// batch; a failure (store outage, frozen slot) surfaces as a warning
+  /// batch; a failure (store outage, blocked writes) surfaces as a warning
   /// and the next tick retries.
   pub(super) async fn collected_tombstone_sweep(&self) {
     if let Some(tasks) = self.tasks() {
@@ -186,12 +168,6 @@ pub(super) async fn sweep_resource_removals(
     .map(|_| ())
 }
 
-/// The receipt-retention engine, shared by the controller effect and the
-/// inline fixture path.
-pub(super) async fn sweep_receipts(store: &MetadataStore) -> Result<()> {
-  store.apply_receipt_retention().await.map(|_| ())
-}
-
 /// The checkpoint-gated tombstone-collection engine, shared by the
 /// controller effect and the inline fixture path: without an eligible
 /// watermark the pass is a no-op (the gate), with one the bounded sweep
@@ -200,16 +176,99 @@ pub(super) async fn sweep_collected_tombstones(deps: &OperationDeps) -> Result<(
   let planes = deps.planes();
   let store = planes.context.store();
   if let Some(watermark) = cleanup::latest_checkpoint_millis(store).await? {
-    sweep::collect_checkpoint_watermark_with_retirements(
+    sweep::sweep_checkpoint(
       store,
       planes.entropy.as_ref(),
       watermark,
-      |node| {
-        deps.extensions().routing().graph().forget_origin(&node);
-        member_changed(deps.events(), &planes.member_revision, node);
-      },
+      |node| deps.extensions().routing().graph().forget_origin(node),
+      |node| member_changed(deps.events(), &planes.member_revision, node),
     )
     .await?;
   }
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::{
+    MemberStatus,
+    identity::{
+      leave::{is_left, persist_leave_record, sign_removal_record},
+      lifecycle::ensure_self_binding,
+      testing::{CommitFault, FaultingFactory},
+    },
+    runtime::supervisor::test_support::{
+      insert_live_session, install_member, member_id, reference_and_config, supervisor_over,
+    },
+    session::stream::DialClass,
+  };
+
+  #[tokio::test]
+  async fn tombstone_collection_never_revives_a_departed_relay() {
+    for fault in [
+      CommitFault::UnknownApplied,
+      CommitFault::UnknownNotApplied,
+      CommitFault::HangApplied,
+      CommitFault::Pass,
+    ] {
+      let (reference, config) = reference_and_config();
+      let factory = FaultingFactory::new(&reference, vec![]);
+      let (supervisor, entropy, sessions) = supervisor_over(factory.as_factory(), config).await;
+      let ticks = supervisor.tick_state().unwrap();
+      let context = ticks.context();
+      let entropy = entropy.as_ref();
+      ensure_self_binding(context, entropy).await.unwrap();
+      let (peer, relay, destination) = (member_id(11), member_id(12), member_id(13));
+      for seed in [11, 12, 13] {
+        install_member(&supervisor, &reference, seed, &[]).await;
+      }
+      insert_live_session(&sessions, peer.clone(), entropy, DialClass::Caller);
+      let graph = ticks.operations.extensions().routing().graph();
+      let local = context.identity().node();
+      graph.report(local, &peer, &[(relay.clone(), 10)]);
+      graph.report(local, &relay, &[(destination.clone(), 10)]);
+      let record = sign_removal_record(context, context.keys(), &relay)
+        .await
+        .unwrap();
+      persist_leave_record(context.store(), entropy, &record)
+        .await
+        .unwrap();
+      cleanup::issue_checkpoint(context, entropy).await.unwrap();
+
+      let revision = ticks.operations.planes().member_revision.subscribe();
+      let before = revision.current();
+      factory.push_commit_fault(fault);
+      // The provider may publish the delete before returning to the sweep.
+      let graph = Arc::clone(graph);
+      factory.push_hook(Box::new(move || {
+        let edges = graph.edges().unwrap();
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].source(), &peer);
+      }));
+      let sweep = sweep_collected_tombstones(&ticks.operations);
+      match fault {
+        CommitFault::HangApplied => {
+          let mut sweep = std::pin::pin!(sweep);
+          assert!(futures_util::poll!(&mut sweep).is_pending());
+        }
+        CommitFault::Pass => sweep.await.unwrap(),
+        _ => assert_eq!(sweep.await.unwrap_err().kind(), ErrorKind::CommitUnknown),
+      }
+      assert_eq!(
+        revision.current() - before,
+        u64::from(fault == CommitFault::Pass)
+      );
+      assert_eq!(
+        is_left(context.store(), &relay).await.unwrap(),
+        fault == CommitFault::UnknownNotApplied
+      );
+      let member = supervisor.member(destination).await.unwrap().unwrap();
+      assert_eq!(member.status(), MemberStatus::Unreachable, "{fault:?}");
+      assert_eq!(
+        context.store().is_blocked().unwrap(),
+        fault != CommitFault::Pass
+      );
+    }
+  }
 }

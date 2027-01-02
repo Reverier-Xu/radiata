@@ -35,9 +35,8 @@ use sched::{Schedule, TaskId, Timestamp};
 use tokio::sync::Notify;
 
 use crate::{
-  CommitOutcome, Error, ProviderErrorContext, ProviderErrorKind, ResourceChanged, ResourceName,
-  ResourceVersion, Result, StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreValue,
-  SubscriptionPredicate, TransactionId,
+  CommitOutcome, Error, ResourceChanged, ResourceName, ResourceVersion, Result, StoreExpectation,
+  StoreKey, StoreNamespace, StoreOperation, StoreValue, SubscriptionPredicate, TransactionId,
   api::Entropy,
   extension_registry::ExtensionRegistry,
   protocol::{
@@ -556,12 +555,6 @@ pub(crate) async fn put_trigger_row(
     match store.commit(transaction).await? {
       CommitOutcome::Committed(_) => return Ok(()),
       CommitOutcome::Conflict | CommitOutcome::Aborted => continue,
-      CommitOutcome::Unknown { .. } => {
-        return Err(Error::provider(
-          ProviderErrorKind::CommitUnknown,
-          ProviderErrorContext::StorageCommit,
-        ));
-      }
     }
   }
   Err(Error::conflict("trigger registration race"))
@@ -599,12 +592,6 @@ pub(crate) async fn remove_trigger_row(
     match store.commit(transaction).await? {
       CommitOutcome::Committed(_) => return Ok(()),
       CommitOutcome::Conflict | CommitOutcome::Aborted => continue,
-      CommitOutcome::Unknown { .. } => {
-        return Err(Error::provider(
-          ProviderErrorKind::CommitUnknown,
-          ProviderErrorContext::StorageCommit,
-        ));
-      }
     }
   }
   // Past the re-drive budget: the name's presence decides the verdict.
@@ -741,7 +728,7 @@ pub(crate) async fn evaluate_pass(store: &MetadataStore, state: &TriggerState) -
 
 #[cfg(test)]
 mod tests {
-  use std::{collections::BTreeSet, time::Duration};
+  use std::collections::BTreeSet;
 
   use super::*;
   use crate::{
@@ -814,12 +801,9 @@ mod tests {
   }
 
   async fn open_store(factory: ReferenceFactory) -> MetadataStore {
-    MetadataStore::open(
-      &(Arc::new(factory) as Arc<dyn crate::provider::StorageFactory>),
-      Duration::from_secs(30),
-    )
-    .await
-    .expect("store")
+    MetadataStore::open(&(Arc::new(factory) as Arc<dyn crate::provider::StorageFactory>))
+      .await
+      .expect("store")
   }
 
   /// The node-local pin: no reconcile lane owns the trigger namespace,
@@ -916,6 +900,45 @@ mod tests {
       )
       .is_err()
     );
+  }
+
+  #[tokio::test]
+  async fn unknown_trigger_writes_do_not_retry_or_report_success_before_reopen() {
+    use crate::identity::testing::{CommitFault, FaultingFactory, fresh_reference};
+
+    let (reference, plain) = fresh_reference();
+    let faults = FaultingFactory::new(&reference, vec![]);
+    let entropy = entropy();
+    let row = prepare_time_trigger("nightly", EVERY_TEST_SECOND, target()).unwrap();
+    let store = MetadataStore::open(&faults.as_factory()).await.unwrap();
+    let commits = faults.committed_ops().len();
+    faults.push_commit_fault(CommitFault::UnknownApplied);
+    let error = put_trigger_row(&store, &entropy, &row).await.unwrap_err();
+    assert_eq!(error.kind(), crate::ErrorKind::CommitUnknown);
+    assert!(store.is_blocked().unwrap());
+    assert_eq!(faults.committed_ops().len(), commits + 1);
+    drop(store);
+
+    let store = MetadataStore::open(&faults.as_factory()).await.unwrap();
+    assert_eq!(
+      list_trigger_rows(&store).await.unwrap(),
+      std::slice::from_ref(&row)
+    );
+    faults.push_commit_fault(CommitFault::UnknownNotApplied);
+    let error = remove_trigger_row(&store, &entropy, "nightly")
+      .await
+      .unwrap_err();
+    assert_eq!(error.kind(), crate::ErrorKind::CommitUnknown);
+    assert!(store.is_blocked().unwrap());
+    assert_eq!(faults.committed_ops().len(), commits + 2);
+    drop(store);
+
+    let reopened = MetadataStore::open(&plain).await.unwrap();
+    assert_eq!(list_trigger_rows(&reopened).await.unwrap(), [row]);
+    remove_trigger_row(&reopened, &entropy, "nightly")
+      .await
+      .unwrap();
+    assert!(list_trigger_rows(&reopened).await.unwrap().is_empty());
   }
 
   /// Registration validates the whole declaration: an unparsable

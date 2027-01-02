@@ -36,9 +36,9 @@ const ROW_ENVELOPE_VERSION: u16 = 1;
 /// Two control-sized fields plus room for record headers and metadata.
 pub(crate) const LOCAL_RECORD_BYTES: usize = 2 * crate::protocol::MAX_BODY_BYTES + 16 * 1024;
 
-// The deletion intent's handle and base revision appear twice: inside the
-// payload and again as the envelope's key and version. Register rows carry
-// their labels twice instead. Reserve only the actual encoded size.
+// The deletion intent carries its handle both in the payload and as
+// the row key, alongside the envelope's revision. Register rows carry
+// their labels twice. Reserve only the actual encoded size.
 const ROW_ENVELOPE_LIMITS: CborLimits = CborLimits::new(3, 64, 2 * LOCAL_RECORD_BYTES);
 
 /// The namespace-qualified row name: the owning family's namespace plus

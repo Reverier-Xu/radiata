@@ -43,6 +43,10 @@ async fn main() -> Result<()> {
 
 Run `cargo run`. The program checks the peer's identity and exits silently on success. Each node keeps its identity and metadata in its own `.redb` file. Protect these files and share merge credentials only with trusted peers. Use redb in production; `memory_store()` is for debugging and tests only.
 
+## Metadata writes
+
+A storage provider must check the revision and conditions and apply the whole batch atomically. `CommitUnknown` means the write may have succeeded. The node does not guess the outcome or replay the batch. It stops metadata writes until you shut down and reopen the store. Check the stored state before retrying.
+
 ## Merging clusters and observing members
 
 Alice and Bob can each already belong to a cluster with other members. One authorized `merge` connects the clusters. `wait()` identifies the two peers, not an atomic update across the network. Membership, trusted key bindings and resources converge asynchronously.

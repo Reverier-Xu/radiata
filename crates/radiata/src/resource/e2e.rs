@@ -81,9 +81,7 @@ fn descriptor(node: &NodeId, revision: u64, seed: [u8; 32]) -> NodeDescriptor {
 
 async fn open_store() -> (Arc<dyn StorageFactory>, MetadataStore) {
   let factory: Arc<dyn StorageFactory> = Arc::new(ReferenceFactory::new(required_capabilities()));
-  let store = MetadataStore::open(&factory, Duration::from_secs(10))
-    .await
-    .unwrap();
+  let store = MetadataStore::open(&factory).await.unwrap();
   (factory, store)
 }
 
@@ -389,9 +387,7 @@ async fn restart_and_readdress_repair_through_ordinary_pages() {
   // factory; the metadata survives and the ordinary tick machinery
   // reconciles without any reconnect-only repair path.
   drop(side_b);
-  let side_b = MetadataStore::open(&factory_b, Duration::from_secs(10))
-    .await
-    .unwrap();
+  let side_b = MetadataStore::open(&factory_b).await.unwrap();
 
   // Readdress: writer B's endpoint candidate changes at revision 2.
   put_descriptor(&side_b, &descriptor(&writer_b(), 2, seed)).await;

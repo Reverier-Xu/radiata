@@ -1645,9 +1645,7 @@ mod tests {
       Arc::new(crate::storage::contract::ReferenceFactory::new(
         crate::storage::contract::required_capabilities(),
       ));
-    let store = crate::storage::MetadataStore::open(&factory, std::time::Duration::from_secs(10))
-      .await
-      .unwrap();
+    let store = crate::storage::MetadataStore::open(&factory).await.unwrap();
     for index in 1..=5_u8 {
       let set = if index % 2 == 0 {
         labels(&[("gpu", "yes"), ("zone", "edge")])
@@ -1667,9 +1665,7 @@ mod tests {
 
   async fn candidate_reader() -> MemberProjection {
     let factory = candidate_store().await;
-    let store = crate::storage::MetadataStore::open(&factory, std::time::Duration::from_secs(10))
-      .await
-      .unwrap();
+    let store = crate::storage::MetadataStore::open(&factory).await.unwrap();
     MemberProjection {
       snapshot: store.snapshot().await.unwrap(),
       departed: Arc::default(),

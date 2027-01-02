@@ -9,8 +9,8 @@ mod common;
 
 use common::{
   CommitFault, CreateScript, DropTracker, FaultingFactory, KEY_CREATION_INTENT_NAMESPACE, KeyCall,
-  LOCAL_IDENTITY_NAMESPACE, MemoryStorageFactory, PENDING_NAMESPACE, ScriptedKeys, SequenceEntropy,
-  namespace, required_capabilities,
+  LOCAL_IDENTITY_NAMESPACE, MemoryStorageFactory, ScriptedKeys, SequenceEntropy, namespace,
+  required_capabilities,
 };
 
 struct Providers {
@@ -90,14 +90,6 @@ fn intent_keys(factory: &MemoryStorageFactory) -> Vec<Vec<u8>> {
     .collect()
 }
 
-fn pending_count(factory: &MemoryStorageFactory) -> usize {
-  factory
-    .entries()
-    .keys()
-    .filter(|(entry_namespace, _)| entry_namespace == &namespace(PENDING_NAMESPACE))
-    .count()
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn identity_runtime_fresh_start_provisions_once_and_restart_reloads_same_identity() {
   let providers = Providers::new();
@@ -112,14 +104,9 @@ async fn identity_runtime_fresh_start_provisions_once_and_restart_reloads_same_i
   assert!(providers.keys.lookup_operation(&operation).is_some());
   let stored = local_identity_bytes(&providers.factory).expect("local identity stored");
   assert!(intent_keys(&providers.factory).is_empty());
-  assert_eq!(pending_count(&providers.factory), 0);
-  assert_eq!(providers.factory.commit_calls(), 4);
-  // The finalize commit forgets the key-creation-intent receipt inline
-  // (same transaction as the final reference removal), so the provider
-  // keeps exactly the finalize, pending-cleanup, and self-binding
-  // receipts: the first retention tick finds no candidate to
-  // collect, keeping the commit count pinned at 4.
-  assert_eq!(providers.factory.receipt_count(), 3);
+  // Intent, atomic replacement by the identity, then the self binding.
+  assert_eq!(providers.factory.commit_calls(), 3);
+  assert_eq!(providers.factory.entries().len(), 2);
   handle.shutdown().await.unwrap();
   assert_eq!(providers.storage_drops.count(), 1);
   assert_eq!(providers.factory_drops.count(), 0);
@@ -128,17 +115,10 @@ async fn identity_runtime_fresh_start_provisions_once_and_restart_reloads_same_i
   let restarted = start(&providers).await;
   assert_eq!(
     providers.keys.take_calls(),
-    vec![KeyCall::PublicKey(handle_bytes.clone())],
+    vec![KeyCall::PublicKey(handle_bytes)],
     "restart must verify the persisted key without creating",
   );
-  assert!(
-    !providers
-      .keys
-      .take_calls()
-      .iter()
-      .any(|call| matches!(call, KeyCall::Create(_)))
-  );
-  assert_eq!(providers.factory.commit_calls(), 4);
+  assert_eq!(providers.factory.commit_calls(), 3);
   assert_eq!(
     local_identity_bytes(&providers.factory).as_deref(),
     Some(stored.as_slice()),
@@ -267,7 +247,21 @@ async fn identity_runtime_create_unknown_restart_reconciles_the_same_operation()
     "exactly one intent must persist for the failed operation",
   );
   assert!(local_identity_bytes(&providers.factory).is_none());
-  assert_eq!(pending_count(&providers.factory), 0);
+  assert_eq!(providers.factory.entries().len(), 1);
+  assert_eq!(providers.factory.commit_calls(), 1);
+
+  // Custody can still be uncertain on reopen. Neither the operation nor
+  // the intent may be replaced before a definitive reconciliation.
+  let before = providers.factory.entries();
+  providers.keys.add_reconcile_unknowns(1);
+  let error = providers.builder().start().await.err().unwrap();
+  assert_eq!(error.kind(), ErrorKind::CommitUnknown);
+  assert_eq!(error.context(), "key reconcile");
+  assert_eq!(
+    providers.keys.take_calls(),
+    vec![KeyCall::ReconcileCreate(operation.clone())]
+  );
+  assert_eq!(providers.factory.entries(), before);
   assert_eq!(providers.factory.commit_calls(), 1);
 
   let handle = start(&providers).await;
@@ -283,18 +277,70 @@ async fn identity_runtime_create_unknown_restart_reconciles_the_same_operation()
   );
   assert!(local_identity_bytes(&providers.factory).is_some());
   assert!(intent_keys(&providers.factory).is_empty());
-  assert_eq!(providers.factory.commit_calls(), 4);
+  assert_eq!(providers.factory.commit_calls(), 3);
   handle.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn identity_runtime_finalize_unknown_applied_recovers_journal_on_restart() {
+async fn identity_runtime_unknown_intent_stops_before_custody_until_reopen() {
+  for outcome in [CommitFault::UnknownApplied, CommitFault::UnknownNotApplied] {
+    let providers = Providers::new();
+    let fault = Arc::new(FaultingFactory::new(
+      providers.factory.clone(),
+      vec![outcome],
+    ));
+    let error = builder(
+      fault.clone(),
+      providers.keys.clone(),
+      providers.entropy.clone(),
+    )
+    .start()
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(error.kind(), ErrorKind::CommitUnknown);
+    assert_eq!(error.context(), "storage commit");
+    assert_eq!(fault.attempts(), 1);
+    assert!(providers.keys.take_calls().is_empty());
+    assert!(local_identity_bytes(&providers.factory).is_none());
+    let intents = intent_keys(&providers.factory);
+    let applied = outcome == CommitFault::UnknownApplied;
+    assert_eq!(intents.len(), usize::from(applied));
+    assert_eq!(providers.factory.entries().len(), intents.len());
+
+    let handle = start(&providers).await;
+    let calls = providers.keys.take_calls();
+    if applied {
+      let [
+        KeyCall::ReconcileCreate(original),
+        KeyCall::Create(created),
+        KeyCall::PublicKey(_),
+      ] = calls.as_slice()
+      else {
+        panic!("unexpected key calls: {calls:?}");
+      };
+      assert_eq!(original.as_str().as_bytes(), intents[0]);
+      assert_eq!(original, created);
+    } else {
+      assert!(matches!(
+        calls.as_slice(),
+        [KeyCall::Create(_), KeyCall::PublicKey(_)]
+      ));
+    }
+    assert!(local_identity_bytes(&providers.factory).is_some());
+    assert!(intent_keys(&providers.factory).is_empty());
+    assert_eq!(providers.factory.commit_calls(), 3);
+    handle.shutdown().await.unwrap();
+  }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identity_runtime_finalize_unknown_applied_reloads_stored_identity_on_restart() {
   let providers = Providers::new();
   let fault = Arc::new(FaultingFactory::new(
     Arc::clone(&providers.factory),
     vec![CommitFault::Pass, CommitFault::UnknownApplied],
   ));
-  fault.add_reconcile_unknowns(1);
 
   let error = builder(
     fault_factory(&fault),
@@ -306,18 +352,17 @@ async fn identity_runtime_finalize_unknown_applied_recovers_journal_on_restart()
   .err()
   .unwrap();
   assert_eq!(error.kind(), ErrorKind::CommitUnknown);
-  assert_eq!(error.context(), "storage reconcile");
+  assert_eq!(error.context(), "storage commit");
   let calls = providers.keys.take_calls();
   let [KeyCall::Create(_), KeyCall::PublicKey(handle_bytes)] = calls.as_slice() else {
     panic!("unexpected key calls: {calls:?}");
   };
   let handle_bytes = handle_bytes.clone();
-  assert!(
-    local_identity_bytes(&providers.factory).is_some(),
-    "the applied finalize must persist the identity",
-  );
+  let stored =
+    local_identity_bytes(&providers.factory).expect("applied finalize persists identity");
   assert!(intent_keys(&providers.factory).is_empty());
-  assert_eq!(pending_count(&providers.factory), 1);
+  assert_eq!(providers.factory.entries().len(), 1);
+  assert_eq!(fault.attempts(), 2);
   assert_eq!(providers.factory.commit_calls(), 2);
 
   let handle = builder(
@@ -332,10 +377,11 @@ async fn identity_runtime_finalize_unknown_applied_recovers_journal_on_restart()
   assert_eq!(
     providers.keys.take_calls(),
     vec![KeyCall::PublicKey(handle_bytes)],
-    "recovery reconciles the journal, cleans pending, and verifies the key",
+    "recovery must only verify the persisted key",
   );
-  assert_eq!(pending_count(&providers.factory), 0);
-  assert_eq!(providers.factory.commit_calls(), 4);
+  assert_eq!(local_identity_bytes(&providers.factory), Some(stored));
+  assert_eq!(providers.factory.entries().len(), 2);
+  assert_eq!(providers.factory.commit_calls(), 3);
   handle.shutdown().await.unwrap();
 }
 
@@ -356,16 +402,21 @@ async fn identity_runtime_finalize_unknown_not_applied_resumes_intent_on_restart
   .await
   .err()
   .unwrap();
-  assert_eq!(error.kind(), ErrorKind::Conflict);
-  assert_eq!(error.context(), "local identity finalize");
+  assert_eq!(error.kind(), ErrorKind::CommitUnknown);
+  assert_eq!(error.context(), "storage commit");
   let calls = providers.keys.take_calls();
   let [KeyCall::Create(operation), KeyCall::PublicKey(_)] = calls.as_slice() else {
     panic!("unexpected key calls: {calls:?}");
   };
   let operation = operation.clone();
-  assert_eq!(intent_keys(&providers.factory).len(), 1);
+  assert_eq!(
+    intent_keys(&providers.factory),
+    vec![operation.as_str().as_bytes().to_vec()]
+  );
   assert!(local_identity_bytes(&providers.factory).is_none());
-  assert_eq!(pending_count(&providers.factory), 0);
+  assert_eq!(providers.factory.entries().len(), 1);
+  assert_eq!(fault.attempts(), 2);
+  assert_eq!(providers.factory.commit_calls(), 1);
 
   let handle = builder(
     fault_factory(&fault),
@@ -387,7 +438,7 @@ async fn identity_runtime_finalize_unknown_not_applied_resumes_intent_on_restart
   );
   assert!(local_identity_bytes(&providers.factory).is_some());
   assert!(intent_keys(&providers.factory).is_empty());
-  assert_eq!(providers.factory.commit_calls(), 4);
+  assert_eq!(providers.factory.commit_calls(), 3);
   handle.shutdown().await.unwrap();
 }
 

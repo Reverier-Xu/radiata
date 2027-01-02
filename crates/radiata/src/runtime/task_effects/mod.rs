@@ -31,11 +31,11 @@ use std::{
 
 pub(crate) use identity::{
   issue_cleanup_checkpoint, issue_merge_credential, leave, merge, patch_metadata, remove,
-  resolve_frozen_journal, rotate_merge_credential,
+  rotate_merge_credential,
 };
 pub(crate) use listener::{listen, start_recovery, stop_listener};
 pub(crate) use resource::{delete_resource, put_resource};
-pub(crate) use retention::{admit_core_controller, apply_receipt_retention};
+pub(crate) use retention::admit_core_controller;
 pub(crate) use session::{connect, sync_round};
 use tokio::sync::watch;
 pub(crate) use trigger::{register_trigger, remove_trigger};
@@ -265,12 +265,8 @@ pub(super) async fn ensure_self_descriptor(deps: &OperationDeps) -> Result<()> {
     .await
 }
 
-/// The retry backoff between one publication task's ensure attempts: a
-/// failed attempt already paid its own entry wait, so the pause only
-/// keeps a persistently failing store from hammering the commit entry,
-/// while the publication still lands on the same kicked task (the
-/// single-flight gate stays held across retries, bounding the
-/// population at one task).
+/// Back off transient publication failures without releasing the
+/// single-flight gate or repeatedly hammering a busy store.
 const DESCRIPTOR_PUBLICATION_RETRY: Duration = Duration::from_millis(100);
 
 /// Schedules the local descriptor's lazy publication OFF the supervisor's
@@ -279,13 +275,9 @@ const DESCRIPTOR_PUBLICATION_RETRY: Duration = Duration::from_millis(100);
 /// schedule it, so a first member read on a node that never bound a listener
 /// never parks every control-plane operation behind the descriptor
 /// commit on slow storage. Membership suppresses the kick in steady
-/// state, and the single-flight gate admits at most one task. The task is
-/// PERSISTENT: it retries a failed ensure (with the short backoff
-/// above) until the publication lands, so a member-visible write the
-/// read path already answered for never depends on further reads to
-/// complete, and on slow storage (where one background commit can
-/// outlast the store's whole bounded entry wait) the entry race is
-/// never lost to a die-and-re-kick cycle.
+/// state, and the single-flight gate admits at most one task. The task
+/// retries transient failures without requiring another read, but an
+/// uncertain commit blocks further publication until the store reopens.
 ///
 /// The task is enrolled in the tracked connection-task registry (the
 /// same ownership path as the maintenance plane's in-flight dials): it
@@ -306,6 +298,7 @@ const DESCRIPTOR_PUBLICATION_RETRY: Duration = Duration::from_millis(100);
 pub(super) fn kick_self_descriptor_publication(deps: &Arc<OperationDeps>) {
   let planes = deps.planes();
   if !planes.published_endpoints.needs_publication()
+    || planes.context.require_unblocked().is_err()
     || planes
       .descriptor_publication_in_flight
       .swap(true, Ordering::AcqRel)
@@ -318,16 +311,16 @@ pub(super) fn kick_self_descriptor_publication(deps: &Arc<OperationDeps>) {
   let mut shutdown = planes.shutdown_rx.clone();
   planes.connection_tasks.spawn(async move {
     let deps = &slot.deps;
-    // The first failure is the audible one; a store that keeps
-    // refusing (busy, frozen pending reconcile) retries quietly so a
-    // persistently degraded device does not spam the same warning per
-    // backoff tick. The task's completion (the descriptor landing)
-    // is itself the success signal.
+    // Warn once for transient failures, not once per backoff tick.
     let mut announced = false;
     // Leave or shutdown may race session admission before the first poll.
     while !deps.planes().network_stopped() {
       match ensure_self_descriptor(deps).await {
         Ok(()) => return,
+        Err(error) if deps.planes().context.require_unblocked().is_err() => {
+          tracing::warn!(kind = ?error.kind(), "local-descriptor publication requires store reopen");
+          return;
+        }
         Err(error) if !announced => {
           announced = true;
           tracing::warn!(
@@ -413,8 +406,8 @@ mod lazy_publication_shutdown_tests {
     extension_registry::ExtensionRegistry,
     identity::testing::{ScriptedKeys, SequenceEntropy},
     provider::{
-      CommitOutcome, ReconcileOutcome, Storage, StorageFactory, StoreCapabilities, StoreOperation,
-      StoreRequirements, StoreSnapshot, StoreTransaction,
+      CommitOutcome, Storage, StorageFactory, StoreCapabilities, StoreOperation, StoreRequirements,
+      StoreSnapshot, StoreTransaction,
     },
     runtime::{
       Control, PACKET_CHANNEL_CAPACITY, RuntimeClient, RuntimeDependencies,
@@ -471,7 +464,6 @@ mod lazy_publication_shutdown_tests {
           | StoreOperation::Delete {
             namespace: target, ..
           } => *target == namespace,
-          StoreOperation::ForgetReceipt { .. } => false,
         })
     }
   }
@@ -498,14 +490,87 @@ mod lazy_publication_shutdown_tests {
       self.storage.commit(transaction)
     }
 
-    fn reconcile<'a>(
-      &'a self, transaction: &'a crate::TransactionId, digest: &'a crate::Digest,
-    ) -> BoxFuture<'a, crate::Result<ReconcileOutcome>> {
-      self.storage.reconcile(transaction, digest)
-    }
-
     fn flush<'a>(&'a self) -> BoxFuture<'a, crate::Result<()>> {
       self.storage.flush()
+    }
+  }
+
+  #[tokio::test]
+  async fn pending_transactions_tracks_cancelled_and_unknown_commits_until_reopen() {
+    use crate::{
+      identity::testing::{CommitFault, FaultingFactory, fresh_reference},
+      runtime::{ObservabilitySnapshot, supervisor::test_support::supervisor_over},
+    };
+
+    let pending = crate::QualifiedTag::parse(ObservabilitySnapshot::PENDING_TRANSACTIONS).unwrap();
+    let available =
+      crate::QualifiedTag::parse(ObservabilitySnapshot::METADATA_STORE_AVAILABLE).unwrap();
+    for fault in [
+      CommitFault::HangApplied,
+      CommitFault::UnknownApplied,
+      CommitFault::UnknownNotApplied,
+    ] {
+      let factory = FaultingFactory::new(&fresh_reference().0, vec![]);
+      let (mut supervisor, entropy, _) =
+        supervisor_over(factory.as_factory(), NodeConfig::new()).await;
+      // Release the driver's copy of the store before reopening this factory.
+      let driver = supervisor.sync_driver.take().unwrap();
+      driver.abort();
+      let _ = driver.await;
+      let deps = supervisor.dependencies.operations.as_ref().unwrap();
+      let idle = supervisor.observability_snapshot(0).await.unwrap();
+      assert_eq!(idle.counter(&pending), Some(0));
+      assert_eq!(idle.counter(&available), Some(1));
+      let attempts = factory.committed_ops().len();
+      factory.push_commit_fault(fault);
+      if fault == CommitFault::HangApplied {
+        let mut publication = std::pin::pin!(super::ensure_self_descriptor(deps));
+        assert!(futures_util::poll!(publication.as_mut()).is_pending());
+        let writing = supervisor.observability_snapshot(0).await.unwrap();
+        assert_eq!(writing.counter(&pending), Some(1));
+        assert_eq!(writing.counter(&available), Some(1));
+      } else {
+        assert_eq!(
+          super::ensure_self_descriptor(deps)
+            .await
+            .unwrap_err()
+            .kind(),
+          crate::ErrorKind::CommitUnknown
+        );
+      }
+      let blocked = supervisor.observability_snapshot(0).await.unwrap();
+      assert_eq!(blocked.counter(&pending), Some(1));
+      assert_eq!(blocked.counter(&available), Some(0));
+      super::kick_self_descriptor_publication(deps);
+      assert!(
+        deps
+          .planes()
+          .connection_tasks
+          .jobs
+          .lock()
+          .unwrap()
+          .is_empty()
+      );
+      assert_eq!(
+        super::ensure_self_descriptor(deps)
+          .await
+          .unwrap_err()
+          .kind(),
+        crate::ErrorKind::NotReady
+      );
+      assert_eq!(factory.committed_ops().len(), attempts + 1);
+      // The persisted identity still needs the original key provider.
+      let keys = supervisor.dependencies.keys.take().unwrap();
+      drop(supervisor);
+      let reopened = crate::identity::lifecycle::open_local_identity(
+        &factory.as_factory(),
+        Some(&keys),
+        entropy.as_ref(),
+      )
+      .await
+      .unwrap();
+      assert_eq!(reopened.store().commit_status().unwrap(), (0, true));
+      reopened.require_unblocked().unwrap();
     }
   }
 

@@ -16,11 +16,9 @@ use std::{sync::Arc, time::Duration};
 
 use radiata::{
   Endpoint, ErrorKind, NodeBuilder, NodeConfig, PacketConsumer, PageSpec, ProtocolDefinition,
-  ProtocolTag, QualifiedTag, RoutingPolicy, StreamMetadata, StreamPolicy, StreamTarget,
-  extension::KeyProvider,
+  ProtocolTag, QualifiedTag, ResourceLabels, ResourceName, ResourceUri, ResourceWrite,
+  RoutingPolicy, StreamMetadata, StreamPolicy, StreamTarget, extension::KeyProvider,
 };
-#[cfg(all(test, unix))]
-use radiata::{ResourceLabels, ResourceName, ResourceUri, ResourceWrite};
 
 mod common;
 
@@ -93,6 +91,46 @@ async fn listen(node: &mut Node) {
   node.endpoint = listener.endpoint().clone();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_transactions_tracks_the_in_flight_local_commit() {
+  let factory = Arc::new(common::DelayingFactory::new(Arc::new(
+    MemoryStorageFactory::new(common::required_capabilities()),
+  )));
+  let node = NodeBuilder::new(factory.clone())
+    .keys(Arc::new(ScriptedKeys::full()))
+    .start()
+    .await
+    .unwrap();
+  assert_eq!(common::storage_metrics(&node).await, (0, 1));
+  let gate = factory.hold_writes().await;
+  let task = node
+    .resources()
+    .put(ResourceWrite::new(
+      ResourceName::parse("radiata.woooo.tech/resources/in-flight").unwrap(),
+      ResourceLabels::new(
+        radiata::LabelValue::parse("value").unwrap(),
+        ResourceUri::parse("file:///tmp/in-flight").unwrap(),
+      ),
+    ))
+    .await
+    .unwrap();
+  tokio::time::timeout(Duration::from_secs(10), async {
+    loop {
+      match common::storage_metrics(&node).await {
+        (0, 1) => tokio::task::yield_now().await,
+        (1, 1) => break,
+        sample => panic!("unexpected store metrics: {sample:?}"),
+      }
+    }
+  })
+  .await
+  .expect("the gated commit must become observable");
+  drop(gate);
+  task.wait().await.unwrap();
+  assert_eq!(common::storage_metrics(&node).await, (0, 1));
+  node.shutdown().await.unwrap();
+}
+
 /// The observability snapshot covers the bounded
 /// responsibilities with counters and flags only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -139,12 +177,12 @@ async fn observability_snapshot_covers_bounded_responsibilities() {
       listeners
     );
     assert!(counter(&status, radiata::ObservabilitySnapshot::BACKGROUND_TASKS) >= 1);
-    assert_eq!(
+    // Sync may still be committing the remote descriptor.
+    assert!(
       counter(
         &status,
         radiata::ObservabilitySnapshot::PENDING_TRANSACTIONS
-      ),
-      0
+      ) <= 1
     );
     assert_eq!(
       counter(
@@ -168,6 +206,7 @@ async fn observability_snapshot_covers_bounded_responsibilities() {
         radiata::ObservabilitySnapshot::QUEUED_SESSION_MESSAGES,
       ) == 0
         && counter(status, radiata::ObservabilitySnapshot::QUEUED_SESSION_BYTES) == 0
+        && counter(status, radiata::ObservabilitySnapshot::PENDING_TRANSACTIONS) == 0
     });
     if drained {
       break;

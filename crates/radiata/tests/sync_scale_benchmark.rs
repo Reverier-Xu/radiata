@@ -197,10 +197,21 @@ async fn convergence_cell(peers: usize, resources: u32) {
   let started = write_catalog(&nodes[0].handle, resources).await;
   let elapsed = convergence_time(&leaves, resources as usize, started).await;
 
-  // Steady-state observations after convergence: queued bytes and
-  // pending transactions must be drained on every node.
+  // A final local write may still be in flight when the catalog becomes
+  // visible. Wait for it to drain on every node before sampling queues.
   let mut queued_bytes = Vec::new();
   for node in &nodes {
+    tokio::time::timeout(Duration::from_secs(30), async {
+      loop {
+        match common::storage_metrics(&node.handle).await {
+          (0, 1) => break,
+          (1, 1) => tokio::time::sleep(Duration::from_millis(10)).await,
+          sample => panic!("unexpected store metrics: {sample:?}"),
+        }
+      }
+    })
+    .await
+    .expect("local commit never settled");
     let snapshot = node.handle.metrics().await.unwrap();
     queued_bytes.push(snapshot.counter(
       &radiata::QualifiedTag::parse(radiata::ObservabilitySnapshot::QUEUED_SESSION_BYTES).unwrap(),
@@ -452,8 +463,7 @@ async fn sync_bindings_over_page_limit_converge_through_two_pages() {
     .to_owned();
   for index in 1..peers as u64 {
     let member = start(index).await;
-    // NotReady (a prior merge's reconcile still in flight) is the
-    // documented typed-transient merge failure: bounded retry is the
+    // NotReady during admission is transient: bounded retry is the
     // caller contract here, and correctness is asserted after
     // convergence below, not by any single attempt passing.
     let deadline = Instant::now() + Duration::from_secs(300);
@@ -470,6 +480,7 @@ async fn sync_bindings_over_page_limit_converge_through_two_pages() {
       match joined {
         Ok(_) => break,
         Err(error) => {
+          assert_ne!(error.kind(), radiata::ErrorKind::CommitUnknown);
           assert!(
             Instant::now() < deadline,
             "merge never succeeded for member {index}: {error:?}"
@@ -630,7 +641,7 @@ async fn run_128_node_star(config: NodeConfig, merge_deadline: Duration) {
     .to_owned();
   for index in 1..peers as u64 {
     let member = start_with(index, config.clone()).await;
-    // NotReady (a prior merge's reconcile still in flight) and the
+    // NotReady during admission and the
     // aliased join pool's typed overload are both transient: bounded
     // retry is the caller contract, convergence is asserted below.
     let deadline = Instant::now() + merge_deadline;
@@ -647,6 +658,7 @@ async fn run_128_node_star(config: NodeConfig, merge_deadline: Duration) {
       match joined {
         Ok(_) => break,
         Err(error) => {
+          assert_ne!(error.kind(), radiata::ErrorKind::CommitUnknown);
           assert!(
             Instant::now() < deadline,
             "merge never succeeded for member {index}: {error:?}"

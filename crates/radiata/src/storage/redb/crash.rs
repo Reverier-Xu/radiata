@@ -1,11 +1,6 @@
-//! Subprocess durability matrix for the redb adapter.
-//!
-//! A parent test seeds one generation, then spawns the library test binary
-//! itself with an exact child filter and an environment-selected crash
-//! point. The child aborts inside the commit path through the compiled-in
-//! test hook. The parent then reopens the store and asserts the exact old
-//! or new state: entries, revision, and receipt always agree, so no partial
-//! cross-family transaction is ever exposed.
+//! Subprocess durability matrix for the redb adapter. The child aborts
+//! inside a cross-namespace commit. The parent reopens the database and
+//! checks both rows, their digests and the exact revision at each boundary.
 
 use std::{env, sync::Arc};
 
@@ -16,34 +11,20 @@ use super::{
   store::{FIRST_COMMITTED_POINT, LAST_POINT},
 };
 use crate::{
-  CommitOutcome, QualifiedTag, ReconcileOutcome, StoreExpectation, StoreKey, StoreNamespace,
-  StoreOperation, StoreRequirements, StoreRevision, StoreTransaction, StoreValue,
+  CommitOutcome, StoreExpectation, StoreOperation, StoreRequirements, StoreTransaction,
   provider::StorageFactory, storage::test_util,
 };
 
 const CRASH_DIR_ENV: &str = "RADIATA_REDB_CRASH_DIR";
 const CRASH_POINT_ENV: &str = "RADIATA_REDB_CRASH_POINT";
 
-fn requirements() -> StoreRequirements {
-  StoreRequirements::metadata()
-}
-
-fn namespace() -> StoreNamespace {
-  StoreNamespace::new(QualifiedTag::parse("radiata.woooo.tech/crash/redb-v1").unwrap())
-}
-
-fn put_transaction(index: u64, base: StoreRevision, name: &[u8], value: &[u8]) -> StoreTransaction {
-  StoreTransaction::new(
-    test_util::transaction_id(index),
-    base,
-    vec![StoreOperation::Put {
-      namespace: namespace(),
-      key: StoreKey::new(Arc::from(name)),
-      expected: StoreExpectation::Absent,
-      value: StoreValue::new(Arc::from(value)),
-    }],
-  )
-  .unwrap()
+fn put(namespace: &str, key: &[u8], expected: StoreExpectation, value: &[u8]) -> StoreOperation {
+  StoreOperation::Put {
+    namespace: test_util::namespace(namespace),
+    key: test_util::key(key),
+    expected,
+    value: test_util::value(value),
+  }
 }
 
 #[ignore = "crash-matrix child process entry point"]
@@ -56,18 +37,31 @@ async fn redb_crash_child_entry() {
     .expect("numeric crash point");
   super::store::select_crash_point(point);
   let factory: Arc<dyn StorageFactory> = Arc::new(RedbStoreFactory::new(directory.into()));
-  // The parent released the store before spawning this process: retry
-  // through the cross-process release window so the child reaches the
-  // scripted crash point.
   let storage =
-    test_util::crash_reopen::open_provider_with_lock_retry(&factory, requirements()).await;
+    test_util::crash_reopen::open_provider_with_lock_retry(&factory, StoreRequirements::metadata())
+      .await;
   let base = storage.snapshot().await.unwrap().revision().clone();
-  let transaction = put_transaction(2, base, b"key-child", b"child-value");
+  let transaction = StoreTransaction::new(
+    test_util::transaction_id(2),
+    base,
+    vec![
+      put(
+        "redb-items",
+        b"key-child",
+        StoreExpectation::Absent,
+        b"child-value",
+      ),
+      put(
+        "redb-index",
+        b"head",
+        StoreExpectation::Exact(test_util::value(b"key-seed").digest().clone()),
+        b"key-child",
+      ),
+    ],
+  )
+  .unwrap();
   let outcome = storage.commit(transaction).await.unwrap();
-  match outcome {
-    CommitOutcome::Committed(_) => {}
-    other => panic!("child commit must reach a decisive outcome, got {other:?}"),
-  }
+  panic!("child missed crash point {point}: {outcome:?}");
 }
 
 fn run_child(dir: &TempDir, point: u8) {
@@ -87,80 +81,75 @@ async fn redb_crash_boundaries_recover_exact_old_or_new_state() {
   for point in 1..=LAST_POINT {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.redb");
-    let factory: Arc<dyn StorageFactory> = Arc::new(RedbStoreFactory::new(path.clone()));
-    let seeded = factory.open(requirements()).await.unwrap();
-    assert!(matches!(
-      seeded
-        .commit(put_transaction(
-          1,
-          StoreRevision::new(Arc::from(0_u64.to_be_bytes())).unwrap(),
+    let factory: Arc<dyn StorageFactory> = Arc::new(RedbStoreFactory::new(path));
+    let seeded = factory.open(StoreRequirements::metadata()).await.unwrap();
+    let base = seeded.snapshot().await.unwrap().revision().clone();
+    assert_eq!(base.as_bytes(), &0_u64.to_be_bytes());
+    let seed = StoreTransaction::new(
+      test_util::transaction_id(1),
+      base,
+      vec![
+        put(
+          "redb-items",
           b"key-seed",
-          b"seed-value"
-        ))
-        .await
-        .unwrap(),
-      CommitOutcome::Committed(_)
-    ));
+          StoreExpectation::Absent,
+          b"seed-value",
+        ),
+        put("redb-index", b"head", StoreExpectation::Absent, b"key-seed"),
+      ],
+    )
+    .unwrap();
+    let CommitOutcome::Committed(revision) = seeded.commit(seed).await.unwrap() else {
+      panic!("seed must commit");
+    };
+    assert_eq!(revision.as_bytes(), &1_u64.to_be_bytes());
     drop(seeded);
 
     run_child(&dir, point);
 
-    let reopened =
-      test_util::crash_reopen::open_provider_with_lock_retry(&factory, requirements()).await;
+    let reopened = test_util::crash_reopen::open_provider_with_lock_retry(
+      &factory,
+      StoreRequirements::metadata(),
+    )
+    .await;
     let snapshot = reopened.snapshot().await.unwrap();
-    let namespace = namespace();
-    let seed_value = snapshot
-      .get(
-        &namespace,
-        &StoreKey::new(Arc::from(b"key-seed".as_slice())),
-      )
-      .await
-      .unwrap();
-    let child_value = snapshot
-      .get(
-        &namespace,
-        &StoreKey::new(Arc::from(b"key-child".as_slice())),
-      )
-      .await
-      .unwrap();
+    let committed = point >= FIRST_COMMITTED_POINT;
+    let items = test_util::namespace("redb-items");
     assert_eq!(
-      seed_value.as_ref().map(|value| value.as_bytes()),
-      Some(b"seed-value".as_slice()),
-      "point {point} must preserve the seeded generation"
+      snapshot.revision().as_bytes(),
+      &(1 + u64::from(committed)).to_be_bytes(),
+      "revision at point {point}"
     );
-
-    let child = put_transaction(
-      2,
-      StoreRevision::new(Arc::from(1_u64.to_be_bytes())).unwrap(),
-      b"key-child",
-      b"child-value",
+    assert_eq!(
+      snapshot
+        .get(&items, &test_util::key(b"key-seed"))
+        .await
+        .unwrap(),
+      Some(test_util::value(b"seed-value")),
+      "seed at point {point}"
     );
-    let outcome = reopened
-      .reconcile(child.id(), child.operation_digest())
-      .await
-      .unwrap();
-    drop(snapshot);
-
-    if point < FIRST_COMMITTED_POINT {
-      assert!(
-        child_value.is_none(),
-        "point {point} must reopen to the old state"
-      );
-      assert!(
-        matches!(outcome, ReconcileOutcome::Aborted),
-        "point {point} must reconcile the uncommitted transaction as aborted"
-      );
-    } else {
-      assert_eq!(
-        child_value.as_ref().map(|value| value.as_bytes()),
-        Some(b"child-value".as_slice()),
-        "point {point} must reopen to the new state"
-      );
-      assert!(
-        matches!(outcome, ReconcileOutcome::Committed(_)),
-        "point {point} must reconcile the committed receipt"
-      );
-    }
-    drop(reopened);
+    assert_eq!(
+      snapshot
+        .get(&items, &test_util::key(b"key-child"))
+        .await
+        .unwrap(),
+      committed.then(|| test_util::value(b"child-value")),
+      "new row at point {point}"
+    );
+    assert_eq!(
+      snapshot
+        .get(
+          &test_util::namespace("redb-index"),
+          &test_util::key(b"head")
+        )
+        .await
+        .unwrap(),
+      Some(test_util::value(if committed {
+        b"key-child"
+      } else {
+        b"key-seed"
+      })),
+      "index at point {point}"
+    );
   }
 }

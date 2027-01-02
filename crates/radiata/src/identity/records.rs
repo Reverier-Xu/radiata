@@ -10,71 +10,12 @@ use super::{
 };
 use crate::{
   CryptoRegistry, Error, KeyHandle, KeyOperationId, NodeId, PublicKey, Result, Signature,
-  SignatureAlgorithmId, StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreRevision,
-  StoreValue, TransactionId, hex,
-  protocol::{CborLimits, MAX_BODY_BYTES, signature::body_digest},
-  storage::{
-    families,
-    pending::{MAX_PURPOSE_LEN, validate_purpose},
-    receipt::{ReceiptIdentity, ReceiptReferenceToken, recover_self_referenced_transaction},
-  },
+  SignatureAlgorithmId, StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreValue,
+  protocol::{CborLimits, MAX_BODY_BYTES},
+  storage::families,
 };
 
 const RECORD_VERSION: u64 = 1;
-/// The typed journal purpose of a durable intent or pending transaction.
-///
-/// Purposes become persistent storage values, so every producer builds them
-/// through this single encoding; a typo here is caught once, at the enum
-/// definition.
-/// The durable purpose text of the fixed variants, single-sourced so
-/// producers, wire code, and tests all reference one literal.
-pub(crate) const LOCAL_IDENTITY_PURPOSE_TEXT: &str = "local-identity";
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum JournalPurpose {
-  /// One credential merge attempt, keyed by issuer generation.
-  Merge(GenerationId),
-  /// One merge adoption attempt, keyed by merge id.
-  MergeAdoption(MergeId),
-  /// One key deletion intent, keyed by a digest of the provider handle.
-  KeyDeletion(KeyHandle),
-}
-
-impl JournalPurpose {
-  pub(super) const MERGE_PREFIX: &str = "merge-";
-  const ADOPTION: &str = "adoption-";
-
-  pub(super) fn adoption_id(purpose: &str) -> Option<MergeId> {
-    let id = purpose
-      .strip_prefix(Self::MERGE_PREFIX)?
-      .strip_prefix(Self::ADOPTION)?;
-    MergeId::parse(id).ok()
-  }
-
-  /// The durable purpose text. The non-hex `v2-` marker keeps digest
-  /// keys disjoint from all legacy keys, including prefix scans.
-  pub(crate) fn text(&self) -> String {
-    match self {
-      Self::Merge(generation) => format!("{}{}", Self::MERGE_PREFIX, generation.as_str()),
-      Self::MergeAdoption(merge) => {
-        format!("{}{}{}", Self::MERGE_PREFIX, Self::ADOPTION, merge.as_str())
-      }
-      Self::KeyDeletion(handle) => {
-        let digest = body_digest(handle.expose_provider_handle());
-        format!("key-delete-v2-{}", hex::encode(digest.as_bytes()))
-      }
-    }
-  }
-}
-
-/// Recovery only: longer handles could never have produced a valid
-/// legacy intent or journal. Bound the input before hex encoding it.
-pub(crate) fn legacy_deletion_purpose(handle: &KeyHandle) -> Option<String> {
-  const PREFIX: &str = "key-delete-";
-  let bytes = handle.expose_provider_handle();
-  (bytes.len() <= (MAX_PURPOSE_LEN - PREFIX.len()) / 2)
-    .then(|| format!("{PREFIX}{}", hex::encode(bytes)))
-}
 
 pub(crate) const LOCAL_IDENTITY_SCHEMA: &str = "radiata.woooo.tech/schemas/v1/local-identity";
 pub(crate) const KEY_CREATION_INTENT_SCHEMA: &str =
@@ -169,8 +110,8 @@ const SINGLETON_KEY: &str = "self";
 // budget, not the individual field limit.
 const RECORD_LIMITS: CborLimits = CborLimits::new(1, 16, MAX_BODY_BYTES);
 pub(crate) const FLAT_RECORD_LIMITS: CborLimits = CborLimits::new(1, 8, MAX_BODY_BYTES);
-// Local intents can carry a whole identity plus replacement coordinates,
-// or both an opaque provider handle and a store revision, plus headers.
+// Local intents can carry a whole identity plus replacement coordinates
+// or an opaque provider handle, plus headers.
 pub(super) const INTENT_LIMITS: CborLimits =
   CborLimits::new(1, 8, crate::storage::row::LOCAL_RECORD_BYTES);
 
@@ -286,7 +227,7 @@ pub(crate) async fn assert_key_handle_fresh(
 }
 
 /// The transactional twin of [`assert_key_handle_fresh`]: the two Absent
-/// checks a journaled commit installs for the handle's guard keys.
+/// checks an atomic commit installs for the handle's guard keys.
 pub(crate) fn key_handle_fresh_checks(handle: &KeyHandle) -> Result<[StoreOperation; 2]> {
   let keys = key_handle_guard_keys(handle)?;
   Ok(keys.map(|(namespace, key)| StoreOperation::Check {
@@ -357,14 +298,10 @@ canonical_record! {
     version u64 RECORD_VERSION,
     limits INTENT_LIMITS,
     decode [canonical "identity record canonical form", schema_err "identity record schema", version_err "identity record version"]
-    construct from_fields,
     fields {
       #[n(2)] operation = operation: String => text(KeyOperationId)
       #[n(3)] intended_node = intended_node: String => node()
-      #[n(4)] purpose = purpose: String => str()
-      #[n(5)] transaction = transaction: String => text(TransactionId)
-      #[n(6)] base_revision = base_revision: ByteVec => revision()
-      #[n(7)] algorithm = algorithm: Option<String> => optional_text(SignatureAlgorithmId)
+      #[n(4)] algorithm = algorithm: String => text(SignatureAlgorithmId)
     }
   }
 }
@@ -373,44 +310,22 @@ canonical_record! {
 pub(crate) struct KeyCreationIntent {
   operation: KeyOperationId,
   intended_node: NodeId,
-  purpose: String,
-  transaction: TransactionId,
-  base_revision: StoreRevision,
-  algorithm: Option<SignatureAlgorithmId>,
+  algorithm: SignatureAlgorithmId,
 }
 
 impl KeyCreationIntent {
-  pub(crate) fn new(
-    operation: KeyOperationId, intended_node: NodeId, purpose: String, transaction: TransactionId,
-    base_revision: StoreRevision, algorithm: SignatureAlgorithmId,
-  ) -> Result<Self> {
-    Self::from_fields(
+  pub(crate) const fn new(
+    operation: KeyOperationId, intended_node: NodeId, algorithm: SignatureAlgorithmId,
+  ) -> Self {
+    Self {
       operation,
       intended_node,
-      purpose,
-      transaction,
-      base_revision,
-      Some(algorithm),
-    )
-  }
-
-  fn from_fields(
-    operation: KeyOperationId, intended_node: NodeId, purpose: String, transaction: TransactionId,
-    base_revision: StoreRevision, algorithm: Option<SignatureAlgorithmId>,
-  ) -> Result<Self> {
-    validate_purpose(&purpose, "key creation intent purpose")?;
-    Ok(Self {
-      operation,
-      intended_node,
-      purpose,
-      transaction,
-      base_revision,
       algorithm,
-    })
+    }
   }
 
-  pub(crate) fn algorithm(&self) -> Option<&SignatureAlgorithmId> {
-    self.algorithm.as_ref()
+  pub(crate) fn algorithm(&self) -> &SignatureAlgorithmId {
+    &self.algorithm
   }
 
   pub(crate) fn operation(&self) -> &KeyOperationId {
@@ -420,43 +335,6 @@ impl KeyCreationIntent {
   pub(crate) fn intended_node(&self) -> &NodeId {
     &self.intended_node
   }
-
-  pub(crate) fn purpose(&self) -> &str {
-    &self.purpose
-  }
-
-  pub(crate) const fn transaction(&self) -> &TransactionId {
-    &self.transaction
-  }
-
-  /// The store revision the intent was prepared against (test-verified;
-  /// recovery reads the field directly).
-  #[cfg(test)]
-  pub(crate) const fn base_revision(&self) -> &StoreRevision {
-    &self.base_revision
-  }
-
-  /// Reconstructs the exact storage receipt identity committed with this
-  /// intent from the stored intent value.
-  ///
-  /// The original commit paired the intent `Put` with an `AddSelf` receipt
-  /// reference carrying the intent record token, so recovery needs only the
-  /// stored value and the transaction coordinates recorded in the intent.
-  pub(crate) fn recovery_identity(&self, stored_value: &StoreValue) -> Result<ReceiptIdentity> {
-    let (namespace, key) = key_creation_intent_key(&self.operation)?;
-    let token = ReceiptReferenceToken::for_record(&namespace, &key);
-    recover_self_referenced_transaction(
-      &self.transaction,
-      &self.base_revision,
-      vec![StoreOperation::Put {
-        namespace,
-        key,
-        expected: StoreExpectation::Absent,
-        value: stored_value.clone(),
-      }],
-      &[token],
-    )
-  }
 }
 
 canonical_record! {
@@ -465,13 +343,9 @@ canonical_record! {
     version u64 RECORD_VERSION,
     limits INTENT_LIMITS,
     decode [canonical "identity record canonical form", schema_err "identity record schema", version_err "identity record version"]
-    construct new,
     fields {
       #[n(2)] operation = operation: String => text(KeyOperationId)
       #[n(3)] handle = handle: ByteVec => handle()
-      #[n(4)] purpose = purpose: String => str()
-      #[n(5)] transaction = transaction: String => text(TransactionId)
-      #[n(6)] base_revision = base_revision: ByteVec => revision()
     }
   }
 }
@@ -480,24 +354,11 @@ canonical_record! {
 pub(crate) struct KeyDeletionIntent {
   operation: KeyOperationId,
   handle: KeyHandle,
-  purpose: String,
-  transaction: TransactionId,
-  base_revision: StoreRevision,
 }
 
 impl KeyDeletionIntent {
-  pub(crate) fn new(
-    operation: KeyOperationId, handle: KeyHandle, purpose: String, transaction: TransactionId,
-    base_revision: StoreRevision,
-  ) -> Result<Self> {
-    validate_purpose(&purpose, "key deletion intent purpose")?;
-    Ok(Self {
-      operation,
-      handle,
-      purpose,
-      transaction,
-      base_revision,
-    })
+  pub(crate) const fn new(operation: KeyOperationId, handle: KeyHandle) -> Self {
+    Self { operation, handle }
   }
 
   pub(crate) fn operation(&self) -> &KeyOperationId {
@@ -508,20 +369,10 @@ impl KeyDeletionIntent {
     &self.handle
   }
 
-  pub(crate) fn purpose(&self) -> &str {
-    &self.purpose
-  }
-
-  pub(crate) const fn transaction(&self) -> &TransactionId {
-    &self.transaction
-  }
-
   /// Builds the caller operations of this intent's install transaction:
   /// the local-identity transactional guard (pinning the exact record the
   /// installing snapshot proved) ahead of the intent put, only when that
-  /// snapshot held a local identity. The install commit and the
-  /// receipt-identity recovery below share this construction, so the
-  /// recovered operation digest always equals the committed receipt's.
+  /// snapshot held a local identity.
   pub(crate) fn install_caller_operations(
     &self, local_identity: Option<&StoreValue>, value: &StoreValue,
   ) -> Result<Vec<StoreOperation>> {
@@ -543,39 +394,13 @@ impl KeyDeletionIntent {
     });
     Ok(operations)
   }
-
-  /// Reconstructs the exact storage receipt identity committed with this
-  /// intent, mirroring the creation-intent recovery path: the original
-  /// commit paired the intent put (behind the same local-identity guard
-  /// [`Self::install_caller_operations`] builds) with an `AddSelf`
-  /// receipt reference carrying the intent record token. Recovery
-  /// re-supplies the guard source, so a local identity whose record
-  /// changed since the install (a leave swap across a crashed deletion)
-  /// reconstructs a different digest and the finalize's receipt-forget
-  /// condition refuses with a conflict, keeping the intent receipt's
-  /// retention correctly conditioned.
-  pub(crate) fn recovery_identity(
-    &self, local_identity: Option<&StoreValue>, stored_value: &StoreValue,
-  ) -> Result<ReceiptIdentity> {
-    let (namespace, key) = key_deletion_intent_key(&self.handle)?;
-    let token = ReceiptReferenceToken::for_record(&namespace, &key);
-    let caller_operations = self.install_caller_operations(local_identity, stored_value)?;
-    recover_self_referenced_transaction(
-      &self.transaction,
-      &self.base_revision,
-      caller_operations,
-      &[token],
-    )
-  }
 }
 
 impl std::fmt::Debug for KeyDeletionIntent {
   fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    // Legacy purposes embed the provider handle in hex.
     formatter
       .debug_struct("KeyDeletionIntent")
       .field("operation", &self.operation)
-      .field("transaction", &self.transaction)
       .finish_non_exhaustive()
   }
 }
@@ -823,9 +648,6 @@ mod tests {
   const SUBJECT_NODE: &str = "node-100000000000000000000";
   const ISSUER_NODE: &str = "node-200000000000000000000";
   const OPERATION: &str = "keyop-500000000000000000000";
-  const TRANSACTION: &str = "txn-600000000000000000000";
-  const BASE_REVISION: &[u8] = &[0x07];
-  const PURPOSE: &str = "node-identity";
   const SIGNING_SEED: [u8; 32] = [0x42; 32];
   const SUBJECT_KEY: [u8; 32] = [0xA1; 32];
   const HANDLE_BYTES: &[u8] = b"opaque-handle-01";
@@ -838,14 +660,6 @@ mod tests {
 
   fn operation() -> KeyOperationId {
     KeyOperationId::parse(OPERATION).unwrap()
-  }
-
-  fn transaction() -> TransactionId {
-    TransactionId::parse(TRANSACTION).unwrap()
-  }
-
-  fn base_revision() -> StoreRevision {
-    StoreRevision::new(Arc::from(BASE_REVISION)).unwrap()
   }
 
   fn handle() -> KeyHandle {
@@ -880,12 +694,8 @@ mod tests {
     KeyCreationIntent::new(
       operation(),
       node(SUBJECT_NODE),
-      PURPOSE.to_owned(),
-      transaction(),
-      base_revision(),
       SignatureAlgorithmId::ml_dsa_65(),
     )
-    .unwrap()
   }
 
   fn identity_binding() -> IdentityBinding {
@@ -953,20 +763,12 @@ mod tests {
 
   #[test]
   fn identity_records_deletion_intent_fits_handle_and_revision_in_the_same_row() {
-    use crate::{LabelSet, storage::RowEnvelope};
+    use crate::{LabelSet, StoreRevision, storage::RowEnvelope};
 
     let handle = KeyHandle::from_provider_bytes(Arc::from(vec![0xFF; 63_400])).unwrap();
     let revision = StoreRevision::new(Arc::from(vec![0x56; MAX_BODY_BYTES])).unwrap();
     let (namespace, key) = key_deletion_intent_key(&handle).unwrap();
-    let purpose = JournalPurpose::KeyDeletion(handle.clone()).text();
-    let intent = KeyDeletionIntent::new(
-      operation(),
-      handle,
-      purpose,
-      transaction(),
-      revision.clone(),
-    )
-    .unwrap();
+    let intent = KeyDeletionIntent::new(operation(), handle);
     let value = RowEnvelope::seal(
       &namespace,
       &key,
@@ -1282,23 +1084,24 @@ mod tests {
   }
 
   #[test]
-  fn key_deletion_purpose_is_bounded_and_binds_the_entire_handle() {
-    let purpose = |bytes: &[u8]| {
-      let handle = KeyHandle::from_provider_bytes(Arc::from(bytes)).unwrap();
-      JournalPurpose::KeyDeletion(handle).text()
-    };
-    assert_eq!(
-      purpose(b"abc"),
-      "key-delete-v2-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    );
+  fn key_deletion_intent_binds_the_entire_handle() {
     for len in [16, 58, 59, 64, 4096] {
       let mut bytes = vec![0xAB; len];
-      let text = purpose(&bytes);
-      assert!(!text.contains(&hex::encode(&bytes)));
-      validate_purpose(&text, "key deletion intent purpose").unwrap();
-      assert_eq!(text, purpose(&bytes));
+      let handle = KeyHandle::from_provider_bytes(Arc::from(bytes.as_slice())).unwrap();
+      let intent = KeyDeletionIntent::new(operation(), handle.clone());
+      let stored = KeyDeletionIntent::decode(&intent.encode().unwrap()).unwrap();
+      assert_eq!(stored.handle(), &handle);
+      assert_eq!(stored.operation(), &operation());
       bytes[len - 1] ^= 1;
-      assert_ne!(text, purpose(&bytes));
+      let other = KeyHandle::from_provider_bytes(Arc::from(bytes)).unwrap();
+      assert_ne!(
+        key_deletion_intent_key(&handle).unwrap(),
+        key_deletion_intent_key(&other).unwrap()
+      );
+      assert_ne!(
+        key_deleted_key(&handle).unwrap(),
+        key_deleted_key(&other).unwrap()
+      );
     }
   }
 
@@ -1312,14 +1115,7 @@ mod tests {
       .collect();
     assert!(!identity_debug.contains(&handle_hex));
 
-    let deletion = KeyDeletionIntent::new(
-      operation(),
-      handle(),
-      JournalPurpose::KeyDeletion(handle()).text(),
-      transaction(),
-      base_revision(),
-    )
-    .unwrap();
+    let deletion = KeyDeletionIntent::new(operation(), handle());
     let deletion_debug = format!("{deletion:?}");
     assert!(!deletion_debug.contains("opaque-handle-01"));
     assert!(!deletion_debug.contains(&handle_hex));
@@ -1397,7 +1193,7 @@ mod tests {
   }
 
   #[test]
-  fn key_creation_intent_rejects_invalid_or_null_algorithm_as_non_legacy() {
+  fn key_creation_intent_requires_a_valid_algorithm() {
     let mut bytes = key_creation_intent().encode().unwrap();
     let algorithm = SignatureAlgorithmId::ml_dsa_65();
     replace_text(
@@ -1407,174 +1203,45 @@ mod tests {
     );
     assert!(KeyCreationIntent::decode(&bytes).is_err());
 
-    let mut legacy = key_creation_intent();
-    legacy.algorithm = None;
-    let mut explicit_null = legacy.encode().unwrap();
-    assert_eq!(explicit_null[0], 0x87);
-    explicit_null[0] = 0x88;
-    explicit_null.push(0xF6);
+    let explicit_null = encode_canonical(
+      &(
+        KEY_CREATION_INTENT_SCHEMA,
+        RECORD_VERSION,
+        OPERATION,
+        SUBJECT_NODE,
+        None::<&str>,
+      ),
+      INTENT_LIMITS,
+    )
+    .unwrap();
     assert!(KeyCreationIntent::decode(&explicit_null).is_err());
   }
 
   #[test]
-  fn identity_records_key_creation_intent_purpose_is_bounded_printable_ascii() {
-    let valid = || {
-      KeyCreationIntent::new(
-        operation(),
-        node(SUBJECT_NODE),
-        PURPOSE.to_owned(),
-        transaction(),
-        base_revision(),
-        SignatureAlgorithmId::ml_dsa_65(),
-      )
-    };
-    assert!(valid().is_ok());
-    let with_purpose = |purpose: String| {
-      KeyCreationIntent::new(
-        operation(),
-        node(SUBJECT_NODE),
-        purpose,
-        transaction(),
-        base_revision(),
-        SignatureAlgorithmId::ml_dsa_65(),
-      )
-    };
-    assert!(with_purpose(String::new()).is_err());
-    assert!(with_purpose("x".repeat(129)).is_err());
-    assert!(with_purpose("bad\tpurpose".to_owned()).is_err());
-    assert!(with_purpose("bad\u{7f}purpose".to_owned()).is_err());
-    assert!(with_purpose("node identity".to_owned()).is_ok());
-
-    let long_purpose = with_purpose("p".repeat(128)).unwrap();
-    assert_eq!(
-      KeyCreationIntent::decode(&long_purpose.encode().unwrap()).unwrap(),
-      long_purpose
-    );
-  }
-
-  #[test]
-  fn identity_records_key_creation_intent_recovers_exact_storage_identity() {
-    use crate::{
-      StoreTransaction,
-      storage::receipt::{
-        ACTIVE_MARKER_VALUE, encode_reference_count, internal_namespace, reference_edge_key,
-        reference_head_key, used_id_key,
-      },
-    };
-
+  fn identity_records_key_creation_intent_binds_operation_node_and_algorithm() {
     let intent = key_creation_intent();
-    let stored_value = StoreValue::new(Arc::from(intent.encode().unwrap()));
-    let recovered = intent.recovery_identity(&stored_value).unwrap();
-
-    // Directly prepare the paired storage transaction: the caller intent Put,
-    // the AddSelf receipt head and edge, and the permanent used-ID marker.
-    let (namespace, key) = key_creation_intent_key(intent.operation()).unwrap();
-    let token = ReceiptReferenceToken::for_record(&namespace, &key);
-    let internal = internal_namespace().unwrap();
-    let direct = StoreTransaction::new(
-      intent.transaction().clone(),
-      intent.base_revision().clone(),
-      vec![
-        StoreOperation::Put {
-          namespace,
-          key,
-          expected: StoreExpectation::Absent,
-          value: stored_value.clone(),
-        },
-        StoreOperation::Put {
-          namespace: internal.clone(),
-          key: reference_head_key(intent.transaction()).unwrap(),
-          expected: StoreExpectation::Absent,
-          value: encode_reference_count(1),
-        },
-        StoreOperation::Put {
-          namespace: internal.clone(),
-          key: reference_edge_key(intent.transaction(), &token).unwrap(),
-          expected: StoreExpectation::Absent,
-          value: StoreValue::new(Arc::from([])),
-        },
-        StoreOperation::Put {
-          namespace: internal,
-          key: used_id_key(intent.transaction()).unwrap(),
-          expected: StoreExpectation::Absent,
-          value: StoreValue::new(Arc::from(ACTIVE_MARKER_VALUE)),
-        },
-      ],
-    )
-    .unwrap();
-    assert_eq!(recovered.transaction(), direct.id());
-    assert_eq!(recovered.operation_digest(), direct.operation_digest());
-
-    // Mutating any single intent field changes the recovered identity.
+    let stored = StoreValue::new(Arc::from(intent.encode().unwrap()));
     for mutated in [
-      KeyCreationIntent::new(
-        KeyOperationId::parse("keyop-600000000000000000000").unwrap(),
-        node(SUBJECT_NODE),
-        PURPOSE.to_owned(),
-        transaction(),
-        base_revision(),
-        SignatureAlgorithmId::ml_dsa_65(),
-      )
-      .unwrap(),
-      KeyCreationIntent::new(
-        operation(),
-        node(ISSUER_NODE),
-        PURPOSE.to_owned(),
-        transaction(),
-        base_revision(),
-        SignatureAlgorithmId::ml_dsa_65(),
-      )
-      .unwrap(),
-      KeyCreationIntent::new(
-        operation(),
-        node(SUBJECT_NODE),
-        "cluster-identity".to_owned(),
-        transaction(),
-        base_revision(),
-        SignatureAlgorithmId::ml_dsa_65(),
-      )
-      .unwrap(),
-      KeyCreationIntent::new(
-        operation(),
-        node(SUBJECT_NODE),
-        PURPOSE.to_owned(),
-        TransactionId::parse("txn-700000000000000000000").unwrap(),
-        base_revision(),
-        SignatureAlgorithmId::ml_dsa_65(),
-      )
-      .unwrap(),
-      KeyCreationIntent::new(
-        operation(),
-        node(SUBJECT_NODE),
-        PURPOSE.to_owned(),
-        transaction(),
-        StoreRevision::new(Arc::from([0x08])).unwrap(),
-        SignatureAlgorithmId::ml_dsa_65(),
-      )
-      .unwrap(),
-      KeyCreationIntent::new(
-        operation(),
-        node(SUBJECT_NODE),
-        PURPOSE.to_owned(),
-        transaction(),
-        base_revision(),
-        SignatureAlgorithmId::parse("testing.example/crypto/test").unwrap(),
-      )
-      .unwrap(),
+      KeyCreationIntent {
+        operation: KeyOperationId::parse("keyop-600000000000000000000").unwrap(),
+        ..intent.clone()
+      },
+      KeyCreationIntent {
+        intended_node: node(ISSUER_NODE),
+        ..intent.clone()
+      },
+      KeyCreationIntent {
+        algorithm: SignatureAlgorithmId::parse("testing.example/crypto/test").unwrap(),
+        ..intent
+      },
     ] {
-      let mutated_value = StoreValue::new(Arc::from(mutated.encode().unwrap()));
-      assert_ne!(
-        mutated.recovery_identity(&mutated_value).unwrap(),
-        recovered
+      let value = StoreValue::new(Arc::from(mutated.encode().unwrap()));
+      assert_ne!(value.digest(), stored.digest());
+      assert_eq!(
+        KeyCreationIntent::decode(value.as_bytes()).unwrap(),
+        mutated
       );
     }
-
-    // Mutating the stored value itself also changes the recovered identity.
-    let mut corrupted = intent.encode().unwrap();
-    let last = corrupted.len() - 1;
-    corrupted[last] ^= 0x01;
-    let corrupted = StoreValue::new(Arc::from(corrupted));
-    assert_ne!(intent.recovery_identity(&corrupted).unwrap(), recovered);
   }
 
   #[derive(Debug)]

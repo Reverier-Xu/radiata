@@ -1,8 +1,4 @@
-//! redb adapter unit tests.
-//!
-//! Every test name is prefixed `redb_adapter_` so the task verifier can
-//! prove a nonempty lane. The all-family contract runs unchanged against
-//! the redb adapter through the shared contract runner.
+//! redb adapter unit tests and shared storage contract.
 
 use std::{io, sync::Arc, time::Duration};
 
@@ -10,398 +6,284 @@ use tempfile::TempDir;
 
 use super::{RedbStoreFactory, store};
 use crate::{
-  CommitOutcome, Digest, ErrorKind, ReconcileOutcome, StoreExpectation, StoreNamespace,
-  StoreOperation, StoreRequirements, StoreTransaction, StoreValue, TransactionId,
+  CommitOutcome, ErrorKind, StoreExpectation, StoreOperation, StoreRequirements, StoreTransaction,
   contract::run_storage_contract,
-  provider::{Storage, StorageFactory},
-  storage::{MetadataStore, receipt, test_util},
+  provider::StorageFactory,
+  storage::{MetadataStore, PreparedTransaction, test_util},
 };
 
 fn factory(directory: &TempDir) -> Arc<dyn StorageFactory> {
   Arc::new(RedbStoreFactory::new(directory.path().join("store.redb")))
 }
 
-#[tokio::test]
+fn put(key: &[u8], value: &[u8]) -> StoreOperation {
+  StoreOperation::Put {
+    namespace: test_util::namespace("redb-adapter"),
+    key: test_util::key(key),
+    expected: StoreExpectation::Absent,
+    value: test_util::value(value),
+  }
+}
+
+async fn prepare_put(
+  store: &MetadataStore, id: u64, key: &[u8], value: &[u8],
+) -> PreparedTransaction {
+  let base = store.snapshot().await.unwrap().revision().clone();
+  store
+    .prepare_core_verb_transaction(test_util::transaction_id(id), base, vec![put(key, value)])
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn redb_adapter_passes_the_unchanged_all_family_storage_contract() {
+  let directory = TempDir::new().unwrap();
+  let next = std::sync::atomic::AtomicUsize::new(0);
   run_storage_contract(|| {
-    let directory = TempDir::new().unwrap();
-    Arc::new(RedbStoreFactory::new(directory.keep().join("store.redb"))) as Arc<dyn StorageFactory>
+    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Arc::new(RedbStoreFactory::new(
+      directory.path().join(format!("store-{index}.redb")),
+    ))
   })
   .await;
 }
 
 #[tokio::test]
-async fn redb_adapter_reopen_preserves_entries_receipts_and_revision() {
-  let directory = TempDir::new().unwrap();
-  let path = directory.path().join("store.redb");
-  let transaction_id = TransactionId::parse("txn-000000000000000000042").unwrap();
-  {
-    let factory = Arc::new(RedbStoreFactory::new(path.clone()));
-    let storage = factory.open(StoreRequirements::metadata()).await.unwrap();
-    let snapshot = storage.snapshot().await.unwrap();
-    let namespace = test_util::namespace("redb-reopen");
-    let transaction = StoreTransaction::new(
-      transaction_id.clone(),
-      snapshot.revision().clone(),
-      vec![StoreOperation::Put {
-        namespace,
-        key: test_util::key(b"persisted"),
-        expected: StoreExpectation::Absent,
-        value: StoreValue::new(Arc::from(b"survives-reopen".as_slice())),
-      }],
-    )
-    .unwrap();
-    let receipt = match storage.commit(transaction).await.unwrap() {
-      CommitOutcome::Committed(receipt) => receipt,
-      outcome => panic!("unexpected outcome: {outcome:?}"),
-    };
-    let outcome = storage
-      .reconcile(receipt.transaction(), receipt.operation_digest())
-      .await
-      .unwrap();
-    assert!(matches!(outcome, ReconcileOutcome::Committed(_)));
-  }
-
-  let factory = Arc::new(RedbStoreFactory::new(path));
-  let reopened = factory.open(StoreRequirements::metadata()).await.unwrap();
-  let snapshot = reopened.snapshot().await.unwrap();
-  let namespace = test_util::namespace("redb-reopen");
-  let stored = snapshot
-    .get(&namespace, &test_util::key(b"persisted"))
-    .await
-    .unwrap()
-    .unwrap();
-  assert_eq!(stored.as_bytes(), b"survives-reopen");
-  let outcome = reopened
-    .reconcile(&transaction_id, &Digest::from_bytes([0; 32]))
-    .await
-    .unwrap();
-  assert!(matches!(outcome, ReconcileOutcome::DigestConflict));
-}
-
-/// A commit whose caller future is cancelled still lands durably, and a
-/// reconcile of the same transaction waits for that detached landing
-/// before reading evidence, so the landing is judged by its final
-/// receipt, never misjudged as `Aborted` while the not-yet-landed
-/// receipt is still absent.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn redb_adapter_reconcile_waits_for_a_detached_landing_before_judging() {
+async fn redb_adapter_reopen_preserves_entries_and_revision() {
   let directory = TempDir::new().unwrap();
   let factory = factory(&directory);
-  let storage: Arc<dyn Storage> = factory
-    .open(StoreRequirements::metadata())
-    .await
-    .unwrap()
-    .into();
+  let storage = factory.open(StoreRequirements::metadata()).await.unwrap();
   let base = storage.snapshot().await.unwrap().revision().clone();
-  let namespace = test_util::namespace("redb-detach-reconcile");
   let transaction = StoreTransaction::new(
-    test_util::transaction_id(9005),
+    test_util::transaction_id(42),
     base,
-    vec![StoreOperation::Put {
-      namespace: namespace.clone(),
-      key: test_util::key(b"detached-verdict"),
-      expected: StoreExpectation::Absent,
-      value: StoreValue::new(Arc::from(b"lands-anyway".as_slice())),
-    }],
+    vec![put(b"persisted", b"survives-reopen")],
   )
   .unwrap();
-  let id = transaction.id().clone();
-  let digest = transaction.operation_digest().clone();
+  let CommitOutcome::Committed(revision) = storage.commit(transaction.clone()).await.unwrap()
+  else {
+    panic!("commit must succeed");
+  };
+  drop(storage);
 
+  let reopened = factory.open(StoreRequirements::metadata()).await.unwrap();
+  assert_eq!(
+    reopened.commit(transaction).await.unwrap(),
+    CommitOutcome::Conflict
+  );
+  let snapshot = reopened.snapshot().await.unwrap();
+  assert_eq!(snapshot.revision(), &revision);
+  assert_eq!(
+    snapshot
+      .get(
+        &test_util::namespace("redb-adapter"),
+        &test_util::key(b"persisted")
+      )
+      .await
+      .unwrap(),
+    Some(test_util::value(b"survives-reopen"))
+  );
+}
+
+/// The caller drops its commit future while the write is staged. Neither
+/// an absent row nor a successful flush releases the instance's write ban.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redb_adapter_cancelled_commit_blocks_writes_until_reopen() {
+  let directory = TempDir::new().unwrap();
+  let factory = factory(&directory);
+  let storage = Arc::new(MetadataStore::open(&factory).await.unwrap());
+  let namespace = test_util::namespace("redb-adapter");
+  let key = test_util::key(b"detached");
+  let transaction = prepare_put(&storage, 9005, key.as_bytes(), b"lands-anyway").await;
+  let id = test_util::transaction_id(9005);
+  let base = storage.snapshot().await.unwrap().revision().clone();
   let hold = store::LandingHold::arm();
   let task = tokio::spawn({
     let storage = Arc::clone(&storage);
     async move { storage.commit(transaction).await }
   });
-  // Wait until THIS transaction holds the landing: the hold-reached
-  // record names the held transaction, so a concurrent test's commit
-  // arriving at the armed hold first cannot satisfy the wait and let
-  // the abort below land before this commit is even in flight.
   tokio::time::timeout(Duration::from_secs(5), async {
     while !store::landing_hold_reached_by(&id) {
       tokio::task::yield_now().await;
     }
   })
   .await
-  .expect("the landing hold is reached within the box");
-  // The caller future is cancelled while the landing is held; the
-  // execution task detaches and still lands once released.
+  .expect("the staged commit reached the landing hold");
   task.abort();
   assert!(task.await.unwrap_err().is_cancelled());
-
-  // The reconcile must wait for the detached landing before judging
-  // the staged-but-not-durable absence as aborted.
-  let reconcile = tokio::spawn({
-    let storage = Arc::clone(&storage);
-    async move { storage.reconcile(&id, &digest).await }
-  });
-  tokio::time::sleep(Duration::from_millis(50)).await;
+  assert!(storage.is_blocked().unwrap());
+  let before = storage.snapshot().await.unwrap();
+  assert_eq!(before.revision(), &base);
+  assert_eq!(before.get(&namespace, &key).await.unwrap(), None);
+  drop(before);
   drop(hold);
-  let outcome = reconcile.await.unwrap().unwrap();
-  assert!(
-    matches!(outcome, ReconcileOutcome::Committed(_)),
-    "a detached landing was misjudged: {outcome:?}"
+  storage.provider().flush().await.unwrap();
+  assert!(storage.is_blocked().unwrap());
+  assert!(storage.write_permit().await.is_err());
+  let another = prepare_put(&storage, 9006, b"forbidden", b"never").await;
+  assert_eq!(
+    storage.commit(another).await.unwrap_err().kind(),
+    ErrorKind::NotReady
   );
-  let stored = storage
-    .snapshot()
-    .await
-    .unwrap()
-    .get(&namespace, &test_util::key(b"detached-verdict"))
-    .await
-    .unwrap()
-    .unwrap();
-  assert_eq!(stored.as_bytes(), b"lands-anyway");
-}
+  drop(storage);
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn redb_adapter_concurrent_same_generation_commits_exactly_once() {
-  let directory = TempDir::new().unwrap();
-  let factory = factory(&directory);
-  let storage = Arc::new(factory.open(StoreRequirements::metadata()).await.unwrap());
-  let base = storage.snapshot().await.unwrap().revision().clone();
-  let namespace = test_util::namespace("redb-race");
-
-  let make = |id: u64, value: &'static [u8]| {
-    StoreTransaction::new(
-      test_util::transaction_id(id),
-      base.clone(),
-      vec![StoreOperation::Put {
-        namespace: namespace.clone(),
-        key: test_util::key(b"contended"),
-        expected: StoreExpectation::Absent,
-        value: StoreValue::new(Arc::from(value)),
-      }],
-    )
-    .unwrap()
-  };
-  let first = make(31, b"first");
-  let second = make(32, b"second");
-
-  let storage_a = Arc::clone(&storage);
-  let storage_b = Arc::clone(&storage);
-  let (outcome_a, outcome_b) =
-    tokio::join!(async move { storage_a.commit(first).await }, async move {
-      storage_b.commit(second).await
-    },);
-  let committed = [outcome_a.unwrap(), outcome_b.unwrap()]
-    .into_iter()
-    .filter(|outcome| matches!(outcome, CommitOutcome::Committed(_)))
-    .count();
-  assert_eq!(committed, 1, "exactly one contending transaction commits");
-
-  let snapshot = storage.snapshot().await.unwrap();
-  let stored = snapshot
-    .get(&namespace, &test_util::key(b"contended"))
-    .await
-    .unwrap()
-    .unwrap();
-  assert!(
-    stored.as_bytes() == b"first" || stored.as_bytes() == b"second",
-    "the surviving value must come from the committed transaction"
+  let reopened = MetadataStore::open(&factory).await.unwrap();
+  assert!(!reopened.is_blocked().unwrap());
+  let snapshot = reopened.snapshot().await.unwrap();
+  assert_ne!(snapshot.revision(), &base);
+  assert_eq!(
+    snapshot.get(&namespace, &key).await.unwrap(),
+    Some(test_util::value(b"lands-anyway"))
+  );
+  assert_eq!(
+    snapshot
+      .get(&namespace, &test_util::key(b"forbidden"))
+      .await
+      .unwrap(),
+    None
   );
 }
 
 #[tokio::test]
-async fn redb_adapter_transaction_digest_conflicts_fail_closed() {
+async fn redb_adapter_reused_id_still_checks_revision_and_conditions() {
   let directory = TempDir::new().unwrap();
   let factory = factory(&directory);
   let storage = factory.open(StoreRequirements::metadata()).await.unwrap();
   let base = storage.snapshot().await.unwrap().revision().clone();
-  let namespace = test_util::namespace("redb-digest");
-
-  let put = |id, revision, key: &[u8], value: &[u8]| {
+  let make = |revision, key: &[u8], value: &[u8]| {
     StoreTransaction::new(
-      test_util::transaction_id(id),
+      test_util::transaction_id(41),
       revision,
-      vec![StoreOperation::Put {
-        namespace: namespace.clone(),
-        key: test_util::key(key),
-        expected: StoreExpectation::Absent,
-        value: test_util::value(value),
-      }],
+      vec![put(key, value)],
     )
     .unwrap()
   };
-  let original = put(41, base, b"bound", b"original");
-  let receipt = match storage.commit(original).await.unwrap() {
-    CommitOutcome::Committed(receipt) => receipt,
-    outcome => panic!("unexpected outcome: {outcome:?}"),
+  let original = make(base.clone(), b"bound", b"original");
+  let CommitOutcome::Committed(current) = storage.commit(original).await.unwrap() else {
+    panic!("first commit must succeed");
   };
-
-  // The revision and key condition are valid: only the ID reuse conflicts.
-  let current = receipt.committed_revision().clone();
-  let forged = put(41, current.clone(), b"other", b"forged");
-  assert!(matches!(
-    storage.commit(forged).await.unwrap(),
-    CommitOutcome::Conflict
-  ));
-
-  assert!(matches!(
-    storage
-      .reconcile(receipt.transaction(), receipt.operation_digest())
-      .await
-      .unwrap(),
-    ReconcileOutcome::Committed(_)
-  ));
-
-  // Forgetting the original must leave this unrelated receipt intact.
-  let other = put(42, current, b"other", b"other");
-  let other_receipt = match storage.commit(other).await.unwrap() {
-    CommitOutcome::Committed(receipt) => receipt,
-    outcome => panic!("unexpected outcome: {outcome:?}"),
+  for rejected in [
+    make(base, b"other", b"stale"),
+    make(current.clone(), b"bound", b"overwrite"),
+  ] {
+    assert_eq!(
+      storage.commit(rejected).await.unwrap(),
+      CommitOutcome::Conflict
+    );
+  }
+  let other = make(current, b"other", b"other");
+  let CommitOutcome::Committed(revision) = storage.commit(other).await.unwrap() else {
+    panic!("a current base and valid conditions must suffice");
   };
-  let exact_forget = StoreTransaction::new(
-    test_util::transaction_id(43),
-    other_receipt.committed_revision().clone(),
-    vec![StoreOperation::ForgetReceipt {
-      transaction: receipt.transaction().clone(),
-      expected_operation_digest: receipt.operation_digest().clone(),
-    }],
-  )
-  .unwrap();
-  assert!(matches!(
-    storage.commit(exact_forget).await.unwrap(),
-    CommitOutcome::Committed(_)
-  ));
-  assert!(matches!(
-    storage
-      .reconcile(receipt.transaction(), receipt.operation_digest())
+  let snapshot = storage.snapshot().await.unwrap();
+  assert_eq!(snapshot.revision(), &revision);
+  let namespace = test_util::namespace("redb-adapter");
+  assert_eq!(
+    snapshot
+      .get(&namespace, &test_util::key(b"bound"))
       .await
       .unwrap(),
-    ReconcileOutcome::Aborted
-  ));
-  assert!(matches!(
-    storage
-      .reconcile(
-        other_receipt.transaction(),
-        other_receipt.operation_digest()
-      )
+    Some(test_util::value(b"original"))
+  );
+  assert_eq!(
+    snapshot
+      .get(&namespace, &test_util::key(b"other"))
       .await
       .unwrap(),
-    ReconcileOutcome::Committed(_)
-  ));
+    Some(test_util::value(b"other"))
+  );
 }
 
-/// A final `write.commit()` failing with an outcome-unknown error (an
-/// I/O failure during the durable write-out, or the sticky `PreviousIo`
-/// aftermath of a prior one) must surface as `CommitOutcome::Unknown`
-/// and freeze the metadata store on reconcile evidence: never as a
-/// definite-abort error that unfreezes the store and
-/// lets a fresh retry proceed while the durable state may already hold
-/// the "failed" write. The injected fault skips the real commit, so
-/// reconcile later proves the transaction aborted.
+/// redb permits any non-poison commit failure to be durable. The fault
+/// skips the real commit; only reopening reveals that nothing landed.
 #[tokio::test]
 async fn redb_adapter_outcome_unknown_commit_failure_freezes_the_store() {
-  let directory = TempDir::new().unwrap();
-  let factory = factory(&directory);
-  let store = MetadataStore::open(&factory, Duration::from_secs(30))
-    .await
-    .unwrap();
-  let namespace = test_util::namespace("redb-commit-unknown");
-
-  async fn put(
-    store: &MetadataStore, namespace: &StoreNamespace, id: u64, key: &'static [u8],
-  ) -> receipt::PreparedTransaction {
+  for (id, fault) in [
+    (
+      9001,
+      redb::StorageError::Io(io::Error::other("injected durable write-out failure")),
+    ),
+    (9002, redb::StorageError::PreviousIo),
+    (
+      9007,
+      redb::StorageError::Corrupted("injected commit corruption".into()),
+    ),
+  ] {
+    let directory = TempDir::new().unwrap();
+    let factory = factory(&directory);
+    let store = MetadataStore::open(&factory).await.unwrap();
     let base = store.snapshot().await.unwrap().revision().clone();
-    receipt::prepare_internal_transaction(
+    let first = prepare_put(&store, id, b"uncertain", b"maybe-landed").await;
+    store::arm_commit_failure(
       test_util::transaction_id(id),
-      base,
-      vec![StoreOperation::Put {
-        namespace: namespace.clone(),
-        key: test_util::key(key),
-        expected: StoreExpectation::Absent,
-        value: test_util::value(b"maybe-landed"),
-      }],
-    )
-    .unwrap()
+      redb::CommitError::Storage(fault),
+    );
+    let error = store.commit(first).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::CommitUnknown);
+    assert_eq!(error.context(), "storage commit");
+    assert!(store.is_blocked().unwrap());
+    store.provider().flush().await.unwrap();
+    assert!(store.write_permit().await.is_err());
+    let another = prepare_put(&store, 9008, b"forbidden", b"never").await;
+    assert_eq!(
+      store.commit(another).await.unwrap_err().kind(),
+      ErrorKind::NotReady
+    );
+    assert!(store.is_blocked().unwrap());
+    drop(store);
+
+    let reopened = MetadataStore::open(&factory).await.unwrap();
+    assert!(!reopened.is_blocked().unwrap());
+    let snapshot = reopened.snapshot().await.unwrap();
+    assert_eq!(snapshot.revision(), &base);
+    assert_eq!(
+      snapshot
+        .get(
+          &test_util::namespace("redb-adapter"),
+          &test_util::key(b"uncertain")
+        )
+        .await
+        .unwrap(),
+      None
+    );
+    let fresh = prepare_put(&reopened, 9009, b"fresh", b"new").await;
+    assert!(matches!(
+      reopened.commit(fresh).await.unwrap(),
+      CommitOutcome::Committed(_)
+    ));
   }
-
-  // An I/O failure during the durable write-out leaves the outcome
-  // indeterminate: the commit surfaces Unknown and the store freezes.
-  let first = put(&store, &namespace, 9001, b"io-failure").await;
-  store::arm_commit_failure(
-    first.id().clone(),
-    redb::CommitError::Storage(redb::StorageError::Io(io::Error::other(
-      "injected durable write-out failure",
-    ))),
-  );
-  assert!(matches!(
-    store.commit(first).await.unwrap(),
-    CommitOutcome::Unknown { .. }
-  ));
-  assert!(
-    store.is_blocked().unwrap(),
-    "an outcome-unknown commit failure must leave the store frozen (reconcile-pending), not Ready"
-  );
-  // Durable evidence settles the in-doubt transaction: nothing landed
-  // (the fault skipped the real commit), the verdict is Aborted, and
-  // only then does the store return to Ready.
-  assert!(matches!(
-    store.reconcile().await.unwrap(),
-    ReconcileOutcome::Aborted
-  ));
-  assert!(!store.is_blocked().unwrap());
-  let snapshot = store.snapshot().await.unwrap();
-  assert!(
-    snapshot
-      .get(&namespace, &test_util::key(b"io-failure"))
-      .await
-      .unwrap()
-      .is_none()
-  );
-  drop(snapshot);
-
-  // The sticky PreviousIo aftermath of a prior I/O failure classifies
-  // the same way.
-  let second = put(&store, &namespace, 9002, b"previous-io").await;
-  store::arm_commit_failure(
-    second.id().clone(),
-    redb::CommitError::Storage(redb::StorageError::PreviousIo),
-  );
-  assert!(matches!(
-    store.commit(second).await.unwrap(),
-    CommitOutcome::Unknown { .. }
-  ));
-  assert!(store.is_blocked().unwrap());
-  assert!(matches!(
-    store.reconcile().await.unwrap(),
-    ReconcileOutcome::Aborted
-  ));
-  assert!(!store.is_blocked().unwrap());
 }
 
-/// A definite-abort commit failure (here a poisoned transaction)
-/// must stay a definite abort (the narrow boundary above): the metadata
-/// store unfreezes and returns to Ready.
 #[tokio::test]
 async fn redb_adapter_definite_abort_commit_failure_returns_to_ready() {
   let directory = TempDir::new().unwrap();
   let factory = factory(&directory);
-  let store = MetadataStore::open(&factory, Duration::from_secs(30))
-    .await
-    .unwrap();
-  let namespace = test_util::namespace("redb-commit-definite");
+  let store = MetadataStore::open(&factory).await.unwrap();
   let base = store.snapshot().await.unwrap().revision().clone();
-  let prepared = receipt::prepare_internal_transaction(
-    test_util::transaction_id(9003),
-    base,
-    vec![StoreOperation::Put {
-      namespace: namespace.clone(),
-      key: test_util::key(b"definitely-aborted"),
-      expected: StoreExpectation::Absent,
-      value: test_util::value(b"never-lands"),
-    }],
-  )
-  .unwrap();
+  let prepared = prepare_put(&store, 9003, b"definitely-aborted", b"never-lands").await;
   store::arm_commit_failure(
-    prepared.id().clone(),
+    test_util::transaction_id(9003),
     redb::CommitError::TransactionPoisoned,
   );
-  let error = store.commit(prepared).await.unwrap_err();
-  assert_ne!(error.kind(), ErrorKind::CommitUnknown);
-  assert!(
-    !store.is_blocked().unwrap(),
-    "a definite-abort commit failure must unfreeze the store"
+  assert_eq!(
+    store.commit(prepared).await.unwrap(),
+    CommitOutcome::Aborted
   );
+  assert!(!store.is_blocked().unwrap());
+  let snapshot = store.snapshot().await.unwrap();
+  assert_eq!(snapshot.revision(), &base);
+  assert_eq!(
+    snapshot
+      .get(
+        &test_util::namespace("redb-adapter"),
+        &test_util::key(b"definitely-aborted")
+      )
+      .await
+      .unwrap(),
+    None
+  );
+  let fresh = prepare_put(&store, 9010, b"fresh", b"new").await;
+  assert!(matches!(
+    store.commit(fresh).await.unwrap(),
+    CommitOutcome::Committed(_)
+  ));
 }

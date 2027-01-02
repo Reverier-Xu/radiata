@@ -2,7 +2,7 @@
 //!
 //! The in-memory storage factory ports the `src/storage/contract.rs`
 //! reference semantics (immutable snapshots, ordered streaming scans,
-//! conditional all-or-nothing commits, receipt reconciliation, exclusive
+//! conditional all-or-nothing commits, exclusive
 //! lifetime locking, and checked revision exhaustion) so integration tests
 //! exercise the runtime through the exact provider contract. The scripted
 //! key provider derives deterministic ML-DSA-65 keys from fixed seeds and
@@ -12,7 +12,7 @@
 pub mod links;
 
 use std::{
-  collections::{BTreeMap, HashMap, VecDeque},
+  collections::{BTreeMap, VecDeque},
   sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -21,12 +21,11 @@ use std::{
 };
 
 use radiata::{
-  BoxFuture, CommitOutcome, CommitReceipt, CreatedKey, CryptoRegistry, Digest, DurabilityLevel,
-  Error, KeyCapabilities, KeyCreateState, KeyDeleteState, KeyHandle, KeyOperationId,
-  ProviderErrorContext, ProviderErrorKind, PublicKey, QualifiedTag, ReconcileOutcome, Result,
-  Signature, SignatureAlgorithmId, StoreCapabilities, StoreEntry, StoreExpectation, StoreKey,
-  StoreNamespace, StoreOperation, StoreRequirements, StoreRevision, StoreTransaction, StoreValue,
-  TransactionId,
+  BoxFuture, CommitOutcome, CreatedKey, CryptoRegistry, DurabilityLevel, Error, KeyCapabilities,
+  KeyCreateState, KeyDeleteState, KeyHandle, KeyOperationId, ProviderErrorContext,
+  ProviderErrorKind, PublicKey, QualifiedTag, Result, Signature, SignatureAlgorithmId,
+  StoreCapabilities, StoreEntry, StoreKey, StoreNamespace, StoreOperation, StoreRequirements,
+  StoreRevision, StoreTransaction, StoreValue,
   extension::{
     Entropy, KeyProvider, SignatureScheme, Storage, StorageFactory, StoreScan, StoreSnapshot,
   },
@@ -42,7 +41,9 @@ use tokio::sync::Notify;
 pub const LOCAL_IDENTITY_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/local-identity";
 pub const KEY_CREATION_INTENT_NAMESPACE: &str =
   "radiata.woooo.tech/metadata/v1/key-creation-intent";
-pub const PENDING_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/pending-transaction";
+pub const IDENTITY_BINDING_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/identity-binding";
+pub const CREDENTIAL_USE_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/credential-use";
+pub const MERGE_GRANT_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/merge-grant";
 pub const CHECKPOINT_NAMESPACE: &str = "radiata.woooo.tech/metadata/v1/cleanup-checkpoint";
 
 /// Issue one stable credential. Only a transiently busy store may
@@ -194,11 +195,24 @@ pub async fn put_resource_with_retry(
   }
 }
 
+/// Local pending commit count and metadata store availability, from one sample.
+pub async fn storage_metrics(node: &radiata::NodeHandle) -> (u64, u64) {
+  let snapshot = node.metrics().await.unwrap();
+  let counter = |tag| {
+    snapshot
+      .counter(&QualifiedTag::parse(tag).unwrap())
+      .unwrap()
+  };
+  (
+    counter(radiata::ObservabilitySnapshot::PENDING_TRANSACTIONS),
+    counter(radiata::ObservabilitySnapshot::METADATA_STORE_AVAILABLE),
+  )
+}
+
 pub fn required_capabilities() -> StoreCapabilities {
   StoreCapabilities::new(DurabilityLevel::OsCrashDurable)
     .conditional_batch(true)
     .ordered_scan(true)
-    .reconciliation(true)
     .exclusive_lifetime_lock(true)
 }
 
@@ -331,7 +345,6 @@ pub struct MemoryState {
   generation: u64,
   open: bool,
   entries: BTreeMap<(StoreNamespace, StoreKey), StoreValue>,
-  receipts: HashMap<TransactionId, CommitReceipt>,
 }
 
 /// A persistent in-memory `StorageFactory` implementing the full public
@@ -356,7 +369,6 @@ impl MemoryStorageFactory {
         generation: 1,
         open: false,
         entries: BTreeMap::new(),
-        receipts: HashMap::new(),
       })),
       commit_calls: Arc::new(AtomicUsize::new(0)),
       open_calls: Arc::new(AtomicUsize::new(0)),
@@ -399,10 +411,6 @@ impl MemoryStorageFactory {
     self.state.lock().unwrap().entries.clone()
   }
 
-  pub fn receipt_count(&self) -> usize {
-    self.state.lock().unwrap().receipts.len()
-  }
-
   /// Injects a raw entry, bypassing the commit path, to set up corruption
   /// and recovery scenarios.
   pub fn inject_entry(&self, namespace: StoreNamespace, key: StoreKey, bytes: Vec<u8>) {
@@ -410,12 +418,6 @@ impl MemoryStorageFactory {
       (namespace, key),
       StoreValue::new(Arc::from(bytes.as_slice())),
     );
-  }
-
-  /// Removes one durable receipt, bypassing the commit path, to set up
-  /// the lost-provider-evidence recovery scenarios.
-  pub fn forget_receipt(&self, transaction: &TransactionId) {
-    self.state.lock().unwrap().receipts.remove(transaction);
   }
 }
 
@@ -520,23 +522,6 @@ impl Storage for MemoryStorage {
     Box::pin(async move { outcome })
   }
 
-  fn reconcile<'a>(
-    &'a self, transaction: &'a TransactionId, digest: &'a Digest,
-  ) -> BoxFuture<'a, Result<ReconcileOutcome>> {
-    if let Some(events) = &self.events {
-      events.push("reconcile");
-    }
-    let state = self.state.lock().unwrap();
-    let outcome = match state.receipts.get(transaction) {
-      Some(receipt) if receipt.operation_digest() == digest => {
-        ReconcileOutcome::Committed(receipt.clone())
-      }
-      Some(_) => ReconcileOutcome::DigestConflict,
-      None => ReconcileOutcome::Aborted,
-    };
-    Box::pin(async move { Ok(outcome) })
-  }
-
   fn flush<'a>(&'a self) -> BoxFuture<'a, Result<()>> {
     if let Some(events) = &self.events {
       events.push("flush");
@@ -607,25 +592,19 @@ fn memory_commit(
   state: &Mutex<MemoryState>, transaction: StoreTransaction,
 ) -> Result<CommitOutcome> {
   let mut state = state.lock().unwrap();
-  if let Some(receipt) = state.receipts.get(transaction.id()) {
-    return if receipt.operation_digest() == transaction.operation_digest() {
-      Ok(CommitOutcome::Committed(receipt.clone()))
-    } else {
-      Ok(CommitOutcome::Conflict)
-    };
-  }
-  if transaction.operation_digest() != &transaction.computed_operation_digest() {
-    return Ok(CommitOutcome::Conflict);
-  }
-  if transaction.base_revision() != &memory_revision(state.generation) {
-    return Ok(CommitOutcome::Conflict);
-  }
-  if !transaction
-    .operations()
-    .iter()
-    .all(|operation| condition_matches(&state, operation))
-  {
-    return Ok(CommitOutcome::Conflict);
+  if let Some(outcome) = radiata::commit_precheck(
+    &transaction,
+    || Ok(memory_revision(state.generation)),
+    |namespace, key| {
+      Ok(
+        state
+          .entries
+          .get(&(namespace.clone(), key.clone()))
+          .map(|value| value.digest().clone()),
+      )
+    },
+  )? {
+    return Ok(outcome);
   }
 
   let next_generation = state.generation.checked_add(1).ok_or_else(|| {
@@ -649,73 +628,12 @@ fn memory_commit(
       StoreOperation::Delete { namespace, key, .. } => {
         entries.remove(&(namespace.clone(), key.clone()));
       }
-      StoreOperation::ForgetReceipt {
-        transaction,
-        expected_operation_digest,
-      } if state
-        .receipts
-        .get(transaction)
-        .is_some_and(|receipt| receipt.operation_digest() == expected_operation_digest) =>
-      {
-        state.receipts.remove(transaction);
-      }
-      _ => {}
+      _ => return Ok(CommitOutcome::Aborted),
     }
   }
   state.generation = next_generation;
   state.entries = entries;
-  let receipt = CommitReceipt::new(
-    transaction.id().clone(),
-    transaction.operation_digest().clone(),
-    memory_revision(state.generation),
-  );
-  state
-    .receipts
-    .insert(transaction.id().clone(), receipt.clone());
-  Ok(CommitOutcome::Committed(receipt))
-}
-
-fn condition_matches(state: &MemoryState, operation: &StoreOperation) -> bool {
-  match operation {
-    StoreOperation::Check {
-      namespace,
-      key,
-      expected,
-    }
-    | StoreOperation::Put {
-      namespace,
-      key,
-      expected,
-      ..
-    } => expectation_matches(
-      state.entries.get(&(namespace.clone(), key.clone())),
-      expected,
-    ),
-    StoreOperation::Delete {
-      namespace,
-      key,
-      expected,
-    } => state
-      .entries
-      .get(&(namespace.clone(), key.clone()))
-      .is_some_and(|value| value.digest() == expected),
-    StoreOperation::ForgetReceipt {
-      transaction,
-      expected_operation_digest,
-    } => state
-      .receipts
-      .get(transaction)
-      .is_some_and(|receipt| receipt.operation_digest() == expected_operation_digest),
-    _ => false,
-  }
-}
-
-fn expectation_matches(value: Option<&StoreValue>, expected: &StoreExpectation) -> bool {
-  match (value, expected) {
-    (None, StoreExpectation::Absent) => true,
-    (Some(value), StoreExpectation::Exact(digest)) => value.digest() == digest,
-    _ => false,
-  }
+  Ok(CommitOutcome::Committed(memory_revision(state.generation)))
 }
 
 /// Commit-fault injection over the in-memory storage for exact crash
@@ -726,53 +644,38 @@ pub enum CommitFault {
   Aborted,
   UnknownApplied,
   UnknownNotApplied,
-  /// Answers unknown after applying, but only to a journaled
-  /// transaction (one carrying its pending-record put); every other
-  /// commit passes through. The permanent-contradiction scenarios need
-  /// the freeze pinned to the journaled commit exactly.
-  JournalUnknownApplied,
-}
-
-/// The pending-transaction journal namespace: a journaled commit is
-/// recognizable by its pending-record put into this namespace.
-fn pending_journal_namespace() -> StoreNamespace {
-  namespace(PENDING_NAMESPACE)
 }
 
 #[derive(Debug)]
 pub struct FaultingFactory {
   memory: Arc<MemoryStorageFactory>,
-  script: Arc<Mutex<VecDeque<CommitFault>>>,
-  reconcile_unknowns: Arc<Mutex<usize>>,
-  last_unknown_applied: Arc<Mutex<Option<TransactionId>>>,
+  script: Arc<[CommitFault]>,
+  attempts: Arc<AtomicUsize>,
+  merge_only: bool,
 }
 
 impl FaultingFactory {
   pub fn new(memory: Arc<MemoryStorageFactory>, script: Vec<CommitFault>) -> Self {
     Self {
       memory,
-      script: Arc::new(Mutex::new(script.into())),
-      reconcile_unknowns: Arc::new(Mutex::new(0)),
-      last_unknown_applied: Arc::new(Mutex::new(None)),
+      script: script.into(),
+      attempts: Arc::new(AtomicUsize::new(0)),
+      merge_only: false,
     }
   }
 
-  pub fn add_reconcile_unknowns(&self, count: usize) {
-    *self.reconcile_unknowns.lock().unwrap() += count;
+  /// Only grant writes consume this script, never setup or background work.
+  pub fn for_merges(memory: Arc<MemoryStorageFactory>, script: Vec<CommitFault>) -> Self {
+    Self {
+      merge_only: true,
+      ..Self::new(memory, script)
+    }
   }
 
-  /// The transaction of the most recent unknown-after-apply fault
-  /// (`UnknownApplied` or `JournalUnknownApplied`): the
-  /// durable-evidence scenarios remove exactly that receipt.
-  pub fn last_unknown_applied(&self) -> Option<TransactionId> {
-    self.last_unknown_applied.lock().unwrap().clone()
-  }
-
-  /// Replaces the commit-fault script; the runtime lane uses this to pin
-  /// an abort to the merge commit regardless of how many earlier
-  /// setup commits (identity, rotation, listen) were consumed.
-  pub fn reset_script(&self, script: Vec<CommitFault>) {
-    *self.script.lock().unwrap() = script.into();
+  /// Counts all matching submissions, including those that never reached
+  /// the underlying store and any retries after the script ran out.
+  pub fn attempts(&self) -> usize {
+    self.attempts.load(Ordering::SeqCst)
   }
 }
 
@@ -785,8 +688,8 @@ impl StorageFactory for FaultingFactory {
       Ok(Box::new(FaultingStorage {
         memory,
         script: Arc::clone(&self.script),
-        reconcile_unknowns: Arc::clone(&self.reconcile_unknowns),
-        last_unknown_applied: Arc::clone(&self.last_unknown_applied),
+        attempts: Arc::clone(&self.attempts),
+        merge_only: self.merge_only,
       }) as Box<dyn Storage>)
     })
   }
@@ -795,9 +698,9 @@ impl StorageFactory for FaultingFactory {
 #[derive(Debug)]
 struct FaultingStorage {
   memory: Box<dyn Storage>,
-  script: Arc<Mutex<VecDeque<CommitFault>>>,
-  reconcile_unknowns: Arc<Mutex<usize>>,
-  last_unknown_applied: Arc<Mutex<Option<TransactionId>>>,
+  script: Arc<[CommitFault]>,
+  attempts: Arc<AtomicUsize>,
+  merge_only: bool,
 }
 
 impl Storage for FaultingStorage {
@@ -810,61 +713,33 @@ impl Storage for FaultingStorage {
   }
 
   fn commit<'a>(&'a self, transaction: StoreTransaction) -> BoxFuture<'a, Result<CommitOutcome>> {
-    let mut fault = self
+    if self.merge_only && !transaction.operations().iter().any(|operation| {
+      matches!(operation, StoreOperation::Put { namespace, .. } if namespace.as_str() == MERGE_GRANT_NAMESPACE)
+    }) {
+      return self.memory.commit(transaction);
+    }
+    let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+    let fault = self
       .script
-      .lock()
-      .unwrap()
-      .pop_front()
+      .get(attempt)
+      .copied()
       .unwrap_or(CommitFault::Pass);
     Box::pin(async move {
-      let id = transaction.id().clone();
-      let digest = transaction.operation_digest().clone();
-      if fault == CommitFault::JournalUnknownApplied
-        && !transaction.operations().iter().any(|operation| {
-          matches!(operation, StoreOperation::Put { namespace, .. } if *namespace == pending_journal_namespace())
-        })
-      {
-        fault = CommitFault::Pass;
-      }
       match fault {
-        CommitFault::Pass => self.memory.commit(transaction).await,
-        CommitFault::Aborted => Ok(CommitOutcome::Aborted),
-        CommitFault::UnknownNotApplied => Ok(CommitOutcome::Unknown {
-          transaction: id,
-          operation_digest: digest,
-        }),
-        CommitFault::UnknownApplied | CommitFault::JournalUnknownApplied => {
+        CommitFault::Pass => return self.memory.commit(transaction).await,
+        CommitFault::Aborted => return Ok(CommitOutcome::Aborted),
+        CommitFault::UnknownNotApplied => {}
+        CommitFault::UnknownApplied => {
           assert!(matches!(
             self.memory.commit(transaction).await?,
             CommitOutcome::Committed(_)
           ));
-          *self.last_unknown_applied.lock().unwrap() = Some(id.clone());
-          Ok(CommitOutcome::Unknown {
-            transaction: id,
-            operation_digest: digest,
-          })
         }
       }
-    })
-  }
-
-  fn reconcile<'a>(
-    &'a self, transaction: &'a TransactionId, digest: &'a Digest,
-  ) -> BoxFuture<'a, Result<ReconcileOutcome>> {
-    let unknown = {
-      let mut left = self.reconcile_unknowns.lock().unwrap();
-      if *left > 0 {
-        *left -= 1;
-        true
-      } else {
-        false
-      }
-    };
-    Box::pin(async move {
-      if unknown {
-        return Ok(ReconcileOutcome::Unknown);
-      }
-      self.memory.reconcile(transaction, digest).await
+      Err(Error::provider(
+        ProviderErrorKind::CommitUnknown,
+        ProviderErrorContext::StorageCommit,
+      ))
     })
   }
 
@@ -893,6 +768,11 @@ impl DelayingFactory {
       commit_delay: Arc::new(std::sync::Mutex::new(Duration::ZERO)),
       write_gate: Arc::new(tokio::sync::Mutex::new(())),
     }
+  }
+
+  /// Hold a submitted write in flight while sampling public metrics.
+  pub async fn hold_writes(&self) -> tokio::sync::MutexGuard<'_, ()> {
+    self.write_gate.lock().await
   }
 
   /// Sets the delay every subsequent commit pays. Commits already in
@@ -943,12 +823,6 @@ impl Storage for DelayingStorage {
       tokio::time::sleep(delay).await;
       self.memory.commit(transaction).await
     })
-  }
-
-  fn reconcile<'a>(
-    &'a self, transaction: &'a TransactionId, digest: &'a Digest,
-  ) -> BoxFuture<'a, Result<ReconcileOutcome>> {
-    self.memory.reconcile(transaction, digest)
   }
 
   fn flush<'a>(&'a self) -> BoxFuture<'a, Result<()>> {

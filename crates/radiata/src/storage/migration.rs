@@ -170,9 +170,7 @@ mod tests {
   async fn open_gate_accepts_fresh_and_reopened_stores_without_writes(case: &BackendCase) {
     let backend = case.label;
     let (_dir, factory) = (case.factory)();
-    crate::storage::MetadataStore::open(&factory, std::time::Duration::from_secs(30))
-      .await
-      .unwrap();
+    crate::storage::MetadataStore::open(&factory).await.unwrap();
     // The first open released the store lock; the gate wrote nothing.
     let raw = factory
       .open(crate::StoreRequirements::metadata())
@@ -185,9 +183,7 @@ mod tests {
       "{backend}: the open gate must not write a schema record"
     );
     drop(raw);
-    crate::storage::MetadataStore::open(&factory, std::time::Duration::from_secs(30))
-      .await
-      .unwrap();
+    crate::storage::MetadataStore::open(&factory).await.unwrap();
   }
 
   #[cfg(feature = "redb")]
@@ -274,7 +270,7 @@ mod tests {
       crate::CommitOutcome::Committed(_)
     ));
     drop(raw);
-    let error = crate::storage::MetadataStore::open(&factory, std::time::Duration::from_secs(30))
+    let error = crate::storage::MetadataStore::open(&factory)
       .await
       .unwrap_err();
     assert_eq!(
@@ -289,65 +285,6 @@ mod tests {
   async fn metadata_open_rejects_a_schema_version_outside_the_chain_per_backend() {
     for case in BACKEND_CASES {
       open_rejects_a_schema_version_outside_the_chain(case).await;
-    }
-  }
-
-  /// The pending recovery path opens through the same gate: a store whose
-  /// schema record names a version this build does not know fails closed
-  /// there too, before any pending record is discovered.
-  #[cfg(feature = "redb")]
-  async fn pending_recovery_rejects_a_schema_version_outside_the_chain(case: &BackendCase) {
-    let backend = case.label;
-    let (_dir, factory) = (case.factory)();
-    // Commit a foreign schema record through the raw storage before the
-    // metadata store ever opens.
-    let raw = factory
-      .open(crate::StoreRequirements::metadata())
-      .await
-      .unwrap();
-    let snapshot = raw.snapshot().await.unwrap();
-    let foreign = encode_schema_record(
-      BASE_RECORD_KIND,
-      "radiata.woooo.tech/schemas/v9/metadata-foreign",
-    );
-    let transaction = StoreTransaction::new(
-      util::transaction_id(911),
-      snapshot.revision().clone(),
-      vec![StoreOperation::Put {
-        namespace: schema_namespace().unwrap(),
-        key: schema_key(),
-        expected: StoreExpectation::Absent,
-        value: foreign,
-      }],
-    )
-    .unwrap();
-    assert!(
-      matches!(
-        raw.commit(transaction).await.unwrap(),
-        crate::CommitOutcome::Committed(_)
-      ),
-      "{backend}: the foreign schema record must commit"
-    );
-    drop(raw);
-    let error = crate::storage::MetadataStore::open_pending_recovered(
-      &factory,
-      std::time::Duration::from_secs(30),
-      "local-identity",
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(
-      error.kind(),
-      crate::ErrorKind::UnsupportedSchema,
-      "{backend}: pending recovery must reject a schema version outside the chain"
-    );
-  }
-
-  #[cfg(feature = "redb")]
-  #[tokio::test]
-  async fn pending_recovery_rejects_a_schema_version_outside_the_chain_per_backend() {
-    for case in BACKEND_CASES {
-      pending_recovery_rejects_a_schema_version_outside_the_chain(case).await;
     }
   }
 

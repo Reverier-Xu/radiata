@@ -86,7 +86,7 @@ pub(crate) async fn select_page(
 
 #[cfg(test)]
 mod tests {
-  use std::{collections::BTreeSet, sync::Arc, time::Duration};
+  use std::{collections::BTreeSet, sync::Arc};
 
   use super::{super::store, select_page};
   use crate::{
@@ -146,19 +146,13 @@ mod tests {
       Arc::new(crate::storage::contract::ReferenceFactory::new(
         crate::storage::contract::required_capabilities(),
       ));
-    MetadataStore::open(&factory, Duration::from_secs(10))
-      .await
-      .unwrap()
+    MetadataStore::open(&factory).await.unwrap()
   }
 
   async fn install(store: &MetadataStore, record: &super::ResourceRecord) {
-    match store::commit_expected_record(store, &SystemEntropy, record, None)
+    store::commit_expected_record(store, &SystemEntropy, record, None)
       .await
-      .unwrap()
-    {
-      store::ResourceCommitOutcome::Installed | store::ResourceCommitOutcome::Superseded => {}
-      other => panic!("seed record must commit deterministically, got {other:?}"),
-    }
+      .unwrap();
   }
 
   /// Every selected name across the full cursor walk.

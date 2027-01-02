@@ -1,10 +1,9 @@
 use std::{any::TypeId, sync::Arc};
 
 use crate::{
-  ConnectionDegreeView, DeclareInterruptedTransactionUncommitted, Endpoint, Error, Event,
-  EventOptions, EventSubscription, EventTag, LeaveOutcome, LocalNodeView, MemberView,
-  MergeCredential, MergeView, NodeId, NodeMetadataPatch, NodeStatus, ObservabilitySnapshot,
-  OutboundStream, ProtocolTag, ReceiptRetentionReport, RecoveryView,
+  ConnectionDegreeView, Endpoint, Error, Event, EventOptions, EventSubscription, EventTag,
+  LeaveOutcome, LocalNodeView, MemberView, MergeCredential, MergeView, NodeId, NodeMetadataPatch,
+  NodeStatus, ObservabilitySnapshot, OutboundStream, ProtocolTag, RecoveryView,
   ReplaceIdentityAndDeleteOldCoreMetadata, ResourceChanged, Result, ShutdownOutcome,
   ShutdownReason, StreamMetadata, StreamPolicy, StreamTarget, TaggedEvent, Task, TraceId,
   api::{BoxFuture, Entropy},
@@ -391,46 +390,6 @@ impl NodeHandle {
     runtime::issue_cleanup_checkpoint(self.runtime.admit()?).await
   }
 
-  /// Resolves a metadata store frozen on a pending journal whose
-  /// durable provider evidence permanently contradicts the journal: the
-  /// journaled record is present, but the provider proves no committed
-  /// receipt for the journaled transaction, so every restart-based
-  /// reconciliation re-derives the same contradiction and the store
-  /// refuses all admission-sensitive operations.
-  ///
-  /// Restart first. When exactly one pending merge has an absent or
-  /// indeterminate receipt, the node can reopen frozen so the operator
-  /// can use this command. Multiple unresolved merges, corrupt records
-  /// or conflicting digests require storage repair before startup.
-  /// Authoritative reconciliation takes precedence; this command is the
-  /// operator-confirmed last resort for the permanent-contradiction
-  /// case. The acknowledgement asserts the interrupted journaled
-  /// transaction did not durably commit; the node re-checks the durable
-  /// evidence (a provider verdict that the transaction committed or
-  /// digest-conflicted refuses the declaration and keeps the store
-  /// frozen), then deletes the pending journal record for the frozen
-  /// purpose in one atomic transaction and unfreezes the store. The
-  /// resolution is durable: a restart after it reopens ready with no
-  /// pending journal. There is deliberately no opposite declaration:
-  /// without provider evidence there is nothing to anchor a
-  /// "committed" override on.
-  ///
-  /// On a store that is not frozen on a resolvable pending journal (a
-  /// ready store, an in-flight commit, or a freeze matching no durable
-  /// journal record), the command fails typed without changing anything.
-  /// Returns the admitted [`Task`], whose `wait` resolves once the store
-  /// is unfrozen. The task is deliberately non-cancellable on shutdown:
-  /// the resolution is one atomic store transaction.
-  ///
-  /// Admission-time failures are the pure shape checks (a stopped node,
-  /// a missing acknowledgement marker); the store's evidence verdict on
-  /// the declaration is effect-time and surfaces on the task's `wait`.
-  pub async fn resolve_frozen_journal(
-    &self, acknowledgement: DeclareInterruptedTransactionUncommitted,
-  ) -> Result<Task<()>> {
-    runtime::resolve_frozen_journal(self.runtime.admit()?, acknowledgement).await
-  }
-
   // -- maintenance and diagnostics -------------------------------------
 
   /// Forces one bounded immediate recovery cycle and returns the
@@ -478,35 +437,14 @@ impl NodeHandle {
   }
 
   /// The bounded observability snapshot: one snapshot of counters and
-  /// flags, never an enumeration.
+  /// flags, never an enumeration. The pending-transactions counter is
+  /// 1 while a local metadata commit is in flight or its outcome remains
+  /// unknown, and 0 otherwise. It does not count persisted records.
   pub async fn metrics(&self) -> Result<ObservabilitySnapshot> {
     self
       .runtime
       .send_command(|reply| Control::Observability { reply })
       .await
-  }
-
-  /// Runs a bounded pass over the node's receipt anchors and retention
-  /// candidates. Only expired, unreferenced receipts may be forgotten.
-  /// Each cleanup commits independently. If a commit is indeterminate,
-  /// `wait()` returns [`crate::ErrorKind::CommitUnknown`] rather than a
-  /// partial success report; earlier commits are not rolled back. Issue
-  /// it again while [`crate::ReceiptRetentionReport::remaining`] reports
-  /// true. The retention worker runs the same pass on the recovery
-  /// schedule; this forces one pass on demand.
-  ///
-  /// Normal completion forgets the referenced receipt in the transaction
-  /// that removes its last owner. Interrupted cleanup can instead leave a
-  /// candidate for this pass to anchor. The retention delay starts at that
-  /// anchor, not at the original commit. Ordinary unreferenced writes, such
-  /// as resource updates, create neither marker and keep their receipts
-  /// across passes. Forgetting a receipt never frees its transaction ID.
-  ///
-  /// Admission-time failures are the pure shape checks only (a stopped
-  /// node); the frozen-store refusal is effect-time and surfaces on the
-  /// task's `wait`.
-  pub async fn apply_receipt_retention(&self) -> Result<Task<ReceiptRetentionReport>> {
-    runtime::apply_receipt_retention(self.runtime.admit()?).await
   }
 
   /// Runs one full sync round now, just like a scheduled tick. The round

@@ -22,7 +22,7 @@ use crate::{
   reconcile::wire as reconcile_wire,
   resource::ResourceRecord,
   routing::SELECTOR_INPUT_MAX_BYTES,
-  storage::{RowEnvelope, migration::decode_schema_record, pending::PendingTransaction},
+  storage::{RowEnvelope, migration::decode_schema_record},
 };
 
 /// One packet frame decoded by the wire target.
@@ -72,7 +72,7 @@ pub fn wire_decode(input: &[u8]) -> Vec<WireFrame> {
 
 /// The persisted target (`persisted_decode`): every frozen
 /// metadata record decoder across the identity, node, resource,
-/// transaction, and migration families. Each decoder is the exact
+/// and migration families. Each decoder is the exact
 /// fail-closed production path; any outcome other than a clean
 /// `Ok`/typed-`Err` is a fuzz finding.
 pub fn persisted_decode(input: &[u8]) {
@@ -85,7 +85,6 @@ pub fn persisted_decode(input: &[u8]) {
   let _ = MergeGrant::decode(input);
   let _ = decode_descriptor(input);
   let _ = ResourceRecord::decode(input);
-  let _ = PendingTransaction::decode(input);
   // The row envelope wraps every migrated metadata family's persisted
   // row; its decoder is on the same frozen fail-closed contract.
   let _ = RowEnvelope::decode(input);

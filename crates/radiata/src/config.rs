@@ -119,7 +119,6 @@ pub struct NodeConfig {
   // presence selects the built-in preference-order policy at resolution
   // time; unmatched candidate schemes fall back to published order.
   endpoint_preference: Option<Vec<TransportName>>,
-  receipt_retention: Duration,
   // The resource removal-evidence policy: how long a removal
   // record stays convergence-eligible after its own timestamp, and the
   // stored-removal population cap the sweep enforces oldest-first. Both
@@ -408,16 +407,6 @@ impl NodeConfig {
     Ok(self)
   }
 
-  /// Sets the nonzero delay from a receipt's cleanup anchor to eligibility
-  /// for collection (default: 30 days). This is not a TTL on all commits:
-  /// ordinary writes without an anchor or retention candidate are not swept.
-  /// See [`NodeHandle::apply_receipt_retention`](crate::NodeHandle::apply_receipt_retention).
-  pub fn with_receipt_retention(mut self, value: Duration) -> Result<Self> {
-    value.zero_checked("receipt retention")?;
-    self.receipt_retention = value;
-    Ok(self)
-  }
-
   /// Sets the resource removal-evidence policy: `retention` is how long
   /// a removal record survives after its own timestamp before the
   /// periodic sweep may drop it, and `cap` bounds the stored removal
@@ -507,10 +496,6 @@ impl NodeConfig {
   /// the forwarding plane's deadline tasks; nonzero by construction).
   pub(crate) const fn relay_hop_deadline(&self) -> Duration {
     self.relay_hop_deadline
-  }
-
-  pub(crate) const fn receipt_retention(&self) -> Duration {
-    self.receipt_retention
   }
 
   /// The caller-selected removal-evidence retention window (consumed by
@@ -731,7 +716,6 @@ impl Default for NodeConfig {
       route_policy: None,
       endpoint_policy: None,
       endpoint_preference: None,
-      receipt_retention: Duration::from_secs(30 * 24 * 60 * 60),
       // The shipped removal-evidence policy: one month of retention and
       // a quarter-million removal rows per node, the same defaults the
       // sweep carried before they became configurable.
@@ -1012,8 +996,6 @@ mod tests {
       .unwrap()
       .with_session_stream_drain_patience(Duration::from_millis(750))
       .unwrap()
-      .with_receipt_retention(Duration::from_secs(7))
-      .unwrap()
       .with_resource_removal_retention(Duration::from_secs(3_600), 1_024)
       .unwrap()
       .with_task_reconcile_slots(4, 8)
@@ -1030,7 +1012,6 @@ mod tests {
       configured.stream_drain_patience(),
       Duration::from_millis(750)
     );
-    assert_eq!(configured.receipt_retention(), Duration::from_secs(7));
     assert_eq!(
       configured.resource_removal_retention(),
       Duration::from_secs(3_600)
@@ -1052,9 +1033,6 @@ mod tests {
         .unwrap_err(),
       NodeConfig::new()
         .with_session_stream_drain_patience(Duration::ZERO)
-        .unwrap_err(),
-      NodeConfig::new()
-        .with_receipt_retention(Duration::ZERO)
         .unwrap_err(),
       NodeConfig::new()
         .with_resource_removal_retention(Duration::ZERO, 1)

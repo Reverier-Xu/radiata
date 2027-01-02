@@ -15,9 +15,9 @@ use std::{
 
 use super::task_effects::OperationDeps;
 use crate::{
-  Error, ProviderErrorContext, ProviderErrorKind, ResourceChanged, ResourceMutationView,
-  ResourceOrigin, ResourceVersion, ResourceView, Result, resource::store::ResourceCommitOutcome,
-  task::notify_resource_observers, time::now_millis,
+  Error, ResourceChanged, ResourceMutationView, ResourceOrigin, ResourceVersion, ResourceView,
+  Result, resource::store::ResourceCommitOutcome, task::notify_resource_observers,
+  time::now_millis,
 };
 
 /// The commit-race retry budget for the resource write paths.
@@ -92,10 +92,6 @@ pub(super) fn resource_mutation_outcome(
       Ok(ResourceMutationView::new(candidate, false))
     }
     ResourceCommitOutcome::Superseded => Err(Error::conflict("resource version")),
-    ResourceCommitOutcome::Indeterminate => Err(Error::provider(
-      ProviderErrorKind::CommitUnknown,
-      ProviderErrorContext::StorageCommit,
-    )),
   }
 }
 

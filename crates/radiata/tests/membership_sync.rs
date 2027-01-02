@@ -610,9 +610,7 @@ async fn connect_cq4(nodes: &[Node]) {
   }
 }
 
-/// Issues one merge credential with bounded retries: merge-sensitive
-/// operations refuse while a concurrent metadata commit holds the store
-/// frozen for microseconds, so a rotation is retried.
+/// Issues one merge credential with bounded retries for transient NotReady.
 async fn rotate_with_retry(issuer: &Node) -> radiata::IssuedMergeCredential {
   let deadline = std::time::Instant::now() + Duration::from_secs(30);
   loop {
@@ -624,7 +622,9 @@ async fn rotate_with_retry(issuer: &Node) -> radiata::IssuedMergeCredential {
     };
     match rotated {
       Ok(issued) => return issued,
-      Err(_) if std::time::Instant::now() < deadline => {
+      Err(error)
+        if error.kind() == radiata::ErrorKind::NotReady && std::time::Instant::now() < deadline =>
+      {
         tokio::time::sleep(Duration::from_millis(50)).await;
       }
       Err(error) => panic!("merge credential rotation failed persistently: {error:?}"),
@@ -647,9 +647,8 @@ fn retry_backoff(attempts: u32) -> Duration {
 
 /// One merge with bounded retries: the transport drops handshakes under
 /// sixteen-node load, so a merge is retried before failing the harness.
-/// A credential is not `Clone` (secret hygiene), and a failed merge
-/// consumes no credential, so each attempt reuses the same secret;
-/// the member identity is unchanged.
+/// Reuse the same secret after a dropped handshake, but never retry
+/// a commit whose outcome is unknown.
 async fn merge_with_retry(node: &Node, endpoint: Endpoint, secret: &str) {
   let deadline = std::time::Instant::now() + Duration::from_secs(300);
   let mut attempts: u32 = 0;
@@ -662,9 +661,11 @@ async fn merge_with_retry(node: &Node, endpoint: Endpoint, secret: &str) {
     };
     match merged {
       Ok(_) => return,
-      Err(error) if std::time::Instant::now() < deadline => {
+      Err(error)
+        if error.kind() != radiata::ErrorKind::CommitUnknown
+          && std::time::Instant::now() < deadline =>
+      {
         tokio::time::sleep(retry_backoff(attempts)).await;
-        let _ = error;
       }
       Err(error) => panic!("merge failed persistently (attempt {attempts}): {error:?}"),
     }

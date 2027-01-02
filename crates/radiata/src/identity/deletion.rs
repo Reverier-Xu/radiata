@@ -1,35 +1,26 @@
-//! Key deletion intents over journaled metadata storage.
+//! Key deletion intents over atomic metadata storage.
 //!
 //! Deletion first installs a target-bound `KeyDeletionIntent` after a fresh
 //! snapshot proves no committed generation references the handle. The intent
 //! makes every later transaction that would add a reference conflict (the
 //! identity finalization path refuses handles with an intent or tombstone).
 //! The provider then deletes under the intent's durable operation ID and the
-//! outcome reconciles idempotently. A proven-absent intent is replaced by a
-//! `KeyDeleted` tombstone in one journaled transaction. A handle is never
-//! reused and a referenced handle is never deleted.
+//! outcome reconciles idempotently. Once the key is provably absent, one
+//! atomic transaction replaces the intent with a `KeyDeleted` tombstone. A
+//! handle is never reused and a referenced handle is never deleted.
 
 use std::sync::Arc;
 
 use super::{
-  lifecycle::{
-    CommitWithReconcile, cleanup_pending_exact, commit_with_reconcile, discover_local_identity,
-    discovery_corrupt,
-  },
-  records::{
-    JournalPurpose, KeyDeleted, KeyDeletionIntent, key_deleted_key, key_deletion_intent_key,
-    legacy_deletion_purpose,
-  },
+  lifecycle::{discover_local_identity, discovery_corrupt},
+  records::{KeyDeleted, KeyDeletionIntent, key_deleted_key, key_deletion_intent_key},
 };
 use crate::{
-  Error, ErrorKind, KeyDeleteState, KeyHandle, KeyOperationId, LabelSet, ProviderErrorContext,
+  Error, KeyDeleteState, KeyHandle, KeyOperationId, LabelSet, ProviderErrorContext,
   ProviderErrorKind, Result, StoreExpectation, StoreOperation, StoreValue, TransactionId,
   api::Entropy,
-  provider::KeyProvider,
-  storage::{
-    MetadataStore, RowEnvelope, WriterPermit,
-    receipt::{ReceiptReferenceChange, ReceiptReferenceToken},
-  },
+  provider::{KeyProvider, commit_verdict},
+  storage::{MetadataStore, RowEnvelope, WriterPermit},
 };
 
 /// Deletes one unreferenced provider handle with exact crash recovery.
@@ -41,139 +32,83 @@ use crate::{
 ///
 /// The call is idempotent: replaying after success performs no provider or
 /// storage mutation. A handle referenced by the local identity conflicts
-/// without any mutation. Provider `Unknown` outcomes quarantine the intent
-/// until `reconcile_delete` proves `Absent`.
+/// without any mutation. A key provider `Unknown` leaves the intent for
+/// `reconcile_delete`. An uncertain storage commit requires reopening the
+/// store.
 ///
 /// Runs inside the caller's writer section (the leave pipeline holds it
 /// across its whole phase sequence) and receives the permit; the
 /// section's inner steps share it.
 pub(crate) async fn delete_unreferenced_key(
-  permit: &WriterPermit<'_>, store: &MetadataStore, keys: &Arc<dyn KeyProvider>,
+  _permit: &WriterPermit<'_>, store: &MetadataStore, keys: &Arc<dyn KeyProvider>,
   entropy: &dyn Entropy, operation: &KeyOperationId, handle: &KeyHandle,
 ) -> Result<()> {
-  let purpose = deletion_purpose(handle);
-  // A committed tombstone has already removed the intent. Recover the
-  // original journal key before accepting the tombstone on either format.
-  let legacy = legacy_deletion_purpose(handle);
-  for journal in std::iter::once(purpose.as_str()).chain(legacy.as_deref()) {
-    if store.resolve_pending_journal(journal).await? {
-      cleanup_pending_exact(
-        permit,
-        store,
-        entropy,
-        journal,
-        "key deletion pending cleanup",
+  let intent = KeyDeletionIntent::new(operation.clone(), handle.clone());
+  let snapshot = store.snapshot().await?;
+  let (deleted_namespace, deleted_key) = key_deleted_key(handle)?;
+  let (intent_namespace, intent_key) = key_deletion_intent_key(handle)?;
+  let existing = snapshot.get(&intent_namespace, &intent_key).await?;
+  if let Some(value) = snapshot.get(&deleted_namespace, &deleted_key).await? {
+    if existing.is_some() {
+      return Err(discovery_corrupt());
+    }
+    return verify_tombstone(&value, &KeyDeleted::new(operation.clone(), handle.clone()));
+  }
+  let local_identity = discover_local_identity(snapshot.as_ref()).await?;
+  if let Some((_, identity)) = &local_identity
+    && identity.handle() == handle
+  {
+    return Err(Error::conflict("referenced key handle"));
+  }
+  let (stored_intent, resumed) = match existing {
+    Some(stored) => {
+      drop(snapshot);
+      let decoded = KeyDeletionIntent::decode(
+        &RowEnvelope::open(stored.as_bytes()).map_err(|_| discovery_corrupt())?,
       )
-      .await?;
-    }
-  }
-  store.reconcile_if_frozen().await?;
-
-  let mut attempts = 0_u8;
-  loop {
-    attempts += 1;
-    let snapshot = store.snapshot().await?;
-    let (deleted_namespace, deleted_key) = key_deleted_key(handle)?;
-    if snapshot
-      .get(&deleted_namespace, &deleted_key)
-      .await?
-      .is_some()
-    {
-      return Ok(());
-    }
-    let local_identity = discover_local_identity(snapshot.as_ref()).await?;
-    if let Some((_, identity)) = &local_identity
-      && identity.handle() == handle
-    {
-      return Err(Error::conflict("referenced key handle"));
-    }
-    let (intent_namespace, intent_key) = key_deletion_intent_key(handle)?;
-    let existing = snapshot.get(&intent_namespace, &intent_key).await?;
-    let (stored_intent, intent, resumed) = match existing {
-      Some(stored) => {
-        let intent = KeyDeletionIntent::decode(&RowEnvelope::open(stored.as_bytes())?)
-          .map_err(|_| discovery_corrupt())?;
-        if intent.handle() != handle
-          || (intent.purpose() != purpose && Some(intent.purpose()) != legacy.as_deref())
-        {
-          return Err(discovery_corrupt());
-        }
-        (stored, intent, true)
+      .map_err(|_| discovery_corrupt())?;
+      if decoded != intent {
+        return Err(discovery_corrupt());
       }
-      None => {
-        let intent = KeyDeletionIntent::new(
-          operation.clone(),
-          handle.clone(),
-          purpose.clone(),
-          TransactionId::generate(entropy)?,
-          snapshot.revision().clone(),
-        )?;
-        let token = ReceiptReferenceToken::for_record(&intent_namespace, &intent_key);
-        let value = RowEnvelope::seal(
-          &intent_namespace,
-          &intent_key,
-          snapshot.revision(),
-          &LabelSet::new(),
-          Arc::from(intent.encode()?),
-        )?;
-        // Transactional guard: pin the exact local-identity record this
-        // snapshot proved unreferenced, so a concurrent finalization that
-        // changes it aborts the intent install. The shared construction
-        // keeps the receipt identity exactly recoverable (see
-        // `KeyDeletionIntent::recovery_identity`).
-        let caller_operations = intent.install_caller_operations(
-          local_identity
-            .as_ref()
-            .map(|(stored_identity, _)| stored_identity),
-          &value,
-        )?;
-        let prepared = store
-          .prepare_transaction_with_receipt_changes(
-            snapshot.as_ref(),
-            intent.transaction().clone(),
-            caller_operations,
-            vec![ReceiptReferenceChange::AddSelf(vec![token])],
-          )
-          .await?;
-        drop(snapshot);
-        match commit_with_reconcile(permit, store, prepared).await? {
-          CommitWithReconcile::Committed => {}
-          CommitWithReconcile::Aborted => {
-            if attempts >= 2 {
-              return Err(Error::conflict("key deletion intent"));
-            }
-            continue;
-          }
-        }
-        (value, intent, false)
-      }
-    };
-    match delete_provider_step(
-      permit,
-      store,
-      keys,
-      entropy,
-      &stored_intent,
-      &intent,
-      resumed,
-    )
-    .await
-    {
-      Ok(()) => return Ok(()),
-      Err(error) if error.kind() == ErrorKind::Conflict && attempts < 2 => continue,
-      Err(error) => return Err(error),
+      (stored, true)
     }
-  }
+    None => {
+      let value = RowEnvelope::seal(
+        &intent_namespace,
+        &intent_key,
+        snapshot.revision(),
+        &LabelSet::new(),
+        Arc::from(intent.encode()?),
+      )?;
+      // Transactional guard: pin the exact local-identity record this
+      // snapshot proved unreferenced, so a concurrent finalization that
+      // changes it aborts the intent install.
+      let caller_operations = intent.install_caller_operations(
+        local_identity
+          .as_ref()
+          .map(|(stored_identity, _)| stored_identity),
+        &value,
+      )?;
+      let prepared = store.prepare_core_verb_transaction(
+        TransactionId::generate(entropy)?,
+        snapshot.revision().clone(),
+        caller_operations,
+      )?;
+      drop(snapshot);
+      commit_verdict(store.commit(prepared).await?, "key deletion intent")?;
+      (value, false)
+    }
+  };
+  delete_provider_step(store, keys, entropy, &stored_intent, &intent, resumed).await
 }
 
 /// Drives the provider delete/reconcile step and the tombstone finalization
 /// for an installed deletion intent, still inside the caller's writer
 /// section.
 async fn delete_provider_step(
-  permit: &WriterPermit<'_>, store: &MetadataStore, keys: &Arc<dyn KeyProvider>,
-  entropy: &dyn Entropy, stored_intent: &StoreValue, intent: &KeyDeletionIntent, resumed: bool,
+  store: &MetadataStore, keys: &Arc<dyn KeyProvider>, entropy: &dyn Entropy,
+  stored_intent: &StoreValue, intent: &KeyDeletionIntent, resumed: bool,
 ) -> Result<()> {
-  let purpose = deletion_purpose(intent.handle());
   let outcome = if resumed {
     keys
       .reconcile_delete(intent.operation(), intent.handle())
@@ -217,101 +152,45 @@ async fn delete_provider_step(
     return Err(discovery_corrupt());
   }
   let tombstone = KeyDeleted::new(intent.operation().clone(), intent.handle().clone());
-  let (deleted_namespace, deleted_key) = key_deleted_key(intent.handle())?;
-  let intent_token = ReceiptReferenceToken::for_record(&intent_namespace, &intent_key);
-  let tombstone_token = ReceiptReferenceToken::for_record(&deleted_namespace, &deleted_key);
-  // The recovery re-supplies the install's local-identity guard source:
-  // the digest matches exactly while the identity record is the one the
-  // install pinned, and a swapped identity refuses the forget with a
-  // conflict, keeping the intent receipt's retention correctly
-  // conditioned.
-  let local_identity = discover_local_identity(snapshot.as_ref()).await?;
-  let target = intent.recovery_identity(
-    local_identity
-      .as_ref()
-      .map(|(stored_identity, _)| stored_identity),
-    stored_intent,
+  let (deleted_namespace, deleted_key) = key_deleted_key(tombstone.handle())?;
+  let prepared = store.prepare_core_verb_transaction(
+    TransactionId::generate(entropy)?,
+    snapshot.revision().clone(),
+    vec![
+      StoreOperation::Delete {
+        namespace: intent_namespace,
+        key: intent_key,
+        expected: current.digest().clone(),
+      },
+      StoreOperation::Put {
+        namespace: deleted_namespace.clone(),
+        key: deleted_key.clone(),
+        expected: StoreExpectation::Absent,
+        value: RowEnvelope::seal(
+          &deleted_namespace,
+          &deleted_key,
+          snapshot.revision(),
+          &LabelSet::new(),
+          Arc::from(tombstone.encode()?),
+        )?,
+      },
+    ],
   )?;
-  let prepared = store
-    .prepare_journaled_transaction(
-      snapshot.as_ref(),
-      TransactionId::generate(entropy)?,
-      &purpose,
-      vec![
-        StoreOperation::Delete {
-          namespace: intent_namespace,
-          key: intent_key,
-          expected: current.digest().clone(),
-        },
-        StoreOperation::Put {
-          namespace: deleted_namespace.clone(),
-          key: deleted_key.clone(),
-          expected: StoreExpectation::Absent,
-          value: RowEnvelope::seal(
-            &deleted_namespace,
-            &deleted_key,
-            snapshot.revision(),
-            &LabelSet::new(),
-            Arc::from(tombstone.encode()?),
-          )?,
-        },
-      ],
-      vec![
-        ReceiptReferenceChange::Remove {
-          target,
-          tokens: vec![intent_token],
-        },
-        ReceiptReferenceChange::AddSelf(vec![tombstone_token]),
-      ],
-    )
-    .await?;
   drop(snapshot);
-  match commit_with_reconcile(permit, store, prepared).await? {
-    CommitWithReconcile::Committed => {}
-    CommitWithReconcile::Aborted => return accept_exact_tombstone(store, &tombstone).await,
+  commit_verdict(store.commit(prepared).await?, "key deletion tombstone")
+}
+
+fn verify_tombstone(value: &StoreValue, tombstone: &KeyDeleted) -> Result<()> {
+  let stored =
+    KeyDeleted::decode(&RowEnvelope::open(value.as_bytes()).map_err(|_| discovery_corrupt())?)
+      .map_err(|_| discovery_corrupt())?;
+  if &stored != tombstone {
+    return Err(discovery_corrupt());
   }
-  cleanup_pending_exact(
-    permit,
-    store,
-    entropy,
-    &purpose,
-    "key deletion pending cleanup",
-  )
-  .await?;
   Ok(())
 }
 
-/// Accepts a proven non-commit only when a fresh snapshot shows the exact
-/// final tombstone state.
-async fn accept_exact_tombstone(store: &MetadataStore, tombstone: &KeyDeleted) -> Result<()> {
-  let snapshot = store.snapshot().await?;
-  let (intent_namespace, intent_key) = key_deletion_intent_key(tombstone.handle())?;
-  let (deleted_namespace, deleted_key) = key_deleted_key(tombstone.handle())?;
-  let intent_gone = snapshot
-    .get(&intent_namespace, &intent_key)
-    .await?
-    .is_none();
-  let tombstone_value = snapshot.get(&deleted_namespace, &deleted_key).await?;
-  drop(snapshot);
-  match tombstone_value {
-    Some(value) if intent_gone => {
-      let stored =
-        KeyDeleted::decode(&RowEnvelope::open(value.as_bytes()).map_err(|_| discovery_corrupt())?)
-          .map_err(|_| discovery_corrupt())?;
-      if &stored == tombstone {
-        return Ok(());
-      }
-      Err(discovery_corrupt())
-    }
-    _ => Err(Error::conflict("key deletion tombstone")),
-  }
-}
-
-fn deletion_purpose(handle: &KeyHandle) -> String {
-  JournalPurpose::KeyDeletion(handle.clone()).text()
-}
-
-/// Test entry point: the deletion section is inner to a journaled flow, so
+/// Test entry point: the deletion section is inner to the leave flow, so
 /// the test owns the writer permit that flow would hold and passes it in.
 #[cfg(test)]
 async fn delete_under_permit(
@@ -337,12 +216,11 @@ mod tests {
         KeyDeleted, KeyDeletionIntent, key_deleted_key, key_deletion_intent_key, local_identity_key,
       },
       testing::{
-        CommitFault, DeleteScript, FaultingFactory, RETENTION, ScriptedKeys, SequenceEntropy,
-        commit_calls, entry, fresh_reference, open_context, pending_keys, receipt_ids,
+        CommitFault, DeleteScript, FaultingFactory, KeyCall, ScriptedKeys, SequenceEntropy,
+        commit_calls, entry, fresh_reference, inject_enveloped_entry, open_context,
       },
     },
     provider::KeyProvider,
-    storage::receipt::internal_namespace,
   };
 
   struct Fixture {
@@ -404,7 +282,7 @@ mod tests {
     assert!(!fixture.keys.has_handle(&handle));
     assert!(!intent_present(&fixture.reference, &handle));
     assert!(tombstone_present(&fixture.reference, &handle));
-    assert!(pending_keys(&fixture.reference).is_empty());
+    assert_never_deleted_partially(&fixture.keys);
 
     // Idempotent replay performs no mutation.
     let commits_before = commit_calls(&fixture.reference);
@@ -480,104 +358,66 @@ mod tests {
     .unwrap();
     assert!(tombstone_present(&fixture.reference, &handle));
     assert!(!fixture.keys.has_handle(&handle));
-    assert!(pending_keys(&fixture.reference).is_empty());
+    assert!(!intent_present(&fixture.reference, &handle));
+    assert!(fixture.keys.all_calls().ends_with(&[
+      KeyCall::Delete,
+      KeyCall::ReconcileDelete,
+      KeyCall::Delete
+    ]));
   }
 
   #[tokio::test]
-  async fn key_intent_legacy_deletion_resumes_with_original_receipt() {
-    use crate::{
-      CommitOutcome, LabelSet, TransactionId,
-      storage::{
-        RowEnvelope,
-        receipt::{ReceiptReferenceChange, ReceiptReferenceToken},
-      },
-    };
-
-    let fixture = fixture().await;
-    let (operation, handle) = detached_pair(&fixture, 8);
-    let store = fixture.context.store();
-    let snapshot = store.snapshot().await.unwrap();
-    let (local_namespace, local_key) = local_identity_key().unwrap();
-    let local = snapshot
-      .get(&local_namespace, &local_key)
-      .await
-      .unwrap()
-      .unwrap();
-    let (namespace, key) = key_deletion_intent_key(&handle).unwrap();
-    let intent = KeyDeletionIntent::new(
-      operation.clone(),
-      handle.clone(),
-      format!(
-        "key-delete-{}",
-        crate::hex::encode(handle.expose_provider_handle())
-      ),
-      TransactionId::parse("txn-000000000000000000098").unwrap(),
-      snapshot.revision().clone(),
-    )
-    .unwrap();
-    let value = RowEnvelope::seal(
-      &namespace,
-      &key,
-      snapshot.revision(),
-      &LabelSet::new(),
-      Arc::from(intent.encode().unwrap()),
-    )
-    .unwrap();
-    let token = ReceiptReferenceToken::for_record(&namespace, &key);
-    let install = store
-      .prepare_transaction_with_receipt_changes(
-        snapshot.as_ref(),
-        intent.transaction().clone(),
-        intent
-          .install_caller_operations(Some(&local), &value)
-          .unwrap(),
-        vec![ReceiptReferenceChange::AddSelf(vec![token])],
+  async fn key_intent_recovery_rejects_another_operation_before_provider_calls() {
+    for tombstone in [false, true] {
+      let fixture = fixture().await;
+      let (operation, handle) = detached_pair(&fixture, 8);
+      let other = fixture.context.identity().operation().clone();
+      let ((namespace, key), payload) = if tombstone {
+        (
+          key_deleted_key(&handle).unwrap(),
+          KeyDeleted::new(other, handle.clone()).encode().unwrap(),
+        )
+      } else {
+        (
+          key_deletion_intent_key(&handle).unwrap(),
+          KeyDeletionIntent::new(other, handle.clone())
+            .encode()
+            .unwrap(),
+        )
+      };
+      inject_enveloped_entry(&fixture.reference, &namespace, &key, payload);
+      let commits_before = commit_calls(&fixture.reference);
+      let calls_before = fixture.keys.all_calls();
+      let error = delete_under_permit(
+        fixture.context.store(),
+        &fixture.keys.as_provider(),
+        fixture.entropy.as_ref(),
+        &operation,
+        &handle,
       )
       .await
-      .unwrap();
-    drop(snapshot);
-    assert!(matches!(
-      store.commit(install).await.unwrap(),
-      CommitOutcome::Committed(_)
-    ));
-
-    delete_under_permit(
-      store,
-      &fixture.keys.as_provider(),
-      fixture.entropy.as_ref(),
-      &operation,
-      &handle,
-    )
-    .await
-    .unwrap();
-    assert!(!fixture.keys.has_handle(&handle));
-    assert!(fixture.keys.has_handle(fixture.context.identity().handle()));
-    assert!(!intent_present(&fixture.reference, &handle));
-    assert!(tombstone_present(&fixture.reference, &handle));
-    assert!(pending_keys(&fixture.reference).is_empty());
-    assert!(!receipt_ids(&fixture.reference).contains(intent.transaction()));
+      .unwrap_err();
+      assert_eq!(error.kind(), ErrorKind::StorageCorrupt);
+      assert_eq!(commit_calls(&fixture.reference), commits_before);
+      assert_eq!(fixture.keys.all_calls(), calls_before);
+      assert!(fixture.keys.has_handle(&handle));
+    }
   }
 
   #[tokio::test]
   async fn key_intent_storage_faults_recover_exactly() {
-    for (fault_at_intent, fault_at_tombstone) in [
-      (CommitFault::UnknownApplied, CommitFault::Pass),
-      (CommitFault::UnknownNotApplied, CommitFault::Pass),
-      (CommitFault::Pass, CommitFault::UnknownApplied),
-      (CommitFault::Pass, CommitFault::UnknownNotApplied),
+    for (at_intent, fault) in [
+      (true, CommitFault::PureAborted),
+      (true, CommitFault::PureConflict),
+      (false, CommitFault::PureAborted),
+      (false, CommitFault::PureConflict),
+      (true, CommitFault::UnknownApplied),
+      (true, CommitFault::UnknownNotApplied),
+      (false, CommitFault::UnknownApplied),
+      (false, CommitFault::UnknownNotApplied),
     ] {
-      let (reference, _factory) = fresh_reference();
-      let faulting = FaultingFactory::new(
-        &reference,
-        vec![
-          CommitFault::Pass,
-          CommitFault::Pass,
-          CommitFault::Pass,
-          fault_at_intent,
-          CommitFault::Pass,
-          fault_at_tombstone,
-        ],
-      );
+      let (reference, factory) = fresh_reference();
+      let faulting = FaultingFactory::new(&reference, vec![]);
       let keys = ScriptedKeys::full();
       let entropy = Arc::new(SequenceEntropy::default());
       let context = open_context(&faulting.as_factory(), &keys, &entropy)
@@ -585,9 +425,60 @@ mod tests {
         .unwrap();
       let operation = KeyOperationId::parse("keyop-000000000000000000099").unwrap();
       let handle = keys.create_detached(&operation).handle().clone();
-
-      delete_under_permit(
+      if !at_intent {
+        faulting.push_commit_fault(CommitFault::Pass);
+      }
+      faulting.push_commit_fault(fault);
+      let attempts = faulting.committed_ops().len();
+      let error = delete_under_permit(
         context.store(),
+        &keys.as_provider(),
+        entropy.as_ref(),
+        &operation,
+        &handle,
+      )
+      .await
+      .unwrap_err();
+      let rejected = matches!(fault, CommitFault::PureAborted | CommitFault::PureConflict);
+      assert_eq!(
+        faulting.committed_ops().len() - attempts,
+        if at_intent { 1 } else { 2 }
+      );
+      assert_eq!(context.store().is_blocked().unwrap(), !rejected);
+      if rejected {
+        assert_eq!(error.kind(), ErrorKind::Conflict);
+      } else {
+        assert_eq!(error.kind(), ErrorKind::CommitUnknown);
+        assert_eq!(error.context(), "storage commit");
+      }
+      let applied = fault == CommitFault::UnknownApplied;
+      let intent_survives = if at_intent { applied } else { !applied };
+      assert_eq!(intent_present(&reference, &handle), intent_survives);
+      assert_eq!(
+        tombstone_present(&reference, &handle),
+        !at_intent && applied
+      );
+      assert_eq!(keys.has_handle(&handle), at_intent);
+      if !rejected {
+        let calls_before = keys.all_calls();
+        let attempts_before = faulting.committed_ops().len();
+        delete_under_permit(
+          context.store(),
+          &keys.as_provider(),
+          entropy.as_ref(),
+          &operation,
+          &handle,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(keys.all_calls(), calls_before);
+        assert_eq!(faulting.committed_ops().len(), attempts_before);
+      }
+      drop(context);
+
+      let reopened = open_context(&factory, &keys, &entropy).await.unwrap();
+      delete_under_permit(
+        reopened.store(),
         &keys.as_provider(),
         entropy.as_ref(),
         &operation,
@@ -597,29 +488,22 @@ mod tests {
       .unwrap();
       assert!(tombstone_present(&reference, &handle));
       assert!(!intent_present(&reference, &handle));
-      assert!(pending_keys(&reference).is_empty());
+      assert!(!keys.has_handle(&handle));
+      assert!(keys.has_handle(reopened.identity().handle()));
+      assert_never_deleted_partially(&keys);
+      let reconciles = keys
+        .all_calls()
+        .iter()
+        .filter(|call| matches!(call, KeyCall::ReconcileDelete))
+        .count();
+      assert_eq!(reconciles, usize::from(intent_survives));
     }
   }
 
   #[tokio::test]
-  async fn key_intent_tombstone_journal_recovers_after_reopen() {
-    let (reference, _factory) = fresh_reference();
-    let faulting = FaultingFactory::new(
-      &reference,
-      vec![
-        CommitFault::Pass,
-        CommitFault::Pass,
-        CommitFault::Pass,
-        CommitFault::Pass,
-        CommitFault::HangApplied,
-      ],
-    );
-    faulting.pad_hooks(4);
-    let committed = Arc::new(Notify::new());
-    {
-      let committed = Arc::clone(&committed);
-      faulting.push_hook(Box::new(move || committed.notify_one()));
-    }
+  async fn key_intent_cancelled_tombstone_commit_recovers_after_reopen() {
+    let (reference, factory) = fresh_reference();
+    let faulting = FaultingFactory::new(&reference, vec![]);
     let keys = ScriptedKeys::full();
     let entropy = Arc::new(SequenceEntropy::default());
     let context = open_context(&faulting.as_factory(), &keys, &entropy)
@@ -628,39 +512,29 @@ mod tests {
     let operation = KeyOperationId::parse("keyop-000000000000000000098").unwrap();
     let handle = keys.create_detached(&operation).handle().clone();
 
-    let task = tokio::spawn({
-      let provider = keys.as_provider();
-      let entropy = Arc::clone(&entropy);
-      let operation = operation.clone();
-      let handle = handle.clone();
-      async move {
-        delete_under_permit(
-          context.store(),
-          &provider,
-          entropy.as_ref(),
-          &operation,
-          &handle,
-        )
-        .await
-      }
-    });
-    committed.notified().await;
-    for _ in 0..64 {
-      if !pending_keys(&reference).is_empty() {
-        break;
-      }
-      tokio::task::yield_now().await;
+    faulting.push_commit_fault(CommitFault::Pass);
+    faulting.push_commit_fault(CommitFault::HangApplied);
+    faulting.pad_hooks(1);
+    let committing = Arc::new(Notify::new());
+    {
+      let committing = Arc::clone(&committing);
+      faulting.push_hook(Box::new(move || committing.notify_one()));
     }
-    assert_eq!(
-      pending_keys(&reference),
-      [super::deletion_purpose(&handle).into_bytes()]
-    );
-    task.abort();
-    let _ = task.await;
+    let provider = keys.as_provider();
+    tokio::select! {
+      result = delete_under_permit(context.store(), &provider, entropy.as_ref(), &operation, &handle) => {
+        panic!("expected suspended tombstone commit, got {result:?}");
+      }
+      () = committing.notified() => {}
+    }
+    assert!(context.store().is_blocked().unwrap());
+    assert!(tombstone_present(&reference, &handle));
+    assert!(!intent_present(&reference, &handle));
+    drop(context);
 
-    let context = open_context(&faulting.as_factory(), &keys, &entropy)
-      .await
-      .unwrap();
+    let context = open_context(&factory, &keys, &entropy).await.unwrap();
+    let calls_before = keys.all_calls();
+    let commits_before = commit_calls(&reference);
     delete_under_permit(
       context.store(),
       &keys.as_provider(),
@@ -671,7 +545,8 @@ mod tests {
     .await
     .unwrap();
     assert!(tombstone_present(&reference, &handle));
-    assert!(pending_keys(&reference).is_empty());
+    assert_eq!(keys.all_calls(), calls_before);
+    assert_eq!(commit_calls(&reference), commits_before);
   }
 
   #[tokio::test]
@@ -690,47 +565,14 @@ mod tests {
           KeyOperationId::parse("keyop-000000000000000000002").unwrap(),
           expected_handle.clone(),
         );
-        // The injected rows are read through the envelope decoder; valid
-        // injections are sealed envelopes over the record bytes.
-        let value = crate::storage::RowEnvelope::seal(
-          &namespace,
-          &key,
-          &crate::StoreRevision::new(Arc::from(0_u64.to_be_bytes())).unwrap(),
-          &crate::LabelSet::new(),
-          Arc::from(tombstone.encode().unwrap()),
-        )
-        .unwrap();
-        reference
-          .state
-          .lock()
-          .unwrap()
-          .entries
-          .insert((namespace, key), value);
+        inject_enveloped_entry(&reference, &namespace, &key, tombstone.encode().unwrap());
       } else {
         let (namespace, key) = key_deletion_intent_key(&expected_handle).unwrap();
-        let revision = crate::StoreRevision::new(Arc::from(0_u64.to_be_bytes())).unwrap();
         let intent = KeyDeletionIntent::new(
           KeyOperationId::parse("keyop-000000000000000000002").unwrap(),
           expected_handle.clone(),
-          "key-delete-test".to_owned(),
-          crate::TransactionId::parse("txn-000000000000000000002").unwrap(),
-          revision.clone(),
-        )
-        .unwrap();
-        let value = crate::storage::RowEnvelope::seal(
-          &namespace,
-          &key,
-          &revision,
-          &crate::LabelSet::new(),
-          Arc::from(intent.encode().unwrap()),
-        )
-        .unwrap();
-        reference
-          .state
-          .lock()
-          .unwrap()
-          .entries
-          .insert((namespace, key), value);
+        );
+        inject_enveloped_entry(&reference, &namespace, &key, intent.encode().unwrap());
       }
 
       let error = open_context(&factory, &keys, &entropy).await.unwrap_err();
@@ -750,50 +592,6 @@ mod tests {
     entry(reference, &namespace, &key).is_none()
   }
 
-  #[tokio::test]
-  async fn key_intent_deletion_receipts_and_references_are_exact() {
-    let fixture = fixture().await;
-    let (operation, handle) = detached_pair(&fixture, 7);
-    let receipts_before = receipt_ids(&fixture.reference).len();
-    delete_under_permit(
-      fixture.context.store(),
-      &fixture.keys.as_provider(),
-      fixture.entropy.as_ref(),
-      &operation,
-      &handle,
-    )
-    .await
-    .unwrap();
-
-    // Intent install, tombstone finalize, and pending cleanup commits; the
-    // finalize forgets the intent receipt inline (its provider row leaves
-    // with the same commit that removes the intent's last reference), so
-    // the receipt population grows by the finalize and cleanup receipts
-    // only.
-    let receipts_after = receipt_ids(&fixture.reference).len();
-    assert_eq!(receipts_before + 2, receipts_after);
-
-    // The tombstone transaction receipt references only the tombstone record;
-    // the intent receipt has no remaining references.
-    let internal = internal_namespace().unwrap();
-    let state = fixture.reference.state.lock().unwrap();
-    let heads: Vec<u64> = state
-      .entries
-      .iter()
-      .filter(|((namespace, key), _)| {
-        namespace == &internal
-          && key
-            .as_bytes()
-            .starts_with(crate::storage::receipt::REFERENCE_HEAD_TAG)
-      })
-      .map(|(_, value)| u64::from_be_bytes(value.as_bytes().try_into().unwrap()))
-      .collect();
-    drop(state);
-    assert!(heads.contains(&1));
-    assert!(pending_keys(&fixture.reference).is_empty());
-    assert_never_deleted_partially(&fixture.keys);
-  }
-
   fn assert_never_deleted_partially(keys: &ScriptedKeys) {
     // The deletion protocol must drive exactly one Delete per handle; no
     // identity lifecycle call may ever issue one implicitly beyond the
@@ -801,7 +599,7 @@ mod tests {
     let deletes = keys
       .all_calls()
       .into_iter()
-      .filter(|call| matches!(call, crate::identity::testing::KeyCall::Delete))
+      .filter(|call| matches!(call, KeyCall::Delete))
       .count();
     assert_eq!(deletes, 1);
   }
@@ -819,14 +617,10 @@ mod tests {
       directory.path().to_path_buf(),
     ));
     let entropy = Arc::new(SequenceEntropy::default());
-    let context = crate::identity::lifecycle::open_local_identity(
-      &factory,
-      Some(&keys),
-      entropy.as_ref(),
-      RETENTION,
-    )
-    .await
-    .unwrap();
+    let context =
+      crate::identity::lifecycle::open_local_identity(&factory, Some(&keys), entropy.as_ref())
+        .await
+        .unwrap();
 
     // A detached key created through the real provider, deleted the way
     // the leave pipeline deletes the former identity key: under the
@@ -852,7 +646,10 @@ mod tests {
     .unwrap();
     assert!(!intent_present(&reference, &handle));
     assert!(tombstone_present(&reference, &handle));
-    assert!(pending_keys(&reference).is_empty());
+    assert_eq!(
+      keys.reconcile_delete(&operation, &handle).await.unwrap(),
+      crate::KeyDeleteState::Absent
+    );
   }
 }
 
@@ -878,6 +675,7 @@ mod guard_tests {
     let context = open_context(&faulting.as_factory(), &keys, &entropy)
       .await
       .unwrap();
+    let commits_before = faulting.committed_ops().len();
     let operation = KeyOperationId::parse("keyop-000000000000000000055").unwrap();
     let handle = keys.create_detached(&operation).handle().clone();
 
@@ -892,7 +690,9 @@ mod guard_tests {
     .unwrap();
 
     let committed = faulting.committed_ops();
-    let install = &committed[3];
+    let [install, finalize] = &committed[commits_before..] else {
+      panic!("expected only intent installation and tombstone finalization");
+    };
     let (local_namespace, local_key) = local_identity_key().unwrap();
     assert!(
       install.iter().any(|operation| {
@@ -907,6 +707,25 @@ mod guard_tests {
       }),
       "intent install must pin the exact local identity record"
     );
+    let (intent_namespace, intent_key) = key_deletion_intent_key(&handle).unwrap();
+    let (deleted_namespace, deleted_key) = key_deleted_key(&handle).unwrap();
+    let installed = install
+      .iter()
+      .find_map(|op| match op {
+        StoreOperation::Put {
+          namespace,
+          key,
+          expected: StoreExpectation::Absent,
+          value,
+        } if namespace == &intent_namespace && key == &intent_key => Some(value),
+        _ => None,
+      })
+      .unwrap();
+    assert!(matches!(finalize.as_slice(), [
+      StoreOperation::Delete { namespace, key, expected },
+      StoreOperation::Put { namespace: target, key: target_key, expected: StoreExpectation::Absent, .. },
+    ] if namespace == &intent_namespace && key == &intent_key && expected == installed.digest()
+      && target == &deleted_namespace && target_key == &deleted_key));
   }
 
   #[tokio::test]

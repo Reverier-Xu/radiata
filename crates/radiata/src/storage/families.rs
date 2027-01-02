@@ -73,8 +73,6 @@ pub(crate) fn families() -> impl Iterator<Item = &'static MetadataFamily> {
     crate::resource::store::FAMILIES,
     crate::resource::feed::FAMILIES,
     crate::trigger::FAMILIES,
-    crate::storage::pending::FAMILIES,
-    crate::storage::receipt::FAMILIES,
     crate::storage::migration::FAMILIES,
   ]
   .into_iter()
@@ -123,8 +121,6 @@ mod catalog {
     Node,
     /// Generic named resource registers.
     Resource,
-    /// Storage-internal pending transactions and receipts.
-    Receipt,
     /// The store's logical schema version.
     Schema,
   }
@@ -188,8 +184,7 @@ mod catalog {
     /// Removed only through the key provider's own deletion flow; never
     /// swept by a domain wipe or GC (the key custody families).
     ProviderDeletionFlow,
-    /// Storage-internal bookkeeping; never swept by identity cleanup
-    /// (the pending journal, receipts, and schema record).
+    /// Storage schema; never swept by identity cleanup.
     StorageInternal,
   }
 
@@ -340,10 +335,7 @@ mod catalog {
       membership::NODE_DESCRIPTOR_NAMESPACE,
       protocol::tag::CATEGORY_METADATA,
       resource::{feed::RESOURCE_CHANGE_FEED_NAMESPACE, store::RESOURCE_RECORD_NAMESPACE},
-      storage::{
-        families::*, migration::SCHEMA_NAMESPACE, pending::PENDING_NAMESPACE,
-        receipt::INTERNAL_NAMESPACE,
-      },
+      storage::{families::*, migration::SCHEMA_NAMESPACE},
       trigger::TRIGGER_NAMESPACE,
     };
 
@@ -373,7 +365,6 @@ mod catalog {
         MetadataDomain::Custody,
         MetadataDomain::Node,
         MetadataDomain::Resource,
-        MetadataDomain::Receipt,
         MetadataDomain::Schema,
       ] {
         assert!(
@@ -517,8 +508,6 @@ mod catalog {
         (RESOURCE_RECORD_NAMESPACE, MonotoneMax),
         (RESOURCE_CHANGE_FEED_NAMESPACE, MonotoneMax),
         (TRIGGER_NAMESPACE, GuardedSingleRecord),
-        (PENDING_NAMESPACE, GuardedSingleRecord),
-        (INTERNAL_NAMESPACE, GuardedSingleRecord),
         (SCHEMA_NAMESPACE, GuardedSingleRecord),
       ];
       assert_eq!(expected.len(), families().count());

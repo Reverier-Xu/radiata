@@ -219,12 +219,9 @@ mod tests {
 
   #[tokio::test]
   async fn delayed_dispatch_skips_the_stale_batch_then_resumes_once() {
-    let store = crate::storage::MetadataStore::open(
-      &crate::identity::testing::fresh_reference().1,
-      Duration::from_secs(30),
-    )
-    .await
-    .unwrap();
+    let store = crate::storage::MetadataStore::open(&crate::identity::testing::fresh_reference().1)
+      .await
+      .unwrap();
     let state = trigger::TriggerState::default();
     let row = trigger::prepare_time_trigger(
       "tick",

@@ -28,9 +28,8 @@ use tokio::sync::{mpsc, watch};
 
 use crate::{
   BoxFuture, Error, ErrorKind, IssuedMergeCredential, LabelSet, LeaveOutcome, ListenerView,
-  MemberView, MergeView, NodeHandle, NodeId, PageCursor, PageSpec, QualifiedTag,
-  ReceiptRetentionReport, RecoveryView, ResourceMutationView, ResourceView, ResourceWrite, Result,
-  TriggerResource,
+  MemberView, MergeView, NodeHandle, NodeId, PageCursor, PageSpec, QualifiedTag, RecoveryView,
+  ResourceMutationView, ResourceView, ResourceWrite, Result, TriggerResource,
   identity::id::{Id, IdFamily, IdGenerator, Sealed},
   paging::{finish_page, page_keys},
   task::output::{decode, encode},
@@ -253,8 +252,8 @@ pub(crate) struct TaskReconcilePolicy {
   /// [`NodeConfig::with_task_reconcile_extension_slots`](crate::NodeConfig::with_task_reconcile_extension_slots).
   pub(crate) slot_class: SlotClass,
   /// Whether the kind's effect is awaited to its terminal phase during
-  /// node shutdown: the journaled/store-atomic kinds whose outcome must
-  /// settle before teardown completes. Every other kind's effect is
+  /// node shutdown. A journaled leave must settle before teardown
+  /// completes. Every other kind's effect is
   /// cancelled on the manager's cancel watch and may exit mid-flight,
   /// leaving the task non-terminal for the process.
   pub(crate) drains_on_shutdown: bool,
@@ -332,8 +331,6 @@ pub(crate) fn builtin_task_policies() -> impl Iterator<Item = (TaskKind, TaskRec
     crate::runtime::listeners::TASK_KINDS,
     crate::runtime::recovery::TASK_KINDS,
     crate::session::TASK_KINDS,
-    crate::storage::pending::TASK_KINDS,
-    crate::storage::receipt::TASK_KINDS,
     crate::trigger::TASK_KINDS,
   ]
   .into_iter()
@@ -915,10 +912,8 @@ impl TaskObserver {
   /// once the manager's terminal publication can no longer arrive
   /// (the status watch closed, or the stop signal reached a kind the
   /// shutdown drain does not await: read off the admission-resolved
-  /// registration policy). A kind the drain awaits to
-  /// terminality (the journaled leave and frozen-journal resolution)
-  /// still resolves with its real outcome: the manager publishes it
-  /// before the drain completes.
+  /// registration policy). A journaled leave still resolves with its
+  /// real outcome: the manager publishes it before the drain completes.
   pub(crate) async fn await_terminal(&self, id: &TaskId) -> Result<TaskStatusRecord> {
     let (mut status, drains) = self.table.subscribe(id)?;
     let mut stop = self.stop.clone();
@@ -1000,7 +995,6 @@ task_result!(
   ResourceMutationView => [PUT_RESOURCE | DELETE_RESOURCE] via crate::resource::decode_resource_mutation,
   MemberView => [PATCH_NODE_METADATA] via crate::membership::decode_member,
   RecoveryView => [START_RECOVERY] via crate::runtime::recovery::decode_recovery,
-  ReceiptRetentionReport => [APPLY_RECEIPT_RETENTION] via crate::storage::receipt::decode_receipt_retention,
 );
 
 /// One unit result: the kinds whose success carries no observation.
@@ -1018,11 +1012,9 @@ impl TaskResult for () {
   ) -> Result<Self> {
     let unit = [
       TaskKind::REMOVE,
-      TaskKind::RESOLVE_FROZEN_JOURNAL,
       TaskKind::STOP_LISTENER,
       TaskKind::SYNC_ROUND,
       TaskKind::RESOURCE_REMOVAL_RETENTION,
-      TaskKind::RECEIPT_RETENTION,
       TaskKind::TOMBSTONE_COLLECTION,
       TaskKind::TRIGGER_EVALUATION,
       TaskKind::REGISTER_TRIGGER,
@@ -1110,10 +1102,9 @@ impl<T: TaskResult> Task<T> {
   /// Resolves when the task reaches a terminal phase: `Ok(T)` on
   /// `Succeeded`, the typed effect error on `Failed`, and
   /// [`ErrorKind::ShuttingDown`] if the node stops before the effect
-  /// settles. A kind the shutdown drain awaits to terminality (the
-  /// journaled leave and frozen-journal resolution) still resolves with
-  /// its real outcome: the manager publishes it before the drain
-  /// completes. The first poll subscribes to the result. Eviction before
+  /// settles. A journaled leave still resolves with its real outcome:
+  /// the manager publishes it before the shutdown drain completes.
+  /// The first poll subscribes to the result. Eviction before
   /// subscription returns [`ErrorKind::NotFound`]; later eviction has no
   /// effect on this wait. The first poll returns [`ErrorKind::Conflict`]
   /// inside a reconciler if the unfinished task uses its own execution pool.

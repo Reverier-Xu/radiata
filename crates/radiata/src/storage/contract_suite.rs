@@ -2,12 +2,11 @@
 //! author runs their own backend through.
 //!
 //! The suite drives one [`StorageFactory`] through the backend-neutral
-//! provider contract documented on [`Storage`](crate::provider::Storage):
+//! provider contract documented on [`Storage`]:
 //! provider-owned immutable snapshots, exact lookup, unsigned-byte
-//! ordered scan streams (plain and positioned), receipt replay,
-//! base-revision and per-key conditional commits, cross-family
-//! atomicity, idempotent replays, and reconciliation verdicts, over
-//! every family of the metadata catalog. The suite asserts each clause,
+//! ordered scan streams (plain and positioned), base-revision and
+//! per-key conditional commits, cross-family atomicity, flush, and
+//! exclusive reopen over the metadata catalog. The suite asserts each clause,
 //! so a violation fails the caller's own test harness; it is opt-in by
 //! construction: nothing in the crate runs it outside the crate's own
 //! contract lanes, and a backend author invokes
@@ -24,10 +23,9 @@
 use std::sync::Arc;
 
 use crate::{
-  CommitOutcome, Digest, Error, QualifiedTag, ReconcileOutcome, StoreEntry, StoreExpectation,
-  StoreKey, StoreNamespace, StoreOperation, StoreRevision, StoreTransaction, StoreValue,
-  TransactionId,
-  provider::{StorageFactory, StoreScan},
+  CommitOutcome, Digest, Error, ErrorKind, QualifiedTag, StoreEntry, StoreExpectation, StoreKey,
+  StoreNamespace, StoreOperation, StoreRevision, StoreTransaction, StoreValue, TransactionId,
+  provider::{Storage, StorageFactory, StoreScan},
   storage::{
     families::{self, metadata_families},
     open_metadata_provider,
@@ -43,7 +41,7 @@ pub async fn run_storage_contract<F>(fresh: F)
 where
   F: Fn() -> Arc<dyn StorageFactory>, {
   storage_contract_snapshot_lookup_and_ordering(fresh()).await;
-  storage_contract_conflicts_atomicity_and_idempotence(fresh()).await;
+  storage_contract_conflicts_and_atomicity(fresh()).await;
   storage_contract_positioned_scans(fresh()).await;
   storage_contract_all_family_roundtrip(fresh()).await;
   storage_contract_cross_family_atomicity(fresh()).await;
@@ -71,6 +69,17 @@ fn transaction(
   index: u64, base_revision: StoreRevision, operations: Vec<StoreOperation>,
 ) -> Result<StoreTransaction, Error> {
   StoreTransaction::new(transaction_id(index), base_revision, operations)
+}
+
+async fn commit(storage: &dyn Storage, transaction: StoreTransaction) -> StoreRevision {
+  let base = transaction.base_revision().clone();
+  let revision = match storage.commit(transaction).await.unwrap() {
+    CommitOutcome::Committed(revision) => revision,
+    outcome => panic!("unexpected outcome: {outcome:?}"),
+  };
+  assert_ne!(revision, base);
+  assert!(revision.as_bytes().len() <= crate::protocol::MAX_BODY_BYTES);
+  revision
 }
 
 async fn collect_scan(mut scan: Box<dyn StoreScan + '_>) -> Vec<StoreEntry> {
@@ -116,16 +125,13 @@ fn scan_fixture(
 async fn storage_contract_snapshot_lookup_and_ordering(factory: Arc<dyn StorageFactory>) {
   let storage = open_metadata_provider(factory.as_ref()).await.unwrap();
   let old = storage.snapshot().await.unwrap();
-  assert!(!old.revision().as_bytes().is_empty());
+  assert!((1..=crate::protocol::MAX_BODY_BYTES).contains(&old.revision().as_bytes().len()));
   let old_revision = old.revision().clone();
   let target_namespace = namespace("one");
   let other_namespace = namespace("two");
   let (expected, operations) = scan_fixture(&target_namespace, &other_namespace);
   let initial_transaction = transaction(0, old_revision.clone(), operations).unwrap();
-  assert!(matches!(
-    storage.commit(initial_transaction).await.unwrap(),
-    CommitOutcome::Committed(_)
-  ));
+  let initial_revision = commit(storage.as_ref(), initial_transaction).await;
 
   assert_eq!(old.revision(), &old_revision);
   assert!(
@@ -137,7 +143,7 @@ async fn storage_contract_snapshot_lookup_and_ordering(factory: Arc<dyn StorageF
   );
   let current = storage.snapshot().await.unwrap();
   assert!(!current.revision().as_bytes().is_empty());
-  assert_ne!(current.revision(), &old_revision);
+  assert_eq!(current.revision(), &initial_revision);
   assert_eq!(
     current
       .get(&target_namespace, &store_key(&[0x80]))
@@ -186,10 +192,7 @@ async fn storage_contract_snapshot_lookup_and_ordering(factory: Arc<dyn StorageF
     ],
   )
   .unwrap();
-  assert!(matches!(
-    storage.commit(overwrite_and_delete).await.unwrap(),
-    CommitOutcome::Committed(_)
-  ));
+  let latest_revision = commit(storage.as_ref(), overwrite_and_delete).await;
   assert_eq!(current.revision(), &current_revision);
   assert_eq!(
     current
@@ -220,6 +223,7 @@ async fn storage_contract_snapshot_lookup_and_ordering(factory: Arc<dyn StorageF
   .await;
   assert_eq!(positioned, expected[2..]);
   let latest = storage.snapshot().await.unwrap();
+  assert_eq!(latest.revision(), &latest_revision);
   assert_eq!(
     latest
       .get(&target_namespace, &store_key(&[0x80]))
@@ -238,9 +242,9 @@ async fn storage_contract_snapshot_lookup_and_ordering(factory: Arc<dyn StorageF
   );
 }
 
-// ---- lane 2: conflicts, atomicity, idempotence -----------------------
+// ---- lane 2: conflicts and atomicity --------------------------------
 
-async fn storage_contract_conflicts_atomicity_and_idempotence(factory: Arc<dyn StorageFactory>) {
+async fn storage_contract_conflicts_and_atomicity(factory: Arc<dyn StorageFactory>) {
   let storage = open_metadata_provider(factory.as_ref()).await.unwrap();
   let initial = storage.snapshot().await.unwrap();
   let first_namespace = namespace("first");
@@ -258,10 +262,19 @@ async fn storage_contract_conflicts_atomicity_and_idempotence(factory: Arc<dyn S
     }],
   )
   .unwrap();
-  let original_receipt = match storage.commit(original.clone()).await.unwrap() {
-    CommitOutcome::Committed(receipt) => receipt,
-    outcome => panic!("unexpected outcome: {outcome:?}"),
-  };
+  let original_revision = commit(storage.as_ref(), original.clone()).await;
+  let current = storage.snapshot().await.unwrap();
+  assert_eq!(current.revision(), &original_revision);
+  assert_eq!(
+    current.get(&first_namespace, &first_key).await.unwrap(),
+    Some(value(b"first"))
+  );
+
+  // Repeating an old batch is a stale-base conflict, even with the same id.
+  assert_eq!(
+    storage.commit(original.clone()).await.unwrap(),
+    CommitOutcome::Conflict
+  );
 
   let stale = transaction(
     11,
@@ -278,7 +291,6 @@ async fn storage_contract_conflicts_atomicity_and_idempotence(factory: Arc<dyn S
     storage.commit(stale).await.unwrap(),
     CommitOutcome::Conflict
   ));
-  let current = storage.snapshot().await.unwrap();
   let failed_condition = transaction(
     12,
     current.revision().clone(),
@@ -319,6 +331,7 @@ async fn storage_contract_conflicts_atomicity_and_idempotence(factory: Arc<dyn S
     CommitOutcome::Conflict
   ));
   let unchanged = storage.snapshot().await.unwrap();
+  assert_eq!(unchanged.revision(), &original_revision);
   assert!(
     unchanged
       .get(&first_namespace, &store_key(b"new"))
@@ -357,6 +370,7 @@ async fn storage_contract_conflicts_atomicity_and_idempotence(factory: Arc<dyn S
     CommitOutcome::Conflict
   ));
   let after_delete_failure = storage.snapshot().await.unwrap();
+  assert_eq!(after_delete_failure.revision(), &original_revision);
   assert!(
     after_delete_failure
       .get(&second_namespace, &store_key(b"delete-rollback"))
@@ -373,68 +387,13 @@ async fn storage_contract_conflicts_atomicity_and_idempotence(factory: Arc<dyn S
       .as_bytes(),
     b"first",
   );
-  for failed_id in [
-    transaction_id(11),
-    transaction_id(12),
-    transaction_id(13),
-    transaction_id(18),
-  ] {
-    assert!(matches!(
-      storage
-        .reconcile(&failed_id, &Digest::from_bytes([0; 32]))
-        .await
-        .unwrap(),
-      ReconcileOutcome::Aborted
-    ));
-  }
 
-  let repeated = match storage.commit(original.clone()).await.unwrap() {
-    CommitOutcome::Committed(receipt) => receipt,
-    outcome => panic!("unexpected outcome: {outcome:?}"),
-  };
-  assert_eq!(repeated, original_receipt);
-
-  // Changing the operations alone must not replay the old receipt. With
-  // a fresh base as well, only the retained receipt can reject this put.
-  let revision = storage.snapshot().await.unwrap().revision().clone();
-  let fresh_key = b"reused-id";
-  for base in [original.base_revision(), &revision] {
-    let changed_digest = StoreTransaction::new(
-      original.id().clone(),
-      base.clone(),
-      vec![put(&first_namespace, fresh_key, b"must-not-commit")],
-    )
-    .unwrap();
-    assert_ne!(
-      changed_digest.operation_digest(),
-      original.operation_digest()
-    );
-    assert_eq!(
-      storage.commit(changed_digest).await.unwrap(),
-      CommitOutcome::Conflict
-    );
-  }
-  let after = storage.snapshot().await.unwrap();
-  assert_eq!(after.revision(), &revision);
-  assert_eq!(
-    after
-      .get(&first_namespace, &store_key(fresh_key))
-      .await
-      .unwrap(),
-    None
-  );
-  assert_eq!(
-    storage
-      .reconcile(original.id(), original.operation_digest())
-      .await
-      .unwrap(),
-    ReconcileOutcome::Committed(original_receipt.clone())
-  );
-
+  // The id only correlates a request. A different valid batch using that
+  // id and a fresh base must commit normally, including its exact guard.
   let exact_digest = value(b"first").digest().clone();
-  let successful_batch = transaction(
-    14,
-    unchanged.revision().clone(),
+  let successful_batch = StoreTransaction::new(
+    original.id().clone(),
+    after_delete_failure.revision().clone(),
     vec![
       StoreOperation::Check {
         namespace: first_namespace.clone(),
@@ -450,105 +409,41 @@ async fn storage_contract_conflicts_atomicity_and_idempotence(factory: Arc<dyn S
     ],
   )
   .unwrap();
-  let receipt = match storage.commit(successful_batch).await.unwrap() {
-    CommitOutcome::Committed(receipt) => receipt,
-    outcome => panic!("unexpected outcome: {outcome:?}"),
-  };
-  assert!(matches!(
-    storage
-      .reconcile(receipt.transaction(), receipt.operation_digest())
-      .await
-      .unwrap(),
-    ReconcileOutcome::Committed(found) if found == receipt
-  ));
-  assert!(matches!(
-    storage
-      .reconcile(receipt.transaction(), &Digest::from_bytes([9; 32]))
-      .await
-      .unwrap(),
-    ReconcileOutcome::DigestConflict
-  ));
-  assert!(matches!(
-    storage
-      .reconcile(&transaction_id(99), &Digest::from_bytes([0; 32]))
-      .await
-      .unwrap(),
-    ReconcileOutcome::Aborted
-  ));
-
-  let forget_mismatch = transaction(
-    19,
-    receipt.committed_revision().clone(),
-    vec![
-      StoreOperation::ForgetReceipt {
-        transaction: original_receipt.transaction().clone(),
-        expected_operation_digest: Digest::from_bytes([7; 32]),
-      },
-      StoreOperation::Put {
-        namespace: second_namespace.clone(),
-        key: store_key(b"receipt-rollback"),
-        expected: StoreExpectation::Absent,
-        value: value(b"must-not-commit"),
-      },
-    ],
-  )
-  .unwrap();
-  assert!(matches!(
-    storage.commit(forget_mismatch).await.unwrap(),
-    CommitOutcome::Conflict
-  ));
-  let after_forget_mismatch = storage.snapshot().await.unwrap();
-  assert!(
-    after_forget_mismatch
-      .get(&second_namespace, &store_key(b"receipt-rollback"))
-      .await
-      .unwrap()
-      .is_none()
+  let revision = commit(storage.as_ref(), successful_batch).await;
+  let after = storage.snapshot().await.unwrap();
+  assert_eq!(after.revision(), &revision);
+  assert_eq!(
+    after.get(&first_namespace, &first_key).await.unwrap(),
+    Some(value(b"first"))
   );
-  assert!(matches!(
-    storage
-      .reconcile(
-        original_receipt.transaction(),
-        original_receipt.operation_digest(),
-      )
-      .await
-      .unwrap(),
-    ReconcileOutcome::Committed(found) if found == original_receipt
-  ));
+  assert_eq!(
+    after.get(&second_namespace, &second_key).await.unwrap(),
+    Some(value(b"second"))
+  );
 
-  let forget = transaction(
-    20,
-    after_forget_mismatch.revision().clone(),
-    vec![StoreOperation::ForgetReceipt {
-      transaction: original_receipt.transaction().clone(),
-      expected_operation_digest: original_receipt.operation_digest().clone(),
+  // Here the guard still matches on the second attempt: only the old
+  // base revision prevents the same batch from committing twice.
+  let guard = transaction(
+    14,
+    revision,
+    vec![StoreOperation::Check {
+      namespace: second_namespace.clone(),
+      key: second_key.clone(),
+      expected: StoreExpectation::Exact(digest_of(b"second")),
     }],
   )
   .unwrap();
-  let forget_receipt = match storage.commit(forget).await.unwrap() {
-    CommitOutcome::Committed(receipt) => receipt,
-    outcome => panic!("unexpected outcome: {outcome:?}"),
-  };
-  assert!(matches!(
-    storage
-      .reconcile(
-        original_receipt.transaction(),
-        original_receipt.operation_digest(),
-      )
-      .await
-      .unwrap(),
-    ReconcileOutcome::Aborted
-  ));
-  assert!(matches!(
-    storage
-      .reconcile(
-        forget_receipt.transaction(),
-        forget_receipt.operation_digest(),
-      )
-      .await
-      .unwrap(),
-    ReconcileOutcome::Committed(found) if found == forget_receipt
-  ));
+  let revision = commit(storage.as_ref(), guard.clone()).await;
+  assert_eq!(
+    storage.commit(guard).await.unwrap(),
+    CommitOutcome::Conflict
+  );
+  let guarded = storage.snapshot().await.unwrap();
+  assert_eq!(guarded.revision(), &revision);
+  assert_eq!(
+    guarded.get(&second_namespace, &second_key).await.unwrap(),
+    Some(value(b"second"))
+  );
 
   let duplicate = vec![
     StoreOperation::Check {
@@ -562,20 +457,41 @@ async fn storage_contract_conflicts_atomicity_and_idempotence(factory: Arc<dyn S
       expected: Digest::from_bytes([0; 32]),
     },
   ];
-  assert!(transaction(15, receipt.committed_revision().clone(), duplicate).is_err());
-  assert!(transaction(16, receipt.committed_revision().clone(), vec![]).is_err());
+  assert!(transaction(15, revision.clone(), duplicate).is_err());
+  assert!(transaction(16, revision, vec![]).is_err());
 
-  let duplicate_receipt = vec![
-    StoreOperation::ForgetReceipt {
-      transaction: transaction_id(20),
-      expected_operation_digest: Digest::from_bytes([1; 32]),
-    },
-    StoreOperation::ForgetReceipt {
-      transaction: transaction_id(20),
-      expected_operation_digest: Digest::from_bytes([2; 32]),
-    },
-  ];
-  assert!(transaction(17, receipt.committed_revision().clone(), duplicate_receipt).is_err());
+  assert_same_base_commits_are_exclusive(storage.as_ref(), guarded.revision()).await;
+}
+
+async fn assert_same_base_commits_are_exclusive(storage: &dyn Storage, base: &StoreRevision) {
+  // Disjoint keys keep both absence conditions valid. Only the shared
+  // base revision can prevent the second write from landing.
+  let target = namespace("contended");
+  let first = transaction(31, base.clone(), vec![put(&target, b"a", b"first")]).unwrap();
+  let second = transaction(32, base.clone(), vec![put(&target, b"b", b"second")]).unwrap();
+  let (first, second) = tokio::join!(storage.commit(first), storage.commit(second));
+  let (revision, winner, loser) = match (first.unwrap(), second.unwrap()) {
+    (CommitOutcome::Committed(revision), CommitOutcome::Conflict) => {
+      (revision, entry(&target, b"a", b"first"), store_key(b"b"))
+    }
+    (CommitOutcome::Conflict, CommitOutcome::Committed(revision)) => {
+      (revision, entry(&target, b"b", b"second"), store_key(b"a"))
+    }
+    outcomes => panic!("exactly one same-base transaction must commit: {outcomes:?}"),
+  };
+  assert_ne!(&revision, base);
+  assert!(revision.as_bytes().len() <= crate::protocol::MAX_BODY_BYTES);
+  let snapshot = storage.snapshot().await.unwrap();
+  assert_eq!(snapshot.revision(), &revision);
+  assert_eq!(
+    snapshot.get(&target, winner.key()).await.unwrap().as_ref(),
+    Some(winner.value())
+  );
+  assert_eq!(snapshot.get(&target, &loser).await.unwrap(), None);
+  assert_eq!(
+    collect_scan(snapshot.scan(&target, &[]).await.unwrap()).await,
+    [winner]
+  );
 }
 
 // ---- lane 3: positioned scans ----------------------------------------
@@ -590,15 +506,10 @@ async fn storage_contract_positioned_scans(factory: Arc<dyn StorageFactory>) {
   let target_namespace = namespace("one");
   let other_namespace = namespace("two");
   let (expected, operations) = scan_fixture(&target_namespace, &other_namespace);
-  assert!(matches!(
-    storage
-      .commit(transaction(0, initial.revision().clone(), operations).unwrap())
-      .await
-      .unwrap(),
-    CommitOutcome::Committed(_)
-  ));
-
+  let batch = transaction(0, initial.revision().clone(), operations).unwrap();
+  let revision = commit(storage.as_ref(), batch).await;
   let current = storage.snapshot().await.unwrap();
+  assert_eq!(current.revision(), &revision);
 
   // `None` observes exactly the plain scan.
   let plain = collect_scan(current.scan(&target_namespace, &[]).await.unwrap()).await;
@@ -748,22 +659,9 @@ async fn storage_contract_all_family_roundtrip(factory: Arc<dyn StorageFactory>)
     })
     .collect();
   let first = transaction(1, initial.revision().clone(), operations).unwrap();
-  let first_receipt = match storage.commit(first.clone()).await.unwrap() {
-    CommitOutcome::Committed(receipt) => receipt,
-    outcome => panic!("unexpected outcome: {outcome:?}"),
-  };
-  assert!(
-    matches!(
-      storage
-        .reconcile(first_receipt.transaction(), first_receipt.operation_digest())
-        .await
-        .unwrap(),
-      ReconcileOutcome::Committed(found) if found == first_receipt
-    ),
-    "committed cross-family receipt must reconcile"
-  );
-
+  let first_revision = commit(storage.as_ref(), first).await;
   let current = storage.snapshot().await.unwrap();
+  assert_eq!(current.revision(), &first_revision);
   for family in &families {
     let expected: Vec<_> = ROUNDTRIP_KEYS
       .iter()
@@ -818,12 +716,9 @@ async fn storage_contract_all_family_roundtrip(factory: Arc<dyn StorageFactory>)
     })
     .collect();
   let second = transaction(2, current.revision().clone(), updates).unwrap();
-  assert!(matches!(
-    storage.commit(second).await.unwrap(),
-    CommitOutcome::Committed(_)
-  ));
-
+  let second_revision = commit(storage.as_ref(), second).await;
   let latest = storage.snapshot().await.unwrap();
+  assert_eq!(latest.revision(), &second_revision);
   let stale = transaction(
     3,
     initial.revision().clone(),
@@ -851,7 +746,12 @@ async fn storage_contract_all_family_roundtrip(factory: Arc<dyn StorageFactory>)
   ));
 
   let unchanged = storage.snapshot().await.unwrap();
+  assert_eq!(unchanged.revision(), &second_revision);
   for family in &families {
+    assert_eq!(
+      unchanged.get(family, &store_key(b"")).await.unwrap(),
+      Some(value(&[0, 0xAA]))
+    );
     assert!(
       unchanged
         .get(family, &store_key(b"stale"))
@@ -876,17 +776,10 @@ async fn storage_contract_all_family_roundtrip(factory: Arc<dyn StorageFactory>)
         .is_none()
     );
   }
-  assert!(matches!(
-    storage
-      .reconcile(&transaction_id(4), &digest_of(&[0, 0xAA]))
-      .await
-      .unwrap(),
-    ReconcileOutcome::Aborted
-  ));
 }
 
-/// One transaction spanning every metadata family commits or aborts
-/// atomically, and its single receipt reconciles per family.
+/// A cross-family transaction is all-or-nothing, both in the live
+/// store and after a flush and exclusive reopen on the same factory.
 async fn storage_contract_cross_family_atomicity(factory: Arc<dyn StorageFactory>) {
   let storage = open_metadata_provider(factory.as_ref()).await.unwrap();
   let families = family_namespaces();
@@ -894,7 +787,7 @@ async fn storage_contract_cross_family_atomicity(factory: Arc<dyn StorageFactory
   let initial = storage.snapshot().await.unwrap();
   let mut aborted: Vec<StoreOperation> = families
     .iter()
-    .map(|family| put(family, b"cross", b"must-not-commit"))
+    .map(|family| put(family, b"cross-aborted", b"must-not-commit"))
     .collect();
   aborted.push(StoreOperation::Check {
     namespace: families[0].clone(),
@@ -908,10 +801,11 @@ async fn storage_contract_cross_family_atomicity(factory: Arc<dyn StorageFactory
   ));
 
   let after_abort = storage.snapshot().await.unwrap();
+  assert_eq!(after_abort.revision(), initial.revision());
   for family in &families {
     assert!(
       after_abort
-        .get(family, &store_key(b"cross"))
+        .get(family, &store_key(b"cross-aborted"))
         .await
         .unwrap()
         .is_none()
@@ -923,59 +817,36 @@ async fn storage_contract_cross_family_atomicity(factory: Arc<dyn StorageFactory
     .map(|family| put(family, b"cross", b"applied"))
     .collect();
   let committed_transaction = transaction(11, after_abort.revision().clone(), committed).unwrap();
-  let receipt = match storage.commit(committed_transaction).await.unwrap() {
-    CommitOutcome::Committed(receipt) => receipt,
-    outcome => panic!("unexpected outcome: {outcome:?}"),
-  };
+  let revision = commit(storage.as_ref(), committed_transaction).await;
+  assert_cross_family_state(storage.as_ref(), &families, &revision).await;
 
-  let converged = storage.snapshot().await.unwrap();
-  for family in &families {
+  // Snapshots can hold read executions that flush must wait for.
+  drop(initial);
+  drop(after_abort);
+  storage.flush().await.unwrap();
+  let locked = open_metadata_provider(factory.as_ref()).await.unwrap_err();
+  assert_eq!(locked.kind(), ErrorKind::StorageLocked);
+  drop(storage);
+
+  // Keep the factory alive: even an ephemeral store retains its state
+  // across this reopen, without a crash-durability requirement.
+  let reopened = open_metadata_provider(factory.as_ref()).await.unwrap();
+  assert_cross_family_state(reopened.as_ref(), &families, &revision).await;
+}
+
+async fn assert_cross_family_state(
+  storage: &dyn Storage, families: &[StoreNamespace], revision: &StoreRevision,
+) {
+  let snapshot = storage.snapshot().await.unwrap();
+  assert_eq!(snapshot.revision(), revision);
+  for family in families {
     assert_eq!(
-      converged
-        .get(family, &store_key(b"cross"))
-        .await
-        .unwrap()
-        .unwrap()
-        .as_bytes(),
-      b"applied"
+      snapshot.get(family, &store_key(b"cross")).await.unwrap(),
+      Some(value(b"applied"))
+    );
+    assert_eq!(
+      collect_scan(snapshot.scan(family, &[]).await.unwrap()).await,
+      [entry(family, b"cross", b"applied")]
     );
   }
-  assert!(matches!(
-    storage
-      .reconcile(receipt.transaction(), receipt.operation_digest())
-      .await
-      .unwrap(),
-    ReconcileOutcome::Committed(found) if found == receipt
-  ));
-  assert!(matches!(
-    storage
-      .reconcile(receipt.transaction(), &Digest::from_bytes([7; 32]))
-      .await
-      .unwrap(),
-    ReconcileOutcome::DigestConflict
-  ));
-
-  let forget = transaction(
-    12,
-    converged.revision().clone(),
-    vec![
-      StoreOperation::ForgetReceipt {
-        transaction: receipt.transaction().clone(),
-        expected_operation_digest: receipt.operation_digest().clone(),
-      },
-      put(&families[0], b"cross-after-forget", b"kept"),
-    ],
-  )
-  .unwrap();
-  assert!(matches!(
-    storage.commit(forget).await.unwrap(),
-    CommitOutcome::Committed(_)
-  ));
-  assert!(matches!(
-    storage
-      .reconcile(receipt.transaction(), receipt.operation_digest())
-      .await
-      .unwrap(),
-    ReconcileOutcome::Aborted
-  ));
 }

@@ -3,25 +3,32 @@ status = "accepted"
 target = "persisted_decode"
 privacy_screen = { tool = "owner-manual-review", version = "1", result = "approved" }
 minimizer = { tool = "none", version = "0" }
-aggregate = { entry_count = 22, total_bytes = 3838 }
+aggregate = { entry_count = 22, total_bytes = 3525 }
 
 [[entry]]
 digest = "8029b63cf6bfadab5c1b1f5188fe34157da7f1c00d8e0122b83f0f8e7cd8291e"
-byte_count = 187
+byte_count = 191
 origin = "golden-fixture"
 lineage = "canonical local-identity record"
 schema_tags = ["radiata.woooo.tech/schemas/v1/resource-record"]
 
 [[entry]]
-digest = "7b6a6b9ba2a647d8d7add78049c103e6fe4cf86705c79eca61c0a67b1f1d4716"
-byte_count = 184
+digest = "35e086e9c4d1f8ce2526daddb0469a04c4416cebf7cc44e2ab03aed26678f96f"
+byte_count = 147
 origin = "golden-fixture"
 lineage = "canonical key-creation-intent record"
-schema_tags = ["radiata.woooo.tech/schemas/v1/resource-record"]
+schema_tags = ["radiata.woooo.tech/schemas/v1/key-creation-intent"]
+
+[[entry]]
+digest = "bb914970462dd66ff1c3ce7922c722a252b552bb3ec82d9e007840e97467a887"
+byte_count = 99
+origin = "golden-fixture"
+lineage = "canonical key-deletion-intent record"
+schema_tags = ["radiata.woooo.tech/schemas/v1/key-deletion-intent"]
 
 [[entry]]
 digest = "aae1a6a23589f9c66b1e8e50cc42dc0f5a7b0df18a6dcb7647407e675fd4360b"
-byte_count = 143
+byte_count = 147
 origin = "golden-fixture"
 lineage = "canonical identity-binding record"
 schema_tags = ["radiata.woooo.tech/schemas/v1/resource-record"]
@@ -35,28 +42,28 @@ schema_tags = ["radiata.woooo.tech/schemas/v1/resource-record"]
 
 [[entry]]
 digest = "b0d021a566b97113be71fed275be5df6665840295df1a17a35a552a86a294dbe"
-byte_count = 118
+byte_count = 120
 origin = "golden-fixture"
 lineage = "canonical local-cluster-pointer record"
 schema_tags = ["radiata.woooo.tech/schemas/v1/resource-record"]
 
 [[entry]]
 digest = "46c255a0ff6e06cb158015fbe701ff04fc3f443904981004074126a31655763b"
-byte_count = 201
+byte_count = 203
 origin = "golden-fixture"
 lineage = "canonical credential-use record"
 schema_tags = ["radiata.woooo.tech/schemas/v1/resource-record"]
 
 [[entry]]
 digest = "660d06a59b4068357275ce84f1e9a99f4e37739f596c9113d0db566b89d2f0a0"
-byte_count = 268
+byte_count = 270
 origin = "golden-fixture"
 lineage = "canonical admission-grant record"
 schema_tags = ["radiata.woooo.tech/schemas/v1/resource-record"]
 
 [[entry]]
 digest = "3130aae70a1c97b8a19191be1ae9f420a2663ed2a84ea5d0ea334d3c9a0cc8ff"
-byte_count = 91
+byte_count = 93
 origin = "golden-fixture"
 lineage = "canonical key-deleted record"
 schema_tags = ["radiata.woooo.tech/schemas/v1/resource-record"]
@@ -91,7 +98,7 @@ schema_tags = ["radiata.woooo.tech/schemas/v1/resource-record"]
 
 [[entry]]
 digest = "1306807189b91f9fa369704944eba1df05155dfc6809a1e896ee4b7624dca099"
-byte_count = 283
+byte_count = 287
 origin = "golden-fixture"
 lineage = "resource record: removal register"
 schema_tags = ["radiata.woooo.tech/schemas/v1/resource-record"]
@@ -105,28 +112,21 @@ schema_tags = ["radiata.woooo.tech/schemas/v1/resource-record"]
 
 [[entry]]
 digest = "ae21670afe28f5a527933df5d1904bb0248201dddd686a739d6042646571eae1"
-byte_count = 134
+byte_count = 136
 origin = "golden-fixture"
 lineage = "route-trace record: delivered phase"
 schema_tags = ["radiata.woooo.tech/schemas/v1/resource-record"]
 
 [[entry]]
-digest = "a0200e4bbdf3dcc9b252e6e9f3cf631258fcd0ae66c31ed3ca84ecb0f2c6313f"
-byte_count = 403
-origin = "golden-fixture"
-lineage = "pending-transaction journal record"
-schema_tags = ["radiata.woooo.tech/schemas/v1/resource-record"]
-
-[[entry]]
 digest = "b96b2ffb17c7fce847f0cdb70d104db5a97658e8a8869cd086be8ee79d015e56"
-byte_count = 43
+byte_count = 45
 origin = "golden-fixture"
 lineage = "metadata schema record: baseline kind with a fixture-chain version tag"
 schema_tags = ["radiata.woooo.tech/schemas/v1/resource-record"]
 
 [[entry]]
 digest = "9a005100c7895bff417927bfc7d1cb4f7d046ae5c7669b00ca3caf2a93937fd3"
-byte_count = 80
+byte_count = 82
 origin = "golden-fixture"
 lineage = "metadata schema record: retired edge kind must fail closed"
 schema_tags = ["radiata.woooo.tech/schemas/v1/resource-record"]
@@ -140,7 +140,7 @@ schema_tags = ["radiata.woooo.tech/schemas/v1/resource-record"]
 
 [[entry]]
 digest = "555de59e5f6b5b533ffe58e77e72ec37f442eb7a78685e08f64ec586de378d5d"
-byte_count = 24
+byte_count = 26
 origin = "synthetic-generator"
 lineage = "truncated cluster genesis"
 schema_tags = ["radiata.woooo.tech/schemas/v1/resource-record"]

@@ -709,10 +709,9 @@ pub(crate) mod store {
 
   /// A patch projects its result from the same writer snapshot used for CAS.
   pub(crate) async fn store_descriptor_under(
-    permit: &crate::storage::WriterPermit<'_>, store: &MetadataStore, entropy: &dyn Entropy,
+    _permit: &crate::storage::WriterPermit<'_>, store: &MetadataStore, entropy: &dyn Entropy,
     snapshot: Box<dyn StoreSnapshot>, descriptor: &NodeDescriptor,
   ) -> Result<()> {
-    use crate::identity::lifecycle::{CommitWithReconcile, commit_with_reconcile};
     let namespace = super::descriptor_namespace()?;
     let binding = descriptor_binding(snapshot.as_ref(), descriptor.node()).await?;
     let put = descriptor_put(snapshot.as_ref(), &namespace, descriptor, binding.as_ref())
@@ -724,12 +723,11 @@ pub(crate) mod store {
       vec![put],
     )?;
     drop(snapshot);
-    // Settle uncertainty once while this writer still owns the member
-    // notification. A matching row alone cannot confirm the publication.
-    match commit_with_reconcile(permit, store, transaction.indexed(namespace)).await? {
-      CommitWithReconcile::Committed => Ok(()),
-      CommitWithReconcile::Aborted => Err(Error::conflict("node descriptor revision")),
-    }
+    commit_verdict(
+      store.commit(transaction.indexed(namespace)).await?,
+      "node descriptor revision",
+    )?;
+    Ok(())
   }
 
   /// An unrelated key has no comparable revision once the owner is known.
@@ -955,7 +953,7 @@ pub(crate) mod store {
 /// compose the descriptor family over a bare factory handle.
 #[cfg(test)]
 pub(crate) mod testing {
-  use std::{sync::Arc, time::Duration};
+  use std::sync::Arc;
 
   use super::{NodeDescriptor, store};
   use crate::{
@@ -964,7 +962,7 @@ pub(crate) mod testing {
 
   /// Opens one standalone store over `factory`.
   pub(crate) async fn open_store(factory: &Arc<dyn StorageFactory>) -> Result<MetadataStore> {
-    MetadataStore::open(factory, Duration::from_secs(10)).await
+    MetadataStore::open(factory).await
   }
 
   /// Reads one node's descriptor over a standalone factory handle.
@@ -1242,7 +1240,7 @@ mod tests {
   /// loop).
   #[tokio::test]
   async fn undecodable_stored_descriptor_is_replaced_by_the_incoming_row() {
-    let store = crate::storage::MetadataStore::open(&factory(), std::time::Duration::from_secs(10))
+    let store = crate::storage::MetadataStore::open(&factory())
       .await
       .unwrap();
     // A revision-2 first install is healable only for an already trusted
@@ -1298,7 +1296,7 @@ mod tests {
   /// agree on the corrupt-row policy.
   #[tokio::test]
   async fn undecodable_stored_descriptor_is_replaced_by_the_single_record_store() {
-    let store = crate::storage::MetadataStore::open(&factory(), std::time::Duration::from_secs(10))
+    let store = crate::storage::MetadataStore::open(&factory())
       .await
       .unwrap();
     // A revision-2 first install is healable only for an already trusted
@@ -1409,7 +1407,7 @@ mod tests {
   /// to the illegal zero revision.
   #[tokio::test]
   async fn descriptor_store_rejects_revision_zero_first_install() {
-    let store = crate::storage::MetadataStore::open(&factory(), std::time::Duration::from_secs(10))
+    let store = crate::storage::MetadataStore::open(&factory())
       .await
       .unwrap();
     crate::identity::trust::store::adopt_binding(
@@ -1457,18 +1455,12 @@ mod tests {
   #[tokio::test]
   async fn unknown_descriptor_writes_invalidate_the_directory_without_claiming_publication() {
     for batch in [false, true] {
-      for fault in [
-        CommitFault::UnknownApplied,
-        CommitFault::ErrorUnknownApplied,
-      ] {
+      for fault in [CommitFault::UnknownApplied, CommitFault::UnknownNotApplied] {
         let (reference, _) = fresh_reference();
         let factory = FaultingFactory::new(&reference, vec![]);
         let store = testing::open_store(&factory.as_factory()).await.unwrap();
         let row = descriptor(1, 1, vec!["one.example"]);
         factory.push_commit_fault(fault);
-        if !batch {
-          factory.push_reconcile_fault(crate::ReconcileOutcome::Unknown);
-        }
         let result = if batch {
           store::apply_descriptor_batch(&store, &SystemEntropy, std::slice::from_ref(&row))
             .await
@@ -1488,7 +1480,7 @@ mod tests {
         assert!(store.is_blocked().unwrap());
         assert_eq!(
           store::read_descriptor(&store, &node(1)).await.unwrap(),
-          Some(row)
+          (fault == CommitFault::UnknownApplied).then_some(row)
         );
         assert_eq!(
           store.dirty_namespaces_since(0).namespaces,

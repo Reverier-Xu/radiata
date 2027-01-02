@@ -10,18 +10,15 @@ use super::{
   EffectPlanes, OperationDeps,
 };
 use crate::{
-  DeclareInterruptedTransactionUncommitted, Endpoint, Error, ErrorKind, IdentityReplaced,
-  IssuedMergeCredential, LeaveOutcome, ListenerId, MemberView, MergeView, NodeId,
-  NodeMetadataPatch, ReplaceIdentityAndDeleteOldCoreMetadata, Result, Task, TaskKind,
-  TransactionId,
+  Endpoint, Error, ErrorKind, IdentityReplaced, IssuedMergeCredential, LeaveOutcome, ListenerId,
+  MemberView, MergeView, NodeId, NodeMetadataPatch, ReplaceIdentityAndDeleteOldCoreMetadata,
+  Result, Task, TaskKind,
   audit::{DialInitiator, dial_settled, dial_started},
   extension_registry::ExtensionRegistry,
   identity::{
     cleanup::{encode_checkpoint, issue_checked_checkpoint},
     credential::MergeCredential,
-    leave::{
-      encode_leave, journal_leave, persist_leave_record_under, run_leave, sign_removal_record,
-    },
+    leave::{TerminalInstall, encode_leave, journal_leave, run_leave, sign_removal_record},
     merge::encode_join,
     trust::store::trusted_bindings_in,
   },
@@ -30,7 +27,7 @@ use crate::{
     page::decode_stored_row,
     store as membership_store,
     sync::{PublishedEndpoints, announce_leave, member_changed},
-    tombstone::leave_installed,
+    tombstone::install_leave,
   },
   protocol::credential::CredentialSecret,
   session::stream::{DialClass, retire_all_sessions},
@@ -148,22 +145,20 @@ async fn reconcile_remove(deps: Arc<OperationDeps>, subject: NodeId) -> Result<E
   planes.context.require_unblocked()?;
   let context = &planes.context;
   let record = sign_removal_record(context, context.keys(), &subject).await?;
-  let permit = context.store().write_permit().await?;
-  let install =
-    persist_leave_record_under(&permit, context.store(), planes.entropy.as_ref(), &record).await?;
-  if install == crate::identity::leave::TerminalInstall::Collected {
+  let install = install_leave(
+    context,
+    planes.entropy.as_ref(),
+    &record,
+    &planes.sessions,
+    deps.events(),
+    &planes.member_revision,
+  )
+  .await?;
+  if install == TerminalInstall::Collected {
     return Err(Error::not_ready(
       "remove timestamp at or before cleanup checkpoint",
     ));
   }
-  leave_installed(
-    &planes.sessions,
-    deps.events(),
-    &planes.member_revision,
-    context.identity().node(),
-    &subject,
-    install,
-  )?;
   Ok(EffectOutcome::new(encode_unit()?))
 }
 
@@ -245,56 +240,6 @@ async fn require_members_connected(
     return Err(Error::not_ready("cleanup checkpoint"));
   }
   Ok(())
-}
-
-/// Admits one operator-acknowledged frozen-journal resolution. The effect
-/// re-checks the durable evidence and resolves the frozen pending journal
-/// in one atomic transaction.
-///
-/// Admission-time failures are the pure shape checks (a stopped node, a
-/// missing acknowledgement marker); the store's evidence verdict on the
-/// declaration is effect-time and surfaces on the task's [`Task::wait`].
-pub(crate) async fn resolve_frozen_journal(
-  tasks: &TaskClient, acknowledgement: DeclareInterruptedTransactionUncommitted,
-) -> Result<Task<()>> {
-  // The acknowledgement is a proof-of-construction marker: only the
-  // deliberate constructor produces it.
-  if !acknowledgement.is_acknowledged() {
-    return Err(Error::invalid_input("frozen journal acknowledgement"));
-  }
-  let effect: TaskEffect = Arc::new(|deps, _attempt| {
-    Box::pin(async move { reconcile_resolve_frozen_journal(deps).await })
-  });
-  let id = tasks
-    .submit(
-      TaskSpec::new(TaskKind::RESOLVE_FROZEN_JOURNAL, TaskPayload::None),
-      effect,
-    )
-    .await?;
-  Ok(Task::from_parts(
-    id,
-    TaskKind::RESOLVE_FROZEN_JOURNAL,
-    tasks.observer.clone(),
-  ))
-}
-
-/// The frozen-journal resolution effect: resolve the store's frozen
-/// pending journal as uncommitted and unfreeze the store. The store's
-/// blocked state is this operation's precondition, so the
-/// `require_unblocked` gate that refuses admission-sensitive effects
-/// while frozen deliberately does not apply here. The effect deliberately
-/// does not queue on the store's writer exclusion: on a frozen store the
-/// background anti-entropy writers park inside that exclusion on the
-/// commit-slot refusal and would starve the operator resolution forever.
-async fn reconcile_resolve_frozen_journal(deps: Arc<OperationDeps>) -> Result<EffectOutcome> {
-  let planes = deps.planes();
-  let operation = TransactionId::generate(planes.entropy.as_ref())?;
-  planes
-    .context
-    .store()
-    .resolve_frozen_journal_uncommitted(operation)
-    .await?;
-  Ok(EffectOutcome::new(encode_unit()?))
 }
 
 /// Admits one owner-only metadata patch for this node's own descriptor.
@@ -478,11 +423,10 @@ pub(crate) async fn leave(
 /// already hold. A receipt-less budget expires into the documented
 /// silent leave, which another member can record with `remove`. The task's
 /// terminal publication lands before the manager signals the supervisor's
-/// active-leave shutdown. A failure before the network teardown
-/// (journal, announcement) is the caller's to retry and leaves the node
-/// running; a failure once the teardown began reports the fatal shutdown
-/// itself, because the node has no listeners and no sessions left to
-/// serve with.
+/// active-leave shutdown. A durable intent makes leave irreversible even
+/// if announcement fails and the network stays up. An unknown commit
+/// blocks further writes until reopen; startup resumes any persisted intent.
+/// Once teardown begins, failure triggers fatal shutdown.
 async fn reconcile_leave(deps: Arc<OperationDeps>) -> Result<EffectOutcome> {
   let planes = deps.planes();
   planes.context.require_unblocked()?;
@@ -501,7 +445,7 @@ async fn reconcile_leave(deps: Arc<OperationDeps>) -> Result<EffectOutcome> {
   let replacement = journaled.intent.replacement_node().clone();
   let output = encode_leave(&LeaveOutcome::new(former.clone(), replacement.clone()))?;
 
-  // Only now is leave irreversible. Publishers check this watch under
+  // Begin network teardown. Publishers check this watch under
   // their registry lock: either they see shutdown or the teardown below
   // sees their entry. The manager's journaled leave runs independently
   // of the network shutdown watch.
@@ -803,6 +747,65 @@ mod leave_teardown_tests {
       },
     },
   };
+
+  #[tokio::test]
+  async fn uncertain_remove_retires_only_the_subject_without_confirming_membership() {
+    use crate::{
+      EventOptions, EventReceive, MemberChanged, SessionChanged,
+      identity::{
+        leave::is_left,
+        lifecycle::ensure_self_binding,
+        testing::{CommitFault, FaultingFactory, node, scripted_public_key},
+        trust::store::adopt_binding,
+      },
+      session::stream::test_entry,
+    };
+    for fault in [CommitFault::UnknownNotApplied, CommitFault::UnknownApplied] {
+      let (reference, config) = reference_and_config();
+      let faults = FaultingFactory::new(&reference, vec![]);
+      let fixture = runtime_fixture_over(faults.as_factory(), config, |_| {}).await;
+      let deps = fixture.dependencies.operations.unwrap();
+      let planes = deps.planes();
+      let store = planes.context.store();
+      let subject = node(81);
+      let entropy = planes.entropy.as_ref();
+      ensure_self_binding(&planes.context, entropy).await.unwrap();
+      adopt_binding(store, entropy, &subject, &scripted_public_key(81))
+        .await
+        .unwrap();
+      let (target, _frames) = test_entry(entropy);
+      let (other, _other_frames) = test_entry(entropy);
+      planes
+        .sessions
+        .lock()
+        .unwrap()
+        .extend([(subject.clone(), target.clone()), (node(82), other.clone())]);
+      let mut members = deps
+        .events()
+        .subscribe::<MemberChanged>(EventOptions::new());
+      let mut sessions = deps
+        .events()
+        .subscribe::<SessionChanged>(EventOptions::new());
+      let revisions = planes.member_revision.subscribe();
+      let before = revisions.current();
+      faults.push_commit_fault(fault);
+      let remove = || super::reconcile_remove(Arc::clone(&deps), subject.clone());
+      assert!(matches!(remove().await, Err(error) if error.kind() == ErrorKind::CommitUnknown));
+      assert!(store.is_blocked().unwrap());
+      assert_eq!(
+        is_left(store, &subject).await.unwrap(),
+        fault == CommitFault::UnknownApplied
+      );
+      assert!(!target.alive() && other.alive(), "{fault:?}");
+      assert!(!planes.sessions.lock().unwrap().contains_key(&subject));
+      assert!(
+        matches!(sessions.try_recv().unwrap(), EventReceive::Item(event) if event.peer() == &subject)
+      );
+      assert!(matches!(remove().await, Err(error) if error.kind() == ErrorKind::NotReady));
+      assert!(matches!(members.try_recv().unwrap(), EventReceive::Empty));
+      assert_eq!(revisions.current(), before);
+    }
+  }
 
   #[tokio::test]
   async fn removal_covered_by_the_checkpoint_cannot_report_success() {

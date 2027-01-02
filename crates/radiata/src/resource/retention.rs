@@ -17,8 +17,7 @@ use std::{
 };
 
 use crate::{
-  Result, StoreOperation, TransactionId,
-  storage::{MetadataStore, deterministic_transaction_value, receipt::RETENTION_SWEEP_BOUND},
+  Result, StoreOperation, TransactionId, api::SystemEntropy, storage::MetadataStore,
   time::WallClock,
 };
 
@@ -30,11 +29,8 @@ use crate::{
 /// setter for the cluster-wide contract.
 pub(crate) const RESOURCE_REMOVAL_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
-/// The deterministic transaction domain of one resource removal sweep:
-/// a retried pass on the same scan revision replays the same transaction
-/// id as an idempotent no-op, and no other transaction can collide with
-/// it (the receipt sweep's derivation contract).
-const REMOVAL_SWEEP_DOMAIN: &str = "radiata.woooo.tech/resource-removal/sweep/v1";
+/// Maximum number of removal candidates retained and deleted in one pass.
+const RETENTION_SWEEP_BOUND: usize = 4096;
 
 crate::task::declare_core_tasks! {
   RESOURCE_REMOVAL_RETENTION, TASK_RESOURCE_REMOVAL_RETENTION_TAG, "radiata.woooo.tech/tasks/resource-removal-retention", Controller, false, Once, None;
@@ -101,10 +97,7 @@ pub(crate) async fn sweep_removed(
     }
   }
   // One revision, one conditional transaction. Never retry an unknown commit.
-  let transaction = TransactionId::from_value(deterministic_transaction_value(
-    REMOVAL_SWEEP_DOMAIN,
-    &[snapshot.revision().as_bytes()],
-  )?)?;
+  let transaction = TransactionId::generate(&SystemEntropy)?;
   let removed = deletes.len();
   let transaction = store.prepare_transaction(transaction, snapshot.revision().clone(), deletes)?;
   drop(snapshot);
@@ -236,9 +229,7 @@ mod tests {
       Arc::new(crate::storage::contract::ReferenceFactory::new(
         crate::storage::contract::required_capabilities(),
       ));
-    let store = MetadataStore::open(&factory, Duration::from_secs(10))
-      .await
-      .unwrap();
+    let store = MetadataStore::open(&factory).await.unwrap();
     let clock = Arc::new(ManualClock::new(UNIX_EPOCH + Duration::from_secs(10_000)));
     (factory, store, clock)
   }
@@ -256,22 +247,19 @@ mod tests {
   #[tokio::test]
   async fn sweep_removed_distinguishes_unknown_from_rejection() {
     use crate::{
-      ErrorKind, ReconcileOutcome,
+      ErrorKind,
       identity::testing::{CommitFault, FaultingFactory, fresh_reference},
     };
 
     for fault in [
       CommitFault::UnknownApplied,
-      CommitFault::ErrorUnknownApplied,
       CommitFault::UnknownNotApplied,
       CommitFault::PureConflict,
       CommitFault::PureAborted,
     ] {
       let (reference, _) = fresh_reference();
       let factory = FaultingFactory::new(&reference, vec![]);
-      let store = MetadataStore::open(&factory.as_factory(), Duration::from_secs(10))
-        .await
-        .unwrap();
+      let store = MetadataStore::open(&factory.as_factory()).await.unwrap();
       install(&store, &record(&name(1), 8_000, true, "file:///gone")).await;
       let clock = ManualClock::new(UNIX_EPOCH + Duration::from_secs(10_000));
       let epoch = store.register_epoch();
@@ -279,17 +267,7 @@ mod tests {
       factory.push_commit_fault(fault);
       let result = sweep_removed(&store, &clock, Duration::from_secs(1_000), 128).await;
       assert_eq!(factory.committed_ops().len(), commits + 1);
-      let applied = matches!(
-        fault,
-        CommitFault::UnknownApplied | CommitFault::ErrorUnknownApplied
-      );
-      assert_eq!(
-        crate::resource::store::read_record(&store, &name(1))
-          .await
-          .unwrap()
-          .is_none(),
-        applied
-      );
+      let applied = fault == CommitFault::UnknownApplied;
       if matches!(fault, CommitFault::PureConflict | CommitFault::PureAborted) {
         assert_eq!(result.unwrap(), 0);
         assert_eq!(store.register_epoch(), epoch);
@@ -298,13 +276,18 @@ mod tests {
         let namespace = crate::resource::store::namespace().unwrap();
         let changes = store.dirty_namespaces_since(epoch);
         assert!(changes.namespaces.contains(&namespace));
-        let outcome = store.reconcile().await.unwrap();
-        if applied {
-          assert!(matches!(outcome, ReconcileOutcome::Committed(_)));
-        } else {
-          assert_eq!(outcome, ReconcileOutcome::Aborted);
-        }
+        assert!(store.is_blocked().unwrap());
+        assert!(store.write_permit().await.is_err());
       }
+      drop(store);
+      let reopened = MetadataStore::open(&factory.as_factory()).await.unwrap();
+      assert_eq!(
+        crate::resource::store::read_record(&reopened, &name(1))
+          .await
+          .unwrap()
+          .is_none(),
+        applied
+      );
     }
   }
 
@@ -575,9 +558,7 @@ mod tests {
 
     let reference = Arc::new(ReferenceFactory::new(required_capabilities()));
     let factory: Arc<dyn StorageFactory> = reference.clone();
-    let store = MetadataStore::open(&factory, Duration::from_secs(10))
-      .await
-      .unwrap();
+    let store = MetadataStore::open(&factory).await.unwrap();
     let clock = Arc::new(ManualClock::new(UNIX_EPOCH + Duration::from_secs(9_500)));
     let stale_removal = record(&name(1), 8_000, true, "file:///gone");
     let fresh_removal = record(&name(2), 9_600_000, true, "file:///recent");

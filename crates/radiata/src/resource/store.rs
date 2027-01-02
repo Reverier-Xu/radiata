@@ -133,8 +133,6 @@ pub(crate) enum ResourceCommitOutcome {
   /// The stored winner prevailed. A plain put is accepted without a
   /// change; a conditional mutation reports a version conflict.
   Superseded,
-  /// The store retains the pending transaction for reconciliation.
-  Indeterminate,
 }
 
 /// Reads the stored winner for one resource name, if any.
@@ -289,8 +287,7 @@ pub(crate) async fn commit_page_batch<'a>(
       crate::CommitOutcome::Committed(_) => {}
       // A conflict landed nothing: one re-decide from a fresh snapshot
       // is safe, a second one surfaces to the anti-entropy cadence.
-      // An Unknown outcome never retries: durability is indeterminate,
-      // and a retry over a frozen store would mask the CommitUnknown.
+      // CommitUnknown propagates before this match and never retries.
       crate::CommitOutcome::Conflict | crate::CommitOutcome::Aborted if attempt == 0 => {
         tracing::debug!("resource page batch conflicted; re-deciding from a fresh snapshot");
         attempt = 1;
@@ -334,7 +331,6 @@ async fn commit_put(
     crate::CommitOutcome::Conflict | crate::CommitOutcome::Aborted => {
       Err(Error::conflict(conflict))
     }
-    crate::CommitOutcome::Unknown { .. } => Ok(ResourceCommitOutcome::Indeterminate),
   }
 }
 
@@ -437,9 +433,7 @@ mod tests {
       Arc::new(crate::storage::contract::ReferenceFactory::new(
         crate::storage::contract::required_capabilities(),
       ));
-    let store = MetadataStore::open(&factory, Duration::from_secs(10))
-      .await
-      .unwrap();
+    let store = MetadataStore::open(&factory).await.unwrap();
     (factory, store)
   }
 
@@ -500,9 +494,7 @@ mod tests {
 
     let reference = Arc::new(ReferenceFactory::new(required_capabilities()));
     let factory: Arc<dyn StorageFactory> = reference.clone();
-    let store = MetadataStore::open(&factory, Duration::from_secs(10))
-      .await
-      .unwrap();
+    let store = MetadataStore::open(&factory).await.unwrap();
     let namespace = super::namespace().unwrap();
     let key = super::record_key(&name());
     let stored = put(1_000, "file:///original");
@@ -581,9 +573,7 @@ mod tests {
 
     let reference = Arc::new(ReferenceFactory::new(required_capabilities()));
     let factory: Arc<dyn StorageFactory> = reference.clone();
-    let store = MetadataStore::open(&factory, Duration::from_secs(10))
-      .await
-      .unwrap();
+    let store = MetadataStore::open(&factory).await.unwrap();
     let namespace = super::namespace().unwrap();
     let key = StoreKey::new(Arc::from(name().as_str().as_bytes().to_vec()));
     inject_entry(&reference, (namespace.clone(), key.clone()), vec![0x00]);
@@ -621,19 +611,18 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn uncertain_register_writes_rescan_before_and_after_authoritative_resolution() {
+  async fn uncertain_register_writes_invalidate_the_index_and_block_until_reopen() {
     use crate::identity::testing::{CommitFault, FaultingFactory, fresh_reference};
 
-    for fault in [
-      CommitFault::UnknownApplied,
-      CommitFault::ErrorUnknownApplied,
-      CommitFault::HangApplied,
+    for (fault, batch) in [
+      (CommitFault::UnknownApplied, false),
+      (CommitFault::UnknownApplied, true),
+      (CommitFault::HangApplied, false),
     ] {
       let (reference, _) = fresh_reference();
       let factory = FaultingFactory::new(&reference, vec![]);
-      let store = MetadataStore::open(&factory.as_factory(), Duration::from_secs(10))
-        .await
-        .unwrap();
+      let store = MetadataStore::open(&factory.as_factory()).await.unwrap();
+      let commits = factory.committed_ops().len();
       let live = put(2_000, "file:///live");
       factory.push_commit_fault(fault);
       match fault {
@@ -642,12 +631,13 @@ mod tests {
             std::pin::pin!(commit_expected_record(&store, &SystemEntropy, &live, None));
           assert!(futures_util::poll!(&mut attempt).is_pending());
         }
-        CommitFault::UnknownApplied => assert!(matches!(
+        _ if !batch => assert_eq!(
           commit_expected_record(&store, &SystemEntropy, &live, None)
             .await
-            .unwrap(),
-          ResourceCommitOutcome::Indeterminate
-        )),
+            .unwrap_err()
+            .kind(),
+          crate::ErrorKind::CommitUnknown
+        ),
         _ => assert_eq!(
           super::commit_page_batch(
             &store,
@@ -662,62 +652,39 @@ mod tests {
         ),
       }
       assert!(store.is_blocked().unwrap());
-      let early = store.dirty_namespaces_since(0);
-      assert_eq!(early.namespaces, [super::namespace().unwrap()].into());
-      // An early rescan might precede the provider's final write, notably
-      // when a detached commit keeps running after its caller is dropped.
+      let changes = store.dirty_namespaces_since(0);
+      assert_eq!(changes.namespaces, [super::namespace().unwrap()].into());
+      assert!(store.write_permit().await.is_err());
+      assert_eq!(factory.committed_ops().len(), commits + 1);
+      drop(store);
+      let reopened = MetadataStore::open(&factory.as_factory()).await.unwrap();
+      assert!(!reopened.is_blocked().unwrap());
+      assert_eq!(read_record(&reopened, &name()).await.unwrap(), Some(live));
       assert!(matches!(
-        store.reconcile().await.unwrap(),
-        crate::ReconcileOutcome::Committed(_)
+        commit_expected_record(&reopened, &SystemEntropy, &put(3_000, "file:///next"), None)
+          .await
+          .unwrap(),
+        ResourceCommitOutcome::Installed
       ));
-      assert_eq!(
-        store.dirty_namespaces_since(early.epoch).namespaces,
-        early.namespaces
-      );
-      assert_eq!(read_record(&store, &name()).await.unwrap(), Some(live));
-      assert_eq!(factory.committed_ops().len(), 1);
     }
   }
 
   /// A batched page commit never retries an indeterminate outcome: the
-  /// provider reports `Unknown` exactly once for the batch's transaction,
-  /// the typed `CommitUnknown` error surfaces to the anti-entropy cadence
-  /// (the store stays frozen for reconcile), and the provider saw exactly
+  /// provider reports `CommitUnknown` to the anti-entropy cadence,
+  /// the store stays blocked until reopen, and the provider saw exactly
   /// one commit. A blind retry from a fresh snapshot would both mask the
   /// freeze and risk a second landing of the same page. `Conflict` and
   /// `Aborted` keep their retry-once semantics; only the indeterminate
   /// arm defers.
   #[tokio::test]
   async fn a_page_batch_commit_never_retries_an_unknown_outcome() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::identity::testing::{CommitFault, FaultingFactory, fresh_reference};
 
-    use crate::storage::contract::{
-      fault::{UnknownFaultFactory, UnknownFaultMode},
-      required_capabilities,
-    };
-
-    // Stamp the base schema through a plain reference open first: the
-    // unknown fault must hit the page commit, not the open-time stamp.
-    let reference = Arc::new(crate::storage::contract::ReferenceFactory::new(
-      required_capabilities(),
-    ));
-    let plain: Arc<dyn StorageFactory> = reference.clone();
-    drop(
-      MetadataStore::open(&plain, Duration::from_secs(10))
-        .await
-        .unwrap(),
-    );
-
-    let commit_calls = Arc::new(AtomicUsize::new(0));
-    let fault: Arc<dyn StorageFactory> = Arc::new(UnknownFaultFactory {
-      reference,
-      // The faulted commit lands nothing and reports Unknown.
-      mode: UnknownFaultMode::NotApplied,
-      commit_calls: Arc::clone(&commit_calls),
-    });
-    let store = MetadataStore::open(&fault, Duration::from_secs(10))
-      .await
-      .unwrap();
+    let (reference, plain) = fresh_reference();
+    let faults = FaultingFactory::new(&reference, vec![]);
+    let store = MetadataStore::open(&faults.as_factory()).await.unwrap();
+    let commits = faults.committed_ops().len();
+    faults.push_commit_fault(CommitFault::UnknownNotApplied);
 
     let record = put(1_000, "file:///page-batch");
     let error = super::commit_page_batch(
@@ -730,11 +697,17 @@ mod tests {
     .unwrap_err();
     assert_eq!(error.kind(), crate::ErrorKind::CommitUnknown);
     assert_eq!(
-      commit_calls.load(Ordering::SeqCst),
-      1,
+      faults.committed_ops().len(),
+      commits + 1,
       "an indeterminate page commit must not be retried"
     );
-    // The faulted transaction landed nothing.
-    assert_eq!(read_record(&store, &name()).await.unwrap(), None);
+    assert!(store.is_blocked().unwrap());
+    assert_eq!(
+      store.dirty_namespaces_since(0).namespaces,
+      [super::namespace().unwrap()].into()
+    );
+    drop(store);
+    let reopened = MetadataStore::open(&plain).await.unwrap();
+    assert_eq!(read_record(&reopened, &name()).await.unwrap(), None);
   }
 }

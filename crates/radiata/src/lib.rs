@@ -105,10 +105,10 @@ pub use protocol::{
   EventTag, FeatureDefinition, FeatureTag, ProtocolTag, QualifiedTag, TransportTag,
 };
 pub use provider::{
-  CommitOutcome, CommitReceipt, CreatedKey, DurabilityLevel, KeyCapabilities, KeyCreateState,
-  KeyDeleteState, KeyHandle, KeyOperationId, ReconcileOutcome, StoreCapabilities, StoreEntry,
-  StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreRequirements, StoreRevision,
-  StoreTransaction, StoreValue, commit_precheck, condition_matches, store_scan_stream,
+  CommitOutcome, CreatedKey, DurabilityLevel, KeyCapabilities, KeyCreateState, KeyDeleteState,
+  KeyHandle, KeyOperationId, StoreCapabilities, StoreEntry, StoreExpectation, StoreKey,
+  StoreNamespace, StoreOperation, StoreRequirements, StoreRevision, StoreTransaction, StoreValue,
+  commit_precheck, condition_matches, store_scan_stream,
 };
 pub use resource::{
   ResourceChanged, ResourceLabels, ResourceMutationView, ResourceName, ResourceOrigin,
@@ -127,9 +127,7 @@ pub use runtime::{
   recovery::{RecoveryChanged, RecoveryView},
 };
 pub use session::{SessionChanged, SessionFeatureView, SessionId, SessionPage, SessionView};
-pub use storage::{
-  TransactionId, pending::DeclareInterruptedTransactionUncommitted, receipt::ReceiptRetentionReport,
-};
+pub use storage::TransactionId;
 pub use task::{
   ActionHook, CustomTaskSpec, ReconcileContext, ReconcileDecision, ResourceHook, Task, TaskChanged,
   TaskError, TaskId, TaskKind, TaskOrdinal, TaskOutput, TaskPage, TaskPhase, TaskReconciler,
@@ -147,9 +145,8 @@ pub mod contract {
   //! author runs their own backend through. Opt-in by invocation:
   //! nothing in the crate runs it on its own backends' behalf, so a
   //! third-party [`Storage`](crate::extension::Storage) implementation
-  //! calls [`run_storage_contract`] from its own tests and every clause
-  //! of the provider contract (snapshots, conditional commits, receipts,
-  //! reconciliation, scans) is asserted against it.
+  //! calls [`run_storage_contract`] from its own tests to check snapshots,
+  //! atomic conditional commits, and scans.
 
   pub use crate::storage::contract_suite::run_storage_contract;
 }
@@ -195,7 +192,7 @@ pub mod adapters {
   /// This factory is for tests, debugging, and local experiments only; it
   /// is not a production backend. It requests
   /// [`crate::StoreRequirements::ephemeral_metadata`]. Commits are atomic
-  /// and receipt-tracked, but **metadata is lost when both the factory
+  /// but **metadata is lost when both the factory
   /// and its opened store are dropped or the process exits**. An opened
   /// store can outlive its factory. As with file backends, a second
   /// concurrent open fails with a typed error.

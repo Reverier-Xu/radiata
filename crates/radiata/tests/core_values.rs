@@ -111,11 +111,6 @@ fn core_config_rejects_only_invalid_foundation_relationships() {
   );
   assert!(NodeConfig::new().with_session_queue_limits(0, 1).is_err());
   assert!(NodeConfig::new().with_session_queue_limits(1, 0).is_err());
-  assert!(
-    NodeConfig::new()
-      .with_receipt_retention(Duration::ZERO)
-      .is_err()
-  );
 
   let feature = FeatureTag::parse("example.com/features/work").unwrap();
   let config = NodeConfig::new().require_feature(feature.clone()).unwrap();

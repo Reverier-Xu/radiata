@@ -152,7 +152,7 @@ const NETWORK_RETRY: RetryPolicy = RetryPolicy {
 };
 
 /// Everything else (resource writes, leave, credentials, recovery,
-/// retention, the sync round, frozen-journal resolution): one attempt.
+/// retention, the sync round): one attempt.
 /// The resource effects own their bounded commit-race retry internally
 /// ([`super::resources::with_commit_race_retry`]), so a `Conflict` that
 /// escapes one of them is a lost CAS (the caller's expected version no
@@ -187,8 +187,7 @@ pub(crate) fn retry_policy(class: RetryClass) -> &'static RetryPolicy {
 
 /// Whether a kind's in-flight effect exits on the shutdown cancel
 /// watch, or is awaited to its terminal phase by the shutdown drain.
-/// `Leave` and `ResolveFrozenJournal` are journaled/store-atomic
-/// operations whose outcome must settle before teardown completes.
+/// A journaled `Leave` must settle before teardown completes.
 pub(crate) fn cancellable(policy: &TaskReconcilePolicy) -> bool {
   !policy.drains_on_shutdown
 }
@@ -2313,12 +2312,14 @@ mod tests {
       Box::pin(async move {
         started.notify_one();
         gate.notified().await;
-        Ok(EffectOutcome::new(unit_output()))
+        Ok(EffectOutcome::new(crate::identity::leave::encode_leave(
+          &crate::LeaveOutcome::new(node('a'), node('b')),
+        )?))
       })
     });
     let journaled = client
       .submit(
-        TaskSpec::new(TaskKind::RESOLVE_FROZEN_JOURNAL, TaskPayload::None),
+        TaskSpec::new(TaskKind::LEAVE, TaskPayload::None),
         journaled_effect,
       )
       .await
@@ -2380,7 +2381,7 @@ mod tests {
       .await
       .expect_err("the drain must wait for the journaled kind");
     release.notify_waiters();
-    handle::<()>(&client, &journaled, TaskKind::RESOLVE_FROZEN_JOURNAL)
+    handle::<crate::LeaveOutcome>(&client, &journaled, TaskKind::LEAVE)
       .wait()
       .await
       .expect("journaled terminal");

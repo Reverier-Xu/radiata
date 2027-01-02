@@ -681,8 +681,8 @@ mod tests {
     BoxFuture, Endpoint, NodeConfig,
     membership::recovery::{RecoveryController, RecoveryPolicy},
     provider::{
-      CommitOutcome, ReconcileOutcome, Storage, StorageFactory, StoreCapabilities,
-      StoreRequirements, StoreSnapshot, StoreTransaction,
+      CommitOutcome, Storage, StorageFactory, StoreCapabilities, StoreRequirements, StoreSnapshot,
+      StoreTransaction,
     },
     runtime::supervisor::test_support::{
       insert_live_session, install_member, member_id, member_key, reference_and_config,
@@ -843,12 +843,6 @@ mod tests {
       &'a self, transaction: StoreTransaction,
     ) -> BoxFuture<'a, crate::Result<CommitOutcome>> {
       self.storage.commit(transaction)
-    }
-
-    fn reconcile<'a>(
-      &'a self, transaction: &'a crate::TransactionId, digest: &'a crate::Digest,
-    ) -> BoxFuture<'a, crate::Result<ReconcileOutcome>> {
-      self.storage.reconcile(transaction, digest)
     }
 
     fn flush<'a>(&'a self) -> BoxFuture<'a, crate::Result<()>> {

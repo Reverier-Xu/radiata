@@ -2,11 +2,10 @@
 //! storage SPI.
 //!
 //! Logical layout: one `&[u8] -> &[u8]` entries table keyed by
-//! `namespace-tag ++ 0x00 ++ key`, one receipts table keyed by transaction
-//! text, and one meta table holding the strictly increasing generation
-//! counter as the store revision. Every commit fsyncs
-//! (`Durability::Immediate`), so a receipt survives process and OS
-//! crashes. Read transactions are provider-owned immutable snapshots;
+//! `namespace-tag ++ 0x00 ++ key`, its value-digest sidecar, and a meta
+//! table holding the strictly increasing generation counter as the store
+//! revision. Each commit persists all three atomically with
+//! `Durability::Immediate`. Read transactions are immutable snapshots;
 //! scans stream one ordered redb range without materializing the namespace.
 //!
 //! The database file may host key custody: the default key store persists
@@ -16,15 +15,23 @@
 //! back to 0600 on every open, warning once when an existing file was
 //! found wider (mirroring the custody hygiene of `crate::keys::file`).
 
-use std::{fmt, path::PathBuf, sync::Arc};
+use std::{
+  fmt,
+  path::PathBuf,
+  sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+  },
+};
 
-use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{
+  Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
+};
 
 use crate::{
-  BoxFuture, CommitOutcome, CommitReceipt, Digest, DurabilityLevel, Error, ProviderErrorContext,
-  ProviderErrorKind, ReconcileOutcome, Result, StoreCapabilities, StoreEntry, StoreKey,
-  StoreNamespace, StoreOperation, StoreRequirements, StoreRevision, StoreTransaction, StoreValue,
-  TransactionId,
+  BoxFuture, CommitOutcome, Digest, DurabilityLevel, Error, ProviderErrorContext,
+  ProviderErrorKind, Result, StoreCapabilities, StoreEntry, StoreKey, StoreNamespace,
+  StoreOperation, StoreRequirements, StoreRevision, StoreTransaction, StoreValue, TransactionId,
   provider::{Storage, StorageFactory, StoreScan, StoreSnapshot},
 };
 
@@ -32,11 +39,9 @@ use crate::{
 // existing redb files, so they must never change.
 const ENTRIES_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("relay-entries-v1");
 const DIGESTS_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("relay-digests-v1");
-const RECEIPTS_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("relay-receipts-v1");
 const VALUE_DIGEST_BYTES: usize = 32;
 const META_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("relay-meta-v1");
 const REVISION_META_KEY: &str = "revision";
-const RECEIPT_VALUE_BYTES: usize = 40;
 
 /// Test-only crash injection for the subprocess durability matrix.
 ///
@@ -55,18 +60,15 @@ pub(crate) fn select_crash_point(point: u8) {
 
 /// First crash point at which the redb commit is already durable, so a
 /// crash from here on reopens to the committed state and every earlier
-/// point (`1..6`: after begin, after conditions, after mutations, after
-/// the revision bump, after the receipt insert) to the old one. The
-/// crash matrices import this, so renumbering a hook desyncs nothing.
-/// Must track the `crash_hook`
-/// numbering in this module.
+/// point (`1..6`: after begin, after conditions, after one operation,
+/// after all operations, after the revision bump) to the old one.
 #[cfg(test)]
 pub(crate) const FIRST_COMMITTED_POINT: u8 = 6;
 /// Highest live `crash_hook` boundary of this commit path; the crash
 /// matrices scan points `1..=LAST_POINT`. Must track the `crash_hook`
 /// numbering in this module.
 #[cfg(test)]
-pub(crate) const LAST_POINT: u8 = 6;
+pub(crate) const LAST_POINT: u8 = FIRST_COMMITTED_POINT;
 
 #[cfg(test)]
 fn crash_hook(point: u8) {
@@ -81,7 +83,7 @@ fn crash_hook(_point: u8) {}
 
 /// Test-only deterministic landing hold for cancellation tests: when
 /// armed, the commit blocks its blocking thread just before the durable
-/// commit (the receipt row is staged but not yet durable), so a test can
+/// commit (the revision is staged but not yet durable), so a test can
 /// observe the not-yet-landed state, cancel the caller, and then release
 /// the landing. The reached set names every held transaction, so a
 /// waiting test observes its own commit holding the landing even while
@@ -205,74 +207,7 @@ fn take_commit_failure(transaction: &TransactionId) -> Option<redb::CommitError>
   armed.map(|(_, error)| error)
 }
 
-/// Test-only scan-failure injection for the backfill regression,
-/// owned by the one factory that armed it: armed as
-/// the number of entries the scan may yield before failing, and
-/// consumed one-shot by the first scan of an open on that factory that
-/// reaches the threshold, so the fault can never leak into another
-/// test's open. `usize::MAX` disarms. The threshold is compiled only
-/// into test builds; production carries the zero-sized disarmed shape,
-/// so the open path keeps no extra branch or field weight. Mirrors the
-/// crash-hook and landing-hold pattern: test builds only.
-#[derive(Clone)]
-struct BackfillScanFault {
-  /// The armed threshold, `usize::MAX` when disarmed. Shared through an
-  /// `Arc` so the open's blocking task observes and disarms this
-  /// factory's own fault, and no copy can fire again on a later open.
-  #[cfg(test)]
-  after: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-impl BackfillScanFault {
-  /// The disarmed fault every production factory and every unarmed test
-  /// factory carries.
-  fn disarmed() -> Self {
-    Self {
-      #[cfg(test)]
-      after: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
-    }
-  }
-
-  /// Arms the one-shot fault to fail the scan once it has yielded
-  /// `after` entries.
-  #[cfg(test)]
-  fn armed(after: usize) -> Self {
-    Self {
-      after: Arc::new(std::sync::atomic::AtomicUsize::new(after)),
-    }
-  }
-
-  /// Consults the fault at the top of one scan iteration: an armed
-  /// threshold fails the open typed and disarms itself, so the next
-  /// scan on the same factory runs clean. The non-test body is just
-  /// `Ok(())`, so the production open path carries no branch.
-  fn check(&self, _scanned: usize) -> Result<()> {
-    #[cfg(test)]
-    self.check_armed(_scanned)?;
-    Ok(())
-  }
-
-  /// The test-build half of [`BackfillScanFault::check`]: fires once
-  /// the scan reaches the armed count and disarms itself.
-  #[cfg(test)]
-  fn check_armed(&self, scanned: usize) -> Result<()> {
-    use std::sync::atomic::Ordering;
-    if scanned < self.after.load(Ordering::SeqCst) {
-      return Ok(());
-    }
-    self.after.store(usize::MAX, Ordering::SeqCst);
-    Err(Error::provider(
-      ProviderErrorKind::Io,
-      ProviderErrorContext::StorageOpen,
-    ))
-  }
-}
-
-/// Test-only count of the write transactions one factory's opens took
-/// (the initialize and backfill steps, one transaction each). The field
-/// is compiled only into test builds, so production carries the
-/// zero-sized shape and the open path keeps no extra state. Mirrors the
-/// [`BackfillScanFault`] pattern.
+/// Test-only count of the write transactions one factory's opens took.
 #[derive(Clone, Default)]
 struct OpenWriteCounter {
   #[cfg(test)]
@@ -292,10 +227,6 @@ impl OpenWriteCounter {
 /// A factory for redb stores rooted at one database file.
 pub(crate) struct RedbStoreFactory {
   path: PathBuf,
-  /// The backfill scan fault this factory owns: disarmed in production
-  /// (a zero-sized field), armed only through
-  /// [`RedbStoreFactory::with_backfill_scan_fault`] in test builds.
-  backfill_scan_fault: BackfillScanFault,
   /// The write transactions this factory's opens took: zero-sized in
   /// production, counted in test builds so a reopen's no-write contract
   /// is observable.
@@ -306,20 +237,6 @@ impl RedbStoreFactory {
   pub(crate) fn new(path: PathBuf) -> Self {
     Self {
       path,
-      backfill_scan_fault: BackfillScanFault::disarmed(),
-      open_writes: OpenWriteCounter::default(),
-    }
-  }
-
-  /// Builds a factory whose next backfill scan fails once it has
-  /// yielded `after` entries. The fault lives
-  /// on this factory alone, so a concurrent test's open can never
-  /// consume it.
-  #[cfg(test)]
-  pub(crate) fn with_backfill_scan_fault(path: PathBuf, after: usize) -> Self {
-    Self {
-      path,
-      backfill_scan_fault: BackfillScanFault::armed(after),
       open_writes: OpenWriteCounter::default(),
     }
   }
@@ -359,19 +276,16 @@ impl StorageFactory for RedbStoreFactory {
         ));
       }
       let path = self.path.clone();
-      let backfill_scan_fault = self.backfill_scan_fault.clone();
       let open_writes = self.open_writes.clone();
       let database = tokio::task::spawn_blocking(move || {
         prepare_store_file(&path, ProviderErrorContext::StorageOpen)?;
-        Database::create(&path)
-          .map_err(|error| map_database_error(error, ProviderErrorContext::StorageOpen))
-      })
-      .await
-      .map_err(|_| internal(ProviderErrorContext::StorageOpen))??;
-      let database = Arc::new(database);
-      let init_database = Arc::clone(&database);
-      tokio::task::spawn_blocking(move || {
-        upgrade_on_open(&init_database, &backfill_scan_fault, &open_writes)
+        let database = Database::create(&path)
+          .map_err(|error| map_database_error(error, ProviderErrorContext::StorageOpen))?;
+        if needs_initialization(&database)? {
+          open_writes.note();
+          initialize(&database)?;
+        }
+        Ok::<_, Error>(Arc::new(database))
       })
       .await
       .map_err(|_| internal(ProviderErrorContext::StorageOpen))??;
@@ -388,71 +302,25 @@ struct RedbStorage {
   executions: Arc<Executions>,
 }
 
-/// A cancelled caller can leave a blocking task behind. Reconciliation
-/// waits only for its transaction, but flush must observe both classes
-/// idle at the same instant, including any still-held snapshot handles.
+/// A cancelled caller can leave a blocking task behind. Flush waits for
+/// all admitted tasks and outstanding snapshot handles to drain together.
 #[derive(Default)]
 struct Executions {
-  live: std::sync::Mutex<Live>,
+  live: AtomicUsize,
   drained: tokio::sync::Notify,
 }
 
-#[derive(Default)]
-struct Live {
-  readers: usize,
-  commits: std::collections::BTreeMap<TransactionId, Landing>,
-}
-
-impl Live {
-  fn is_empty(&self) -> bool {
-    self.readers == 0 && self.commits.is_empty()
-  }
-}
-
-#[derive(Default)]
-struct Landing {
-  executions: usize,
-  landed: Arc<tokio::sync::Notify>,
-}
-
 impl Executions {
-  fn lock(&self) -> std::sync::MutexGuard<'_, Live> {
-    self
-      .live
-      .lock()
-      .unwrap_or_else(|poisoned| poisoned.into_inner())
-  }
-
-  fn acquire(self: &Arc<Self>, transaction: Option<TransactionId>) -> ExecutionGuard {
-    let mut live = self.lock();
-    match &transaction {
-      Some(id) => live.commits.entry(id.clone()).or_default().executions += 1,
-      None => live.readers += 1,
-    }
-    ExecutionGuard {
-      registry: self.clone(),
-      transaction,
-    }
-  }
-
-  async fn wait_for_landing(&self, id: &TransactionId) {
-    loop {
-      // Subscribe under the lock: notify_waiters covers even unpolled
-      // futures. On wake, check again in case the id was readmitted.
-      let notified = self
-        .lock()
-        .commits
-        .get(id)
-        .map(|landing| Arc::clone(&landing.landed).notified_owned());
-      let Some(notified) = notified else { return };
-      notified.await;
-    }
+  fn acquire(self: &Arc<Self>) -> ExecutionGuard {
+    self.live.fetch_add(1, Ordering::SeqCst);
+    ExecutionGuard(self.clone())
   }
 
   async fn drain(&self) {
     loop {
+      // Subscribe before checking: notify_waiters covers unpolled futures.
       let notified = self.drained.notified();
-      if self.lock().is_empty() {
+      if self.live.load(Ordering::SeqCst) == 0 {
         return;
       }
       tracing::debug!("storage flush waiting for redb executions to drain");
@@ -461,34 +329,12 @@ impl Executions {
   }
 }
 
-struct ExecutionGuard {
-  registry: Arc<Executions>,
-  transaction: Option<TransactionId>,
-}
+struct ExecutionGuard(Arc<Executions>);
 
 impl Drop for ExecutionGuard {
   fn drop(&mut self) {
-    let mut live = self.registry.lock();
-    let landed = if let Some(id) = &self.transaction {
-      let Some(landing) = live.commits.get_mut(id) else {
-        return;
-      };
-      landing.executions -= 1;
-      if landing.executions != 0 {
-        return;
-      }
-      live.commits.remove(id)
-    } else {
-      live.readers -= 1;
-      None
-    };
-    let drained = live.is_empty();
-    drop(live);
-    if let Some(landing) = landed {
-      landing.landed.notify_waiters();
-    }
-    if drained {
-      self.registry.drained.notify_waiters();
+    if self.0.live.fetch_sub(1, Ordering::SeqCst) == 1 {
+      self.0.drained.notify_waiters();
     }
   }
 }
@@ -537,7 +383,7 @@ impl Storage for RedbStorage {
       // Register before spawning; a successful read transfers its slot
       // to the handle, which continues to pin the file lock.
       let read = BlockingExecution {
-        guard: self.executions.acquire(None),
+        guard: self.executions.acquire(),
         database: Arc::clone(&self.database),
       };
       let snapshot = tokio::task::spawn_blocking(move || read.snapshot())
@@ -551,32 +397,12 @@ impl Storage for RedbStorage {
     // Admit before spawning: dropping the caller's unpolled future
     // detaches the task but cannot release its registration.
     let commit = BlockingExecution {
-      guard: self.executions.acquire(Some(transaction.id().clone())),
+      guard: self.executions.acquire(),
       database: Arc::clone(&self.database),
     };
     let execution = tokio::task::spawn_blocking(move || commit.commit(transaction));
-    Box::pin(async move {
-      execution
-        .await
-        .map_err(|_| internal(ProviderErrorContext::StorageCommit))?
-    })
-  }
-
-  fn reconcile<'a>(
-    &'a self, transaction: &'a TransactionId, digest: &'a Digest,
-  ) -> BoxFuture<'a, Result<ReconcileOutcome>> {
-    Box::pin(async move {
-      self.executions.wait_for_landing(transaction).await;
-      let read = self
-        .database
-        .begin_read()
-        .map_err(|error| map_transaction_error(error, ProviderErrorContext::StorageReconcile))?;
-      let receipts = read
-        .open_table(RECEIPTS_TABLE)
-        .map_err(|error| map_table_error(error, ProviderErrorContext::StorageReconcile))?;
-      let receipt = read_receipt(&receipts, transaction)?;
-      Ok(crate::provider::classify_receipt(receipt, digest))
-    })
+    // Losing the worker's result cannot prove that the write rolled back.
+    Box::pin(async move { execution.await.map_err(|_| commit_unknown())? })
   }
 
   fn flush<'a>(&'a self) -> BoxFuture<'a, Result<()>> {
@@ -805,8 +631,6 @@ fn prepare_store_file(_path: &std::path::Path, _context: ProviderErrorContext) -
   Ok(())
 }
 
-/// A persisted digest sidecar row is missing or malformed: the commit
-/// path maintains both sides atomically, so this is storage corruption.
 fn composite_key(namespace: &StoreNamespace, key: &StoreKey) -> Vec<u8> {
   composite_prefix(namespace, key.as_bytes())
 }
@@ -819,10 +643,6 @@ fn composite_prefix(namespace: &StoreNamespace, prefix: &[u8]) -> Vec<u8> {
   bytes
 }
 
-fn owned_value(bytes: &[u8]) -> StoreValue {
-  StoreValue::new(Arc::from(bytes))
-}
-
 fn current_generation(
   meta: &impl ReadableTable<&'static [u8], &'static [u8]>, context: ProviderErrorContext,
 ) -> Result<u64> {
@@ -833,51 +653,13 @@ fn current_generation(
   decode_revision(stored.value(), context)
 }
 
-/// Decodes the persisted 8-byte big-endian generation counter. The
-/// bytes come from the on-disk revision row (or a receipt tail), never
-/// from the caller, so any other shape is storage corruption that
-/// fails closed.
+/// Decodes the persisted 8-byte big-endian generation counter. Any
+/// other shape in the on-disk revision row is storage corruption.
 fn decode_revision(bytes: &[u8], context: ProviderErrorContext) -> Result<u64> {
   let raw: [u8; 8] = bytes
     .try_into()
     .map_err(|_| super::super::storage_corrupt(context))?;
   Ok(u64::from_be_bytes(raw))
-}
-
-fn encode_receipt(digest: &Digest, generation: u64) -> Vec<u8> {
-  let mut bytes = Vec::with_capacity(RECEIPT_VALUE_BYTES);
-  bytes.extend_from_slice(digest.as_bytes());
-  bytes.extend_from_slice(&generation.to_be_bytes());
-  bytes
-}
-
-fn read_receipt(
-  receipts: &impl ReadableTable<&'static [u8], &'static [u8]>, transaction: &TransactionId,
-) -> Result<Option<CommitReceipt>> {
-  let stored = receipts
-    .get(transaction.as_str().as_bytes())
-    .map_err(|error| map_storage_error(error, ProviderErrorContext::StorageReconcile))?;
-  Ok(match stored {
-    Some(guard) => {
-      let bytes = guard.value();
-      if bytes.len() != RECEIPT_VALUE_BYTES {
-        return Err(super::super::storage_corrupt(
-          ProviderErrorContext::StorageReconcile,
-        ));
-      }
-      let (digest_bytes, revision_bytes) = bytes.split_at(32);
-      let digest_digest: [u8; 32] = digest_bytes
-        .try_into()
-        .map_err(|_| super::super::storage_corrupt(ProviderErrorContext::StorageReconcile))?;
-      let generation = decode_revision(revision_bytes, ProviderErrorContext::StorageReconcile)?;
-      Some(CommitReceipt::new(
-        transaction.clone(),
-        Digest::from_bytes(digest_digest),
-        StoreRevision::new(Arc::from(generation.to_be_bytes()))?,
-      ))
-    }
-    None => None,
-  })
 }
 
 fn snapshot_revision(transaction: &redb::ReadTransaction) -> Result<StoreRevision> {
@@ -888,103 +670,41 @@ fn snapshot_revision(transaction: &redb::ReadTransaction) -> Result<StoreRevisio
   StoreRevision::new(Arc::from(generation.to_be_bytes()))
 }
 
-/// What an open's write phase still has to do, as decided by one
-/// read-only preflight transaction: the schema rows (the meta revision
-/// and the four tables) and every entry's value-digest sidecar row.
-struct OpenWrite {
-  /// A fresh database or an upgrade from before the digest sidecar.
-  initialize: bool,
-  /// At least one entry has no persisted value-digest sidecar row.
-  backfill: bool,
-}
-
-/// Runs an open's write phase: nothing at all when the read-only
-/// preflight found the file fully initialized, otherwise exactly the
-/// steps it found missing, each one a `Durability::Immediate` write
-/// transaction, so a needed upgrade keeps the store's crash-safety.
-fn upgrade_on_open(
-  database: &Database, scan_fault: &BackfillScanFault, writes: &OpenWriteCounter,
-) -> Result<()> {
-  let Some(steps) = open_write_steps(database)? else {
-    return Ok(());
-  };
-  if steps.initialize {
-    writes.note();
-    initialize(database)?;
-  }
-  if steps.backfill {
-    writes.note();
-    backfill_value_digests(database, scan_fault)?;
-  }
-  Ok(())
-}
-
-/// Decides an open's write phase from one read-only transaction: the
-/// schema is complete when the meta revision row and every table exist,
-/// and the value digests are complete when no entry lacks its sidecar
-/// row. `None` means nothing is missing, so reopening an initialized
-/// store takes no write transaction: no write lock and no fsync.
-fn open_write_steps(database: &Database) -> Result<Option<OpenWrite>> {
+/// Only an empty database may start at revision zero. Check table
+/// metadata on reopen; individual sidecars are validated as rows are read.
+fn needs_initialization(database: &Database) -> Result<bool> {
+  let context = ProviderErrorContext::StorageOpen;
   let read = database
     .begin_read()
-    .map_err(|error| map_transaction_error(error, ProviderErrorContext::StorageOpen))?;
-  let open = |table| match read.open_table(table) {
-    Ok(table) => Ok(Some(table)),
-    Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
-    Err(error) => Err(map_table_error(error, ProviderErrorContext::StorageOpen)),
-  };
-  let meta = open(META_TABLE)?;
-  let entries = open(ENTRIES_TABLE)?;
-  let digests = open(DIGESTS_TABLE)?;
-  let receipts = open(RECEIPTS_TABLE)?;
-  // Only a fresh or entries-only file can start at generation zero.
-  // The original layout already created meta, entries and receipts in
-  // one transaction. Only the digest sidecar can be rebuilt from them.
-  match (&meta, &entries, &receipts, &digests) {
-    (None, _, None, None) => {}
-    (Some(meta), Some(_), Some(_), _) => {
-      current_generation(meta, ProviderErrorContext::StorageOpen)?;
-    }
-    _ => {
-      return Err(super::super::storage_corrupt(
-        ProviderErrorContext::StorageOpen,
-      ));
-    }
-  }
-  let initialize = digests.is_none();
-  // The first entry without a sidecar row settles the verdict: a
-  // complete file is scanned once, read-only, and a file needing the
-  // upgrade never scans past its first gap.
-  let mut backfill = false;
-  if let Some(entries) = &entries {
-    let mut cursor = entries
-      .iter()
-      .map_err(|error| map_storage_error(error, ProviderErrorContext::StorageOpen))?;
-    while let Some((key, _)) = cursor
+    .map_err(|error| map_transaction_error(error, context))?;
+  if read
+    .list_tables()
+    .map_err(|error| map_storage_error(error, context))?
+    .next()
+    .is_none()
+    && read
+      .list_multimap_tables()
+      .map_err(|error| map_storage_error(error, context))?
       .next()
-      .transpose()
-      .map_err(|error| map_storage_error(error, ProviderErrorContext::StorageOpen))?
-    {
-      let present = match &digests {
-        Some(digests) => digests
-          .get(key.value())
-          .map_err(|error| map_storage_error(error, ProviderErrorContext::StorageOpen))?
-          .is_some(),
-        None => false,
-      };
-      if !present {
-        backfill = true;
-        break;
-      }
-    }
+      .is_none()
+  {
+    return Ok(true);
   }
-  if !initialize && !backfill {
-    return Ok(None);
+  let open = |table| {
+    read
+      .open_table(table)
+      .map_err(|error| map_table_error(error, context))
+  };
+  current_generation(&open(META_TABLE)?, context)?;
+  let count = |table| {
+    open(table)?
+      .len()
+      .map_err(|error| map_storage_error(error, context))
+  };
+  if count(ENTRIES_TABLE)? != count(DIGESTS_TABLE)? {
+    return Err(super::super::storage_corrupt(context));
   }
-  Ok(Some(OpenWrite {
-    initialize,
-    backfill,
-  }))
+  Ok(false)
 }
 
 fn initialize(database: &Database) -> Result<()> {
@@ -998,87 +718,15 @@ fn initialize(database: &Database) -> Result<()> {
     let mut meta = write
       .open_table(META_TABLE)
       .map_err(|error| map_table_error(error, ProviderErrorContext::StorageOpen))?;
-    if meta
-      .get(REVISION_META_KEY.as_bytes())
-      .map_err(|error| map_storage_error(error, ProviderErrorContext::StorageOpen))?
-      .is_none()
-    {
-      meta
-        .insert(REVISION_META_KEY.as_bytes(), 0_u64.to_be_bytes().as_slice())
-        .map_err(|error| map_storage_error(error, ProviderErrorContext::StorageOpen))?;
-    }
-    write
-      .open_table(ENTRIES_TABLE)
-      .map_err(|error| map_table_error(error, ProviderErrorContext::StorageOpen))?;
-    write
-      .open_table(DIGESTS_TABLE)
-      .map_err(|error| map_table_error(error, ProviderErrorContext::StorageOpen))?;
-    write
-      .open_table(RECEIPTS_TABLE)
-      .map_err(|error| map_table_error(error, ProviderErrorContext::StorageOpen))?;
-  }
-  write
-    .commit()
-    .map_err(|error| map_commit_error(error, ProviderErrorContext::StorageOpen))?;
-  Ok(())
-}
-
-/// Backfills persisted value digests for entries that carry no digest
-/// sidecar row. One write transaction over the whole table: a pre-digest
-/// file upgrades transparently on its first open, and a crash
-/// leaves the file at the complete old or new state. Fresh files find
-/// nothing to backfill. The factory's scan fault is consulted at the
-/// top of every iteration, so a test can fail the open between two
-/// entries.
-fn backfill_value_digests(database: &Database, scan_fault: &BackfillScanFault) -> Result<()> {
-  let mut write = database
-    .begin_write()
-    .map_err(|error| map_transaction_error(error, ProviderErrorContext::StorageOpen))?;
-  write
-    .set_durability(Durability::Immediate)
-    .map_err(|error| map_durability_error(error, ProviderErrorContext::StorageOpen))?;
-  {
-    let entries = write
-      .open_table(ENTRIES_TABLE)
-      .map_err(|error| map_table_error(error, ProviderErrorContext::StorageOpen))?;
-    let mut digests = write
-      .open_table(DIGESTS_TABLE)
-      .map_err(|error| map_table_error(error, ProviderErrorContext::StorageOpen))?;
-    let mut pending: Vec<(Vec<u8>, Digest)> = Vec::new();
-    let mut cursor = entries
-      .iter()
+    meta
+      .insert(REVISION_META_KEY.as_bytes(), 0_u64.to_be_bytes().as_slice())
       .map_err(|error| map_storage_error(error, ProviderErrorContext::StorageOpen))?;
-    let mut scanned = 0_usize;
-    // A failing iterator is the open's failure, never a silent early
-    // EOF: the loop surfaces every error before the write transaction
-    // commits, so a partial backfill can never pose as a completed
-    // upgrade.
-    loop {
-      scan_fault.check(scanned)?;
-      let entry = cursor
-        .next()
-        .transpose()
-        .map_err(|error| map_storage_error(error, ProviderErrorContext::StorageOpen))?;
-      let Some((key, value)) = entry else {
-        break;
-      };
-      scanned += 1;
-      if digests
-        .get(key.value())
-        .map_err(|error| map_storage_error(error, ProviderErrorContext::StorageOpen))?
-        .is_none()
-      {
-        pending.push((
-          key.value().to_vec(),
-          owned_value(value.value()).digest().clone(),
-        ));
-      }
-    }
-    for (key, digest) in pending {
-      digests
-        .insert(key.as_slice(), digest.as_bytes().as_slice())
-        .map_err(|error| map_storage_error(error, ProviderErrorContext::StorageCommit))?;
-    }
+    write
+      .open_table(ENTRIES_TABLE)
+      .map_err(|error| map_table_error(error, ProviderErrorContext::StorageOpen))?;
+    write
+      .open_table(DIGESTS_TABLE)
+      .map_err(|error| map_table_error(error, ProviderErrorContext::StorageOpen))?;
   }
   write
     .commit()
@@ -1113,48 +761,40 @@ fn commit_blocking(database: &Database, transaction: StoreTransaction) -> Result
     .set_durability(Durability::Immediate)
     .map_err(|error| map_durability_error(error, ProviderErrorContext::StorageCommit))?;
 
-  let receipt = {
+  let revision = {
     let mut entries = write
       .open_table(ENTRIES_TABLE)
       .map_err(|error| map_table_error(error, ProviderErrorContext::StorageCommit))?;
     let mut digests = write
       .open_table(DIGESTS_TABLE)
       .map_err(|error| map_table_error(error, ProviderErrorContext::StorageCommit))?;
-    let mut receipts = write
-      .open_table(RECEIPTS_TABLE)
-      .map_err(|error| map_table_error(error, ProviderErrorContext::StorageCommit))?;
     let mut meta = write
       .open_table(META_TABLE)
       .map_err(|error| map_table_error(error, ProviderErrorContext::StorageCommit))?;
 
-    // Idempotent replay: an existing receipt for the same transaction is
-    // authoritative; a different digest for that identity fails closed.
-    // The base check is the only reader of the current generation and it
-    // must run strictly between the receipt replay and the condition
-    // loop, so the apply phase reuses the value the check closure stored.
-    let mut generation_slot = None;
+    let generation = current_generation(&meta, ProviderErrorContext::StorageCommit)?;
     if let Some(outcome) = crate::provider::commit_precheck(
       &transaction,
-      |id: &TransactionId| read_receipt(&receipts, id),
-      || {
-        let generation = current_generation(&meta, ProviderErrorContext::StorageCommit)?;
-        generation_slot = Some(generation);
-        StoreRevision::new(Arc::from(generation.to_be_bytes()))
-      },
+      || StoreRevision::new(Arc::from(generation.to_be_bytes())),
       |namespace: &StoreNamespace, key: &StoreKey| {
         let composite = composite_key(namespace, key);
         let stored = entries
           .get(&*composite)
           .map_err(|error| map_storage_error(error, ProviderErrorContext::StorageCommit))?;
-        if stored.is_none() {
-          return Ok(None);
-        }
-        // The commit path keeps every entry's digest row current in the
-        // same transaction, so a missing row is storage corruption.
-        let persisted = digests
+        // Both halves must agree even when testing absence. Equal table
+        // lengths alone cannot rule out an orphan digest at another key.
+        let digest = digests
           .get(&*composite)
-          .map_err(|error| map_storage_error(error, ProviderErrorContext::StorageCommit))?
-          .ok_or_else(|| super::super::storage_corrupt(ProviderErrorContext::StorageCommit))?;
+          .map_err(|error| map_storage_error(error, ProviderErrorContext::StorageCommit))?;
+        let persisted = match (stored, digest) {
+          (None, None) => return Ok(None),
+          (Some(_), Some(digest)) => digest,
+          _ => {
+            return Err(super::super::storage_corrupt(
+              ProviderErrorContext::StorageCommit,
+            ));
+          }
+        };
         let bytes: [u8; VALUE_DIGEST_BYTES] = persisted
           .value()
           .try_into()
@@ -1164,7 +804,6 @@ fn commit_blocking(database: &Database, transaction: StoreTransaction) -> Result
     )? {
       return Ok(outcome);
     }
-    let generation = generation_slot.ok_or_else(|| Error::internal("redb generation"))?;
     let next_generation = generation.checked_add(1).ok_or_else(|| {
       Error::provider(
         ProviderErrorKind::ResourceExhausted,
@@ -1172,7 +811,7 @@ fn commit_blocking(database: &Database, transaction: StoreTransaction) -> Result
       )
     })?;
     crash_hook(2);
-    for operation in transaction.operations() {
+    for (index, operation) in transaction.operations().iter().enumerate() {
       match operation {
         StoreOperation::Check { .. } => {}
         StoreOperation::Put {
@@ -1198,48 +837,35 @@ fn commit_blocking(database: &Database, transaction: StoreTransaction) -> Result
             .remove(&*composite)
             .map_err(|error| map_storage_error(error, ProviderErrorContext::StorageCommit))?;
         }
-        StoreOperation::ForgetReceipt {
-          transaction: forgotten,
-          ..
-        } => {
-          receipts
-            .remove(forgotten.as_str().as_bytes())
-            .map_err(|error| map_storage_error(error, ProviderErrorContext::StorageCommit))?;
-        }
+      }
+      if index == 0 {
+        crash_hook(3);
       }
     }
-    crash_hook(3);
+    crash_hook(4);
     meta
       .insert(
         REVISION_META_KEY.as_bytes(),
         next_generation.to_be_bytes().as_slice(),
       )
       .map_err(|error| map_storage_error(error, ProviderErrorContext::StorageCommit))?;
-    crash_hook(4);
-    let receipt = CommitReceipt::new(
-      transaction.id().clone(),
-      transaction.operation_digest().clone(),
-      StoreRevision::new(Arc::from(next_generation.to_be_bytes()))?,
-    );
-    receipts
-      .insert(
-        transaction.id().as_str().as_bytes(),
-        encode_receipt(transaction.operation_digest(), next_generation).as_slice(),
-      )
-      .map_err(|error| map_storage_error(error, ProviderErrorContext::StorageCommit))?;
     crash_hook(5);
-    receipt
+    StoreRevision::new(Arc::from(next_generation.to_be_bytes()))?
   };
   hold_before_commit(transaction.id());
-  // The final durable commit is the one outcome-unknown boundary: a
-  // failure here is classified, because a failed write-out can leave the
-  // durable state indeterminate, and no
-  // blanket mapping could tell that from a provable rollback.
-  if let Err(error) = commit_durable(write, transaction.id()) {
-    return classify_commit_failure(error, &transaction);
+  // redb 5.0.1 WriteTransaction::commit guarantees rollback only for
+  // TransactionPoisoned. Every other failure may already be durable.
+  match commit_durable(write, transaction.id()) {
+    Ok(()) => {
+      crash_hook(6);
+      Ok(CommitOutcome::Committed(revision))
+    }
+    Err(redb::CommitError::TransactionPoisoned) => Ok(CommitOutcome::Aborted),
+    Err(_) => {
+      tracing::warn!(transaction = %transaction.id(), "redb durable commit outcome unknown; reopen required");
+      Err(commit_unknown())
+    }
   }
-  crash_hook(6);
-  Ok(CommitOutcome::Committed(receipt))
 }
 
 fn map_database_error(error: redb::DatabaseError, context: ProviderErrorContext) -> Error {
@@ -1285,37 +911,11 @@ fn map_commit_error(error: redb::CommitError, context: ProviderErrorContext) -> 
   }
 }
 
-/// Classifies a failed final durable commit ([`commit_durable`]). An
-/// I/O failure during the write-out, or the sticky [`PreviousIo`]
-/// aftermath of a prior one, can neither prove the transaction landed
-/// nor prove it rolled back, so the in-doubt identity surfaces as
-/// [`CommitOutcome::Unknown`] and the metadata store freezes on
-/// reconcile evidence. Every other commit failure is provably not committed
-/// (`TransactionPoisoned`, a closed database, ...) and stays a
-/// definite-abort error through [`map_commit_error`]. Deliberately
-/// narrow: only these two indeterminate variants freeze
-/// the store, and pre-mutation begin/table failures upstream of the
-/// commit are definite aborts by construction.
-///
-/// [`PreviousIo`]: redb::StorageError::PreviousIo
-fn classify_commit_failure(
-  error: redb::CommitError, transaction: &StoreTransaction,
-) -> Result<CommitOutcome> {
-  if matches!(
-    &error,
-    redb::CommitError::Storage(redb::StorageError::Io(_))
-      | redb::CommitError::Storage(redb::StorageError::PreviousIo)
-  ) {
-    tracing::warn!(
-      transaction = %transaction.id(),
-      "redb durable commit failed with an indeterminate outcome; deferring to reconcile evidence"
-    );
-    return Ok(CommitOutcome::Unknown {
-      transaction: transaction.id().clone(),
-      operation_digest: transaction.operation_digest().clone(),
-    });
-  }
-  Err(map_commit_error(error, ProviderErrorContext::StorageCommit))
+fn commit_unknown() -> Error {
+  Error::provider(
+    ProviderErrorKind::CommitUnknown,
+    ProviderErrorContext::StorageCommit,
+  )
 }
 
 fn map_durability_error(error: redb::SetDurabilityError, context: ProviderErrorContext) -> Error {
@@ -1345,11 +945,8 @@ fn map_table_error(error: redb::TableError, context: ProviderErrorContext) -> Er
   }
 }
 
-/// The adapter-local regression lanes for the backfill scan's error
-/// contract, the reopen no-write contract, and the flush completion
-/// barrier. Every test drives the real
-/// factory open and the real commit path; the only injections are the
-/// module's established test-only fault hooks.
+/// Adapter-local regressions for the physical layout, read-only reopen
+/// and flush completion barrier.
 #[cfg(test)]
 mod followup_tests {
   use std::sync::Arc;
@@ -1362,76 +959,69 @@ mod followup_tests {
     landing_hold_reached_by,
   };
   use crate::{
-    CommitOutcome, ErrorKind, ReconcileOutcome, StoreExpectation, StoreOperation,
-    StoreRequirements, StoreTransaction, StoreValue,
+    CommitOutcome, ErrorKind, StoreExpectation, StoreOperation, StoreRequirements,
+    StoreTransaction, StoreValue,
     provider::{Storage, StorageFactory},
     storage::test_util,
   };
 
-  /// A failing backfill scan is the open's failure, never a silent
-  /// early EOF that commits a partial digest upgrade and reports the
-  /// open successful: the injected iterator
-  /// error fails the open typed, the digest table stays empty (no
-  /// partial upgrade was committed), and a later open completes the
-  /// whole backfill.
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn backfill_scan_failure_fails_the_open_and_commits_nothing() {
+  #[tokio::test]
+  async fn overwriting_one_key_keeps_only_one_entry_digest_and_revision() {
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("store.redb");
-    // A pre-digest file: two entries whose digest sidecar rows are absent
-    // (written through the real entries table), keyed with the composite
-    // prefix the scan iterates.
-    let namespace = test_util::namespace("redb-backfill-fault");
-    let legacy: [(&[u8], &[u8]); 2] = [(b"legacy-a", b"value-a"), (b"legacy-b", b"value-b")];
-    {
-      let database = redb::Database::create(&path).unwrap();
-      let write = database.begin_write().unwrap();
-      {
-        let mut entries = write.open_table(ENTRIES_TABLE).unwrap();
-        for (key, value) in legacy {
-          let composite = composite_prefix(&namespace, key);
-          entries.insert(composite.as_slice(), value).unwrap();
-        }
+    let factory = RedbStoreFactory::new(path.clone());
+    let namespace = test_util::namespace(PUT_NAMESPACE);
+    let key = test_util::key(b"fixed");
+    let mut expected = StoreExpectation::Absent;
+    // Check the fresh schema and the logical row counts before and after
+    // repeated overwrites. File size includes redb's own page allocations.
+    let mut generation = 0_u64;
+    for target in [0_u64, 1, 64] {
+      let storage = factory.open(StoreRequirements::metadata()).await.unwrap();
+      let mut revision = storage.snapshot().await.unwrap().revision().clone();
+      while generation < target {
+        generation += 1;
+        let value = test_util::value(&generation.to_be_bytes());
+        let transaction = StoreTransaction::new(
+          test_util::transaction_id(10000 + generation),
+          revision,
+          vec![StoreOperation::Put {
+            namespace: namespace.clone(),
+            key: key.clone(),
+            expected,
+            value: value.clone(),
+          }],
+        )
+        .unwrap();
+        let CommitOutcome::Committed(next) = storage.commit(transaction).await.unwrap() else {
+          panic!("overwrite must commit");
+        };
+        revision = next;
+        expected = StoreExpectation::Exact(value.digest().clone());
       }
-      write.commit().unwrap();
-    }
-
-    // The scan fails after the first entry: the open must fail
-    // with the mapped iterator error, never succeeding over a
-    // partial scan.
-    let factory = RedbStoreFactory::with_backfill_scan_fault(path.clone(), 1);
-    let error = factory
-      .open(StoreRequirements::metadata())
-      .await
-      .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Io);
-    assert_eq!(error.context(), "storage open");
-
-    // No partial upgrade was committed: the digest table is exactly as
-    // empty as the pre-digest file left it.
-    {
-      let database = redb::Database::create(&path).unwrap();
-      let read = database.begin_read().unwrap();
-      let digests = read.open_table(DIGESTS_TABLE).unwrap();
+      let snapshot = storage.snapshot().await.unwrap();
+      assert_eq!(snapshot.revision(), &revision);
+      assert_eq!(revision.as_bytes(), &target.to_be_bytes());
       assert_eq!(
-        digests.len().unwrap(),
-        0,
-        "a failed backfill must not commit partial digests"
+        snapshot.get(&namespace, &key).await.unwrap(),
+        (target > 0).then(|| test_util::value(&target.to_be_bytes()))
       );
-    }
-
-    // The retry completes the whole upgrade: both entries read back
-    // with their persisted digest sidecars through the public snapshot.
-    let factory = RedbStoreFactory::new(path);
-    let storage = factory.open(StoreRequirements::metadata()).await.unwrap();
-    let snapshot = storage.snapshot().await.unwrap();
-    for (key, value) in legacy {
-      let stored = snapshot
-        .get(&namespace, &test_util::key(key))
-        .await
-        .unwrap()
-        .unwrap_or_else(|| panic!("the entry {:?} must survive the backfill", key));
-      assert_eq!(stored.as_bytes(), value);
+      drop(snapshot);
+      drop(storage);
+      let database = redb::Database::open(&path).unwrap();
+      let read = database.begin_read().unwrap();
+      assert_eq!(read.list_tables().unwrap().count(), 3);
+      assert_eq!(read.list_multimap_tables().unwrap().count(), 0);
+      assert_eq!(
+        read.open_table(super::META_TABLE).unwrap().len().unwrap(),
+        1
+      );
+      for table in [ENTRIES_TABLE, DIGESTS_TABLE] {
+        assert_eq!(
+          read.open_table(table).unwrap().len().unwrap(),
+          u64::from(target > 0)
+        );
+      }
     }
   }
 
@@ -1479,7 +1069,7 @@ mod followup_tests {
 
   #[tokio::test]
   async fn missing_authoritative_tables_are_not_recreated_on_open() {
-    for missing in [ENTRIES_TABLE, super::RECEIPTS_TABLE] {
+    for missing in [ENTRIES_TABLE, DIGESTS_TABLE, super::META_TABLE] {
       let directory = TempDir::new().unwrap();
       let path = directory.path().join("store.redb");
       let factory = RedbStoreFactory::new(path.clone());
@@ -1511,7 +1101,58 @@ mod followup_tests {
   }
 
   #[tokio::test]
-  async fn a_pre_digest_store_preserves_the_revision_receipt_and_entry() {
+  async fn a_misplaced_digest_cannot_be_overwritten_as_an_absent_key() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("store.redb");
+    let factory = RedbStoreFactory::new(path.clone());
+    let storage: Arc<dyn Storage> = factory
+      .open(StoreRequirements::metadata())
+      .await
+      .unwrap()
+      .into();
+    let transaction = put(&storage, 71, b"first", b"committed").await;
+    let CommitOutcome::Committed(revision) = storage.commit(transaction).await.unwrap() else {
+      panic!("seed")
+    };
+    drop(storage);
+    let ns = test_util::namespace(PUT_NAMESPACE);
+    {
+      let database = redb::Database::open(&path).unwrap();
+      let write = database.begin_write().unwrap();
+      {
+        let mut table = write.open_table(DIGESTS_TABLE).unwrap();
+        let digest = table
+          .remove(composite_prefix(&ns, b"first").as_slice())
+          .unwrap()
+          .unwrap()
+          .value()
+          .to_vec();
+        table
+          .insert(
+            composite_prefix(&ns, b"second").as_slice(),
+            digest.as_slice(),
+          )
+          .unwrap();
+      }
+      write.commit().unwrap();
+    }
+    let storage: Arc<dyn Storage> = factory
+      .open(StoreRequirements::metadata())
+      .await
+      .unwrap()
+      .into();
+    for key in [b"first".as_slice(), b"second"] {
+      let transaction = put(&storage, 72, key, b"unexpected").await;
+      assert_eq!(
+        storage.commit(transaction).await.unwrap_err().kind(),
+        ErrorKind::StorageCorrupt
+      );
+      assert_eq!(storage.snapshot().await.unwrap().revision(), &revision);
+    }
+  }
+
+  #[tokio::test]
+  async fn a_missing_digest_fails_open_without_repairing_the_entry() {
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("store.redb");
     let factory = RedbStoreFactory::new(path.clone());
@@ -1521,36 +1162,44 @@ mod followup_tests {
       .unwrap()
       .into();
     let transaction = put(&storage, 68, b"first", b"committed").await;
-    let CommitOutcome::Committed(receipt) = storage.commit(transaction).await.unwrap() else {
+    let CommitOutcome::Committed(revision) = storage.commit(transaction).await.unwrap() else {
       panic!("commit")
     };
-    let revision = storage.snapshot().await.unwrap().revision().clone();
     drop(storage);
+    let key = composite_prefix(&test_util::namespace(PUT_NAMESPACE), b"first");
     {
       let database = redb::Database::open(&path).unwrap();
       let write = database.begin_write().unwrap();
-      assert!(write.delete_table(DIGESTS_TABLE).unwrap());
+      assert!(
+        write
+          .open_table(DIGESTS_TABLE)
+          .unwrap()
+          .remove(key.as_slice())
+          .unwrap()
+          .is_some()
+      );
       write.commit().unwrap();
     }
-    let storage = factory.open(StoreRequirements::metadata()).await.unwrap();
-    let snapshot = storage.snapshot().await.unwrap();
-    assert_eq!(snapshot.revision(), &revision);
+    let error = factory
+      .open(StoreRequirements::metadata())
+      .await
+      .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::StorageCorrupt);
+    assert_eq!(error.context(), "storage open");
+    assert_eq!(factory.open_write_transactions(), 1);
+    let database = redb::Database::open(&path).unwrap();
+    let read = database.begin_read().unwrap();
+    assert_eq!(super::snapshot_revision(&read).unwrap(), revision);
+    assert_eq!(read.open_table(DIGESTS_TABLE).unwrap().len().unwrap(), 0);
     assert_eq!(
-      snapshot
-        .get(
-          &test_util::namespace(PUT_NAMESPACE),
-          &test_util::key(b"first")
-        )
-        .await
-        .unwrap(),
-      Some(test_util::value(b"committed"))
-    );
-    assert_eq!(
-      storage
-        .reconcile(receipt.transaction(), receipt.operation_digest())
-        .await
-        .unwrap(),
-      ReconcileOutcome::Committed(receipt)
+      read
+        .open_table(ENTRIES_TABLE)
+        .unwrap()
+        .get_owned(key.as_slice())
+        .unwrap()
+        .unwrap()
+        .value(),
+      b"committed"
     );
   }
 
@@ -1571,13 +1220,12 @@ mod followup_tests {
     ));
     drop(storage);
 
-    // First lose only the revision. Even without the digest table, a
-    // surviving receipt still rules out a fresh generation zero.
-    for pre_digest in [false, true] {
+    // Losing a second table must not make the remaining entries look fresh.
+    for remove_digests in [false, true] {
       {
         let database = redb::Database::open(&path).unwrap();
         let write = database.begin_write().unwrap();
-        if pre_digest {
+        if remove_digests {
           assert!(write.delete_table(DIGESTS_TABLE).unwrap());
         } else {
           let mut meta = write.open_table(super::META_TABLE).unwrap();
@@ -1625,11 +1273,8 @@ mod followup_tests {
     assert_eq!(factory.open_write_transactions(), 1);
   }
 
-  /// Reopening a fully initialized store takes no write transaction: the
-  /// open's read-only preflight finds the meta revision row, the four
-  /// tables, and every entry's value-digest sidecar row in place, so the
-  /// `Durability::Immediate` initialize and the whole-table backfill
-  /// never run. The fresh open is the counter's positive control.
+  /// A fully initialized store reopens read-only. The fresh open is the
+  /// counter's positive control.
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn reopening_an_initialized_store_takes_no_write_transaction() {
     let directory = TempDir::new().unwrap();
@@ -1728,7 +1373,7 @@ mod followup_tests {
   }
 
   #[test]
-  fn reconcile_and_flush_wait_for_every_execution_of_a_duplicate_id() {
+  fn flush_waits_for_every_execution_of_a_duplicate_id() {
     use futures_util::FutureExt;
     use tokio::runtime::Builder;
 
@@ -1746,8 +1391,6 @@ mod followup_tests {
         .unwrap()
         .into();
       let transaction = put(&storage, 64, b"duplicate", b"lands").await;
-      let id = transaction.id().clone();
-      let digest = transaction.operation_digest().clone();
 
       // Start a barrier while only a reader pins the database. A commit
       // registered before its release must keep that same barrier pending.
@@ -1767,33 +1410,33 @@ mod followup_tests {
         overlap.as_mut().now_or_never().is_none(),
         "flush crossed a still-queued commit"
       );
-      let mut reconcile = storage.reconcile(&id, &digest);
       let mut flush = storage.flush();
-      assert!(reconcile.as_mut().now_or_never().is_none());
       assert!(flush.as_mut().now_or_never().is_none());
 
-      // The second execution can finish on this runtime, but its receipt
-      // must not let either waiter bypass the first execution.
-      let CommitOutcome::Committed(receipt) = storage.commit(transaction).await.unwrap() else {
+      // The second execution can finish on this runtime, but neither
+      // waiter may bypass the first execution still queued on the other.
+      let CommitOutcome::Committed(revision) = storage.commit(transaction).await.unwrap() else {
         panic!("the duplicate must commit");
       };
-      assert!(reconcile.as_mut().now_or_never().is_none());
+      assert!(overlap.as_mut().now_or_never().is_none());
       assert!(flush.as_mut().now_or_never().is_none());
-      assert!(storage.reconcile(&id, &digest).now_or_never().is_none());
-      assert_eq!(
-        storage
-          .reconcile(&test_util::transaction_id(65), &digest)
-          .now_or_never()
-          .expect("an unrelated id does not wait")
-          .unwrap(),
-        ReconcileOutcome::Aborted
-      );
 
       release.send(()).unwrap();
-      let (outcome, (), ()) = tokio::try_join!(reconcile, flush, overlap).unwrap();
-      assert_eq!(outcome, ReconcileOutcome::Committed(receipt));
+      tokio::try_join!(flush, overlap).unwrap();
       drop(storage);
-      factory.open(StoreRequirements::metadata()).await.unwrap();
+      let reopened = factory.open(StoreRequirements::metadata()).await.unwrap();
+      let snapshot = reopened.snapshot().await.unwrap();
+      assert_eq!(snapshot.revision(), &revision);
+      assert_eq!(
+        snapshot
+          .get(
+            &test_util::namespace(PUT_NAMESPACE),
+            &test_util::key(b"duplicate")
+          )
+          .await
+          .unwrap(),
+        Some(test_util::value(b"lands"))
+      );
       blocker.await.unwrap();
     });
   }
@@ -1863,7 +1506,6 @@ mod followup_tests {
       .into();
     let transaction = put(&storage, 62, b"detached-barrier", b"lands").await;
     let id = transaction.id().clone();
-    let digest = transaction.operation_digest().clone();
 
     let hold = LandingHold::arm();
     let commit = tokio::spawn({
@@ -1893,10 +1535,20 @@ mod followup_tests {
 
     drop(hold);
     flush.await.unwrap().unwrap();
-    assert!(matches!(
-      storage.reconcile(&id, &digest).await.unwrap(),
-      ReconcileOutcome::Committed(_)
-    ));
+    drop(storage);
+    let reopened = factory.open(StoreRequirements::metadata()).await.unwrap();
+    let snapshot = reopened.snapshot().await.unwrap();
+    assert_eq!(snapshot.revision().as_bytes(), &1_u64.to_be_bytes());
+    assert_eq!(
+      snapshot
+        .get(
+          &test_util::namespace(PUT_NAMESPACE),
+          &test_util::key(b"detached-barrier")
+        )
+        .await
+        .unwrap(),
+      Some(test_util::value(b"lands"))
+    );
   }
 
   /// The barrier also covers the read side: a

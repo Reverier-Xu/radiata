@@ -123,8 +123,8 @@ mod tests {
 
   use crate::{
     Digest, Endpoint, LabelKey, LabelSet, LabelValue, LeaveOutcome, ListenerId, MemberView,
-    MergeView, NodeId, ReceiptRetentionReport, RecoveryView, ResourceLabels, ResourceMutationView,
-    ResourceName, ResourceUri, ResourceVersion, ResourceView,
+    MergeView, NodeId, RecoveryView, ResourceLabels, ResourceMutationView, ResourceName,
+    ResourceUri, ResourceVersion, ResourceView,
     identity::{
       cleanup::{decode_checkpoint, encode_checkpoint},
       credential::{decode_credential, encode_credential},
@@ -140,7 +140,6 @@ mod tests {
       recovery::{decode_recovery, encode_recovery},
     },
     session::{decode_connect, encode_connect},
-    storage::receipt::{decode_receipt_retention, encode_receipt_retention},
     task::{decode_unit, encode_unit},
   };
 
@@ -268,13 +267,6 @@ mod tests {
     assert_eq!(
       decode_recovery(encode_recovery(&idle).expect("encode").bytes()).expect("decode"),
       idle
-    );
-
-    let report = ReceiptRetentionReport::new(7, true);
-    assert_eq!(
-      decode_receipt_retention(encode_receipt_retention(&report).expect("encode").bytes())
-        .expect("decode"),
-      report
     );
   }
 

@@ -1,7 +1,7 @@
 //! The canonical `persisted_decode` fuzz target.
 //!
 //! Feeds every input through each frozen persisted-metadata record
-//! decoder: identity, node, resource, trace, transaction, and migration
+//! decoder: identity, node, resource, row envelope, and migration
 //! schema records. Every outcome must be a clean value or a typed error;
 //! any panic is a target finding.
 

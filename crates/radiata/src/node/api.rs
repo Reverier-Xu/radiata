@@ -683,7 +683,7 @@ mod tests {
           })
         })
       };
-      let spec = TaskSpec::new(TaskKind::RECEIPT_RETENTION, TaskPayload::None);
+      let spec = TaskSpec::new(TaskKind::RESOURCE_REMOVAL_RETENTION, TaskPayload::None);
       node.tasks().client()?.submit(spec, effect).await?;
       entered.notified().await;
       register("new").await?;

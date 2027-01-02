@@ -8,11 +8,23 @@ use std::sync::Arc;
 
 use radiata::{
   BoxFuture, Digest, DurabilityLevel, ErrorKind, NodeBuilder, QualifiedTag, StoreCapabilities,
-  StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreRequirements, TransactionId,
+  StoreExpectation, StoreKey, StoreNamespace, StoreOperation, StoreRequirements,
   adapters::memory_store,
   contract::run_storage_contract,
   extension::{Storage, StorageFactory},
 };
+
+mod common;
+
+#[tokio::test]
+async fn the_storage_contract_suite_checks_the_integration_test_provider() {
+  run_storage_contract(|| {
+    Arc::new(common::MemoryStorageFactory::new(
+      common::required_capabilities(),
+    ))
+  })
+  .await;
+}
 
 /// The full public contract suite over the public memory store: five
 /// lanes, one fresh factory per lane, all green.
@@ -69,8 +81,15 @@ async fn memory_store_preserves_metadata_across_reopen_and_outlives_factory() {
   drop(store);
 
   let node = NodeBuilder::new(factory.clone()).start().await.unwrap();
+  let identity = node.local_node().await.unwrap();
   node.shutdown().await.unwrap();
   drop(node);
+  let restarted = NodeBuilder::new(factory.clone()).start().await.unwrap();
+  let reloaded = restarted.local_node().await.unwrap();
+  assert_eq!(identity.node_id(), reloaded.node_id());
+  assert_eq!(identity.public_key(), reloaded.public_key());
+  restarted.shutdown().await.unwrap();
+  drop(restarted);
   let reopened = factory.open(requirements).await.unwrap();
   let weak = Arc::downgrade(&factory);
   drop(factory);
@@ -87,7 +106,6 @@ fn ephemeral_metadata_relaxes_only_durability() {
   );
   assert!(requirements.requires_conditional_batch());
   assert!(requirements.requires_ordered_scan());
-  assert!(requirements.requires_reconciliation());
   assert!(requirements.requires_exclusive_lifetime_lock());
   for level in [
     DurabilityLevel::Ephemeral,
@@ -98,7 +116,6 @@ fn ephemeral_metadata_relaxes_only_durability() {
     assert!(full.satisfies(&requirements));
     assert!(!full.conditional_batch(false).satisfies(&requirements));
     assert!(!full.ordered_scan(false).satisfies(&requirements));
-    assert!(!full.reconciliation(false).satisfies(&requirements));
     assert!(!full.exclusive_lifetime_lock(false).satisfies(&requirements));
   }
 }
@@ -116,33 +133,35 @@ fn the_public_commit_semantics_helpers_evaluate_expectations() {
   let key = StoreKey::new(Arc::from(b"rail-probe".as_slice()));
   let digest = Digest::from_bytes([7_u8; 32]);
 
-  let entry = |_namespace: &StoreNamespace, _key: &StoreKey| Ok(None);
-  let receipt = |_transaction: &TransactionId| Ok(None);
-
-  assert!(
-    radiata::condition_matches(
-      entry,
-      receipt,
-      &StoreOperation::Check {
-        namespace: namespace.clone(),
-        key: key.clone(),
-        expected: StoreExpectation::Absent,
-      },
-    )
-    .unwrap()
-  );
-
-  let present = |_namespace: &StoreNamespace, _key: &StoreKey| Ok(Some(digest.clone()));
-  assert!(
-    !radiata::condition_matches(
-      present,
-      receipt,
-      &StoreOperation::Check {
-        namespace: namespace.clone(),
-        key,
-        expected: StoreExpectation::Absent,
-      },
-    )
-    .unwrap()
-  );
+  let check = |expected| StoreOperation::Check {
+    namespace: namespace.clone(),
+    key: key.clone(),
+    expected,
+  };
+  let delete = StoreOperation::Delete {
+    namespace: namespace.clone(),
+    key: key.clone(),
+    expected: digest.clone(),
+  };
+  for current in [
+    None,
+    Some(digest.clone()),
+    Some(Digest::from_bytes([8; 32])),
+  ] {
+    let entry = |ns: &StoreNamespace, k: &StoreKey| {
+      assert_eq!((ns, k), (&namespace, &key));
+      Ok(current.clone())
+    };
+    assert_eq!(
+      radiata::condition_matches(entry, &check(StoreExpectation::Absent)).unwrap(),
+      current.is_none()
+    );
+    let exact = check(StoreExpectation::Exact(digest.clone()));
+    for operation in [&exact, &delete] {
+      assert_eq!(
+        radiata::condition_matches(entry, operation).unwrap(),
+        current.as_ref() == Some(&digest)
+      );
+    }
+  }
 }

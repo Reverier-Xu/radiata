@@ -1,33 +1,10 @@
-//! Local-identity open and creation lifecycle over journaled metadata
-//! storage.
-//!
-//! Opening the local identity follows a journaled key lifecycle and a
-//! key-provider operation protocol with exact, bounded recovery:
-//!
-//! 1. open the metadata store classified by the `local-identity` pending
-//!    journal; a recovered journal must reconcile to `Committed` and is then
-//!    cleaned up with at most one retry under a fresh transaction ID;
-//! 2. sample the provider's capabilities before any key operation;
-//! 3. discover the exact local-identity singleton and at most one key-creation
-//!    intent, failing closed on multiples, malformed values, or a local record
-//!    coexisting with an intent;
-//! 4. require support for the persisted identity or intent algorithm, or the
-//!    configured algorithm for a new operation or a legacy intent without one
-//!    (restore the original configuration to recover such intents), and load an
-//!    existing identity only when the provider returns the persisted public
-//!    key;
-//! 5. otherwise commit a `KeyCreationIntent` (journaling its own receipt
-//!    coordinates) before asking the provider to create the key, so a crash or
-//!    unknown outcome always resumes through `reconcile_create` with the same
-//!    operation; and
-//! 6. finalize through one journaled transaction that deletes the intent, puts
-//!    the exact `LocalIdentity` singleton, and moves the receipt references,
-//!    reconciling unknown outcomes exactly and accepting only the exact final
-//!    state after a proven abort.
-//!
-//! No path retries unboundedly and no path ever calls `KeyProvider::delete`.
+//! Local identity creation persists a key intent before calling custody,
+//! then atomically replaces that intent with the singleton. An uncertain
+//! storage commit stops the open. On restart only the durable records decide
+//! whether to start fresh, reconcile the same key operation, or verify the
+//! persisted identity against custody.
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use super::{
   records,
@@ -37,25 +14,19 @@ use super::{
   },
 };
 use crate::{
-  CommitOutcome, CreatedKey, CryptoRegistry, Error, KeyCreateState, KeyHandle, KeyOperationId,
-  LabelSet, NodeId, ProviderErrorContext, ProviderErrorKind, PublicKey, ReconcileOutcome, Result,
-  SignatureAlgorithmId, StoreExpectation, StoreOperation, StoreValue, TransactionId,
+  CreatedKey, CryptoRegistry, Error, KeyCreateState, KeyHandle, KeyOperationId, LabelSet, NodeId,
+  ProviderErrorContext, ProviderErrorKind, PublicKey, Result, SignatureAlgorithmId,
+  StoreExpectation, StoreOperation, StoreValue, TransactionId,
   api::Entropy,
-  identity::records::LOCAL_IDENTITY_PURPOSE_TEXT as LOCAL_IDENTITY_PURPOSE,
   keys,
-  provider::{KeyProvider, StorageFactory, StoreSnapshot},
-  storage::{
-    self, MetadataStore, RowEnvelope, WriterPermit,
-    pending::PendingCleanupOutcome,
-    receipt::{PreparedTransaction, ReceiptReferenceChange, ReceiptReferenceToken},
-  },
+  provider::{KeyProvider, StorageFactory, StoreSnapshot, commit_verdict},
+  storage::{self, MetadataStore, RowEnvelope},
 };
 
 /// An opened local identity paired with its metadata store.
 ///
 /// The identity record was either loaded after the provider returned the
-/// exact persisted public key or created and finalized through the journaled
-/// intent protocol.
+/// exact persisted public key or created and finalized from a durable intent.
 #[derive(Debug)]
 pub(crate) struct LocalIdentityContext {
   /// The metadata store, shared so an outliving reader (the resource feed
@@ -102,26 +73,14 @@ impl LocalIdentityContext {
 
   /// Blocks admission-sensitive operations while the metadata store is
   /// frozen on an indeterminate outcome: the node refuses to sign, merge,
-  /// or admit until an authoritative reopen reconciles the exact
-  /// transaction or proves absence. Established authenticated sessions
-  /// are unaffected. The single precondition check for every identity
-  /// admission path, session establishment included.
+  /// or admit until a reopen loads the durable state. An uncertain removal
+  /// also retires the affected sessions, without confirming the removal.
   pub(crate) fn require_unblocked(&self) -> Result<()> {
     if self.store.is_blocked()? {
-      return Err(Error::not_ready("metadata storage reconciliation"));
+      return Err(Error::not_ready("metadata storage requires reopen"));
     }
     Ok(())
   }
-}
-
-/// Establish the current singleton before recovering old join journals.
-/// A leave can wipe every binding. If an old receipt is unresolved the
-/// operator still needs a startable (but frozen) replacement node.
-pub(crate) async fn initialize_membership(
-  context: &LocalIdentityContext, entropy: &dyn Entropy,
-) -> Result<()> {
-  ensure_self_binding(context, entropy).await?;
-  super::merge::recover_pending_merges(context, entropy).await
 }
 
 /// Ensures the born-with-cluster self binding exists:
@@ -130,8 +89,7 @@ pub(crate) async fn initialize_membership(
 ///
 /// Idempotent get-or-create through one conditional transaction: an existing
 /// binding for the local node must match the identity exactly, anything else
-/// is storage corruption. A conflict or unknown outcome resolves by
-/// authoritative re-read, accepting only the exact same binding.
+/// is storage corruption. An unknown commit requires reopening.
 pub(crate) async fn ensure_self_binding(
   context: &LocalIdentityContext, entropy: &dyn Entropy,
 ) -> Result<()> {
@@ -148,9 +106,6 @@ pub(crate) async fn ensure_self_binding(
     TransactionId::generate(entropy)?,
     snapshot.revision().clone(),
     vec![StoreOperation::Put {
-      namespace: namespace.clone(),
-      key: key.clone(),
-      expected: StoreExpectation::Absent,
       value: RowEnvelope::seal(
         &namespace,
         &key,
@@ -158,26 +113,13 @@ pub(crate) async fn ensure_self_binding(
         &LabelSet::new(),
         Arc::from(expected.encode()?),
       )?,
+      namespace,
+      key,
+      expected: StoreExpectation::Absent,
     }],
   )?;
   drop(snapshot);
-  match store.commit(transaction).await? {
-    CommitOutcome::Committed(_) => Ok(()),
-    CommitOutcome::Aborted | CommitOutcome::Conflict | CommitOutcome::Unknown { .. } => {
-      // An unknown outcome leaves the commit slot frozen: resolve it
-      // against the provider evidence before classifying, so the slot
-      // cannot stay blocked behind this flow.
-      store.reconcile_if_frozen().await?;
-      // A concurrent or equivocated outcome resolves only to the exact
-      // same self binding; anything else fails closed.
-      let snapshot = store.snapshot().await?;
-      let existing = snapshot
-        .get(&namespace, &key)
-        .await?
-        .ok_or_else(|| Error::conflict("self binding"))?;
-      expect_exact_self_binding(&RowEnvelope::open(existing.as_bytes())?, identity)
-    }
-  }
+  commit_verdict(store.commit(transaction).await?, "self binding")
 }
 
 fn expect_exact_self_binding(bytes: &[u8], identity: &LocalIdentity) -> Result<()> {
@@ -191,13 +133,11 @@ fn expect_exact_self_binding(bytes: &[u8], identity: &LocalIdentity) -> Result<(
 #[cfg(any(test, fuzzing))]
 pub(crate) async fn open_local_identity(
   factory: &Arc<dyn StorageFactory>, keys: Option<&Arc<dyn KeyProvider>>, entropy: &dyn Entropy,
-  receipt_retention: Duration,
 ) -> Result<LocalIdentityContext> {
   open_local_identity_with_crypto(
     factory,
     keys,
     entropy,
-    receipt_retention,
     CryptoRegistry::builtin(),
     SignatureAlgorithmId::ml_dsa_65(),
   )
@@ -212,30 +152,13 @@ pub(crate) async fn open_local_identity(
 /// root. The provider must support the identity's algorithm, reconciliation
 /// and deletion before any key operation runs. `entropy`
 /// supplies every generated node, operation, and transaction ID.
-/// `receipt_retention` is forwarded to the metadata store's
-/// receipt-retention policy.
 pub(crate) async fn open_local_identity_with_crypto(
   factory: &Arc<dyn StorageFactory>, keys: Option<&Arc<dyn KeyProvider>>, entropy: &dyn Entropy,
-  receipt_retention: Duration, crypto: CryptoRegistry, signature_algorithm: SignatureAlgorithmId,
+  crypto: CryptoRegistry, signature_algorithm: SignatureAlgorithmId,
 ) -> Result<LocalIdentityContext> {
-  let (mut store, recovered) =
-    MetadataStore::open_pending_recovered(factory, receipt_retention, LOCAL_IDENTITY_PURPOSE)
-      .await?;
+  let mut store = MetadataStore::open(factory).await?;
   store.set_crypto(crypto);
   let store = Arc::new(store);
-  if recovered.is_some() {
-    reconcile_recovered_journal(&store).await?;
-    let permit = store.write_permit().await?;
-    cleanup_pending_exact(
-      &permit,
-      &store,
-      entropy,
-      LOCAL_IDENTITY_PURPOSE,
-      "local identity pending cleanup",
-    )
-    .await?;
-    drop(permit);
-  }
   let keys: Arc<dyn KeyProvider> = match keys {
     Some(keys) => keys.clone(),
     None => Arc::new(keys::metadata::MetadataKeyStore::new(store.provider())),
@@ -244,21 +167,21 @@ pub(crate) async fn open_local_identity_with_crypto(
   let snapshot = store.snapshot().await?;
   let local = discover_local_identity(snapshot.as_ref()).await?;
   let intent = discover_key_creation_intent(snapshot.as_ref()).await?;
-  // An operation's algorithm is fixed before the first provider call. Only
-  // legacy intents lack that evidence; never infer it from a returned key.
+  // A persisted key or intent pins the algorithm even if the default changes.
   let algorithm = match (&local, &intent) {
-    (Some((_, identity)), _) => identity.public_key().algorithm().clone(),
-    (None, Some((_, intent))) => intent.algorithm().cloned().unwrap_or(signature_algorithm),
-    (None, None) => signature_algorithm,
+    (Some((_, identity)), _) => identity.public_key().algorithm(),
+    (None, Some((_, intent))) => intent.algorithm(),
+    (None, None) => &signature_algorithm,
   };
-  store.crypto().signature_scheme(&algorithm)?;
-  require_key_capabilities(&capabilities, &algorithm)?;
+  store.crypto().signature_scheme(algorithm)?;
+  require_key_capabilities(&capabilities, algorithm)?;
   let context = match (local, intent) {
     (Some(_), Some(_)) => Err(discovery_corrupt()),
     (Some((_, identity)), None) => load_existing_identity(store, &keys, identity).await,
-    (None, None) => create_identity(store, &keys, entropy, snapshot, algorithm).await,
+    (None, None) => create_identity(store, &keys, entropy, snapshot, signature_algorithm).await,
     (None, Some((stored, intent))) => {
-      resume_identity_creation(store, &keys, entropy, stored, intent, algorithm).await
+      let created = resume_key_creation(&keys, intent.operation(), intent.algorithm()).await?;
+      finalize_identity(store, keys.clone(), entropy, intent, stored, created).await
     }
   }?;
   // A pending leave-intent resumes and completes before the node serves:
@@ -269,53 +192,6 @@ pub(crate) async fn open_local_identity_with_crypto(
     context.replace_identity(replacement);
   }
   Ok(context)
-}
-
-/// Reconciles a pending journal recovered at open.
-///
-/// The journaled pending record proves the target transaction committed
-/// atomically, so only `Committed` is acceptable.
-pub(crate) async fn reconcile_recovered_journal(store: &MetadataStore) -> Result<()> {
-  match store.reconcile().await? {
-    ReconcileOutcome::Committed(_) => Ok(()),
-    ReconcileOutcome::Aborted | ReconcileOutcome::DigestConflict => Err(reconcile_corrupt()),
-    ReconcileOutcome::Unknown => Err(reconcile_unknown()),
-  }
-}
-
-/// Deletes a pending journal record exactly once, tolerating one proven
-/// abort with a fresh transaction ID. Runs inside the caller's writer
-/// section, whose permit it receives.
-pub(crate) async fn cleanup_pending_exact(
-  _permit: &WriterPermit<'_>, store: &MetadataStore, entropy: &dyn Entropy, purpose: &str,
-  context: &'static str,
-) -> Result<()> {
-  let mut attempts = 0_u8;
-  loop {
-    attempts += 1;
-    let operation = TransactionId::generate(entropy)?;
-    match store.cleanup_pending(purpose, operation).await? {
-      PendingCleanupOutcome::Applied(_) | PendingCleanupOutcome::Absent => return Ok(()),
-      PendingCleanupOutcome::Conflict => {
-        return Err(Error::conflict(context));
-      }
-      PendingCleanupOutcome::Aborted => {
-        if attempts >= 2 {
-          return Err(Error::conflict(context));
-        }
-      }
-      PendingCleanupOutcome::Unknown(_) => match store.reconcile().await? {
-        ReconcileOutcome::Committed(_) => return Ok(()),
-        ReconcileOutcome::Aborted => {
-          if attempts >= 2 {
-            return Err(Error::conflict(context));
-          }
-        }
-        ReconcileOutcome::DigestConflict => return Err(reconcile_corrupt()),
-        ReconcileOutcome::Unknown => return Err(reconcile_unknown()),
-      },
-    }
-  }
 }
 
 fn require_key_capabilities(
@@ -361,9 +237,8 @@ pub(crate) async fn discover_local_identity(
 
 /// Discovers zero or one key-creation intent from a snapshot.
 ///
-/// The intent key must match the decoded operation exactly and the intent
-/// must carry the local-identity purpose; any other shape fails closed as
-/// storage corruption.
+/// The intent key must match the decoded operation exactly; any other
+/// shape fails closed as storage corruption.
 async fn discover_key_creation_intent(
   snapshot: &dyn StoreSnapshot,
 ) -> Result<Option<(StoreValue, KeyCreationIntent)>> {
@@ -382,7 +257,7 @@ async fn discover_key_creation_intent(
     )
     .map_err(|_| discovery_corrupt())?;
     let (_, expected_key) = key_creation_intent_key(record.operation())?;
-    if entry.key() != &expected_key || record.purpose() != LOCAL_IDENTITY_PURPOSE {
+    if entry.key() != &expected_key {
       return Err(discovery_corrupt());
     }
     found = Some((entry.value().clone(), record));
@@ -405,24 +280,14 @@ async fn load_existing_identity(
   })
 }
 
-/// Creates a fresh identity: generate coordinates, commit the key-creation
-/// intent with its own receipt reference, reconcile an unknown intent commit
-/// exactly once, then ask the provider to create the key.
+/// Ask custody to create a key only after the intent is durably committed.
 async fn create_identity(
   store: Arc<MetadataStore>, keys: &Arc<dyn KeyProvider>, entropy: &dyn Entropy,
   snapshot: Box<dyn StoreSnapshot>, signature_algorithm: SignatureAlgorithmId,
 ) -> Result<LocalIdentityContext> {
   let node = NodeId::generate(entropy)?;
   let operation = KeyOperationId::generate(entropy)?;
-  let transaction = TransactionId::generate(entropy)?;
-  let intent = KeyCreationIntent::new(
-    operation,
-    node,
-    LOCAL_IDENTITY_PURPOSE.to_owned(),
-    transaction,
-    snapshot.revision().clone(),
-    signature_algorithm.clone(),
-  )?;
+  let intent = KeyCreationIntent::new(operation, node, signature_algorithm);
   let (namespace, key) = key_creation_intent_key(intent.operation())?;
   let value = RowEnvelope::seal(
     &namespace,
@@ -431,41 +296,26 @@ async fn create_identity(
     &LabelSet::new(),
     Arc::from(intent.encode()?),
   )?;
-  let token = ReceiptReferenceToken::for_record(&namespace, &key);
-  let prepared = store
-    .prepare_transaction_with_receipt_changes(
-      snapshot.as_ref(),
-      intent.transaction().clone(),
-      vec![StoreOperation::Put {
-        namespace,
-        key,
-        expected: StoreExpectation::Absent,
-        value: value.clone(),
-      }],
-      vec![ReceiptReferenceChange::AddSelf(vec![token])],
-    )
-    .await?;
+  let prepared = store.prepare_core_verb_transaction(
+    TransactionId::generate(entropy)?,
+    snapshot.revision().clone(),
+    vec![StoreOperation::Put {
+      namespace,
+      key,
+      expected: StoreExpectation::Absent,
+      value: value.clone(),
+    }],
+  )?;
   drop(snapshot);
-  let committed = {
-    let permit = store.write_permit().await?;
-    commit_with_reconcile(&permit, &store, prepared).await?
-  };
-  match committed {
-    CommitWithReconcile::Committed => {}
-    CommitWithReconcile::Aborted => return Err(Error::conflict("local identity intent commit")),
+  {
+    let _permit = store.write_permit().await?;
+    commit_verdict(
+      store.commit(prepared).await?,
+      "local identity intent commit",
+    )?;
   }
-  let created = create_key_exact(keys, intent.operation(), &signature_algorithm).await?;
+  let created = create_key_exact(keys, intent.operation(), intent.algorithm()).await?;
   finalize_identity(store, keys.clone(), entropy, intent, value, created).await
-}
-
-/// Resumes creation from a persisted intent: reconcile the provider
-/// operation first, creating only when the provider proves the key absent.
-async fn resume_identity_creation(
-  store: Arc<MetadataStore>, keys: &Arc<dyn KeyProvider>, entropy: &dyn Entropy,
-  stored: StoreValue, intent: KeyCreationIntent, signature_algorithm: SignatureAlgorithmId,
-) -> Result<LocalIdentityContext> {
-  let created = resume_key_creation(keys, intent.operation(), &signature_algorithm).await?;
-  finalize_identity(store, keys.clone(), entropy, intent, stored, created).await
 }
 
 /// Recovery and leave may mint only after proving the operation absent.
@@ -524,13 +374,6 @@ async fn verify_provider_key(
 }
 
 /// Atomically replaces the intent with the exact local-identity singleton.
-///
-/// The journaled transaction deletes the intent by exact digest, puts the
-/// identity record under the absent singleton, removes the intent token from
-/// the intent transaction's receipt, and references the identity and pending
-/// records from its own receipt. Unknown outcomes reconcile exactly once; a
-/// proven abort is accepted only when a fresh snapshot shows the exact final
-/// state.
 async fn finalize_identity(
   store: Arc<MetadataStore>, keys: Arc<dyn KeyProvider>, entropy: &dyn Entropy,
   intent: KeyCreationIntent, stored_intent: StoreValue, created: CreatedKey,
@@ -541,9 +384,6 @@ async fn finalize_identity(
     intent.operation().clone(),
     created.handle().clone(),
   );
-  let target = intent.recovery_identity(&stored_intent)?;
-  // The whole finalize section (snapshot, journaled commit, proven-abort
-  // classification, and the pending cleanup) runs under one permit.
   let permit = store.write_permit().await?;
   let snapshot = store.snapshot().await?;
   // A handle with a deletion intent or tombstone must never be referenced by
@@ -553,11 +393,6 @@ async fn finalize_identity(
   let [deletion_check, deleted_check] = records::key_handle_fresh_checks(created.handle())?;
   let (local_namespace, local_key) = local_identity_key()?;
   let (intent_namespace, intent_key) = key_creation_intent_key(intent.operation())?;
-  // Transactional guard: the journaled commit must also prove no deletion
-  // intent or tombstone appeared for this handle after the snapshot.
-  let reuse_guards = [deletion_check, deleted_check];
-  let local_token = ReceiptReferenceToken::for_record(&local_namespace, &local_key);
-  let intent_token = ReceiptReferenceToken::for_record(&intent_namespace, &intent_key);
   let crypto = store.crypto().clone();
   let identity_value = RowEnvelope::seal(
     &local_namespace,
@@ -566,49 +401,27 @@ async fn finalize_identity(
     &LabelSet::new(),
     Arc::from(identity.encode()?),
   )?;
-  let prepared = store
-    .prepare_journaled_transaction(
-      snapshot.as_ref(),
-      TransactionId::generate(entropy)?,
-      LOCAL_IDENTITY_PURPOSE,
-      vec![
-        StoreOperation::Delete {
-          namespace: intent_namespace,
-          key: intent_key,
-          expected: stored_intent.digest().clone(),
-        },
-        StoreOperation::Put {
-          namespace: local_namespace,
-          key: local_key,
-          expected: StoreExpectation::Absent,
-          value: identity_value,
-        },
-      ]
-      .into_iter()
-      .chain(reuse_guards)
-      .collect(),
-      vec![
-        ReceiptReferenceChange::Remove {
-          target,
-          tokens: vec![intent_token],
-        },
-        ReceiptReferenceChange::AddSelf(vec![local_token]),
-      ],
-    )
-    .await?;
+  let prepared = store.prepare_core_verb_transaction(
+    TransactionId::generate(entropy)?,
+    snapshot.revision().clone(),
+    vec![
+      StoreOperation::Delete {
+        namespace: intent_namespace,
+        key: intent_key,
+        expected: stored_intent.digest().clone(),
+      },
+      StoreOperation::Put {
+        namespace: local_namespace,
+        key: local_key,
+        expected: StoreExpectation::Absent,
+        value: identity_value,
+      },
+      deletion_check,
+      deleted_check,
+    ],
+  )?;
   drop(snapshot);
-  match commit_with_reconcile(&permit, &store, prepared).await? {
-    CommitWithReconcile::Committed => {}
-    CommitWithReconcile::Aborted => accept_exact_final_state(&store, &identity).await?,
-  }
-  cleanup_pending_exact(
-    &permit,
-    &store,
-    entropy,
-    LOCAL_IDENTITY_PURPOSE,
-    "local identity pending cleanup",
-  )
-  .await?;
+  commit_verdict(store.commit(prepared).await?, "local identity finalize")?;
   drop(permit);
   Ok(LocalIdentityContext {
     store,
@@ -618,220 +431,31 @@ async fn finalize_identity(
   })
 }
 
-/// Accepts a proven-abort finalize only when a fresh snapshot shows the
-/// exact expected identity and no remaining intent.
-async fn accept_exact_final_state(store: &MetadataStore, expected: &LocalIdentity) -> Result<()> {
-  let snapshot = store.snapshot().await?;
-  let local = discover_local_identity(snapshot.as_ref()).await?;
-  let intent = discover_key_creation_intent(snapshot.as_ref()).await?;
-  match (local, intent) {
-    (Some((_, identity)), None) if &identity == expected => Ok(()),
-    _ => Err(Error::conflict("local identity finalize")),
-  }
-}
-
 pub(crate) fn discovery_corrupt() -> Error {
   storage::storage_corrupt(ProviderErrorContext::StorageSnapshot)
 }
 
-/// The reconciled outcome of one prepared commit.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CommitWithReconcile {
-  /// The transaction is committed, directly or after reconciliation.
-  Committed,
-  /// The transaction is definitely not applied.
-  Aborted,
-}
-
-/// Commits one prepared transaction and reconciles an indeterminate
-/// outcome once, without replaying the write. Both forms of uncertainty
-/// freeze the slot on the submitted identity. Keep the writer permit until
-/// the provider has classified it and the caller can apply its follow-up.
-pub(crate) async fn commit_with_reconcile(
-  _permit: &WriterPermit<'_>, store: &MetadataStore, prepared: PreparedTransaction,
-) -> Result<CommitWithReconcile> {
-  match store.commit(prepared).await {
-    Ok(CommitOutcome::Committed(_)) => return Ok(CommitWithReconcile::Committed),
-    Ok(CommitOutcome::Aborted | CommitOutcome::Conflict) => {
-      return Ok(CommitWithReconcile::Aborted);
-    }
-    Ok(CommitOutcome::Unknown { .. }) => {}
-    Err(error) if error.kind() == crate::ErrorKind::CommitUnknown => {}
-    Err(error) => return Err(error),
-  }
-  match store.reconcile().await? {
-    ReconcileOutcome::Committed(_) => Ok(CommitWithReconcile::Committed),
-    ReconcileOutcome::Aborted => Ok(CommitWithReconcile::Aborted),
-    ReconcileOutcome::DigestConflict => Err(reconcile_corrupt()),
-    ReconcileOutcome::Unknown => Err(reconcile_unknown()),
-  }
-}
-
-pub(crate) fn reconcile_corrupt() -> Error {
-  storage::storage_corrupt(ProviderErrorContext::StorageReconcile)
-}
-
-pub(crate) fn reconcile_unknown() -> Error {
-  Error::provider(
-    ProviderErrorKind::CommitUnknown,
-    ProviderErrorContext::StorageReconcile,
-  )
-}
-
 #[cfg(test)]
 mod tests {
-  use std::{
-    collections::VecDeque,
-    future,
-    sync::{Arc, Mutex, atomic::Ordering},
-    time::Duration,
-  };
-
   use super::*;
   use crate::{
-    BoxFuture, Digest, ErrorKind, KeyCapabilities, KeyHandle, QualifiedTag, StoreCapabilities,
-    StoreKey, StoreNamespace, StoreRequirements, StoreRevision, StoreTransaction,
-    provider::{KeyProvider, Storage},
-    storage::contract::{ReferenceFactory, required_capabilities},
-  };
-
-  const RETENTION: Duration = Duration::from_secs(3_600);
-  use crate::{
+    ErrorKind, KeyCapabilities, StoreKey, StoreRevision,
     identity::testing::{
-      CreateScript, KeyCall, ScriptedKeys, SequenceEntropy, scripted_public_key,
+      CommitFault, CreateScript, FaultingFactory, KeyCall, ScriptedKeys, SequenceEntropy,
+      commit_calls, fresh_reference, inject_entry, node, scripted_public_key,
     },
-    storage::pending::PENDING_NAMESPACE,
+    storage::contract::ReferenceFactory,
   };
-
-  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-  enum CommitFault {
-    Pass,
-    Aborted,
-    UnknownApplied,
-    UnknownNotApplied,
-    HangApplied,
-  }
-
-  #[derive(Debug)]
-  struct FaultingFactory {
-    reference: Arc<ReferenceFactory>,
-    script: Arc<Mutex<VecDeque<CommitFault>>>,
-  }
-
-  impl FaultingFactory {
-    fn new(reference: &Arc<ReferenceFactory>, script: Vec<CommitFault>) -> Self {
-      Self {
-        reference: Arc::clone(reference),
-        script: Arc::new(Mutex::new(script.into())),
-      }
-    }
-  }
-
-  #[derive(Debug)]
-  struct FaultingStorage {
-    reference: Box<dyn Storage>,
-    script: Arc<Mutex<VecDeque<CommitFault>>>,
-  }
-
-  impl StorageFactory for FaultingFactory {
-    fn open<'a>(
-      &'a self, requirements: StoreRequirements,
-    ) -> BoxFuture<'a, Result<Box<dyn Storage>>> {
-      Box::pin(async move {
-        let reference = self.reference.open(requirements).await?;
-        Ok(Box::new(FaultingStorage {
-          reference,
-          script: Arc::clone(&self.script),
-        }) as Box<dyn Storage>)
-      })
-    }
-  }
-
-  impl Storage for FaultingStorage {
-    fn capabilities(&self) -> StoreCapabilities {
-      self.reference.capabilities()
-    }
-
-    fn snapshot<'a>(&'a self) -> BoxFuture<'a, Result<Box<dyn StoreSnapshot>>> {
-      self.reference.snapshot()
-    }
-
-    fn commit<'a>(&'a self, transaction: StoreTransaction) -> BoxFuture<'a, Result<CommitOutcome>> {
-      let fault = self
-        .script
-        .lock()
-        .unwrap()
-        .pop_front()
-        .unwrap_or(CommitFault::Pass);
-      Box::pin(async move {
-        let id = transaction.id().clone();
-        let digest = transaction.operation_digest().clone();
-        match fault {
-          CommitFault::Pass => self.reference.commit(transaction).await,
-          CommitFault::Aborted => Ok(CommitOutcome::Aborted),
-          CommitFault::UnknownNotApplied => Ok(CommitOutcome::Unknown {
-            transaction: id,
-            operation_digest: digest,
-          }),
-          CommitFault::UnknownApplied => {
-            assert!(matches!(
-              self.reference.commit(transaction).await?,
-              CommitOutcome::Committed(_)
-            ));
-            Ok(CommitOutcome::Unknown {
-              transaction: id,
-              operation_digest: digest,
-            })
-          }
-          CommitFault::HangApplied => {
-            assert!(matches!(
-              self.reference.commit(transaction).await?,
-              CommitOutcome::Committed(_)
-            ));
-            future::pending().await
-          }
-        }
-      })
-    }
-
-    fn reconcile<'a>(
-      &'a self, transaction: &'a TransactionId, digest: &'a Digest,
-    ) -> BoxFuture<'a, Result<ReconcileOutcome>> {
-      self.reference.reconcile(transaction, digest)
-    }
-
-    fn flush<'a>(&'a self) -> BoxFuture<'a, Result<()>> {
-      self.reference.flush()
-    }
-  }
-
-  fn node(value: u128) -> NodeId {
-    NodeId::parse(&format!("node-{value:021}")).unwrap()
-  }
 
   fn operation(value: u128) -> KeyOperationId {
     KeyOperationId::parse(&format!("keyop-{value:021}")).unwrap()
-  }
-
-  fn transaction(value: u128) -> TransactionId {
-    TransactionId::parse(&format!("txn-{value:021}")).unwrap()
-  }
-
-  fn namespace(tag: &str) -> StoreNamespace {
-    StoreNamespace::new(QualifiedTag::parse(tag).unwrap())
-  }
-
-  fn fresh_reference() -> (Arc<ReferenceFactory>, Arc<dyn StorageFactory>) {
-    let reference = Arc::new(ReferenceFactory::new(required_capabilities()));
-    let factory: Arc<dyn StorageFactory> = reference.clone();
-    (reference, factory)
   }
 
   async fn open_with(
     factory: Arc<dyn StorageFactory>, keys: Arc<ScriptedKeys>, entropy: Arc<SequenceEntropy>,
   ) -> Result<LocalIdentityContext> {
     let keys: Arc<dyn KeyProvider> = keys;
-    open_local_identity(&factory, Some(&keys), entropy.as_ref(), RETENTION).await
+    open_local_identity(&factory, Some(&keys), entropy.as_ref()).await
   }
 
   fn first_create() -> KeyCall {
@@ -848,7 +472,6 @@ mod tests {
       factory,
       Some(&keys.as_provider()),
       entropy,
-      RETENTION,
       crypto,
       scheme.id().clone(),
     )
@@ -899,34 +522,6 @@ mod tests {
       .collect()
   }
 
-  fn pending_present(reference: &Arc<ReferenceFactory>) -> bool {
-    let namespace = namespace(PENDING_NAMESPACE);
-    reference
-      .state
-      .lock()
-      .unwrap()
-      .entries
-      .keys()
-      .any(|(entry_namespace, _)| entry_namespace == &namespace)
-  }
-
-  fn receipt_ids(reference: &Arc<ReferenceFactory>) -> Vec<TransactionId> {
-    let mut ids: Vec<TransactionId> = reference
-      .state
-      .lock()
-      .unwrap()
-      .receipts
-      .keys()
-      .cloned()
-      .collect();
-    ids.sort();
-    ids
-  }
-
-  fn commit_calls(reference: &Arc<ReferenceFactory>) -> usize {
-    reference.commit_calls.load(Ordering::SeqCst)
-  }
-
   fn assert_never_signed_or_deleted(keys: &ScriptedKeys) {
     for call in keys.all_calls() {
       assert!(
@@ -942,7 +537,6 @@ mod tests {
   fn assert_final_state(reference: &Arc<ReferenceFactory>, expected: &LocalIdentity) {
     assert_eq!(stored_local(reference).as_ref(), Some(expected));
     assert!(stored_intents(reference).is_empty());
-    assert!(!pending_present(reference));
   }
 
   #[tokio::test]
@@ -952,7 +546,7 @@ mod tests {
 
     // No provider injected: custody is assembled over the store's own
     // storage, so the seed row and the identity record share one root.
-    let context = open_local_identity(&factory, None, entropy.as_ref(), RETENTION)
+    let context = open_local_identity(&factory, None, entropy.as_ref())
       .await
       .unwrap();
     let identity = context.identity().clone();
@@ -962,7 +556,7 @@ mod tests {
 
     // A reopen over the same storage resolves the same identity through
     // the default custody, and the context's provider can still sign.
-    let reopened = open_local_identity(&factory, None, entropy.as_ref(), RETENTION)
+    let reopened = open_local_identity(&factory, None, entropy.as_ref())
       .await
       .unwrap();
     assert_eq!(reopened.identity(), &identity);
@@ -976,11 +570,14 @@ mod tests {
 
   #[tokio::test]
   async fn identity_records_lifecycle_fresh_open_runs_exact_provider_and_commit_order() {
-    let (reference, factory) = fresh_reference();
+    let (reference, _) = fresh_reference();
+    let factory = FaultingFactory::new(&reference, vec![]);
     let keys = ScriptedKeys::full();
     let entropy = Arc::new(SequenceEntropy::default());
 
-    let context = open_with(factory, keys.clone(), entropy).await.unwrap();
+    let context = open_with(factory.as_factory(), keys.clone(), entropy)
+      .await
+      .unwrap();
     let identity = context.identity().clone();
     let created = keys.lookup_operation(&operation(2)).unwrap();
 
@@ -996,29 +593,44 @@ mod tests {
       ]
     );
     assert_final_state(&reference, &identity);
-    assert_eq!(commit_calls(&reference), 3);
-    // The finalize commit forgets the intent receipt inline: its provider
-    // row is gone, only the finalize and cleanup receipts remain, and
-    // the intent transaction's used-ID marker stays reserved as the
-    // permanent forgotten marker.
+    assert_eq!(commit_calls(&reference), 2);
+    assert_eq!(reference.state.lock().unwrap().entries.len(), 1);
+    let commits = factory.committed_ops();
+    let [
+      StoreOperation::Put {
+        namespace,
+        key,
+        expected: StoreExpectation::Absent,
+        value,
+      },
+    ] = commits[0].as_slice()
+    else {
+      panic!("expected only the intent put");
+    };
     assert_eq!(
-      receipt_ids(&reference),
-      vec![transaction(4), transaction(5)]
+      (namespace.clone(), key.clone()),
+      key_creation_intent_key(identity.operation()).unwrap()
     );
-    let (internal_namespace, intent_marker_key) = (
-      crate::storage::receipt::internal_namespace().unwrap(),
-      crate::storage::receipt::used_id_key(&transaction(3)).unwrap(),
-    );
+    let (local_namespace, local_key) = local_identity_key().unwrap();
+    let [deletion_check, deleted_check] =
+      records::key_handle_fresh_checks(identity.handle()).unwrap();
     assert_eq!(
-      reference
-        .state
-        .lock()
-        .unwrap()
-        .entries
-        .get(&(internal_namespace, intent_marker_key))
-        .unwrap()
-        .as_bytes(),
-      crate::storage::receipt::FORGOTTEN_MARKER_VALUE
+      commits[1],
+      vec![
+        StoreOperation::Delete {
+          namespace: namespace.clone(),
+          key: key.clone(),
+          expected: value.digest().clone()
+        },
+        StoreOperation::Put {
+          namespace: local_namespace.clone(),
+          key: local_key.clone(),
+          expected: StoreExpectation::Absent,
+          value: crate::identity::testing::entry(&reference, &local_namespace, &local_key).unwrap()
+        },
+        deletion_check,
+        deleted_check,
+      ]
     );
     assert_never_signed_or_deleted(&keys);
   }
@@ -1079,7 +691,7 @@ mod tests {
       let capable = ScriptedKeys::full();
       let context = open_with(factory, capable.clone(), entropy).await.unwrap();
       assert_final_state(&reference, context.identity());
-      assert_eq!(commit_calls(&reference), 3);
+      assert_eq!(commit_calls(&reference), 2);
       assert_never_signed_or_deleted(&capable);
     }
   }
@@ -1116,7 +728,6 @@ mod tests {
         &factory,
         Some(&keys.as_provider()),
         &entropy,
-        RETENTION,
         crypto.clone(),
         default,
       )
@@ -1139,7 +750,6 @@ mod tests {
         &factory,
         Some(&provider.as_provider()),
         &entropy,
-        RETENTION,
         crypto,
         SignatureAlgorithmId::ml_dsa_65(),
       )
@@ -1171,14 +781,9 @@ mod tests {
     assert_eq!(intents.len(), 1);
     assert_eq!(intents[0].operation(), &operation(2));
     assert_eq!(intents[0].intended_node(), &node(1));
-    assert_eq!(
-      intents[0].algorithm(),
-      Some(&SignatureAlgorithmId::ml_dsa_65())
-    );
+    assert_eq!(intents[0].algorithm(), &SignatureAlgorithmId::ml_dsa_65());
     assert!(stored_local(&reference).is_none());
-    assert!(!pending_present(&reference));
     assert_eq!(commit_calls(&reference), 1);
-    assert_eq!(receipt_ids(&reference), vec![transaction(3)]);
 
     let context = reopen_with_changed_default(&factory, &keys, &entropy)
       .await
@@ -1202,118 +807,20 @@ mod tests {
       .count();
     assert_eq!(creates, 1);
     assert_final_state(&reference, &identity);
-    assert_eq!(commit_calls(&reference), 3);
-    assert_eq!(
-      receipt_ids(&reference),
-      vec![transaction(4), transaction(5)]
-    );
+    assert_eq!(commit_calls(&reference), 2);
     assert_never_signed_or_deleted(&keys);
   }
 
   #[tokio::test]
-  async fn legacy_creation_intent_uses_configured_algorithm_and_original_receipt() {
-    // Commit the old seven-field layout independently of the current encoder.
-    let (reference, factory) = fresh_reference();
-    let store = MetadataStore::open(&factory, RETENTION).await.unwrap();
-    let snapshot = store.snapshot().await.unwrap();
-    let (namespace, key) = key_creation_intent_key(&operation(2)).unwrap();
-    let bytes = crate::protocol::encode_canonical(
-      &(
-        records::KEY_CREATION_INTENT_SCHEMA,
-        1_u64,
-        operation(2).as_str(),
-        node(1).as_str(),
-        LOCAL_IDENTITY_PURPOSE,
-        transaction(3).as_str(),
-        minicbor::bytes::ByteVec::from(snapshot.revision().as_bytes().to_vec()),
-      ),
-      records::INTENT_LIMITS,
-    )
-    .unwrap();
-    let legacy = KeyCreationIntent::decode(&bytes).unwrap();
-    assert!(legacy.algorithm().is_none());
-    assert_eq!(legacy.encode().unwrap(), bytes);
-    let value = RowEnvelope::seal(
-      &namespace,
-      &key,
-      snapshot.revision(),
-      &LabelSet::new(),
-      Arc::from(bytes),
-    )
-    .unwrap();
-    let token = ReceiptReferenceToken::for_record(&namespace, &key);
-    let prepared = store
-      .prepare_transaction_with_receipt_changes(
-        snapshot.as_ref(),
-        transaction(3),
-        vec![StoreOperation::Put {
-          namespace,
-          key,
-          expected: StoreExpectation::Absent,
-          value,
-        }],
-        vec![ReceiptReferenceChange::AddSelf(vec![token])],
-      )
-      .await
-      .unwrap();
-    drop(snapshot);
-    assert!(matches!(
-      store.commit(prepared).await.unwrap(),
-      CommitOutcome::Committed(_)
-    ));
-    drop(store);
-
-    let (scheme, _) = crate::crypto::test_schemes();
-    let keys = Arc::new(ScriptedKeys::with_capabilities(
-      KeyCapabilities::new()
-        .signature_algorithm(SignatureAlgorithmId::ml_dsa_65())
-        .signature_algorithm(scheme.id().clone())
-        .reconciliation(true)
-        .deletion(true),
-    ));
-    let entropy = Arc::new(SequenceEntropy::starting_at(3));
-    // Absent: use the configured algorithm. An ambiguous create leaves the
-    // legacy intent (including its receipt identity) untouched.
-    keys.push_create_script(CreateScript::ApplyReportUnknown);
-    let error = open_with(factory.clone(), keys.clone(), entropy.clone())
-      .await
-      .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::CommitUnknown);
-    assert_eq!(
-      keys.take_calls(),
-      vec![KeyCall::ReconcileCreate(operation(2)), first_create()]
-    );
-    // Present is not evidence of what was requested. Restore the original
-    // configuration rather than trusting the algorithm returned by custody.
-    let error = reopen_with_changed_default(&factory, &keys, &entropy)
-      .await
-      .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Internal);
-    assert_eq!(
-      keys.take_calls(),
-      vec![KeyCall::ReconcileCreate(operation(2))]
-    );
-    assert_eq!(stored_intents(&reference), vec![legacy]);
-    assert_eq!(commit_calls(&reference), 1);
-    let context = open_with(factory, keys, entropy).await.unwrap();
-    assert_eq!(context.identity().operation(), &operation(2));
-    assert_final_state(&reference, context.identity());
-    assert_eq!(
-      receipt_ids(&reference),
-      vec![transaction(4), transaction(5)]
-    );
-  }
-
-  #[tokio::test]
-  async fn identity_records_lifecycle_finalize_interrupted_after_apply_recovers_via_journal() {
+  async fn identity_records_lifecycle_finalize_interrupted_after_apply_loads_singleton_on_reopen() {
     let (reference, factory) = fresh_reference();
     let keys = ScriptedKeys::full();
     let entropy = Arc::new(SequenceEntropy::default());
-    let fault = Arc::new(FaultingFactory::new(
+    let fault_factory = FaultingFactory::new(
       &reference,
       vec![CommitFault::Pass, CommitFault::HangApplied],
-    ));
-    let fault_factory: Arc<dyn StorageFactory> = fault;
+    )
+    .as_factory();
 
     let task = tokio::spawn({
       let fault_factory = fault_factory.clone();
@@ -1321,10 +828,7 @@ mod tests {
       let entropy = entropy.clone();
       async move { open_with(fault_factory, keys, entropy).await }
     });
-    // The hang lands after the finalize commit applied: the durable
-    // local-identity record is the observable proof of that apply (the
-    // finalize also forgets the intent receipt inline, so the receipt
-    // table alone does not distinguish the two committed steps).
+    // Wait for the singleton, not merely the start of the finalize call.
     for _ in 0..10_000 {
       if stored_local(&reference).is_some() {
         break;
@@ -1332,11 +836,8 @@ mod tests {
       tokio::task::yield_now().await;
     }
     assert!(stored_local(&reference).is_some());
-    assert_eq!(
-      reference.state.lock().unwrap().receipts.len(),
-      1,
-      "only the finalize receipt remains: its commit forgot the intent receipt inline"
-    );
+    assert!(stored_intents(&reference).is_empty());
+    assert_eq!(commit_calls(&reference), 2);
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     drop(fault_factory);
@@ -1352,7 +853,7 @@ mod tests {
     let interrupted = stored_local(&reference).unwrap();
     assert_eq!(interrupted.node(), &node(1));
     assert!(stored_intents(&reference).is_empty());
-    assert!(pending_present(&reference));
+    assert_eq!(interrupted.handle(), created.handle());
 
     let context = open_with(factory, keys.clone(), entropy).await.unwrap();
     assert_eq!(context.identity(), &interrupted);
@@ -1363,83 +864,103 @@ mod tests {
       )]
     );
     assert_final_state(&reference, &interrupted);
-    assert_eq!(commit_calls(&reference), 3);
-    assert_eq!(
-      receipt_ids(&reference),
-      vec![transaction(4), transaction(5)]
-    );
+    assert_eq!(commit_calls(&reference), 2);
     assert_never_signed_or_deleted(&keys);
   }
 
   #[tokio::test]
-  async fn identity_records_lifecycle_finalize_unknown_not_applied_resumes_intent() {
-    let (reference, factory) = fresh_reference();
-    let keys = ScriptedKeys::full();
-    let entropy = Arc::new(SequenceEntropy::default());
-    let fault = Arc::new(FaultingFactory::new(
-      &reference,
-      vec![CommitFault::Pass, CommitFault::UnknownNotApplied],
-    ));
-    let fault_factory: Arc<dyn StorageFactory> = fault;
+  async fn identity_records_lifecycle_finalize_not_applied_resumes_intent() {
+    for (outcome, expected) in [
+      (CommitFault::PureAborted, ErrorKind::Conflict),
+      (CommitFault::PureConflict, ErrorKind::Conflict),
+      (CommitFault::UnknownNotApplied, ErrorKind::CommitUnknown),
+    ] {
+      let (reference, factory) = fresh_reference();
+      let keys = ScriptedKeys::full();
+      let entropy = Arc::new(SequenceEntropy::default());
+      let fault = FaultingFactory::new(&reference, vec![CommitFault::Pass, outcome]);
+      let error = open_with(fault.as_factory(), keys.clone(), entropy.clone())
+        .await
+        .unwrap_err();
+      assert_eq!(error.kind(), expected);
+      if expected == ErrorKind::CommitUnknown {
+        assert_eq!(error.context(), "storage commit");
+      }
+      assert_eq!(fault.committed_ops().len(), 2);
+      let created = keys.lookup_operation(&operation(2)).unwrap();
+      assert_eq!(
+        keys.take_calls(),
+        vec![
+          first_create(),
+          KeyCall::PublicKey(created.handle().expose_provider_handle().to_vec()),
+        ]
+      );
+      assert_eq!(stored_intents(&reference).len(), 1);
+      assert!(stored_local(&reference).is_none());
+      assert_eq!(commit_calls(&reference), 1);
 
-    let error = open_with(fault_factory, keys.clone(), entropy.clone())
-      .await
-      .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Conflict);
-    assert_eq!(error.context(), "local identity finalize");
-    let created = keys.lookup_operation(&operation(2)).unwrap();
-    assert_eq!(
-      keys.take_calls(),
-      vec![
-        first_create(),
-        KeyCall::PublicKey(created.handle().expose_provider_handle().to_vec()),
-      ]
-    );
-    assert_eq!(stored_intents(&reference).len(), 1);
-    assert!(stored_local(&reference).is_none());
-    assert!(!pending_present(&reference));
-    assert_eq!(receipt_ids(&reference), vec![transaction(3)]);
-
-    let context = open_with(factory, keys.clone(), entropy).await.unwrap();
-    let identity = context.identity().clone();
-    assert_eq!(identity.node(), &node(1));
-    assert_eq!(identity.operation(), &operation(2));
-    assert_eq!(identity.handle(), created.handle());
-    assert_eq!(
-      keys.take_calls(),
-      vec![
-        KeyCall::ReconcileCreate(operation(2)),
-        KeyCall::PublicKey(created.handle().expose_provider_handle().to_vec()),
-      ]
-    );
-    assert_final_state(&reference, &identity);
-    assert_eq!(commit_calls(&reference), 3);
-    assert_eq!(
-      receipt_ids(&reference),
-      vec![transaction(5), transaction(6)]
-    );
-    assert_never_signed_or_deleted(&keys);
+      let context = open_with(factory, keys.clone(), entropy).await.unwrap();
+      let identity = context.identity().clone();
+      assert_eq!(identity.node(), &node(1));
+      assert_eq!(identity.operation(), &operation(2));
+      assert_eq!(identity.handle(), created.handle());
+      assert_eq!(
+        keys.take_calls(),
+        vec![
+          KeyCall::ReconcileCreate(operation(2)),
+          KeyCall::PublicKey(created.handle().expose_provider_handle().to_vec()),
+        ]
+      );
+      assert_final_state(&reference, &identity);
+      assert_eq!(commit_calls(&reference), 2);
+      assert_never_signed_or_deleted(&keys);
+    }
   }
 
   #[tokio::test]
-  async fn identity_records_lifecycle_finalize_unknown_applied_reconciles_in_run() {
-    let (reference, factory) = fresh_reference();
-    let keys = ScriptedKeys::full();
+  async fn self_binding_rejection_does_not_reread_or_retry() {
+    let (reference, _) = fresh_reference();
+    let fault = FaultingFactory::new(&reference, vec![]);
     let entropy = Arc::new(SequenceEntropy::default());
-    let fault = Arc::new(FaultingFactory::new(
-      &reference,
-      vec![
-        CommitFault::Pass,
-        CommitFault::UnknownApplied,
-        CommitFault::Pass,
-      ],
-    ));
-    let fault_factory: Arc<dyn StorageFactory> = fault;
-
-    let context = open_with(fault_factory, keys.clone(), entropy.clone())
+    let context = open_with(fault.as_factory(), ScriptedKeys::full(), entropy.clone())
       .await
       .unwrap();
-    let identity = context.identity().clone();
+    let before = commit_calls(&reference);
+    for rejection in [CommitFault::PureAborted, CommitFault::PureConflict] {
+      fault.push_commit_fault(rejection);
+      fault.fail_get_after_next_commit(identity_binding_key(context.identity().node()).unwrap());
+      let error = ensure_self_binding(&context, entropy.as_ref())
+        .await
+        .unwrap_err();
+      assert_eq!(error.kind(), ErrorKind::Conflict);
+      assert_eq!(commit_calls(&reference), before);
+      let next = ensure_self_binding(&context, entropy.as_ref())
+        .await
+        .unwrap_err();
+      assert_eq!(next.kind(), ErrorKind::NotReady);
+    }
+    ensure_self_binding(&context, entropy.as_ref())
+      .await
+      .unwrap();
+    assert_eq!(commit_calls(&reference), before + 1);
+  }
+
+  #[tokio::test]
+  async fn identity_records_lifecycle_finalize_unknown_applied_requires_reopen() {
+    let (reference, factory) = fresh_reference();
+    let keys = ScriptedKeys::full();
+    let entropy = Arc::new(SequenceEntropy::default());
+    let fault = FaultingFactory::new(
+      &reference,
+      vec![CommitFault::Pass, CommitFault::UnknownApplied],
+    );
+    let error = open_with(fault.as_factory(), keys.clone(), entropy.clone())
+      .await
+      .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::CommitUnknown);
+    assert_eq!(error.context(), "storage commit");
+    assert_eq!(fault.committed_ops().len(), 2);
+    let identity = stored_local(&reference).unwrap();
     assert_eq!(identity.node(), &node(1));
     let created = keys.lookup_operation(&operation(2)).unwrap();
     assert_eq!(
@@ -1450,14 +971,10 @@ mod tests {
       ]
     );
     assert_final_state(&reference, &identity);
-    assert_eq!(commit_calls(&reference), 3);
-    assert_eq!(
-      receipt_ids(&reference),
-      vec![transaction(4), transaction(5)]
-    );
-    drop(context);
+    assert_eq!(commit_calls(&reference), 2);
 
     let reloaded = open_with(factory, keys.clone(), entropy).await.unwrap();
+    assert_eq!(commit_calls(&reference), 2);
     assert_eq!(reloaded.identity(), &identity);
     assert_eq!(
       keys.take_calls(),
@@ -1469,80 +986,12 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn identity_records_lifecycle_cleanup_aborted_retries_once_with_fresh_id() {
-    let (reference, _factory) = fresh_reference();
-    let keys = ScriptedKeys::full();
-    let entropy = Arc::new(SequenceEntropy::default());
-    let fault = Arc::new(FaultingFactory::new(
-      &reference,
-      vec![
-        CommitFault::Pass,
-        CommitFault::Pass,
-        CommitFault::Aborted,
-        CommitFault::Pass,
-      ],
-    ));
-    let fault_factory: Arc<dyn StorageFactory> = fault.clone();
-
-    let context = open_with(fault_factory, keys.clone(), entropy)
-      .await
-      .unwrap();
-    assert_final_state(&reference, context.identity());
-    assert_eq!(commit_calls(&reference), 3);
-    assert!(fault.script.lock().unwrap().is_empty());
-    assert_eq!(
-      receipt_ids(&reference),
-      vec![transaction(4), transaction(6)]
-    );
-    assert_never_signed_or_deleted(&keys);
-  }
-
-  #[tokio::test]
-  async fn identity_records_lifecycle_cleanup_unknown_reconciles_exactly_once() {
-    for (script, expected) in [
-      (
-        vec![
-          CommitFault::Pass,
-          CommitFault::Pass,
-          CommitFault::UnknownApplied,
-        ],
-        vec![transaction(4), transaction(5)],
-      ),
-      (
-        vec![
-          CommitFault::Pass,
-          CommitFault::Pass,
-          CommitFault::UnknownNotApplied,
-          CommitFault::Pass,
-        ],
-        vec![transaction(4), transaction(6)],
-      ),
-    ] {
-      let (reference, _factory) = fresh_reference();
-      let keys = ScriptedKeys::full();
-      let entropy = Arc::new(SequenceEntropy::default());
-      let fault = Arc::new(FaultingFactory::new(&reference, script));
-      let fault_factory: Arc<dyn StorageFactory> = fault;
-
-      let context = open_with(fault_factory, keys.clone(), entropy)
-        .await
-        .unwrap();
-      assert_final_state(&reference, context.identity());
-      assert_eq!(receipt_ids(&reference), expected);
-      assert_never_signed_or_deleted(&keys);
-    }
-  }
-
-  #[tokio::test]
   async fn identity_records_lifecycle_reconcile_create_unknown_leaves_intent_untouched() {
     let (reference, factory) = fresh_reference();
     let keys = ScriptedKeys::full();
     let entropy = Arc::new(SequenceEntropy::default());
-    let fault = Arc::new(FaultingFactory::new(
-      &reference,
-      vec![CommitFault::HangApplied],
-    ));
-    let fault_factory: Arc<dyn StorageFactory> = fault;
+    let fault_factory =
+      FaultingFactory::new(&reference, vec![CommitFault::HangApplied]).as_factory();
 
     let task = tokio::spawn({
       let fault_factory = fault_factory.clone();
@@ -1551,12 +1000,13 @@ mod tests {
       async move { open_with(fault_factory, keys, entropy).await }
     });
     for _ in 0..10_000 {
-      if !reference.state.lock().unwrap().receipts.is_empty() {
+      if !stored_intents(&reference).is_empty() {
         break;
       }
       tokio::task::yield_now().await;
     }
-    assert_eq!(reference.state.lock().unwrap().receipts.len(), 1);
+    let intents = stored_intents(&reference);
+    assert_eq!(intents.len(), 1);
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     drop(fault_factory);
@@ -1574,7 +1024,7 @@ mod tests {
       keys.take_calls(),
       vec![KeyCall::ReconcileCreate(operation(2))]
     );
-    assert_eq!(stored_intents(&reference).len(), 1);
+    assert_eq!(stored_intents(&reference), intents);
     assert!(stored_local(&reference).is_none());
     assert_eq!(commit_calls(&reference), 1);
 
@@ -1595,77 +1045,54 @@ mod tests {
       ]
     );
     assert_final_state(&reference, &identity);
-    assert_eq!(commit_calls(&reference), 3);
+    assert_eq!(commit_calls(&reference), 2);
     assert_never_signed_or_deleted(&keys);
   }
 
   #[tokio::test]
-  async fn identity_records_lifecycle_intent_commit_unknown_reconciles_exactly_once() {
-    let (reference, _factory) = fresh_reference();
-    let keys = ScriptedKeys::full();
-    let entropy = Arc::new(SequenceEntropy::default());
-    let fault = Arc::new(FaultingFactory::new(
-      &reference,
-      vec![
-        CommitFault::UnknownApplied,
-        CommitFault::Pass,
-        CommitFault::Pass,
-      ],
-    ));
-    let fault_factory: Arc<dyn StorageFactory> = fault;
+  async fn identity_records_lifecycle_intent_commit_unknown_stops_before_custody_until_reopen() {
+    for (fault, applied) in [
+      (CommitFault::UnknownApplied, true),
+      (CommitFault::UnknownNotApplied, false),
+    ] {
+      let (reference, factory) = fresh_reference();
+      let keys = ScriptedKeys::full();
+      let entropy = Arc::new(SequenceEntropy::default());
+      let faulting = FaultingFactory::new(&reference, vec![fault]);
+      let error = open_with(faulting.as_factory(), keys.clone(), entropy.clone())
+        .await
+        .unwrap_err();
+      assert_eq!(error.kind(), ErrorKind::CommitUnknown);
+      assert_eq!(error.context(), "storage commit");
+      assert_eq!(faulting.committed_ops().len(), 1);
+      assert!(keys.take_calls().is_empty());
+      assert!(stored_local(&reference).is_none());
+      assert_eq!(stored_intents(&reference).len(), usize::from(applied));
+      assert_eq!(commit_calls(&reference), usize::from(applied));
 
-    let context = open_with(fault_factory, keys.clone(), entropy.clone())
-      .await
-      .unwrap();
-    let identity = context.identity().clone();
-    assert_eq!(identity.node(), &node(1));
-    assert_eq!(
-      keys.take_calls(),
-      vec![
-        first_create(),
-        KeyCall::PublicKey(
-          keys
-            .lookup_operation(&operation(2))
-            .unwrap()
-            .handle()
-            .expose_provider_handle()
-            .to_vec()
-        ),
-      ]
-    );
-    assert_final_state(&reference, &identity);
-    assert_eq!(
-      receipt_ids(&reference),
-      vec![transaction(4), transaction(5)]
-    );
-
-    let (reference, factory) = fresh_reference();
-    let keys = ScriptedKeys::full();
-    let entropy = Arc::new(SequenceEntropy::default());
-    let fault = Arc::new(FaultingFactory::new(
-      &reference,
-      vec![CommitFault::UnknownNotApplied],
-    ));
-    let fault_factory: Arc<dyn StorageFactory> = fault.clone();
-
-    let error = open_with(fault_factory, keys.clone(), entropy.clone())
-      .await
-      .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Conflict);
-    assert_eq!(error.context(), "local identity intent commit");
-    assert_eq!(keys.take_calls(), vec![]);
-    assert!(stored_local(&reference).is_none());
-    assert!(stored_intents(&reference).is_empty());
-    assert!(receipt_ids(&reference).is_empty());
-    assert_eq!(commit_calls(&reference), 0);
-    assert!(fault.script.lock().unwrap().is_empty());
-
-    let context = open_with(factory, keys.clone(), entropy).await.unwrap();
-    let identity = context.identity().clone();
-    assert_eq!(identity.node(), &node(4));
-    assert_eq!(identity.operation(), &operation(5));
-    assert_final_state(&reference, &identity);
-    assert_never_signed_or_deleted(&keys);
+      let context = open_with(factory, keys.clone(), entropy).await.unwrap();
+      let identity = context.identity();
+      let mut expected_calls = Vec::new();
+      if applied {
+        assert_eq!(identity.node(), &node(1));
+        assert_eq!(identity.operation(), &operation(2));
+        expected_calls.push(KeyCall::ReconcileCreate(operation(2)));
+      } else {
+        assert_eq!(identity.node(), &node(4));
+        assert_eq!(identity.operation(), &operation(5));
+      }
+      expected_calls.push(KeyCall::Create(
+        identity.operation().clone(),
+        SignatureAlgorithmId::ml_dsa_65(),
+      ));
+      expected_calls.push(KeyCall::PublicKey(
+        identity.handle().expose_provider_handle().to_vec(),
+      ));
+      assert_eq!(keys.take_calls(), expected_calls);
+      assert_final_state(&reference, identity);
+      assert_eq!(commit_calls(&reference), 2);
+      assert_never_signed_or_deleted(&keys);
+    }
   }
 
   async fn assert_discovery_corrupt(index: usize, setup: impl Fn(&Arc<ReferenceFactory>)) {
@@ -1679,17 +1106,6 @@ mod tests {
     assert_eq!(error.context(), "storage snapshot", "case {index}");
     assert_eq!(keys.take_calls(), vec![], "case {index}");
     assert_eq!(commit_calls(&reference), 0, "case {index}");
-  }
-
-  fn inject_entry(
-    reference: &Arc<ReferenceFactory>, entry: (StoreNamespace, StoreKey), bytes: Vec<u8>,
-  ) {
-    reference
-      .state
-      .lock()
-      .unwrap()
-      .entries
-      .insert(entry, StoreValue::new(Arc::from(bytes)));
   }
 
   fn valid_local_bytes() -> Vec<u8> {
@@ -1715,7 +1131,7 @@ mod tests {
     .to_vec()
   }
 
-  fn valid_intent_bytes(op: KeyOperationId, purpose: &str) -> Vec<u8> {
+  fn valid_intent_bytes(op: KeyOperationId) -> Vec<u8> {
     let (namespace, key) = key_creation_intent_key(&op).unwrap();
     crate::storage::RowEnvelope::seal(
       &namespace,
@@ -1723,17 +1139,9 @@ mod tests {
       &StoreRevision::new(Arc::from([1_u8])).unwrap(),
       &crate::LabelSet::new(),
       Arc::from(
-        KeyCreationIntent::new(
-          op,
-          node(1),
-          purpose.to_owned(),
-          transaction(3),
-          StoreRevision::new(Arc::from([1])).unwrap(),
-          SignatureAlgorithmId::ml_dsa_65(),
-        )
-        .unwrap()
-        .encode()
-        .unwrap(),
+        KeyCreationIntent::new(op, node(1), SignatureAlgorithmId::ml_dsa_65())
+          .encode()
+          .unwrap(),
       ),
     )
     .unwrap()
@@ -1778,12 +1186,12 @@ mod tests {
       inject_entry(
         reference,
         key_creation_intent_key(&operation(2)).unwrap(),
-        valid_intent_bytes(operation(2), LOCAL_IDENTITY_PURPOSE),
+        valid_intent_bytes(operation(2)),
       );
       inject_entry(
         reference,
         key_creation_intent_key(&operation(5)).unwrap(),
-        valid_intent_bytes(operation(5), LOCAL_IDENTITY_PURPOSE),
+        valid_intent_bytes(operation(5)),
       );
     })
     .await;
@@ -1797,7 +1205,7 @@ mod tests {
       inject_entry(
         reference,
         key_creation_intent_key(&operation(2)).unwrap(),
-        valid_intent_bytes(operation(2), LOCAL_IDENTITY_PURPOSE),
+        valid_intent_bytes(operation(2)),
       );
     })
     .await;
@@ -1806,7 +1214,7 @@ mod tests {
       inject_entry(
         reference,
         key_creation_intent_key(&operation(5)).unwrap(),
-        valid_intent_bytes(operation(2), LOCAL_IDENTITY_PURPOSE),
+        valid_intent_bytes(operation(2)),
       );
     })
     .await;
@@ -1815,7 +1223,7 @@ mod tests {
       inject_entry(
         reference,
         key_creation_intent_key(&operation(2)).unwrap(),
-        valid_intent_bytes(operation(2), "other-purpose"),
+        valid_local_bytes(),
       );
     })
     .await;

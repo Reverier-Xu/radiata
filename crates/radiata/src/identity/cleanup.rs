@@ -20,7 +20,7 @@ use crate::{
   CommitOutcome, Error, LabelSet, NodeId, Result, StoreExpectation, StoreKey, StoreNamespace,
   StoreOperation, TaskOutput, TransactionId,
   api::Entropy,
-  provider::{StoreSnapshot, commit_verdict},
+  provider::StoreSnapshot,
   storage::{
     MetadataStore, RowEnvelope,
     families::{self, FamilyCleanup, FamilyContest, MetadataDomain, MetadataFamily},
@@ -149,18 +149,15 @@ async fn persist_under(
     }],
   )?;
   drop(snapshot);
-  match store.commit(transaction.indexed(namespace.clone())).await? {
-    CommitOutcome::Conflict | CommitOutcome::Aborted => {
-      match latest_checkpoint_millis(store).await? {
-        Some(stored) if stored >= requested => {
-          // A different writer advanced the watermark, not this transaction.
-          store.note_local_write_in(&namespace);
-          Ok(stored)
-        }
-        _ => Err(Error::conflict("cleanup checkpoint")),
-      }
-    }
-    outcome => commit_verdict(outcome, "cleanup checkpoint").map(|_| requested),
+  match store.commit(transaction.indexed(namespace)).await? {
+    // The checked snapshot may predate the writer permit. A concurrent
+    // winner already invalidated the index; never claim a second write.
+    CommitOutcome::Conflict => match latest_checkpoint_millis(store).await? {
+      Some(stored) if stored >= requested => Ok(stored),
+      _ => Err(Error::conflict("cleanup checkpoint")),
+    },
+    CommitOutcome::Aborted => Err(Error::conflict("cleanup checkpoint")),
+    CommitOutcome::Committed(_) => Ok(requested),
   }
 }
 
@@ -196,9 +193,7 @@ mod tests {
     for fault in [
       CommitFault::UnknownApplied,
       CommitFault::UnknownNotApplied,
-      CommitFault::ErrorUnknownApplied,
-      CommitFault::Conflict,
-      CommitFault::Aborted,
+      CommitFault::PureAborted,
       CommitFault::PureConflict,
     ] {
       let (reference, _) = fresh_reference();
@@ -220,34 +215,61 @@ mod tests {
       assert_eq!(faults.committed_ops().len(), before + 1);
       assert_eq!(
         store.register_epoch() > epoch,
-        fault != CommitFault::PureConflict,
+        matches!(
+          fault,
+          CommitFault::UnknownApplied | CommitFault::UnknownNotApplied
+        ),
         "{fault:?}"
       );
       match fault {
-        CommitFault::Conflict | CommitFault::Aborted => assert_eq!(result.unwrap(), 123),
-        CommitFault::PureConflict => {
+        CommitFault::PureConflict | CommitFault::PureAborted => {
           assert_eq!(result.unwrap_err().kind(), crate::ErrorKind::Conflict)
         }
         _ => {
           assert_eq!(result.unwrap_err().kind(), crate::ErrorKind::CommitUnknown);
           assert!(store.is_blocked().unwrap());
-          let scanned = store.register_epoch();
-          store.reconcile().await.unwrap();
-          assert_eq!(
-            store.register_epoch() > scanned,
-            fault != CommitFault::UnknownNotApplied
+          assert!(store.write_permit().await.is_err());
+          assert!(
+            store
+              .dirty_namespaces_since(epoch)
+              .namespaces
+              .contains(&checkpoint_namespace().unwrap())
           );
         }
       }
-      let applied = !matches!(
-        fault,
-        CommitFault::PureConflict | CommitFault::UnknownNotApplied
-      );
+      let applied = fault == CommitFault::UnknownApplied;
+      drop(context);
+      let reopened = MetadataStore::open(&faults.as_factory()).await.unwrap();
       assert_eq!(
-        latest_checkpoint_millis(store).await.unwrap(),
+        latest_checkpoint_millis(&reopened).await.unwrap(),
         applied.then_some(123)
       );
     }
+  }
+
+  #[tokio::test]
+  async fn a_checked_snapshot_losing_to_a_later_watermark_does_not_claim_another_write() {
+    let (_, factory) = fresh_reference();
+    let store = MetadataStore::open(&factory).await.unwrap();
+    let entropy = SequenceEntropy::default();
+    let checked = store.snapshot().await.unwrap();
+    persist_checkpoint(&store, &entropy, &CleanupCheckpoint::new(200, node(1)))
+      .await
+      .unwrap();
+    let epoch = store.register_epoch();
+    let permit = store.write_permit().await.unwrap();
+    let winner = persist_under(
+      &permit,
+      &store,
+      &entropy,
+      &CleanupCheckpoint::new(100, node(2)),
+      checked,
+    )
+    .await
+    .unwrap();
+    assert_eq!(winner, 200);
+    assert_eq!(store.register_epoch(), epoch);
+    assert_eq!(latest_checkpoint_millis(&store).await.unwrap(), Some(200));
   }
 
   #[tokio::test]

@@ -6,25 +6,24 @@
 //! An explicit active leave replaces the node's identity and erases the
 //! old identity's local core metadata, crash-safely:
 //!
-//! 1. A resumable leave-intent record (a durable record in its own family, not
-//!    a pending-journal entry) records the exact former identity and the
-//!    replacement coordinates (node id and key-creation operation).
+//! 1. An atomic write persists the leave intent with the exact former identity
+//!    and replacement coordinates (node id and key-creation operation).
 //! 2. The replacement key is created through the provider under that operation
 //!    id; an indeterminate create reconciles, never duplicates.
-//! 3. One resumable idempotent transaction swaps the local-identity singleton
-//!    to the replacement: after this commit the node is never the former
-//!    identity again.
+//! 3. One atomic transaction swaps the local-identity singleton to the
+//!    replacement: after this commit the node is never the former identity
+//!    again.
 //! 4. The old identity's domain metadata (trust, membership, resources, traces,
 //!    credentials, admissions) is wiped in bounded idempotent batches; the
-//!    store's schema, receipt internals, and key custody records are store
-//!    infrastructure, not identity metadata, and stay.
+//!    store's schema and key custody records are store infrastructure, not
+//!    identity metadata, and stay.
 //! 5. The former key is deleted through the exact key-deletion intent protocol;
 //!    no referenced key is ever deleted.
 //! 6. The leave-intent is removed, completing the leave.
 //!
-//! Every step is idempotent and reopen-recoverable: a crash at any point
-//! reopens to a reconciled phase and resumes, never to a mixed identity,
-//! a duplicate active key, or silently restored old membership.
+//! An uncertain storage commit stops the drive. On reopen the durable intent,
+//! leave record and identity determine where to resume, never a guessed
+//! outcome.
 
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -34,21 +33,18 @@ use super::{
   canonical::canonical_record,
   cleanup::latest_checkpoint_millis_in,
   deletion::delete_unreferenced_key,
-  lifecycle::{
-    CommitWithReconcile, LocalIdentityContext, commit_with_reconcile, discover_local_identity,
-    resume_key_creation,
-  },
+  lifecycle::{LocalIdentityContext, discover_local_identity, resume_key_creation},
   records,
   records::{FLAT_RECORD_LIMITS, INTENT_LIMITS, LocalIdentity, local_identity_key},
   signature::{signature_message, verify_strict},
   trust::store::retained_key,
 };
 use crate::{
-  CreatedKey, CryptoRegistry, Digest, Error, KeyHandle, KeyOperationId, LabelSet, NodeId,
-  ProviderErrorContext, ProviderErrorKind, PublicKey, Result, Signature, StoreExpectation,
+  CommitOutcome, CreatedKey, CryptoRegistry, Digest, Error, KeyHandle, KeyOperationId, LabelSet,
+  NodeId, ProviderErrorContext, ProviderErrorKind, PublicKey, Result, Signature, StoreExpectation,
   StoreKey, StoreNamespace, StoreOperation, StoreValue, TaskOutput, TransactionId,
   api::Entropy,
-  provider::{KeyProvider, StoreSnapshot},
+  provider::{KeyProvider, StoreSnapshot, commit_verdict},
   storage::{
     MetadataStore, RowEnvelope, WriterPermit,
     families::{self, FamilyCleanup, FamilyContest, metadata_families},
@@ -474,7 +470,7 @@ pub(crate) async fn persist_leave_record_under(
 
 /// Merge on the same snapshot and writer permit as the caller's checks.
 async fn install_verified_leave(
-  permit: &WriterPermit<'_>, store: &MetadataStore, snapshot: Box<dyn StoreSnapshot>,
+  _permit: &WriterPermit<'_>, store: &MetadataStore, snapshot: Box<dyn StoreSnapshot>,
   entropy: &dyn Entropy, record: &LeaveRecord,
 ) -> Result<TerminalInstall> {
   let namespace = leave_namespace()?;
@@ -522,11 +518,10 @@ async fn install_verified_leave(
       value,
     }],
   )?;
-  if commit_with_reconcile(permit, store, transaction.indexed(namespace)).await?
-    == CommitWithReconcile::Aborted
-  {
-    return Err(Error::conflict("leave record"));
-  }
+  commit_verdict(
+    store.commit(transaction.indexed(namespace)).await?,
+    "leave record",
+  )?;
   Ok(outcome)
 }
 
@@ -735,7 +730,7 @@ const WIPE_RETRIES: usize = 8;
 /// Wipes one family in bounded exact-digest batches; idempotent, so a
 /// crash mid-family resumes by re-scanning.
 async fn wipe_family(
-  permit: &WriterPermit<'_>, store: &MetadataStore, entropy: &dyn Entropy, namespace_tag: &str,
+  _permit: &WriterPermit<'_>, store: &MetadataStore, entropy: &dyn Entropy, namespace_tag: &str,
 ) -> Result<()> {
   use crate::resource::feed;
 
@@ -782,12 +777,12 @@ async fn wipe_family(
       revision,
       operations,
     )?;
-    match commit_with_reconcile(permit, store, prepared).await? {
-      CommitWithReconcile::Committed => {}
+    match store.commit(prepared).await? {
+      CommitOutcome::Committed(_) => {}
       // A concurrent write raced the batch: restart the family scan with
       // a fresh snapshot; the bounded budget makes a permanent storm a
       // typed failure.
-      CommitWithReconcile::Aborted => {
+      CommitOutcome::Conflict | CommitOutcome::Aborted => {
         retries += 1;
         if retries > WIPE_RETRIES {
           return Err(Error::conflict("leave wipe"));
@@ -826,11 +821,11 @@ async fn replacement_key(keys: &Arc<dyn KeyProvider>, intent: &LeaveIntent) -> R
   Ok(created)
 }
 
-/// Phase C: one journaled transaction swaps the local-identity singleton
+/// Phase C: one atomic transaction swaps the local-identity singleton
 /// to the replacement (exact digest on the former record, deletion-intent
 /// guards on the replacement handle).
 async fn swap_identity(
-  permit: &WriterPermit<'_>, store: &MetadataStore, entropy: &dyn Entropy, intent: &LeaveIntent,
+  _permit: &WriterPermit<'_>, store: &MetadataStore, entropy: &dyn Entropy, intent: &LeaveIntent,
   created: &CreatedKey,
 ) -> Result<()> {
   let replacement = LocalIdentity::new(
@@ -883,15 +878,13 @@ async fn swap_identity(
     ],
   )?;
   drop(snapshot);
-  match commit_with_reconcile(permit, store, prepared).await? {
-    CommitWithReconcile::Committed => Ok(()),
-    CommitWithReconcile::Aborted => Err(Error::conflict("leave identity swap")),
-  }
+  commit_verdict(store.commit(prepared).await?, "leave identity swap")?;
+  Ok(())
 }
 
 /// Phase F: removes the completed leave-intent by exact digest.
 async fn complete_leave(
-  permit: &WriterPermit<'_>, store: &MetadataStore, entropy: &dyn Entropy, stored: &StoreValue,
+  _permit: &WriterPermit<'_>, store: &MetadataStore, entropy: &dyn Entropy, stored: &StoreValue,
 ) -> Result<()> {
   let snapshot = store.snapshot().await?;
   let prepared = store.prepare_core_verb_transaction(
@@ -904,10 +897,8 @@ async fn complete_leave(
     }],
   )?;
   drop(snapshot);
-  match commit_with_reconcile(permit, store, prepared).await? {
-    CommitWithReconcile::Committed => Ok(()),
-    CommitWithReconcile::Aborted => Err(Error::conflict("leave completion")),
-  }
+  commit_verdict(store.commit(prepared).await?, "leave completion")?;
+  Ok(())
 }
 
 /// Runs the leave phases from the intent forward: replacement key, identity
@@ -995,7 +986,7 @@ async fn begin_intent(
   // neighbouring families), and only an external writer can still win the
   // race. The bounded retries remain as the fail-closed second line for
   // that residual window.
-  let permit = store.write_permit().await?;
+  let _permit = store.write_permit().await?;
   let former = context.identity().clone();
   let intent = LeaveIntent {
     former_node: former.node().clone(),
@@ -1036,9 +1027,9 @@ async fn begin_intent(
       }],
     )?;
     drop(snapshot);
-    match commit_with_reconcile(&permit, store, prepared).await? {
-      CommitWithReconcile::Committed => return Ok((value, intent)),
-      CommitWithReconcile::Aborted => continue,
+    match store.commit(prepared).await? {
+      CommitOutcome::Committed(_) => return Ok((value, intent)),
+      CommitOutcome::Conflict | CommitOutcome::Aborted => continue,
     }
   }
   Err(Error::conflict("leave intent"))
@@ -1121,7 +1112,7 @@ async fn ensure_journaled_record(
 
 #[cfg(test)]
 mod tests {
-  use std::{sync::Arc, time::Duration};
+  use std::sync::Arc;
 
   use super::{
     LeaveIntent, LeaveRecord, discover_leave_intent, execute, is_left, known_leave_records,
@@ -1158,13 +1149,8 @@ mod tests {
   )> {
     let keys = ScriptedKeys::full();
     let entropy = Arc::new(SequenceEntropy::default());
-    let context = lifecycle::open_local_identity(
-      factory,
-      Some(&keys.as_provider()),
-      entropy.as_ref(),
-      Duration::from_secs(10),
-    )
-    .await?;
+    let context =
+      lifecycle::open_local_identity(factory, Some(&keys.as_provider()), entropy.as_ref()).await?;
     Ok((keys, entropy, context))
   }
 
@@ -1788,8 +1774,6 @@ mod tests {
       crate::identity::records::KEY_DELETED_NAMESPACE,
       crate::keys::metadata::KEY_SEED_NAMESPACE,
       crate::trigger::TRIGGER_NAMESPACE,
-      crate::storage::pending::PENDING_NAMESPACE,
-      crate::storage::receipt::INTERNAL_NAMESPACE,
       crate::storage::migration::SCHEMA_NAMESPACE,
     ];
     for family in crate::storage::families::metadata_families() {
@@ -1904,6 +1888,71 @@ mod tests {
     }
   }
 
+  /// Fault the intent, signed record, or swap. Only an absent intent can
+  /// leave the former identity active after reopening.
+  #[tokio::test]
+  async fn uncertain_leave_commits_stop_writes_until_reopen() {
+    use futures_util::FutureExt;
+
+    use crate::identity::testing::{CommitFault, FaultingFactory, fresh_reference};
+
+    for passed in 0..3 {
+      for fault in [
+        CommitFault::UnknownNotApplied,
+        CommitFault::UnknownApplied,
+        CommitFault::HangApplied,
+      ] {
+        let (reference, factory) = fresh_reference();
+        let faults = FaultingFactory::new(&reference, vec![]);
+        let (keys, entropy, context) = open_store(&faults.as_factory()).await.unwrap();
+        let former = context.identity().clone();
+        let before = faults.committed_ops().len();
+        for _ in 0..passed {
+          faults.push_commit_fault(CommitFault::Pass);
+        }
+        faults.push_commit_fault(fault);
+        let provider = keys.as_provider();
+        let leave = execute(&context, &provider, entropy.as_ref());
+        if fault == CommitFault::HangApplied {
+          // The reference provider runs synchronously up to the injected hang.
+          assert!(tokio::task::unconstrained(leave).now_or_never().is_none());
+        } else {
+          assert_eq!(leave.await.unwrap_err().kind(), ErrorKind::CommitUnknown);
+        }
+        let store = context.store();
+        assert!(store.is_blocked().unwrap());
+        assert!(store.write_permit().await.is_err());
+        assert_eq!(faults.committed_ops().len(), before + passed + 1);
+        assert!(keys.has_handle(former.handle()));
+        let applied = passed + usize::from(fault != CommitFault::UnknownNotApplied);
+        let intent = discover_leave_intent(store).await.unwrap();
+        assert_eq!(intent.is_some(), applied >= 1);
+        assert_eq!(is_left(store, former.node()).await.unwrap(), applied >= 2);
+        drop(context);
+
+        let reopened = lifecycle::open_local_identity(&factory, Some(&provider), entropy.as_ref())
+          .await
+          .unwrap();
+        let completed = intent.is_some();
+        if let Some((_, intent)) = intent {
+          assert_eq!(reopened.identity().node(), intent.replacement_node());
+          assert_eq!(
+            reopened.identity().operation(),
+            &intent.replacement_operation
+          );
+        } else {
+          assert_eq!(reopened.identity(), &former);
+        }
+        assert_eq!(keys.has_handle(former.handle()), !completed);
+        assert!(keys.has_handle(reopened.identity().handle()));
+        let store = reopened.store();
+        assert_eq!(is_left(store, former.node()).await.unwrap(), completed);
+        assert!(discover_leave_intent(store).await.unwrap().is_none());
+        drop(store.write_permit().await.unwrap());
+      }
+    }
+  }
+
   /// An indeterminate provider create blocks the leave with
   /// the typed reconciliation error and mutates nothing beyond the
   /// journaled intent; the startup resume then reconciles and completes.
@@ -1946,14 +1995,10 @@ mod tests {
       ErrorKind::ShuttingDown
     );
     drop(context);
-    let context = lifecycle::open_local_identity(
-      &factory,
-      Some(&keys.as_provider()),
-      entropy.as_ref(),
-      Duration::from_secs(10),
-    )
-    .await
-    .unwrap();
+    let context =
+      lifecycle::open_local_identity(&factory, Some(&keys.as_provider()), entropy.as_ref())
+        .await
+        .unwrap();
     assert_ne!(context.identity().node(), &former_node);
     drop(context.store().write_permit().await.unwrap());
     assert_wiped(context.store()).await;
@@ -1965,9 +2010,6 @@ mod tests {
     );
   }
 
-  /// A leave interrupted after the identity
-  /// swap resumes to completion: never a mixed identity, a duplicate
-  /// key, or restored old metadata.
   /// The crash-retryable ordering (phase J leads): a journaled drive
   /// reuses its signed record verbatim on re-drive, and a crash after
   /// the journal resumes at startup to a fully replaced identity.
@@ -2056,7 +2098,7 @@ mod tests {
     assert_eq!(journaled.record.node(), intent.former_node());
 
     // The repaired leave completes: the startup resume consumes it to a
-    // replacement identity with no leftover pending journal.
+    // replacement identity with no leftover leave intent.
     let identity = resume_if_pending(&context, &keys.as_provider(), entropy.as_ref())
       .await
       .unwrap()
@@ -2141,6 +2183,8 @@ mod tests {
     assert!(!is_left(store, intent.former_node()).await.unwrap());
   }
 
+  /// A leave interrupted after the identity swap resumes to completion:
+  /// never a mixed identity, a duplicate key, or restored old metadata.
   #[tokio::test]
   async fn interrupted_leave_resumes_to_completion() {
     let factory = reference_factory();
@@ -2183,14 +2227,10 @@ mod tests {
     // Reopen from the replacement side: the former key cannot repair a
     // missing journaled record here.
     drop(context);
-    let context = lifecycle::open_local_identity(
-      &factory,
-      Some(&keys.as_provider()),
-      entropy.as_ref(),
-      Duration::from_secs(10),
-    )
-    .await
-    .unwrap();
+    let context =
+      lifecycle::open_local_identity(&factory, Some(&keys.as_provider()), entropy.as_ref())
+        .await
+        .unwrap();
     assert_eq!(collected, 0);
     let identity = context.identity();
     assert_eq!(identity.node(), &replacement_node);
@@ -2286,9 +2326,7 @@ mod crash {
     open_with_entropy_offset(factory, 0).await
   }
 
-  /// Opens with the entropy sequence started far past every child draw:
-  /// a resume must never regenerate a transaction id the crashed child
-  /// already used (the store's used-id markers would fail it closed).
+  /// Use distinct entropy sequences for the child and each reopening parent.
   async fn open_with_entropy_offset(
     factory: &Arc<dyn StorageFactory>, entropy_offset: u128,
   ) -> (
@@ -2308,13 +2346,8 @@ mod crash {
     // the scripted crash point.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let context = loop {
-      match lifecycle::open_local_identity(
-        factory,
-        Some(&keys.as_provider()),
-        entropy.as_ref(),
-        Duration::from_secs(10),
-      )
-      .await
+      match lifecycle::open_local_identity(factory, Some(&keys.as_provider()), entropy.as_ref())
+        .await
       {
         Ok(context) => break context,
         Err(error) if error.kind() == crate::ErrorKind::StorageLocked => {

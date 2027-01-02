@@ -4,45 +4,7 @@ use super::{
   super::task_manager::{EffectOutcome, TaskClient, TaskEffect, TaskPayload, TaskSpec},
   OperationDeps,
 };
-use crate::{
-  Error, ReceiptRetentionReport, Result, Task, TaskKind,
-  storage::receipt::encode_receipt_retention, task::encode_unit, trigger::evaluate_pass,
-};
-
-/// Admits one on-demand receipt-retention pass. The effect runs the
-/// same idempotent pass the retention worker runs on the recovery schedule.
-///
-/// Admission-time failures are the pure shape checks only (a stopped
-/// node); the frozen-store refusal is effect-time and surfaces on the
-/// task's `wait`.
-pub(crate) async fn apply_receipt_retention(
-  tasks: &TaskClient,
-) -> Result<Task<ReceiptRetentionReport>> {
-  let effect: TaskEffect = Arc::new(|deps, _attempt| {
-    Box::pin(async move { reconcile_apply_receipt_retention(deps).await })
-  });
-  let id = tasks
-    .submit(
-      TaskSpec::new(TaskKind::APPLY_RECEIPT_RETENTION, TaskPayload::None),
-      effect,
-    )
-    .await?;
-  Ok(Task::from_parts(
-    id,
-    TaskKind::APPLY_RECEIPT_RETENTION,
-    tasks.observer.clone(),
-  ))
-}
-
-/// The receipt-retention effect: the idempotent on-demand pass. The
-/// unknown-outcome freeze blocks the pass: a pending unknown may still
-/// reference its receipt, and cleanup reports a conflict.
-async fn reconcile_apply_receipt_retention(deps: Arc<OperationDeps>) -> Result<EffectOutcome> {
-  let planes = deps.planes();
-  planes.context.require_unblocked()?;
-  let report = planes.context.store().apply_receipt_retention().await?;
-  Ok(EffectOutcome::new(encode_receipt_retention(&report)?))
-}
+use crate::{Error, Result, Task, TaskKind, task::encode_unit, trigger::evaluate_pass};
 
 /// Admits one core-owned controller pass (the retention sweeps, the
 /// checkpoint-gated tombstone collection, the trigger evaluation pass).
@@ -78,8 +40,6 @@ async fn reconcile_core_controller(
       deps.planes().config.resource_removal_cap(),
     )
     .await
-  } else if kind == TaskKind::RECEIPT_RETENTION {
-    super::super::retention::sweep_receipts(deps.planes().context.store()).await
   } else if kind == TaskKind::TOMBSTONE_COLLECTION {
     super::super::retention::sweep_collected_tombstones(&deps).await
   } else if kind == TaskKind::TRIGGER_EVALUATION {

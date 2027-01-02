@@ -98,9 +98,7 @@ mod tests {
       Arc::new(crate::storage::contract::ReferenceFactory::new(
         crate::storage::contract::required_capabilities(),
       ));
-    let store = MetadataStore::open(&factory, std::time::Duration::from_secs(10))
-      .await
-      .unwrap();
+    let store = MetadataStore::open(&factory).await.unwrap();
     (factory, store)
   }
 

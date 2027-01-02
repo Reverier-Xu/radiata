@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, time::SystemTime};
 
 use super::{super::supervisor::Supervisor, ObservabilityCounts};
-use crate::{Error, QualifiedTag, Result, storage::pending::pending_transaction_count, time::now};
+use crate::{Error, QualifiedTag, Result, time::now};
 
 /// The bounded observability snapshot of one node: counters keyed by
 /// well-known tags covering sessions, listeners, background tasks, queue
@@ -33,7 +33,8 @@ impl ObservabilitySnapshot {
   /// Well-known counter tag: nonterminal outbound routes, excluding retained
   /// history.
   pub const OPEN_ROUTES: &str = "radiata.woooo.tech/status/open-routes";
-  /// Well-known counter tag: pending metadata transactions.
+  /// One if this store instance has a metadata commit in flight or an
+  /// unknown commit outcome, zero otherwise. Reopening resets the count.
   pub const PENDING_TRANSACTIONS: &str = "radiata.woooo.tech/status/pending-transactions";
   /// Well-known counter tag: metadata store availability (1 = available).
   pub const METADATA_STORE_AVAILABLE: &str = "radiata.woooo.tech/status/metadata-store-available";
@@ -126,8 +127,7 @@ impl Supervisor {
       + self.dependencies.connection_tasks.live_count()?
       + self.packet.live_consumers.in_use()
       + workers.count();
-    let pending_transactions = pending_transaction_count(context.store()).await?;
-    let storage_available = !context.store().is_blocked()?;
+    let (pending_transactions, storage_available) = context.store().commit_status()?;
     if queued_messages > 0 || audit_delta != queued_messages {
       tracing::warn!(
         queued_messages,

@@ -39,17 +39,25 @@ pub(crate) async fn collect_checkpoint_watermark(
   collect_checkpoint_watermark_with_retirements(store, entropy, watermark, |_| {}).await
 }
 
+#[cfg(test)]
+pub(crate) async fn collect_checkpoint_watermark_with_retirements(
+  store: &MetadataStore, entropy: &dyn Entropy, watermark: i64, on_retire: impl FnMut(NodeId),
+) -> Result<usize> {
+  sweep_checkpoint(store, entropy, watermark, |_| {}, on_retire).await
+}
+
 /// Scan before acquiring the writer permit. Report each confirmed
 /// retirement immediately: a later error cannot roll back that commit.
-pub(crate) async fn collect_checkpoint_watermark_with_retirements(
-  store: &MetadataStore, entropy: &dyn Entropy, watermark: i64, mut on_retire: impl FnMut(NodeId),
+pub(crate) async fn sweep_checkpoint(
+  store: &MetadataStore, entropy: &dyn Entropy, watermark: i64,
+  mut invalidate_origin: impl FnMut(&NodeId), mut on_retire: impl FnMut(NodeId),
 ) -> Result<usize> {
   let namespace = families::namespace(LEAVE_NAMESPACE)?;
   let rows = collectible_rows(store, &namespace, watermark).await?;
   let _permit = store.write_permit().await?;
   let mut collected = 0;
   for row in rows {
-    if collect_row(store, entropy, &namespace, &row).await? {
+    if collect_row(store, entropy, &namespace, &row, &mut invalidate_origin).await? {
       // Left is keyed by node, even when a replacement descriptor survives.
       if let Some((subject, _)) = row.retire {
         on_retire(subject);
@@ -112,6 +120,7 @@ async fn collectible_rows(
 
 async fn collect_row(
   store: &MetadataStore, entropy: &dyn Entropy, namespace: &StoreNamespace, row: &CollectibleRow,
+  invalidate_origin: impl FnOnce(&NodeId),
 ) -> Result<bool> {
   let snapshot = store.snapshot().await?;
   let mut operations = vec![StoreOperation::Delete {
@@ -120,6 +129,14 @@ async fn collect_row(
     expected: row.digest.clone(),
   }];
   if let Some((subject, pinned_key)) = &row.retire {
+    // Recheck the scanned leave and its policy before invalidating the origin.
+    if snapshot
+      .get(namespace, &row.key)
+      .await?
+      .is_none_or(|value| value.digest() != &row.digest)
+    {
+      return Ok(false);
+    }
     if discover_leave_intent_in(snapshot.as_ref())
       .await?
       .is_some_and(|(_, intent)| intent.former_node() == subject)
@@ -137,6 +154,10 @@ async fn collect_row(
   drop(snapshot);
   let transaction =
     store.prepare_core_verb_transaction(TransactionId::generate(entropy)?, revision, operations)?;
+  // The delete can become visible even if the commit is cancelled or unknown.
+  if let Some((subject, _)) = &row.retire {
+    invalidate_origin(subject);
+  }
   store.commit_sweep_deletes(transaction).await
 }
 
@@ -181,7 +202,7 @@ mod tests {
       lifecycle::{LocalIdentityContext, ensure_self_binding},
       signature::signature_message,
       testing::{
-        CommitFault, FaultingFactory, RETENTION, ScriptedKeys, SequenceEntropy, fresh_reference,
+        CommitFault, FaultingFactory, ScriptedKeys, SequenceEntropy, fresh_reference,
         inject_enveloped_entry, node, open_context, remove_entry, scripted_public_key,
       },
       trust::store::{adopt_binding, trusted_binding, trusted_bindings},
@@ -397,19 +418,28 @@ mod tests {
       &keys,
       entropy,
       &collected,
-      &scripted_public_key(9_521),
+      &scripted_public_key(9_501),
       1_000,
     )
     .await;
+    // A shared public key does not make the other origins eligible.
+    let mut invalidated = Vec::new();
     assert_eq!(
-      collect_checkpoint_watermark(store, entropy, 5_000)
-        .await
-        .unwrap(),
+      sweep_checkpoint(
+        store,
+        entropy,
+        5_000,
+        |node| invalidated.push(node.clone()),
+        |_| {}
+      )
+      .await
+      .unwrap(),
       1
     );
     assert!(is_left(store, &node(9_500)).await.unwrap());
     assert!(is_left(store, &node(9_510)).await.unwrap());
     assert!(!is_left(store, &collected).await.unwrap());
+    assert_eq!(invalidated, [collected]);
   }
 
   #[tokio::test]
@@ -465,8 +495,6 @@ mod tests {
 
   #[tokio::test]
   async fn collect_checkpoint_watermark_distinguishes_unknown_from_rejection() {
-    use crate::ReconcileOutcome;
-
     for fault in [
       CommitFault::PureConflict,
       CommitFault::PureAborted,
@@ -486,9 +514,7 @@ mod tests {
       drop(context);
 
       let faults = FaultingFactory::new(&reference, vec![fault]);
-      let store = MetadataStore::open(&faults.as_factory(), RETENTION)
-        .await
-        .unwrap();
+      let store = MetadataStore::open(&faults.as_factory()).await.unwrap();
       let epoch = store.register_epoch();
       let result = collect_checkpoint_watermark_with_retirements(&store, entropy, 5_000, |_| {
         panic!("unconfirmed commit reported a terminal-record retirement");
@@ -501,7 +527,8 @@ mod tests {
         assert_eq!(store.register_epoch(), epoch);
       } else {
         assert_eq!(result.unwrap_err().kind(), ErrorKind::CommitUnknown);
-        let outcome = store.reconcile().await.unwrap();
+        assert!(store.is_blocked().unwrap());
+        assert!(store.write_permit().await.is_err());
         let changes = store.dirty_namespaces_since(epoch);
         for namespace in [
           families::namespace(LEAVE_NAMESPACE).unwrap(),
@@ -510,12 +537,9 @@ mod tests {
         ] {
           assert!(changes.namespaces.contains(&namespace));
         }
-        if applied {
-          assert!(matches!(outcome, ReconcileOutcome::Committed(_)));
-        } else {
-          assert_eq!(outcome, ReconcileOutcome::Aborted);
-        }
       }
+      drop(store);
+      let store = MetadataStore::open(&faults.as_factory()).await.unwrap();
       assert_eq!(is_left(&store, &subject).await.unwrap(), !applied);
       assert_eq!(
         read_descriptor(&store, &subject).await.unwrap(),
@@ -550,9 +574,7 @@ mod tests {
       &reference,
       vec![CommitFault::Pass, CommitFault::UnknownNotApplied],
     );
-    let store = MetadataStore::open(&faults.as_factory(), RETENTION)
-      .await
-      .unwrap();
+    let store = MetadataStore::open(&faults.as_factory()).await.unwrap();
     let mut retired = Vec::new();
     let result = collect_checkpoint_watermark_with_retirements(&store, entropy, 1_000, |node| {
       retired.push(node);
@@ -560,7 +582,9 @@ mod tests {
     .await;
     assert_eq!(result.unwrap_err().kind(), ErrorKind::CommitUnknown);
     assert_eq!(retired.len(), 1);
-    store.reconcile().await.unwrap();
+    assert!(store.is_blocked().unwrap());
+    drop(store);
+    let store = MetadataStore::open(&factory).await.unwrap();
     for subject in [node(11), node(12)] {
       let descriptor = read_descriptor(&store, &subject).await.unwrap();
       assert_eq!(descriptor.is_none(), retired.contains(&subject));
@@ -588,9 +612,11 @@ mod tests {
       .unwrap();
     let _permit = store.write_permit().await.unwrap();
     assert!(
-      !collect_row(store, entropy, &namespace, &rows[0])
-        .await
-        .unwrap()
+      !collect_row(store, entropy, &namespace, &rows[0], |_| panic!(
+        "pending leave invalidated"
+      ))
+      .await
+      .unwrap()
     );
     assert!(is_left(store, subject).await.unwrap());
     assert_eq!(
@@ -620,9 +646,11 @@ mod tests {
     relabel_leave(store, entropy, &record, "storage-internal").await;
     let _permit = store.write_permit().await.unwrap();
     assert!(
-      !collect_row(store, entropy, &namespace, &rows[0])
-        .await
-        .unwrap()
+      !collect_row(store, entropy, &namespace, &rows[0], |_| panic!(
+        "relabeled leave invalidated"
+      ))
+      .await
+      .unwrap()
     );
     assert!(is_left(store, &subject).await.unwrap());
     assert_eq!(

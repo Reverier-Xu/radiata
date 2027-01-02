@@ -1,24 +1,26 @@
-//! Runtime-level atomic merge and reconciliation lane.
+//! Runtime-level atomic merge and reopen lane.
 //!
 //! Drives the full node stack through `NodeBuilder` with a fault-injecting
-//! storage factory: an indeterminate merge commit freezes the node and
+//! storage factory: an indeterminate merge commit stops metadata writes and
 //! blocks credential rotation, reuse, and new listening until an
-//! authoritative reopen reconciles the exact transaction; a definite
+//! authoritative reopen reads the durable business records; a definite
 //! pre-commit abort releases the generation for one later attempt. Test
 //! names are prefixed `admission_runtime_`.
 
 use std::sync::Arc;
 
 use radiata::{
-  DeclareInterruptedTransactionUncommitted, Endpoint, ErrorKind, MergeCredential, NodeBuilder,
-  NodeConfig, NodeHandle, extension::StorageFactory,
+  Endpoint, ErrorKind, LabelValue, MergeCredential, NodeBuilder, NodeConfig, NodeHandle, NodeId,
+  ResourceLabels, ResourceName, ResourceUri, ResourceWrite, StoreKey, StoreNamespace, StoreValue,
+  extension::StorageFactory,
 };
 
 mod common;
 
 use common::{
-  CommitFault, DelayingFactory, FaultingFactory, MemoryStorageFactory, ScriptedKeys,
-  required_capabilities,
+  CREDENTIAL_USE_NAMESPACE, CommitFault, DelayingFactory, FaultingFactory,
+  IDENTITY_BINDING_NAMESPACE, MERGE_GRANT_NAMESPACE, MemoryStorageFactory, ScriptedKeys,
+  required_capabilities, storage_metrics,
 };
 
 struct Node {
@@ -85,9 +87,7 @@ async fn merge(
     .await
 }
 
-/// Issues one merge credential with bounded retries: merge-sensitive
-/// operations refuse while a concurrent metadata commit or reconciliation
-/// holds the store, so a rotation is retried.
+/// Retry only transient contention during setup, never an unknown commit.
 async fn rotate_with_retry(issuer: &Node) -> radiata::IssuedMergeCredential {
   let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
   loop {
@@ -100,7 +100,7 @@ async fn rotate_with_retry(issuer: &Node) -> radiata::IssuedMergeCredential {
     };
     match rotated {
       Ok(issued) => return issued,
-      Err(_) if std::time::Instant::now() < deadline => {
+      Err(error) if error.kind() == ErrorKind::NotReady && std::time::Instant::now() < deadline => {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
       }
       Err(error) => panic!("merge credential rotation failed persistently: {error:?}"),
@@ -115,17 +115,58 @@ async fn fresh_node(seed: u64) -> (Node, Arc<MemoryStorageFactory>) {
   (node, memory)
 }
 
-/// An indeterminate merge commit freezes the node; every
+/// On an otherwise singleton node, inspect just the rows belonging to
+/// the first merge. The issuer stores a use record; the adopter does not.
+fn merge_records(
+  memory: &MemoryStorageFactory, peer: &NodeId,
+) -> Vec<((StoreNamespace, StoreKey), StoreValue)> {
+  memory
+    .entries()
+    .into_iter()
+    .filter(|((namespace, key), _)| match namespace.as_str() {
+      IDENTITY_BINDING_NAMESPACE => key.as_bytes() == peer.as_str().as_bytes(),
+      CREDENTIAL_USE_NAMESPACE | MERGE_GRANT_NAMESPACE => true,
+      _ => false,
+    })
+    .collect()
+}
+
+/// The reloaded public trust view must agree with the durable binding.
+async fn assert_reopened_trust(node: &Node, peer: &radiata::LocalNodeView, fault: CommitFault) {
+  let trust = node
+    .handle
+    .trust()
+    .list(radiata::PageSpec::first(8).unwrap())
+    .await
+    .unwrap();
+  assert!(trust.next().is_none());
+  let binding = trust
+    .items()
+    .iter()
+    .find(|view| view.node_id() == peer.node_id());
+  assert_eq!(
+    binding.map(|view| view.public_key()),
+    (fault == CommitFault::UnknownApplied).then_some(peer.public_key())
+  );
+}
+
+/// An indeterminate merge commit blocks metadata writes; every
 /// merge-sensitive operation (rotation, reuse, new listening) is
 /// blocked with `NotReady`, no new signing work happens, and an
-/// authoritative reopen reconciles the exact committed transaction.
+/// authoritative reopen observes either all three records or none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn admission_runtime_indeterminate_blocks_rotation_reuse_and_listening() {
-  let memory = Arc::new(MemoryStorageFactory::new(required_capabilities()));
-  let fault = Arc::new(FaultingFactory::new(Arc::clone(&memory), Vec::new()));
-  fault.add_reconcile_unknowns(1);
+  for fault in [CommitFault::UnknownApplied, CommitFault::UnknownNotApplied] {
+    indeterminate_admission(fault).await;
+  }
+}
 
-  let provider: Arc<dyn StorageFactory> = fault.clone();
+async fn indeterminate_admission(fault: CommitFault) {
+  let memory = Arc::new(MemoryStorageFactory::new(required_capabilities()));
+  let provider = Arc::new(FaultingFactory::for_merges(
+    Arc::clone(&memory),
+    vec![fault],
+  ));
   let receiver = start(provider.clone(), keys_at(1_000)).await;
   let issued = rotate_with_retry(&receiver).await;
   let listener = receiver
@@ -138,22 +179,39 @@ async fn admission_runtime_indeterminate_blocks_rotation_reuse_and_listening() {
     .await
     .unwrap();
 
-  // Pin an indeterminate outcome to the merge commit: the number of setup
-  // commits (identity, rotation, listen) is not stable, so the script is
-  // armed only after the listener is ready; the in-process reconcile also
-  // stays unknown.
-  fault.reset_script(vec![CommitFault::UnknownApplied]);
   let (joiner, _) = fresh_node(2_000).await;
+  let joiner_identity = joiner.handle.local_node().await.unwrap();
+  let peer = joiner_identity.node_id().clone();
+  assert!(merge_records(&memory, &peer).is_empty());
+  let gate_credential = MergeCredential::parse(issued.credential().expose_secret()).unwrap();
   let error = merge(&joiner, listener.endpoint(), issued.into_credential())
     .await
     .unwrap_err();
   assert_eq!(error.kind(), ErrorKind::AuthenticationFailed);
+  let records = merge_records(&memory, &peer);
+  if fault == CommitFault::UnknownApplied {
+    assert_eq!(records.len(), 3);
+    for family in [
+      IDENTITY_BINDING_NAMESPACE,
+      CREDENTIAL_USE_NAMESPACE,
+      MERGE_GRANT_NAMESPACE,
+    ] {
+      assert!(
+        records
+          .iter()
+          .any(|((namespace, _), _)| namespace.as_str() == family)
+      );
+    }
+  } else {
+    assert!(records.is_empty());
+  }
+  let commits = memory.commit_calls();
   joiner.handle.shutdown().await.unwrap();
 
-  // The indeterminate outcome froze the receiver: credential rotation
-  // and new listening are blocked with NotReady, and a merge attempt is
-  // refused before any credential validation or signing work.
-  let _signing_calls_after_freeze = receiver.keys.take_calls();
+  assert_eq!(storage_metrics(&receiver.handle).await, (1, 0));
+  // Credential rotation and new listening are blocked with NotReady, and
+  // a merge attempt is refused before any signing work.
+  receiver.keys.take_calls();
   let rotation = match receiver.handle.credentials().rotate().await {
     Ok(task) => task.wait().await,
     Err(error) => Err(error),
@@ -165,7 +223,7 @@ async fn admission_runtime_indeterminate_blocks_rotation_reuse_and_listening() {
     .listeners()
     .create(Endpoint::parse("wss://127.0.0.1:0").unwrap())
     .await
-    // The frozen-store gate is effect-time: the typed NotReady
+    // The blocked-store gate is effect-time: the typed NotReady
     // surfaces on the admitted task's wait.
     .unwrap()
     .wait()
@@ -173,22 +231,11 @@ async fn admission_runtime_indeterminate_blocks_rotation_reuse_and_listening() {
     .unwrap_err();
   assert_eq!(listen.kind(), ErrorKind::NotReady);
   let (fresh_joiner, _) = fresh_node(3_000).await;
-  // A syntactically valid credential proves the responder gate fires
-  // before the credential is verified or any identity signature is made.
-  let gate_credential =
-    MergeCredential::parse("join_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").unwrap();
-  let merge_result = match fresh_joiner
-    .handle
-    .merge(listener.endpoint().clone(), gate_credential)
+  // Retry with the actual issued credential, not a malformed secret.
+  let rejected = merge(&fresh_joiner, listener.endpoint(), gate_credential)
     .await
-  {
-    Ok(task) => task.wait().await,
-    Err(error) => Err(error),
-  };
-  assert!(
-    merge_result.is_err(),
-    "frozen receiver must refuse the merge at the responder gate"
-  );
+    .unwrap_err();
+  assert_eq!(rejected.kind(), ErrorKind::AuthenticationFailed);
   assert!(
     receiver.keys.take_calls().is_empty(),
     "blocked operations must not sign"
@@ -196,12 +243,16 @@ async fn admission_runtime_indeterminate_blocks_rotation_reuse_and_listening() {
   fresh_joiner.handle.shutdown().await.unwrap();
   receiver.handle.shutdown().await.unwrap();
 
-  // Authoritative reopen with the same identity reconciles the journal to
-  // committed: the receiver starts unblocked and the durable merge
-  // admits a later peer.
-  let receiver_keys = receiver.keys.clone();
-  drop(receiver);
-  let receiver = start(provider.clone(), receiver_keys).await;
+  assert_eq!(
+    memory.commit_calls(),
+    commits,
+    "the blocked store must stop writing"
+  );
+  let receiver = start(provider.clone(), receiver.keys).await;
+  assert_eq!(storage_metrics(&receiver.handle).await, (0, 1));
+  assert_eq!(provider.attempts(), 1, "reopen must not resubmit the grant");
+  assert_eq!(merge_records(&memory, &peer), records);
+  assert_reopened_trust(&receiver, &joiner_identity, fault).await;
   let issued = rotate_with_retry(&receiver).await;
   let listener = receiver
     .handle
@@ -222,119 +273,98 @@ async fn admission_runtime_indeterminate_blocks_rotation_reuse_and_listening() {
   receiver.handle.shutdown().await.unwrap();
 }
 
-/// The permanent-contradiction freeze: the issuer's merge committed but
-/// the provider's receipt is gone, so every reopen re-derives the same
-/// contradiction and the store stays blocked. The acknowledged
-/// `resolve_frozen_journal` declaration resolves the frozen journal as
-/// uncommitted: the node unfreezes in place, admission-sensitive
-/// verbs work again, and the resolution is durable across a restart
-/// on the same storage. On a healthy store the verb is a typed
-/// rejection, never an accidental unfreeze.
+/// A local grant adoption can fail after the issuer delivered its grant.
+/// The joining task must surface the actual provider uncertainty in either
+/// case, even if a read would already find the complete adopted grant.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn admission_runtime_declared_uncommitted_resolution_unfreezes_permanent_contradiction() {
-  for restart in [false, true] {
-    resolve_contradiction(restart).await;
-  }
-}
-
-async fn resolve_contradiction(restart: bool) {
-  let memory = Arc::new(MemoryStorageFactory::new(required_capabilities()));
-  let fault = Arc::new(FaultingFactory::new(Arc::clone(&memory), Vec::new()));
-  fault.add_reconcile_unknowns(1);
-
-  let provider: Arc<dyn StorageFactory> = fault.clone();
-  let receiver = start(provider.clone(), keys_at(5_000)).await;
-  let listener = receiver
-    .handle
-    .listeners()
-    .create(Endpoint::parse("wss://127.0.0.1:0").unwrap())
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
-
-  // Typed rejection on a healthy store: nothing is frozen, so the
-  // verb refuses and the node keeps serving.
-  let healthy = receiver
-    .handle
-    .resolve_frozen_journal(DeclareInterruptedTransactionUncommitted::new())
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap_err();
-  assert_eq!(healthy.kind(), ErrorKind::Conflict);
-  let issued = rotate_with_retry(&receiver).await;
-
-  // Freeze the receiver on its journaled merge: the commit lands
-  // (journal and receipt) but answers unknown, and the in-process
-  // reconciliation stays unknown too. The journal-targeted fault passes
-  // every plain commit (credential use) through unfaulted, so the
-  // script arms several entries to survive the plain pre-commit commits
-  // of the merge handshake.
-  fault.reset_script(vec![CommitFault::JournalUnknownApplied; 8]);
-  let (joiner, _) = fresh_node(6_000).await;
-  let merge_outcome = merge(&joiner, listener.endpoint(), issued.into_credential()).await;
-  assert!(
-    merge_outcome.is_err(),
-    "the faulted merge unexpectedly succeeded: {merge_outcome:?}"
-  );
-  joiner.handle.shutdown().await.unwrap();
-  let blocked = match receiver.handle.credentials().rotate().await {
-    Ok(task) => task.wait().await,
-    Err(error) => Err(error),
-  }
-  .unwrap_err();
-  assert_eq!(blocked.kind(), ErrorKind::NotReady);
-
-  // Make the contradiction permanent: the merge receipt disappears,
-  // so every reconcile re-derives journal-present, receipt-absent.
-  let merged = fault.last_unknown_applied().expect("applied unknown");
-  memory.forget_receipt(&merged);
-  let receiver = if restart {
-    let receiver_keys = receiver.keys.clone();
-    receiver.handle.shutdown().await.unwrap();
-    drop(receiver);
-    let reopened = start(provider.clone(), receiver_keys).await;
-    let blocked = match reopened.handle.credentials().rotate().await {
+async fn admission_runtime_unknown_adoption_requires_reopen_without_retry() {
+  for fault in [CommitFault::UnknownApplied, CommitFault::UnknownNotApplied] {
+    let (issuer, _) = fresh_node(5_000).await;
+    let issuer_identity = issuer.handle.local_node().await.unwrap();
+    let peer = issuer_identity.node_id().clone();
+    let issued = rotate_with_retry(&issuer).await;
+    let listener = issuer
+      .handle
+      .listeners()
+      .create(Endpoint::parse("wss://127.0.0.1:0").unwrap())
+      .await
+      .unwrap()
+      .wait()
+      .await
+      .unwrap();
+    let memory = Arc::new(MemoryStorageFactory::new(required_capabilities()));
+    let provider = Arc::new(FaultingFactory::for_merges(
+      Arc::clone(&memory),
+      vec![fault],
+    ));
+    let joiner = start(provider.clone(), keys_at(6_000)).await;
+    let error = merge(&joiner, listener.endpoint(), issued.into_credential())
+      .await
+      .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::CommitUnknown);
+    assert_eq!(storage_metrics(&joiner.handle).await, (1, 0));
+    let records = merge_records(&memory, &peer);
+    if fault == CommitFault::UnknownApplied {
+      assert_eq!(records.len(), 2);
+      for family in [IDENTITY_BINDING_NAMESPACE, MERGE_GRANT_NAMESPACE] {
+        assert!(
+          records
+            .iter()
+            .any(|((namespace, _), _)| namespace.as_str() == family)
+        );
+      }
+    } else {
+      assert!(records.is_empty());
+    }
+    let commits = memory.commit_calls();
+    let blocked = match joiner.handle.credentials().rotate().await {
       Ok(task) => task.wait().await,
       Err(error) => Err(error),
     }
     .unwrap_err();
     assert_eq!(blocked.kind(), ErrorKind::NotReady);
+    // A write unrelated to admission must also stop at the local gate.
+    let write = || {
+      ResourceWrite::new(
+        ResourceName::parse("radiata.woooo.tech/resources/after-adoption").unwrap(),
+        ResourceLabels::new(
+          LabelValue::parse("document").unwrap(),
+          ResourceUri::parse("file:///tmp/after-adoption").unwrap(),
+        ),
+      )
+    };
+    let blocked = joiner
+      .handle
+      .resources()
+      .put(write())
+      .await
+      .unwrap()
+      .wait()
+      .await
+      .unwrap_err();
+    assert_eq!(blocked.kind(), ErrorKind::NotReady);
+    assert_eq!(storage_metrics(&joiner.handle).await, (1, 0));
+    joiner.handle.shutdown().await.unwrap();
+    assert_eq!(memory.commit_calls(), commits);
+    let reopened = start(provider.clone(), joiner.keys).await;
+    assert_eq!(storage_metrics(&reopened.handle).await, (0, 1));
+    assert_eq!(provider.attempts(), 1, "reopen must not resubmit adoption");
+    assert_eq!(merge_records(&memory, &peer), records);
+    assert_reopened_trust(&reopened, &issuer_identity, fault).await;
+    rotate_with_retry(&reopened).await;
     reopened
-  } else {
-    receiver
-  };
-
-  // The acknowledged declaration resolves the frozen journal: the store
-  // unfreezes and admission-sensitive verbs work again.
-  receiver
-    .handle
-    .resolve_frozen_journal(DeclareInterruptedTransactionUncommitted::new())
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
-  rotate_with_retry(&receiver).await;
-
-  // The resolution is durable: a restart on the same storage finds no
-  // pending journal and starts unblocked.
-  //
-  // The restart goes through the graceful shutdown reply, the contract
-  // the un-retried reopen in `start_configured` relies on: the reply
-  // returns only once the storage execution barrier released the store.
-  // A bare handle drop
-  // tears the runtime down asynchronously instead, which races any
-  // immediate reopen with a `StorageLocked` owned by this drop path.
-  let receiver_keys = receiver.keys.clone();
-  receiver.handle.shutdown().await.unwrap();
-  drop(receiver);
-  let receiver = start(provider, receiver_keys).await;
-  rotate_with_retry(&receiver).await;
-  receiver.handle.shutdown().await.unwrap();
+      .handle
+      .resources()
+      .put(write())
+      .await
+      .unwrap()
+      .wait()
+      .await
+      .unwrap();
+    assert_eq!(storage_metrics(&reopened.handle).await, (0, 1));
+    reopened.handle.shutdown().await.unwrap();
+    issuer.handle.shutdown().await.unwrap();
+  }
 }
 
 /// A definite pre-commit abort leaves the node unblocked and
@@ -342,12 +372,11 @@ async fn resolve_contradiction(restart: bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn admission_runtime_definite_abort_unblocks_and_allows_later_merge() {
   let memory = Arc::new(MemoryStorageFactory::new(required_capabilities()));
-  let fault = Arc::new(FaultingFactory::new(
+  let fault = Arc::new(FaultingFactory::for_merges(
     Arc::clone(&memory),
-    vec![CommitFault::Pass; 8],
+    vec![CommitFault::Aborted],
   ));
-  let provider: Arc<dyn StorageFactory> = fault.clone();
-  let receiver = start(provider.clone(), keys_at(1_100)).await;
+  let receiver = start(fault.clone(), keys_at(1_100)).await;
   let issued = rotate_with_retry(&receiver).await;
   let listener = receiver
     .handle
@@ -359,63 +388,39 @@ async fn admission_runtime_definite_abort_unblocks_and_allows_later_merge() {
     .await
     .unwrap();
 
-  // Pin a definite pre-commit abort to the merge commit: the number of
-  // setup commits (identity, rotation, listen) is not stable, so the
-  // script is armed only after the listener is ready.
-  fault.reset_script(vec![CommitFault::Aborted; 8]);
   let (joiner, _) = fresh_node(2_100).await;
-  let error = merge(&joiner, listener.endpoint(), issued.into_credential())
+  let peer = joiner.handle.local_node().await.unwrap().node_id().clone();
+  let credential = MergeCredential::parse(issued.credential().expose_secret()).unwrap();
+  let error = merge(&joiner, listener.endpoint(), credential)
     .await
     .unwrap_err();
-  assert!(
-    matches!(
-      error.kind(),
-      ErrorKind::AuthenticationFailed | ErrorKind::Conflict
-    ),
-    "a definitely aborted merge surfaces as a typed rejection, got {:?}",
-    error.kind()
-  );
+  assert_eq!(error.kind(), ErrorKind::AuthenticationFailed);
   // Prove the abort was final before the later attempt: no evidence of
   // the abandoned merge survives.
-  fault.reset_script(Vec::new());
-  joiner.handle.shutdown().await.unwrap();
+  assert!(merge_records(&memory, &peer).is_empty());
+  assert_eq!(fault.attempts(), 1);
+  assert_eq!(storage_metrics(&receiver.handle).await, (0, 1));
 
-  // The abort is final: the binding, the credential use, and the grant
-  // are all absent, the store is not frozen, and one later attempt with
-  // a fresh credential succeeds.
-  let issued = rotate_with_retry(&receiver).await;
-  let listener = receiver
-    .handle
-    .listeners()
-    .create(Endpoint::parse("wss://127.0.0.1:0").unwrap())
-    .await
-    .unwrap()
-    .wait()
+  // A later explicit attempt succeeds without rotating the credential.
+  let merged = merge(&joiner, listener.endpoint(), issued.into_credential())
     .await
     .unwrap();
-  let (later, _) = fresh_node(3_100).await;
-  let merge = merge(&later, listener.endpoint(), issued.into_credential())
-    .await
-    .unwrap();
-  let local = later.handle.local_node().await.unwrap();
-  assert_eq!(local.node_id(), merge.node());
-  later.handle.shutdown().await.unwrap();
+  assert_eq!(&peer, merged.node());
+  assert_eq!(fault.attempts(), 2);
+  assert_eq!(merge_records(&memory, &peer).len(), 3);
+  joiner.handle.shutdown().await.unwrap();
   receiver.handle.shutdown().await.unwrap();
 }
 
 /// Slow-flash commit injection (the starvation gate's slow-storage
 /// dimension and the deadline-calibration acceptance): the join-mode
-/// admission path performs two serialized device writes (the journaled
-/// admission: binding, credential use, grant; and its receipt cleanup),
-/// so a join pays both inside the authentication deadline. A 12 s
-/// injected write is one flash burst in that regime: the two writes cost
-/// 24 s, beyond the 10 s-shaped deadlines that starved join bursts,
-/// inside the recalibrated 30 s default.
+/// admission path commits binding, credential use and grant in one
+/// atomic device write. A 12 s injected write exceeds the former 10 s
+/// deadline but fits inside the recalibrated 30 s default.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn admission_runtime_slow_flash_commits_admit_under_the_calibrated_deadline() {
   // Each device write pays 12 s once armed: a tightened deadline cannot
-  // admit even the first write; the default admits the two-write
-  // admission path (24 s) with headroom.
+  // admit the write; the default admits it with headroom.
   let commit_delay = std::time::Duration::from_secs(12);
 
   // Phase A: a tightened deadline expires while its commit is still on
@@ -469,9 +474,7 @@ async fn admission_runtime_slow_flash_commits_admit_under_the_calibrated_deadlin
   stop(&joiner_a, "phase a joiner").await;
   stop(&issuer_a, "phase a issuer").await;
 
-  // Phase B: the same injected write under the recalibrated default:
-  // the two-write admission path (24 s) that expires 10 s-shaped
-  // deadlines admits at 30 s.
+  // Phase B: the same injected write under the recalibrated default.
   let slow_b = Arc::new(DelayingFactory::new(Arc::new(MemoryStorageFactory::new(
     required_capabilities(),
   ))));
@@ -503,9 +506,9 @@ async fn admission_runtime_slow_flash_commits_admit_under_the_calibrated_deadlin
     merge(&joiner_b, listener_b.endpoint(), issued_b.into_credential()),
   )
   .await
-  .expect("the calibrated-deadline merge must resolve inside two gated writes")
+  .expect("the calibrated-deadline merge must resolve after the gated write")
   .unwrap_or_else(|error| {
-    panic!("the calibrated default must admit the two-write admission path: {error:?}")
+    panic!("the calibrated default must admit the slow admission write: {error:?}")
   });
   let local = joiner_b.handle.local_node().await.unwrap();
   assert_eq!(local.node_id(), view.node());

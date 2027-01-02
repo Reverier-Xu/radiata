@@ -53,11 +53,8 @@
 //! - Non-tag domain-separation strings keep their version in the name because
 //!   they are hashing domains, never parsed as qualified tags:
 //!   `simulation/event-stream/v2`, `failure-replay/event-stream/v2`,
-//!   `receipt-reference/metadata-record/v1`,
-//!   `receipt-retention/sweep-operation/v1`,
-//!   `receipt-eligibility/sweep-operation/v1`,
-//!   `receipt-eligibility/orphaned-candidate/v1`, `resource-removal/sweep/v1`,
-//!   and `crash/redb-v1` (the test-only crash-hook namespace).
+//!   `resource-removal/sweep/v1`, and `crash/redb-v1` (the test-only crash-hook
+//!   namespace).
 //! - `crypto/v1/feature-fingerprint/` is a domain-separation *prefix* (the full
 //!   seed appends a feature tag), not a complete tag.
 //! - Test-only tags under the built-in domain (`protocols/test-echo`,
@@ -121,11 +118,7 @@ use crate::{
     recovery::TASK_START_RECOVERY_TAG,
   },
   session::TASK_CONNECT_TAG,
-  storage::{
-    migration::{METADATA_SCHEMA, SCHEMA_NAMESPACE},
-    pending::{PENDING_NAMESPACE, PENDING_SCHEMA, TASK_RESOLVE_FROZEN_JOURNAL_TAG},
-    receipt::{INTERNAL_NAMESPACE, TASK_APPLY_RECEIPT_RETENTION_TAG, TASK_RECEIPT_RETENTION_TAG},
-  },
+  storage::migration::{METADATA_SCHEMA, SCHEMA_NAMESPACE},
   trigger::{
     TASK_REGISTER_TRIGGER_TAG, TASK_REMOVE_TRIGGER_TAG, TASK_TRIGGER_EVALUATION_TAG,
     TRIGGER_NAMESPACE, TRIGGER_SCHEMA,
@@ -201,7 +194,6 @@ pub(crate) const BUILTIN_TAGS: &[&str] = &[
   MERGE_GRANT_SCHEMA,
   METADATA_SCHEMA,
   NODE_DESCRIPTOR_SCHEMA,
-  PENDING_SCHEMA,
   RECONCILE_SCHEMA,
   FEED_SCHEMA,
   RESOURCE_PAGE_SCHEMA,
@@ -227,8 +219,6 @@ pub(crate) const BUILTIN_TAGS: &[&str] = &[
   LOCAL_IDENTITY_NAMESPACE,
   MERGE_GRANT_NAMESPACE,
   NODE_DESCRIPTOR_NAMESPACE,
-  PENDING_NAMESPACE,
-  INTERNAL_NAMESPACE,
   RESOURCE_CHANGE_FEED_NAMESPACE,
   RESOURCE_RECORD_NAMESPACE,
   TRIGGER_NAMESPACE,
@@ -246,7 +236,6 @@ pub(crate) const BUILTIN_TAGS: &[&str] = &[
   ROUTED_DELIVERY,
   SESSION_CORE,
   // tasks - local admitted-verb names.
-  TASK_APPLY_RECEIPT_RETENTION_TAG,
   TASK_CONNECT_TAG,
   TASK_DELETE_RESOURCE_TAG,
   TASK_ISSUE_CLEANUP_CHECKPOINT_TAG,
@@ -257,13 +246,11 @@ pub(crate) const BUILTIN_TAGS: &[&str] = &[
   TASK_PATCH_NODE_METADATA_TAG,
   TASK_PUT_RESOURCE_TAG,
   TASK_REMOVE_TAG,
-  TASK_RESOLVE_FROZEN_JOURNAL_TAG,
   TASK_ROTATE_CREDENTIAL_TAG,
   TASK_START_RECOVERY_TAG,
   TASK_STOP_LISTENER_TAG,
   TASK_SYNC_ROUND_TAG,
   TASK_RESOURCE_REMOVAL_RETENTION_TAG,
-  TASK_RECEIPT_RETENTION_TAG,
   TASK_TOMBSTONE_COLLECTION_TAG,
   TASK_TRIGGER_EVALUATION_TAG,
   TASK_REGISTER_TRIGGER_TAG,
@@ -347,8 +334,6 @@ mod tests {
     "src/session/mod.rs",
     "src/storage/families.rs",
     "src/storage/migration.rs",
-    "src/storage/pending.rs",
-    "src/storage/receipt.rs",
     "src/trigger/mod.rs",
     "src/transport/endpoint.rs",
     "../test-support/src/lib.rs",

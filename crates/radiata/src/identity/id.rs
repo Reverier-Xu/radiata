@@ -48,10 +48,7 @@ fn encode_suffix(mut value: u128) -> Result<String> {
 }
 
 /// Composes one deterministic identifier: `{prefix}-{suffix}` with the
-/// suffix encoded from `value`. The single naming generator for the
-/// derived identifier families (migration and receipt transactions);
-/// random identifiers compose through [`random_prefixed_id`], and both
-/// share this exact shape.
+/// suffix encoded from `value`.
 fn prefixed_id(prefix: &str, value: u128) -> Result<String> {
   Ok(format!("{prefix}{SEPARATOR}{}", encode_suffix(value)?))
 }
@@ -104,6 +101,7 @@ impl IdGenerator {
     random_prefixed_id(self.prefix, entropy)
   }
 
+  #[cfg(test)]
   fn encode_value(&self, value: u128) -> Result<String> {
     // The suffix space is `36^21 < 2^128`: an arbitrary 128-bit input is
     // reduced explicitly rather than silently truncated by the encoder.
@@ -163,6 +161,7 @@ impl<F: IdFamily> Id<F> {
 
   /// Builds one deterministic identifier of this family from `value`,
   /// explicitly reduced into the suffix space.
+  #[cfg(test)]
   pub(crate) fn from_value(value: u128) -> Result<Self> {
     Ok(Self {
       value: F::GENERATOR.encode_value(value)?,

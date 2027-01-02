@@ -33,6 +33,8 @@ pub enum ErrorKind {
   StorageCorrupt,
   PermissionDenied,
   Io,
+  /// A commit may have applied. Recover from authoritative state after
+  /// reopening the store rather than retrying blindly.
   CommitUnknown,
   /// Cancellation reported by a provider's own host runtime (see
   /// [`ProviderErrorKind::Cancelled`]); core code never originates it.
@@ -60,6 +62,8 @@ pub enum ProviderErrorKind {
   Unsupported,
   UnsupportedSchema,
   UnsupportedCapability,
+  /// The provider cannot determine whether an atomic commit applied.
+  /// Report with [`ProviderErrorContext::StorageCommit`].
   CommitUnknown,
   Overloaded,
   ResourceExhausted,
@@ -82,7 +86,6 @@ pub enum ProviderErrorContext {
   StorageSnapshot,
   StorageScan,
   StorageCommit,
-  StorageReconcile,
   StorageFlush,
   KeyCreate,
   KeyReconcile,
@@ -327,7 +330,6 @@ const fn provider_error_context(context: ProviderErrorContext) -> &'static str {
     ProviderErrorContext::StorageSnapshot => "storage snapshot",
     ProviderErrorContext::StorageScan => "storage scan",
     ProviderErrorContext::StorageCommit => "storage commit",
-    ProviderErrorContext::StorageReconcile => "storage reconcile",
     ProviderErrorContext::StorageFlush => "storage flush",
     ProviderErrorContext::KeyCreate => "key create",
     ProviderErrorContext::KeyReconcile => "key reconcile",

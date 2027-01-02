@@ -504,6 +504,9 @@ impl ReconcilePlane {
   /// epoch pass retries deferred deliveries outside the lock.
   pub(crate) async fn tick(&self, runtime: &RuntimeClient) -> Result<()> {
     let context = self.shared.context()?;
+    // A detached write can land after a scan consumes its dirty mark.
+    // Reopen fences that write and rebuilds every peer index from scratch.
+    context.require_unblocked()?;
     let store = context.store();
     let Some(peers) = self.live_peers(store).await? else {
       return Ok(());
@@ -514,6 +517,7 @@ impl ReconcilePlane {
     } else {
       scan_lanes(store, &plan.lanes).await?
     };
+    context.require_unblocked()?;
     let mut outbound: Outbound = Vec::new();
     let repair: BTreeMap<LaneId, LaneRows>;
     let retries;
@@ -546,6 +550,9 @@ impl ReconcilePlane {
     // until each succeeds, even if the tick is cancelled during apply.
     plan.lanes = repair.keys().copied().collect();
     let result = self.apply_repair(runtime, &repair, &mut plan).await;
+    if let Err(blocked) = context.require_unblocked() {
+      return result.and(Err(blocked));
+    }
     for (peer, message) in outbound {
       send_message(&self.shared, runtime, &peer, message, Dispatch::Initial);
     }
@@ -664,6 +671,8 @@ impl ReconcilePlane {
   pub(crate) async fn deliver(
     &self, runtime: &RuntimeClient, source: &NodeId, message: Message,
   ) -> Result<()> {
+    let context = self.shared.context()?;
+    context.require_unblocked()?;
     let lane = message.lane();
     let mut message = message;
     let mut rows = carried_rows(&message);
@@ -672,6 +681,7 @@ impl ReconcilePlane {
     self
       .apply_received(&lane, source, runtime, &mut rows)
       .await?;
+    context.require_unblocked()?;
     if rows.len() != carried {
       message = retain_rows(message, &rows);
     }
@@ -713,7 +723,10 @@ impl ReconcilePlane {
     }
     let outcome = match apply_rows(&self.shared, lane, rows, Some(source), Some(runtime)).await {
       Ok(outcome) => outcome,
-      Err(error) if lane.policy().retry_failed_delivery() => {
+      Err(error)
+        if lane.policy().retry_failed_delivery()
+          && !self.shared.context()?.store().is_blocked()? =>
+      {
         tracing::warn!(lane = ?lane, kind = ?error.kind(), "deferring failed delivery");
         LaneOutcome {
           deferred: mem::take(rows),
@@ -1721,12 +1734,6 @@ mod tests {
   async fn plane_shared_with_retention(
     context: &Arc<LocalIdentityContext>, resource_removal_retention: Duration,
   ) -> Arc<super::PlaneShared> {
-    // The plane's transaction ids start far past the context setup's
-    // draws: a zero-based sequence would replay the identity receipts
-    // the context's own (also zero-based) entropy already committed,
-    // and the store's receipt-replay precheck answers a foreign digest
-    // with a Conflict, the same hazard `SequenceEntropy::starting_at`
-    // exists to prevent between test nodes.
     let entropy = Arc::new(SequenceEntropy::starting_at(9_000_000));
     let events = Arc::new(EventHub::new());
     let (revision_tx, _revision_rx) = tokio::sync::watch::channel(0_u64);
@@ -2950,6 +2957,35 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn an_uncertain_checkpoint_stops_this_round_instead_of_deferring_delivery() {
+    use crate::identity::{
+      cleanup::{CHECKPOINT_KEY, CleanupCheckpoint},
+      testing::{CommitFault, FaultingFactory},
+    };
+    let (reference, _) = fresh_reference();
+    let faults = FaultingFactory::new(&reference, vec![]);
+    let context = with_bindings(&faults.as_factory(), &[101, 102]).await;
+    let shared = plane_shared(&context).await;
+    let (peer, runtime) = live_peer(&shared);
+    let plane = super::ReconcilePlane { shared };
+    plane.tick(&runtime).await.unwrap();
+    let mut key = vec![wire::TombstoneKind::Checkpoint.prefix()];
+    key.extend_from_slice(CHECKPOINT_KEY.as_bytes());
+    faults.push_commit_fault(CommitFault::UnknownApplied);
+    let msg = Message::Rows {
+      lane: LaneId::Tombstones,
+      rows: vec![wire::Row {
+        key,
+        content: CleanupCheckpoint::new(1000, node(101)).encode().unwrap(),
+      }],
+    };
+    let error = plane.deliver(&runtime, &peer, msg).await.unwrap_err();
+    assert_eq!(error.kind(), crate::ErrorKind::CommitUnknown);
+    assert!(plane.shared.lock().unwrap().repair_pending.is_empty());
+    assert!(engine_rows(&plane.shared, &peer, LaneId::Tombstones).is_empty());
+  }
+
+  #[tokio::test]
   async fn cancelled_repair_retries_and_success_keeps_new_scan_requests() {
     use crate::identity::testing::{CommitFault, FaultingFactory};
     let (reference, _) = fresh_reference();
@@ -3099,9 +3135,9 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn a_reconciled_unknown_resource_write_reaches_an_already_synced_peer() {
+  async fn an_unknown_applied_resource_write_reaches_an_already_synced_peer_after_reopen() {
     use crate::{
-      ReconcileOutcome, StreamTarget,
+      StreamTarget,
       identity::testing::{CommitFault, FaultingFactory},
       resource::store::ResourceCommitOutcome,
     };
@@ -3112,16 +3148,21 @@ mod tests {
     let open = async |factory, offset| {
       let keys = ScriptedKeys::full_at(offset);
       let entropy = Arc::new(SequenceEntropy::starting_at(u128::from(offset)));
-      Arc::new(open_context(&factory, &keys, &entropy).await.unwrap())
+      (
+        Arc::new(open_context(&factory, &keys, &entropy).await.unwrap()),
+        keys,
+        entropy,
+      )
     };
-    let local = open(faults.as_factory(), 100).await;
-    let remote = open(peer_factory, 200).await;
-    let us = local.identity().node();
+    let (local, keys, entropy) = open(faults.as_factory(), 100).await;
+    let (remote, ..) = open(peer_factory, 200).await;
+    let identity = local.identity().clone();
+    let us = identity.node();
     let peer = remote.identity().node();
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let connect = async |context: &Arc<LocalIdentityContext>, other: &NodeId| {
       let shared = plane_shared(context).await;
-      for id in [local.identity(), remote.identity()] {
+      for id in [&identity, remote.identity()] {
         adopt_binding(
           context.store(),
           shared.entropy.as_ref(),
@@ -3144,53 +3185,54 @@ mod tests {
     let (receiver, peer_runtime) = connect(&remote, us).await;
     let lane = LaneId::Resources;
     let name = ResourceName::parse("example.org/resources/reconciled").unwrap();
-    let mut sync = async |expected: &ResourceRecord| {
-      sender.tick(&runtime).await.unwrap();
-      receiver.tick(&peer_runtime).await.unwrap();
-      let assert_row = |shared, other| {
-        let rows = engine_rows(shared, other, lane);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].0, name.as_str().as_bytes());
-        assert_eq!(&ResourceRecord::decode(&rows[0].1).unwrap(), expected);
-        assert_eq!(rows[0].1, expected.encode().unwrap());
-      };
-      assert_row(&sender.shared, peer);
-      // Only forward frames emitted by the two planes, including the initial
-      // ROOT exchange.
-      let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-      while read_record(remote.store(), &name).await.unwrap().as_ref() != Some(expected)
-        || sender.shared.lock().unwrap().lane_in_round(lane, None)
-        || receiver.shared.lock().unwrap().lane_in_round(lane, None)
-      {
-        let mut request = tokio::time::timeout_at(deadline, rx.recv())
-          .await
-          .unwrap()
-          .unwrap();
-        let (plane, client, source, target) = match &request.target {
-          StreamTarget::Exact(id) if id == peer => (&receiver, &peer_runtime, us, peer),
-          StreamTarget::Exact(id) if id == us => (&sender, &runtime, peer, us),
-          _ => panic!("unexpected reconcile target"),
+    let mut sync =
+      async |sender: &super::ReconcilePlane, runtime: &RuntimeClient, expected: &ResourceRecord| {
+        sender.tick(runtime).await.unwrap();
+        receiver.tick(&peer_runtime).await.unwrap();
+        let assert_row = |shared, other| {
+          let rows = engine_rows(shared, other, lane);
+          assert_eq!(rows.len(), 1);
+          assert_eq!(rows[0].0, name.as_str().as_bytes());
+          assert_eq!(&ResourceRecord::decode(&rows[0].1).unwrap(), expected);
+          assert_eq!(rows[0].1, expected.encode().unwrap());
         };
-        let bytes = drain_body(request.body.as_mut(), "reconcile body")
-          .await
+        assert_row(&sender.shared, peer);
+        // Only forward frames emitted by the two planes, including the initial
+        // ROOT exchange.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while read_record(remote.store(), &name).await.unwrap().as_ref() != Some(expected)
+          || sender.shared.lock().unwrap().lane_in_round(lane, None)
+          || receiver.shared.lock().unwrap().lane_in_round(lane, None)
+        {
+          let mut request = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+          let (plane, client, source, target) = match &request.target {
+            StreamTarget::Exact(id) if id == peer => (&receiver, &peer_runtime, us, peer),
+            StreamTarget::Exact(id) if id == us => (sender, runtime, peer, us),
+            _ => panic!("unexpected reconcile target"),
+          };
+          let bytes = drain_body(request.body.as_mut(), "reconcile body")
+            .await
+            .unwrap();
+          let payload = decode_plain_sync_envelope(
+            &bytes,
+            super::RECONCILE_SCHEMA,
+            "reconcile frame canonical form",
+            "reconcile frame schema",
+          )
           .unwrap();
-        let payload = decode_plain_sync_envelope(
-          &bytes,
-          super::RECONCILE_SCHEMA,
-          "reconcile frame canonical form",
-          "reconcile frame schema",
-        )
-        .unwrap();
-        let message = wire::decode(payload.as_ref()).unwrap();
-        let _ = request.ack_notify.send(Ok(RoutedAck {
-          by: target.clone(),
-          admitted_at: SystemTime::now(),
-        }));
-        plane.deliver(client, source, message).await.unwrap();
-      }
-      receiver.tick(&peer_runtime).await.unwrap();
-      assert_row(&receiver.shared, us);
-    };
+          let message = wire::decode(payload.as_ref()).unwrap();
+          let _ = request.ack_notify.send(Ok(RoutedAck {
+            by: target.clone(),
+            admitted_at: SystemTime::now(),
+          }));
+          plane.deliver(client, source, message).await.unwrap();
+        }
+        receiver.tick(&peer_runtime).await.unwrap();
+        assert_row(&receiver.shared, us);
+      };
 
     let record = |uri, stamp| {
       ResourceRecord::new(
@@ -3208,27 +3250,61 @@ mod tests {
     let old = record("file:///old", 1_000);
     let new = record("file:///new", 2_000);
     let put = async |record: &ResourceRecord| {
-      commit_expected_record(local.store(), sender.shared.entropy.as_ref(), record, None)
-        .await
-        .unwrap()
+      commit_expected_record(local.store(), sender.shared.entropy.as_ref(), record, None).await
     };
-    assert!(matches!(put(&old).await, ResourceCommitOutcome::Installed));
-    sync(&old).await;
+    assert!(matches!(
+      put(&old).await.unwrap(),
+      ResourceCommitOutcome::Installed
+    ));
+    sync(&sender, &runtime, &old).await;
     let commits = faults.committed_ops().len();
     faults.push_commit_fault(CommitFault::UnknownApplied);
-    assert!(matches!(
-      put(&new).await,
-      ResourceCommitOutcome::Indeterminate
-    ));
-    assert!(matches!(
-      local.store().reconcile().await.unwrap(),
-      ReconcileOutcome::Committed(_)
-    ));
     assert_eq!(
-      read_record(local.store(), &name).await.unwrap().as_ref(),
+      put(&new).await.unwrap_err().kind(),
+      crate::ErrorKind::CommitUnknown
+    );
+    assert!(local.store().is_blocked().unwrap());
+    // The provider may still be finishing the write. Don't advance an
+    // existing index or negotiate from it until a reopen fences that work.
+    let before = sender.shared.lock().unwrap().install_epoch;
+    assert_eq!(
+      sender.tick(&runtime).await.unwrap_err().kind(),
+      crate::ErrorKind::NotReady
+    );
+    assert_eq!(
+      sender
+        .deliver(&runtime, peer, resource_done())
+        .await
+        .unwrap_err()
+        .kind(),
+      crate::ErrorKind::NotReady
+    );
+    assert_eq!(sender.shared.lock().unwrap().install_epoch, before);
+    // Even without a confirmed install, the existing index must be dirty.
+    assert!(
+      sender
+        .scan_plan(local.store(), std::slice::from_ref(peer))
+        .unwrap()
+        .lanes
+        .contains(&lane)
+    );
+    assert!(local.store().write_permit().await.is_err());
+    assert_eq!(faults.committed_ops().len(), commits + 1);
+    drop((sender, runtime, local));
+    let reopened = Arc::new(
+      open_context(&faults.as_factory(), &keys, &entropy)
+        .await
+        .unwrap(),
+    );
+    assert_eq!(reopened.identity(), &identity);
+    assert!(!reopened.store().is_blocked().unwrap());
+    assert_eq!(
+      read_record(reopened.store(), &name).await.unwrap().as_ref(),
       Some(&new)
     );
-    sync(&new).await;
+    // Keep the receiver and its old index live across the sender restart.
+    let (sender, runtime) = connect(&reopened, peer).await;
+    sync(&sender, &runtime, &new).await;
     assert_eq!(faults.committed_ops().len(), commits + 1);
   }
 

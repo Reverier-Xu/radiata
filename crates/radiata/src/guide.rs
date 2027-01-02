@@ -120,6 +120,24 @@
 //! }
 //! ```
 //!
+//! ## Atomic metadata commits and recovery
+//!
+//! A [`Storage`](crate::extension::Storage) provider must check the base
+//! revision and all conditions and apply the whole batch atomically. A
+//! conflict or abort changes nothing. [`TransactionId`](crate::TransactionId)
+//! correlates operations; it is not a durable deduplication key. Test a
+//! custom provider with [`run_storage_contract`](crate::contract::run_storage_contract).
+//!
+//! [`ErrorKind::CommitUnknown`](crate::ErrorKind::CommitUnknown) means the
+//! batch may or may not have committed. The node neither infers a verdict
+//! nor replays the batch. An unknown outcome or dropping a pending commit
+//! future blocks further metadata writes and pauses metadata synchronization
+//! until you shut down and reopen the store. An explicit `Cancelled` error
+//! returned by the store, in contrast, guarantees the write did not land.
+//! On restart the node reads authoritative records and resumes key and leave
+//! operations from their specific intents. Check the resulting state before
+//! deciding whether another write is needed.
+//!
 //! # 2. The any-one-route connectivity contract
 //!
 //! A node is connected when **at least one** authenticated path to the
@@ -1036,10 +1054,8 @@
 //! never misses the transition. It is the only per-operation await:
 //! nothing polls and nothing sleeps. A task the node's shutdown cancels
 //! before it settles fails with
-//! [`ErrorKind::ShuttingDown`](crate::ErrorKind::ShuttingDown); the two
-//! journaled/store-atomic kinds (`leave`, `resolve_frozen_journal`)
-//! still resolve with their real outcome, because the shutdown drain
-//! awaits them.
+//! [`ErrorKind::ShuttingDown`](crate::ErrorKind::ShuttingDown). A journaled
+//! `leave` still resolves with its real outcome because shutdown awaits it.
 //!
 //! ## Three ways to observe the same operation
 //!

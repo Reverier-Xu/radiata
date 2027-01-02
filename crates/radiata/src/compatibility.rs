@@ -36,8 +36,7 @@ fn descriptor_key() -> PublicKey {
 fn unsupported_format_versions_fail_closed() {
   // Schema-tagged records: a downgraded (0) and a newer (current + 1)
   // record version at the same wire position are refused by the current
-  // reader. The identity and pending-transaction families run the same
-  // assertion in their owner modules.
+  // reader. Identity records run the same assertion in their owner modules.
   let labels = LabelSet::new()
     .insert(
       LabelKey::parse("example.org/labels/owner").unwrap(),

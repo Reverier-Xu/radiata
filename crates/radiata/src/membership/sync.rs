@@ -684,14 +684,9 @@ mod tests {
     let keys = ScriptedKeys::full_at(9_600);
     let entropy: Arc<dyn Entropy> = Arc::new(SequenceEntropy::default());
     let context = Arc::new(
-      lifecycle::open_local_identity(
-        &factory,
-        Some(&keys.as_provider()),
-        entropy.as_ref(),
-        std::time::Duration::from_secs(10),
-      )
-      .await
-      .unwrap(),
+      lifecycle::open_local_identity(&factory, Some(&keys.as_provider()), entropy.as_ref())
+        .await
+        .unwrap(),
     );
     let events = Arc::new(crate::node::EventHub::new());
     let (revision_tx, _revision_rx) = tokio::sync::watch::channel(0_u64);
@@ -844,11 +839,15 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn publication_waits_for_the_receipt_before_signalling_a_change() {
+  async fn publication_signals_a_change_only_on_confirmed_commit() {
     use crate::identity::testing::{
       CommitFault, FaultingFactory, ScriptedKeys, SequenceEntropy, fresh_reference, open_context,
     };
-    for unresolved in [false, true] {
+    for fault in [
+      CommitFault::Pass,
+      CommitFault::UnknownApplied,
+      CommitFault::UnknownNotApplied,
+    ] {
       let (reference, _) = fresh_reference();
       let faults = FaultingFactory::new(&reference, vec![]);
       let entropy = Arc::new(SequenceEntropy::default());
@@ -864,13 +863,10 @@ mod tests {
       let revision = MemberRevisionSignal::new(tx);
       let endpoints = super::PublishedEndpoints::default();
       let before = faults.committed_ops().len();
-      faults.push_commit_fault(CommitFault::UnknownApplied);
-      if unresolved {
-        faults.push_reconcile_fault(crate::ReconcileOutcome::Unknown);
-      }
+      faults.push_commit_fault(fault);
       let publish = || endpoints.publish(&context, &entropy, &events, &revision);
       let outcome = publish().await;
-      if unresolved {
+      if fault != CommitFault::Pass {
         assert_eq!(outcome.unwrap_err().kind(), crate::ErrorKind::CommitUnknown);
         assert!(context.store().is_blocked().unwrap());
         assert!(endpoints.needs_publication());
@@ -959,14 +955,9 @@ mod tests {
     let keys = ScriptedKeys::full_at(9_700);
     let entropy: Arc<dyn Entropy> = Arc::new(SequenceEntropy::default());
     let context = Arc::new(
-      lifecycle::open_local_identity(
-        &factory,
-        Some(&keys.as_provider()),
-        entropy.as_ref(),
-        std::time::Duration::from_secs(10),
-      )
-      .await
-      .unwrap(),
+      lifecycle::open_local_identity(&factory, Some(&keys.as_provider()), entropy.as_ref())
+        .await
+        .unwrap(),
     );
     let events = Arc::new(crate::node::EventHub::new());
     let mut member_events = events.subscribe::<crate::MemberChanged>(crate::EventOptions::new());
@@ -1262,14 +1253,9 @@ mod tests {
       let keys = ScriptedKeys::full();
       let entropy: Arc<dyn Entropy> = Arc::new(SequenceEntropy::default());
       let context = Arc::new(
-        lifecycle::open_local_identity(
-          &factory,
-          Some(&keys.as_provider()),
-          entropy.as_ref(),
-          std::time::Duration::from_secs(10),
-        )
-        .await
-        .unwrap(),
+        lifecycle::open_local_identity(&factory, Some(&keys.as_provider()), entropy.as_ref())
+          .await
+          .unwrap(),
       );
       let shared_key = key_at(0);
       for index in 101..=102_u64 {

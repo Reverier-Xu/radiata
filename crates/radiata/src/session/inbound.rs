@@ -1074,10 +1074,9 @@ async fn deliver_chunk_local(
 /// same digest; any mutation produces a different one. Metadata values
 /// are arbitrary wire bytes that may contain any separator byte, so the
 /// entry preimage is length-prefixed (the entry count, then a `u32`
-/// big-endian length before every key and value, the style of the
-/// receipt reference domain), making the encoding injective: a
-/// crafted value can never impersonate an entry boundary. The digest is
-/// process-local (never serialized), so the preimage carries no
+/// big-endian length before every key and value), making the encoding
+/// injective: a crafted value can never impersonate an entry boundary. The
+/// digest is process-local (never serialized), so the preimage carries no
 /// compatibility weight.
 fn opening_context_digest(
   source: &NodeId, destination: &NodeId, protocol: &ProtocolTag, metadata: &StreamMetadata,

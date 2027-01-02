@@ -566,6 +566,7 @@ async fn soak_churn_then_baseline_return() {
       member_snapshots.push(snapshot_of(&member.handle).await);
     }
     let mut queued_max = 0_u64;
+    let mut pending = 0_u64;
     for snapshot in member_snapshots
       .iter()
       .chain(std::iter::once(&issuer_snapshot))
@@ -575,8 +576,14 @@ async fn soak_churn_then_baseline_return() {
         radiata::ObservabilitySnapshot::QUEUED_SESSION_MESSAGES,
       );
       queued_max = queued_max.max(messages);
+      let local = counter(
+        snapshot,
+        radiata::ObservabilitySnapshot::PENDING_TRANSACTIONS,
+      );
+      assert!(local <= 1, "more than one local commit in flight");
+      pending += local;
     }
-    if queued_max <= STEADY_STATE_QUEUE_MAX {
+    if queued_max <= STEADY_STATE_QUEUE_MAX && pending == 0 {
       stable_samples += 1;
       if stable_samples >= 10 {
         break;
@@ -586,25 +593,28 @@ async fn soak_churn_then_baseline_return() {
     }
     assert!(
       Instant::now() < deadline,
-      "queues never returned to the steady-state baseline"
+      "queues and local commits never returned to the steady-state baseline"
     );
     tokio::time::sleep(Duration::from_millis(50)).await;
   }
 
   // The workload produced typed outcomes only.
   let mut baseline: Vec<(&'static str, u64)> = Vec::new();
-  let mut member_snapshots = Vec::new();
-  for member in &members {
-    member_snapshots.push(snapshot_of(&member.handle).await);
-  }
   // The steady-state residual re-reads until the periodic anti-entropy
   // page flight drains: a fresh snapshot can land mid-flight with one
   // page and its acknowledgement still queued, so the baseline polls
   // until the queue sits inside the bounded residual.
   let queued_deadline = Instant::now() + BASELINE_TIMEOUT;
   let mut issuer_snapshot;
-  let issuer_queued = loop {
+  let (issuer_queued, pending) = loop {
     issuer_snapshot = snapshot_of(&issuer.handle).await;
+    let mut pending = counter(
+      &issuer_snapshot,
+      radiata::ObservabilitySnapshot::PENDING_TRANSACTIONS,
+    );
+    for member in &members {
+      pending += common::storage_metrics(&member.handle).await.0;
+    }
     let queued = (
       counter(
         &issuer_snapshot,
@@ -615,12 +625,15 @@ async fn soak_churn_then_baseline_return() {
         radiata::ObservabilitySnapshot::QUEUED_SESSION_BYTES,
       ),
     );
-    if queued.0 <= STEADY_STATE_QUEUE_MAX && queued.1 <= STEADY_STATE_QUEUE_BYTES_MAX {
-      break queued;
+    if queued.0 <= STEADY_STATE_QUEUE_MAX
+      && queued.1 <= STEADY_STATE_QUEUE_BYTES_MAX
+      && pending == 0
+    {
+      break (queued, pending);
     }
     assert!(
       Instant::now() < queued_deadline,
-      "the issuer queue never settled inside the steady-state residual: {queued:?}"
+      "the issuer queue or commits never settled: {queued:?}, {pending} pending"
     );
     tokio::time::sleep(Duration::from_millis(50)).await;
   };
@@ -633,16 +646,6 @@ async fn soak_churn_then_baseline_return() {
   baseline.push(("queued_session_frames", issuer_queued.0));
   baseline.push(("queued_session_bytes", issuer_queued.1));
   baseline.push(("steady_state_queue_max", STEADY_STATE_QUEUE_MAX));
-  let pending: u64 = member_snapshots
-    .iter()
-    .chain(std::iter::once(&issuer_snapshot))
-    .map(|snapshot| {
-      counter(
-        snapshot,
-        radiata::ObservabilitySnapshot::PENDING_TRANSACTIONS,
-      )
-    })
-    .sum();
   baseline.push(("pending_transactions", pending));
   let files_at_end = open_files();
   baseline.push(("open_files_end", files_at_end as u64));

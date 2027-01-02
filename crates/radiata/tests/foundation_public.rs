@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use radiata::{
-  CommitReceipt, CreatedKey, DurabilityLevel, KeyCapabilities, KeyHandle, KeyOperationId,
+  CommitOutcome, CreatedKey, DurabilityLevel, KeyCapabilities, KeyHandle, KeyOperationId,
   PublicKey, QualifiedTag, SignatureAlgorithmId, StoreCapabilities, StoreEntry, StoreKey,
-  StoreNamespace, StoreRevision, StoreValue, TransactionId,
+  StoreNamespace, StoreRevision, StoreValue,
 };
 
 #[test]
@@ -41,12 +41,10 @@ fn core_storage_boundary_values_round_trip() {
   let capabilities = StoreCapabilities::new(DurabilityLevel::OsCrashDurable)
     .conditional_batch(true)
     .ordered_scan(true)
-    .reconciliation(true)
     .exclusive_lifetime_lock(true);
   assert_eq!(capabilities.durability(), DurabilityLevel::OsCrashDurable);
   assert!(capabilities.has_conditional_batch());
   assert!(capabilities.has_ordered_scan());
-  assert!(capabilities.has_reconciliation());
   assert!(capabilities.has_exclusive_lifetime_lock());
 
   let revision = StoreRevision::new(Arc::from([1_u8, 2, 3])).unwrap();
@@ -74,10 +72,6 @@ fn core_storage_boundary_values_round_trip() {
   assert_eq!(entry.key(), &key);
   assert_eq!(entry.value(), &value);
 
-  let digest = value.digest().clone();
-  let transaction = TransactionId::parse("txn-0123456789abcdefghijk").unwrap();
-  let receipt = CommitReceipt::new(transaction.clone(), digest.clone(), revision.clone());
-  assert_eq!(receipt.transaction(), &transaction);
-  assert_eq!(receipt.operation_digest(), &digest);
-  assert_eq!(receipt.committed_revision(), &revision);
+  let outcome = CommitOutcome::Committed(revision.clone());
+  assert!(matches!(outcome, CommitOutcome::Committed(committed) if committed == revision));
 }

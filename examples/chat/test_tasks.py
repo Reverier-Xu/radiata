@@ -54,12 +54,12 @@ ENGINE = os.environ.get("CONTAINER_ENGINE", "podman")
 # registers no custom task reconcilers.
 EXPECTED_KINDS = {
     "Merge", "Leave", "Remove", "Connect",
-    "IssueCleanupCheckpoint", "ResolveFrozenJournal", "Listen",
+    "IssueCleanupCheckpoint", "Listen",
     "StopListener", "PutResource", "DeleteResource", "PatchNodeMetadata",
     "IssueCredential", "RotateCredential", "StartRecovery",
-    "ApplyReceiptRetention", "SyncRound",
+    "SyncRound",
     # Core-owned controllers, visible as bounded task records:
-    "ResourceRemovalRetention", "ReceiptRetention",
+    "ResourceRemovalRetention",
     "TombstoneCollection", "TriggerEvaluation", "RegisterTrigger",
     "RemoveTrigger",
 }

@@ -4,7 +4,7 @@
 //! Compiled only under the `audit` feature. Every function emits one
 //! structured tracing event at the `audit` target, describing a
 //! semantic decision the harness's state map verifies: which path a
-//! sync step took, why a session changed, how a journal resolved.
+//! sync step took or why a session changed.
 //! Without the feature every body is empty: production builds carry
 //! neither the events nor their field formatting.
 //!
@@ -96,26 +96,6 @@ pub(crate) fn membership_page_emitted(rows: usize) {
   debug!(target: "audit", rows, "membership diff page emitted");
   #[cfg(not(feature = "audit"))]
   let _ = rows;
-}
-
-/// One purpose-scoped pending journal resolved against durable
-/// evidence: `committed` records the classification.
-pub(crate) fn journal_resolved(purpose: &str, committed: bool) {
-  #[cfg(feature = "audit")]
-  debug!(target: "audit", purpose, committed, "journal resolved");
-  #[cfg(not(feature = "audit"))]
-  let _ = (purpose, committed);
-}
-
-/// An operator declared the frozen pending journal's interrupted
-/// transaction not durably committed and the store resolved it as
-/// aborted: the declaration, corroborated by an uncommitted or
-/// indeterminate evidence read, anchored the journal delete.
-pub(crate) fn journal_declared_uncommitted(purpose: &str) {
-  #[cfg(feature = "audit")]
-  debug!(target: "audit", purpose, "journal declared uncommitted");
-  #[cfg(not(feature = "audit"))]
-  let _ = purpose;
 }
 
 /// The leave-plane announcement began: `peers` live sessions will carry
